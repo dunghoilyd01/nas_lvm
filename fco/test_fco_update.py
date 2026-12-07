@@ -284,6 +284,87 @@ fi
         self.assertIn("[VM] [-] Error: Update timed out", err_saved)
         self.assertIn("VM reported: 'STATUS=ERROR_TIMEOUT'", err_saved)
 
+    def test_update_fco_handles_unwritable_sticky_status_and_lock_files(self) -> None:
+        script_src = Path(__file__).resolve().parent / "update-fco.sh"
+        run_dir = self.tmp_path / "run_sticky"
+        run_dir.mkdir()
+        sticky_dir = self.tmp_path / "sticky_tmp"
+        sticky_dir.mkdir()
+        status_log = sticky_dir / "fco_vm_status.log"
+        lock_file = sticky_dir / "update-fco.lock"
+
+        # Seed existing files and make both the files (0444) and parent dir (0555) non-writable
+        # to simulate root-owned files in sticky /tmp when update-fco.sh runs as non-root.
+        status_log.write_text("STALE_BOOT\nSTATUS=UPDATED\n", encoding="utf-8")
+        lock_file.write_text("99999\n", encoding="utf-8")
+        status_log.chmod(0o444)
+        lock_file.chmod(0o444)
+        sticky_dir.chmod(0o555)
+
+        patched_script = run_dir / "update-fco.sh"
+        body = script_src.read_text(encoding="utf-8")
+        body = body.replace('STATUS_FILE="/tmp/fco_vm_status.log"', f'STATUS_FILE="{status_log}"')
+        body = body.replace('LOCK_FILE="/tmp/update-fco.lock"', f'LOCK_FILE="{lock_file}"')
+        body = body.replace("MAX_WAIT_ITERATIONS=600", "MAX_WAIT_ITERATIONS=3")
+        body = body.replace("sleep 10", "sleep 0")
+        patched_script.write_text(body, encoding="utf-8")
+        patched_script.chmod(patched_script.stat().st_mode | stat.S_IXUSR)
+
+        fake_bin = self.tmp_path / "bin_sticky"
+        fake_bin.mkdir()
+        for name, code in (
+            ("mountpoint", "exit 1"),
+            ("lsblk", "exit 0"),
+            ("findmnt", "exit 1"),
+        ):
+            p = fake_bin / name
+            p.write_text(f"#!/usr/bin/env bash\n{code}\n", encoding="utf-8")
+            p.chmod(p.stat().st_mode | stat.S_IXUSR)
+
+        env = os.environ.copy()
+        env["PATH"] = f"{fake_bin}:{env['PATH']}"
+        env["MOUNT_DIR"] = str(self.tmp_path / "unused_mnt")
+
+        try:
+            # 1) If QEMU never overwrites the stale file, stale STATUS=UPDATED must NOT be trusted
+            incus_stale = fake_bin / "incus"
+            incus_stale.write_text(
+                '#!/usr/bin/env bash\n'
+                '[[ "$1" == "list" ]] && echo "STOPPED"\n'
+                'exit 0\n',
+                encoding="utf-8",
+            )
+            incus_stale.chmod(0o755)
+            res_stale = subprocess.run(
+                ["bash", str(patched_script)], env=env, capture_output=True, text=True
+            )
+            self.assertEqual(res_stale.returncode, 1)
+            self.assertIn("VM reported: 'NONE'", res_stale.stdout)
+
+            # 2) When root QEMU overwrites its own file on VM start, new STATUS=NO_UPDATE succeeds
+            incus_ok = fake_bin / "incus"
+            incus_ok.write_text(
+                f'#!/usr/bin/env bash\n'
+                f'if [[ "$1" == "list" ]]; then\n'
+                f'  echo "STOPPED"\n'
+                f'elif [[ "$1" == "start" ]]; then\n'
+                f'  chmod 0644 "{status_log}"\n'
+                f'  printf "[+] Up to date\\nSTATUS=NO_UPDATE\\n" > "{status_log}"\n'
+                f'  chmod 0444 "{status_log}"\n'
+                f'fi\n',
+                encoding="utf-8",
+            )
+            incus_ok.chmod(0o755)
+            res_ok = subprocess.run(
+                ["bash", str(patched_script)], env=env, capture_output=True, text=True
+            )
+            self.assertEqual(res_ok.returncode, 0, msg=res_ok.stdout + res_ok.stderr)
+            self.assertIn("No new FC Online patch available", res_ok.stdout)
+        finally:
+            sticky_dir.chmod(0o755)
+            status_log.chmod(0o644)
+            lock_file.chmod(0o644)
+
 
 if __name__ == "__main__":
     unittest.main()

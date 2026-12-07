@@ -25,6 +25,7 @@ MAX_WAIT_ITERATIONS=600   # 600 * 10s = 100 minutes max wait
 
 LOG_FILE=""
 VM_LOG_LINES=0
+STALE_STATUS_SIG=""
 
 log() {
   local msg="[$(date '+%Y-%m-%d %H:%M:%S')] $*"
@@ -45,11 +46,24 @@ run_logged() {
   return "$rc"
 }
 
+status_file_ready() {
+  [[ -f "$STATUS_FILE" ]] || return 1
+  if [[ -n "$STALE_STATUS_SIG" ]]; then
+    local cur_sig
+    cur_sig="$(stat -c '%Y:%Z:%s' "$STATUS_FILE" 2>/dev/null || true)"
+    if [[ "$cur_sig" == "$STALE_STATUS_SIG" ]]; then
+      return 1
+    fi
+    STALE_STATUS_SIG=""
+  fi
+  return 0
+}
+
 # Read any new complete lines emitted by the VM over COM1 (/tmp/fco_vm_status.log).
 # Pass "1" after VM shutdown (or timeout) to flush any trailing line without a newline.
 flush_vm_com_log() {
   local include_partial="${1:-0}"
-  [[ -f "$STATUS_FILE" ]] || return 0
+  status_file_ready || return 0
 
   local cleaned complete_lines
   cleaned=$(tr -d '\r\0' < "$STATUS_FILE" 2>/dev/null || true)
@@ -152,8 +166,10 @@ ensure_host_unmounted() {
   done
 }
 
-# Prevent overlapping runs from clobbering status logs or colliding on VM ops
-exec 9>"$LOCK_FILE"
+# Prevent overlapping runs from clobbering status logs or colliding on VM ops.
+# Open existing lock read-only when present so root/user runs in sticky /tmp never
+# trigger EACCES or fs.protected_regular=2 failures.
+{ exec 9<"$LOCK_FILE"; } 2>/dev/null || exec 9>"$LOCK_FILE"
 if ! flock -n 9; then
   log "ERROR: Another instance of update-fco.sh is already running ($LOCK_FILE). Aborting."
   exit 1
@@ -172,7 +188,18 @@ fi
 
 ensure_host_unmounted
 
-: > "$STATUS_FILE"
+# Remove previous COM1 log instead of pre-creating it as non-root in sticky /tmp
+# (pre-creating as non-root would block root QEMU open(O_CREAT) under fs.protected_regular=2;
+#  truncating a root-owned file as non-root would fail under set -e).
+STALE_STATUS_SIG=""
+rm -f "$STATUS_FILE" 2>/dev/null || true
+if [[ -e "$STATUS_FILE" ]]; then
+  if : > "$STATUS_FILE" 2>/dev/null; then
+    rm -f "$STATUS_FILE" 2>/dev/null || true
+  else
+    STALE_STATUS_SIG="$(stat -c '%Y:%Z:%s' "$STATUS_FILE" 2>/dev/null || true)"
+  fi
+fi
 log "Starting Windows Updater VM '$VM_NAME'..."
 run_logged incus start "$VM_NAME"
 
@@ -197,7 +224,10 @@ fi
 
 # 3. Inspect updating result reported by the VM over COM1 serial port
 # Strip NUL/CR bytes that SeaBIOS/Windows serial init can emit on COM1
-CLEAN_STATUS=$(tr -d '\r\0' < "$STATUS_FILE" 2>/dev/null || true)
+CLEAN_STATUS=""
+if status_file_ready; then
+  CLEAN_STATUS=$(tr -d '\r\0' < "$STATUS_FILE" 2>/dev/null || true)
+fi
 VM_STATUS_LINE=$(grep -E '^STATUS=' <<< "$CLEAN_STATUS" | tail -n 1 || true)
 VM_REPORT="${VM_STATUS_LINE:-$(awk 'NF { last=$0 } END { print last }' <<< "$CLEAN_STATUS")}"
 
