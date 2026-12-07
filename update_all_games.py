@@ -759,10 +759,12 @@ class MasterVolumeMount:
                 # Fallback: discover mapped partition devices via lsblk
                 lsblk_res = run_capture(["lsblk", "-nrpo", "NAME,TYPE", master_dev], timeout=15)
                 if lsblk_res.returncode == 0:
+                    master_ids = canonical_dev_identities(master_dev)
                     for line in lsblk_res.stdout.splitlines():
                         cols = line.split()
-                        if len(cols) >= 2 and cols[1] == "part":
-                            parts.append(cols[0])
+                        if len(cols) >= 2 and cols[1] in ("part", "dm"):
+                            if not (master_ids & canonical_dev_identities(cols[0])):
+                                parts.append(cols[0])
             chosen = select_largest_ntfs_partition(parts)
             if not chosen:
                 raise RuntimeError(
