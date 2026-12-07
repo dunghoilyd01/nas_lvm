@@ -535,6 +535,7 @@ class TestSteamLibraryUpdater(unittest.TestCase):
             self.assertEqual(len(failed), 1)
             self.assertIn("No license on 'steamuser'", failed[0][1])
 
+<<<<<<< HEAD
     def test_install_new_appid_creates_steamapps_and_installs_manifest(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -586,6 +587,8 @@ class TestSteamLibraryUpdater(unittest.TestCase):
             self.assertEqual(acf.local_buildid, "777888")
             self.assertEqual(acf.state_flags, "4")
 
+=======
+>>>>>>> 48f9ff838ecd31aa15aed877a63eeaa81d1c09fb
 
 if __name__ == "__main__":
     unittest.main()
