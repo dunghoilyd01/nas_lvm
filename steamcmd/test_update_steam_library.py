@@ -535,7 +535,6 @@ class TestSteamLibraryUpdater(unittest.TestCase):
             self.assertEqual(len(failed), 1)
             self.assertIn("No license on 'steamuser'", failed[0][1])
 
-<<<<<<< HEAD
     def test_install_new_appid_creates_steamapps_and_installs_manifest(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -587,8 +586,83 @@ class TestSteamLibraryUpdater(unittest.TestCase):
             self.assertEqual(acf.local_buildid, "777888")
             self.assertEqual(acf.state_flags, "4")
 
-=======
->>>>>>> 48f9ff838ecd31aa15aed877a63eeaa81d1c09fb
+    def test_shared_redist_skipped_by_default_stateflags_bitmask_and_symlink_cleanup(self) -> None:
+        self.assertTrue(usl.is_clean_installed_state("4"))
+        self.assertTrue(usl.is_clean_installed_state("68"))
+        self.assertFalse(usl.is_clean_installed_state("0"))
+        self.assertFalse(usl.is_clean_installed_state("2"))
+        self.assertFalse(usl.is_clean_installed_state("6"))
+        self.assertFalse(usl.is_clean_installed_state("66"))
+        self.assertFalse(usl.is_clean_installed_state("1028"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            steamapps = root / "SteamLibrary" / "steamapps"
+            (steamapps / "common").mkdir(parents=True)
+            (steamapps / "appmanifest_228980.acf").write_text(
+                '"AppState"\n{\n\t"appid"\t\t"228980"\n\t"name"\t\t"Steamworks Common Redistributables"\n'
+                '\t"installdir"\t\t"Steamworks Shared"\n\t"StateFlags"\t\t"66"\n\t"buildid"\t\t"100"\n}\n',
+                encoding="utf-8",
+            )
+            (steamapps / "appmanifest_730.acf").write_text(
+                '"AppState"\n{\n\t"appid"\t\t"730"\n\t"name"\t\t"CS2"\n'
+                '\t"installdir"\t\t"CS2"\n\t"StateFlags"\t\t"4"\n\t"buildid"\t\t"500"\n}\n',
+                encoding="utf-8",
+            )
+
+            # Default scan skips 228980; explicit include_appids targets 228980
+            default_apps = usl.scan_installed_apps(steamapps)
+            self.assertEqual([a.appid for a in default_apps], ["730"])
+            explicit_apps = usl.scan_installed_apps(steamapps, include_appids={"228980"})
+            self.assertEqual([a.appid for a in explicit_apps], ["228980"])
+
+            # Verify pre-existing local steamcmd_root/steamapps dir is restored (no dangling symlink)
+            # and StateFlags=68 (SharedOnly | FullyInstalled) passes post-update verification
+            steamcmd_root = root / "steamcmd_home"
+            local_sa = steamcmd_root / "steamapps"
+            local_sa.mkdir(parents=True)
+            (local_sa / "local_marker.txt").write_text("keep", encoding="utf-8")
+
+            fake_steamcmd = steamcmd_root / "steamcmd.sh"
+            fake_steamcmd.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "from pathlib import Path\n"
+                f"sa = Path({str(steamcmd_root)!r}) / 'steamapps'\n"
+                "assert sa.is_symlink()\n"
+                "(sa / 'appmanifest_228980.acf').write_text(\n"
+                "    '\"AppState\"\\n{\\n\\t\"appid\"\\t\\t\"228980\"\\n\\t\"name\"\\t\\t\"Steamworks Common Redistributables\"\\n'\n"
+                "    '\\t\"installdir\"\\t\\t\"Steamworks Shared\"\\n\\t\"StateFlags\"\\t\\t\"68\"\\n\\t\"buildid\"\\t\\t\"200\"\\n}\\n',\n"
+                "    encoding='utf-8',\n"
+                ")\n",
+                encoding="utf-8",
+            )
+            fake_steamcmd.chmod(fake_steamcmd.stat().st_mode | stat.S_IXUSR)
+
+            outdated = [
+                usl.CheckResult(
+                    app=explicit_apps[0],
+                    remote_buildid="200",
+                    source="steamcmd",
+                    needs_update=True,
+                    reason="StateFlags=66",
+                )
+            ]
+            succeeded, failed = usl.update_outdated_apps(
+                steamcmd_bin=fake_steamcmd,
+                steamcmd_root=steamcmd_root,
+                steamapps_dir=steamapps,
+                outdated=outdated,
+                steam_user="steamuser",
+                platform="windows",
+                validate=False,
+            )
+            self.assertEqual(len(succeeded), 1)
+            self.assertEqual(failed, [])
+            self.assertFalse((steamcmd_root / "steamapps").is_symlink())
+            self.assertTrue((steamcmd_root / "steamapps" / "local_marker.txt").is_file())
+            self.assertEqual(list(steamcmd_root.glob("steamapps.bak.*")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

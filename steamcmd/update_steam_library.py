@@ -47,6 +47,28 @@ PLATFORM_OVERRIDE_LINE_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 
+# Steamworks Common Redistributables (Shared Only depot container) automatically
+# created by SteamCMD; skipped in default library scans unless explicitly targeted.
+SHARED_REDIST_APPIDS = frozenset({"228980"})
+
+# Valve EAppState bitmask flags
+APP_STATE_FULLY_INSTALLED = 4
+APP_STATE_SHARED_ONLY = 64
+
+
+def is_clean_installed_state(state_flags: str) -> bool:
+    """
+    Return True when Steam `StateFlags` indicates a clean completed installation
+    with no pending/running update bits set (`4` = FullyInstalled, `68` = SharedOnly|FullyInstalled).
+    """
+    cleaned = state_flags.strip()
+    if not cleaned.isdigit():
+        return False
+    val = int(cleaned)
+    return (val & APP_STATE_FULLY_INSTALLED) != 0 and (
+        val & ~(APP_STATE_FULLY_INSTALLED | APP_STATE_SHARED_ONLY)
+    ) == 0
+
 
 @dataclass
 class InstalledApp:
@@ -405,7 +427,10 @@ def scan_installed_apps(
         app = parse_manifest_file(acf_path)
         if app is None:
             continue
-        if include_appids and app.appid not in include_appids:
+        if include_appids is not None:
+            if app.appid not in include_appids:
+                continue
+        elif app.appid in SHARED_REDIST_APPIDS:
             continue
         if exclude_appids and app.appid in exclude_appids:
             continue
@@ -928,8 +953,8 @@ def evaluate_updates(
         remote_bid = remote_entry[0] if remote_entry else None
         source = remote_entry[1] if remote_entry else "unavailable"
 
-        # StateFlags "4" == Fully Installed in Steam
-        if app.state_flags != "4":
+        # EAppState bitmask: 4 (FullyInstalled) or 68 (SharedOnly | FullyInstalled)
+        if not is_clean_installed_state(app.state_flags):
             results.append(
                 CheckResult(
                     app=app,
@@ -978,16 +1003,18 @@ def evaluate_updates(
 # ---------------------------------------------------------------------------
 
 
-def link_steamcmd_steamapps(steamcmd_root: Path, target_steamapps: Path) -> None:
+def link_steamcmd_steamapps(steamcmd_root: Path, target_steamapps: Path) -> Path | None:
     """
     Point `<steamcmd_root>/steamapps` to `<SteamLibrary>/steamapps` via symlink on the Linux FS.
     This makes SteamCMD update `<SteamLibrary>/steamapps/appmanifest_*.acf` and
     `<SteamLibrary>/steamapps/common/<installdir>` directly in place without creating
     nested folders (unlike `+force_install_dir`) and without creating symlinks on NTFS.
+    Returns any backup directory path created if an existing local `steamapps` dir was moved aside.
     """
     steamcmd_root.mkdir(parents=True, exist_ok=True)
     link_path = steamcmd_root / "steamapps"
     resolved_target = target_steamapps.resolve()
+    backup_path: Path | None = None
 
     if link_path.is_symlink():
         current_target = Path(os.readlink(link_path))
@@ -996,11 +1023,11 @@ def link_steamcmd_steamapps(steamcmd_root: Path, target_steamapps: Path) -> None
         else:
             current_target = current_target.resolve()
         if current_target == resolved_target:
-            return
+            return None
         link_path.unlink()
     elif link_path.exists():
         if link_path.resolve() == resolved_target:
-            return
+            return None
         ts = int(time.time())
         backup_path = steamcmd_root / f"steamapps.bak.{ts}"
         suffix = 1
@@ -1012,6 +1039,40 @@ def link_steamcmd_steamapps(steamcmd_root: Path, target_steamapps: Path) -> None
 
     os.symlink(str(resolved_target), str(link_path))
     print(f"[INFO] Linked {link_path} -> {resolved_target}")
+    return backup_path
+
+
+def unlink_steamcmd_steamapps(
+    steamcmd_root: Path,
+    target_steamapps: Path,
+    backup_path: Path | None = None,
+) -> None:
+    """
+    Remove the temporary `<steamcmd_root>/steamapps` symlink (and restore any moved
+    local `steamapps` directory) so unmounting `/mnt/game_master` never leaves a
+    dangling symlink inside `~/.local/share/Steam`.
+    """
+    link_path = steamcmd_root / "steamapps"
+    if not link_path.is_symlink():
+        return
+    try:
+        raw_target = Path(os.readlink(link_path))
+        resolved_link = (
+            (link_path.parent / raw_target).resolve()
+            if not raw_target.is_absolute()
+            else raw_target.resolve()
+        )
+        if resolved_link != target_steamapps.resolve():
+            return
+    except OSError:
+        pass
+
+    try:
+        link_path.unlink()
+        if backup_path is not None and backup_path.exists() and not link_path.exists():
+            shutil.move(str(backup_path), str(link_path))
+    except OSError:
+        pass
 
 
 def snapshot_optional_file(path: Path) -> bytes | None:
@@ -1124,7 +1185,7 @@ def update_outdated_apps(
     orig_libfolder = snapshot_optional_file(libfolder_vdf)
     orig_libfolders = snapshot_optional_file(libfolders_vdf)
 
-    link_steamcmd_steamapps(steamcmd_root, steamapps_dir)
+    backup_steamapps = link_steamcmd_steamapps(steamcmd_root, steamapps_dir)
 
     lines = [
         "@ShutdownOnFailedCommand 0",
@@ -1169,6 +1230,8 @@ def update_outdated_apps(
                 manifest_path = _resolve_post_update_manifest(steamapps_dir, item)
                 strip_injected_platform_override(manifest_path)
 
+        unlink_steamcmd_steamapps(steamcmd_root, steamapps_dir, backup_steamapps)
+
         if hasattr(os, "sync"):
             os.sync()
 
@@ -1190,7 +1253,7 @@ def update_outdated_apps(
             continue
 
         build_matches = _is_post_update_build_ok(item, refreshed.local_buildid)
-        if refreshed.state_flags == "4" and build_matches:
+        if is_clean_installed_state(refreshed.state_flags) and build_matches:
             succeeded.append(item)
         else:
             detail = (
