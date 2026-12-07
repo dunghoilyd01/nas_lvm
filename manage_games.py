@@ -1,0 +1,696 @@
+#!/usr/bin/env python3
+"""
+Interactive Game Drive Manager (`manage_games.py`)
+
+Safely mounts `vg_raid0/lv_game_master` on `/mnt/game_master` (after verifying
+`tiny10` is STOPPED and acquiring the shared updater lock), gives you an
+interactive menu to install or manage **Steam** and **HoYoPlay** games as
+`nasuser`, and ALWAYS cleanly flushes, unmounts `/mnt/game_master`, and
+detaches `kpartx`/`losetup` partition mappings on exit (or Ctrl+C / SIGTERM).
+
+Optionally offers to refresh idle iSCSI thin clones (`lv_game_pc1..3`) after
+the master volume has been safely unmounted.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+if str(SCRIPT_DIR / "steamcmd") not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR / "steamcmd"))
+if str(SCRIPT_DIR / "hoyo_sophon") not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR / "hoyo_sophon"))
+
+import update_all_games as uag
+import update_steam_library as usl
+
+STEAM_STORE_SEARCH_URL = (
+    "https://store.steampowered.com/api/storesearch/?term={term}&l=english&cc=us"
+)
+
+
+# ---------------------------------------------------------------------------
+# Subprocess & Network Discovery Helpers
+# ---------------------------------------------------------------------------
+
+
+def run_user_interactive(
+    cmd: list[str],
+    run_as_user: str,
+    extra_env: dict[str, str] | None = None,
+) -> int:
+    """
+    Run `cmd` as `run_as_user` inheriting the live TTY (stdin/stdout/stderr)
+    so curses TUIs and progress bars render properly.
+    """
+    wrapped_cmd, env = uag.build_user_command(cmd, run_as_user=run_as_user, extra_env=extra_env)
+    proc = subprocess.run(wrapped_cmd, env=env, check=False)
+    return proc.returncode
+
+
+def search_steam_store(query: str, timeout_sec: int = 10) -> list[dict[str, Any]]:
+    """Search Steam Store for matching games, returning [{appid, name, price}]."""
+    url = STEAM_STORE_SEARCH_URL.format(term=urllib.parse.quote(query))
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "NAS-Game-Manager/1.0"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+        return []
+
+    items = payload.get("items") if isinstance(payload, dict) else None
+    if not isinstance(items, list):
+        return []
+
+    results: list[dict[str, Any]] = []
+    for item in items[:10]:
+        if not isinstance(item, dict):
+            continue
+        appid = item.get("id")
+        name = item.get("name")
+        if appid is None or not name:
+            continue
+        price_info = item.get("price")
+        if isinstance(price_info, dict) and price_info.get("final") is not None:
+            cents = int(price_info["final"])
+            currency = str(price_info.get("currency") or "")
+            price_str = "Free" if cents == 0 else f"{cents / 100:.2f} {currency}".strip()
+        else:
+            price_str = "Free / Unknown"
+        results.append(
+            {
+                "appid": str(appid),
+                "name": str(name),
+                "price": price_str,
+            }
+        )
+    return results
+
+
+def fetch_hoyo_catalog_summary(regions: tuple[str, ...] = ("OSREL",)) -> list[tuple[str, str, str]]:
+    """Best-effort fetch of live HoYoPlay catalog entries [(biz, name, version)]."""
+    try:
+        from hoyo_nas.api import HoyoApiClient, HoyoApiError
+    except ImportError:
+        return []
+
+    client = HoyoApiClient()
+    out: list[tuple[str, str, str]] = []
+    for region in regions:
+        try:
+            entries = client.fetch_catalog(region)
+        except HoyoApiError:
+            continue
+        for entry in entries:
+            ver = entry.main_branch.tag if entry.main_branch else "-"
+            out.append((entry.biz, entry.name, ver))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Steam & HoYo Menu Flows
+# ---------------------------------------------------------------------------
+
+
+def prompt_input(label: str, default: str = "") -> str:
+    try:
+        raw = input(label)
+    except EOFError:
+        return default
+    cleaned = raw.strip()
+    return cleaned if cleaned else default
+
+
+def prompt_yes_no(label: str, default: bool = False) -> bool:
+    hint = "[Y/n]" if default else "[y/N]"
+    ans = prompt_input(f"{label} {hint}: ", "").lower()
+    if not ans:
+        return default
+    return ans in ("y", "yes")
+
+
+def resolve_steam_appid_interactive() -> str | None:
+    """Prompt for a numeric Steam AppID or search Steam Store by game name."""
+    while True:
+        query = prompt_input(
+            "\nEnter Steam AppID or game name to search (blank to cancel): "
+        )
+        if not query:
+            return None
+        if query.isdigit():
+            return query
+
+        print(f"Searching Steam Store for '{query}'...")
+        matches = search_steam_store(query)
+        if not matches:
+            print("No matches found (or network unavailable). Try entering the numeric AppID.")
+            continue
+
+        print("\nMatches:")
+        for idx, item in enumerate(matches, start=1):
+            print(f"  {idx}) {item['name']}  [AppID: {item['appid']}]  ({item['price']})")
+        print("  0) Search again / cancel")
+
+        pick = prompt_input("Select number (or enter AppID directly): ")
+        if not pick or pick == "0":
+            continue
+        if pick.isdigit():
+            num = int(pick)
+            if 1 <= num <= len(matches):
+                return matches[num - 1]["appid"]
+            if len(pick) >= 3:
+                return pick
+        print("Invalid selection.")
+
+
+def print_installed_steam_games(steam_dir: Path) -> list[usl.InstalledApp]:
+    if not steam_dir.is_dir():
+        print(f"  SteamLibrary directory does not exist yet: {steam_dir}")
+        return []
+    try:
+        steamapps = usl.resolve_steamapps_dir(steam_dir)
+        apps = usl.scan_installed_apps(steamapps)
+    except Exception as exc:
+        print(f"  Could not scan SteamLibrary: {exc}")
+        return []
+
+    if not apps:
+        print("  No installed Steam games detected yet.")
+        return []
+
+    print(f"\nInstalled Steam games in {steamapps}:")
+    for app in apps:
+        flag_note = "" if app.state_flags == "4" else f" [StateFlags={app.state_flags}]"
+        print(
+            f"  - {app.appid:<8} {app.name} (branch={app.branch}, build={app.local_buildid}){flag_note}"
+        )
+    return apps
+
+
+def run_steam_install_cli(
+    cfg: uag.OrchestratorConfig,
+    steam_dir: Path,
+    appid: str,
+    branch: str = "public",
+    validate: bool = False,
+) -> int:
+    updater = cfg.repo_dir / "steamcmd" / "update_steam_library.py"
+    cmd = [
+        cfg.python_bin,
+        str(updater),
+        str(steam_dir),
+        "--install",
+        appid,
+        "--branch",
+        branch,
+        "--steam-user",
+        cfg.steam_user,
+    ]
+    if validate:
+        cmd.append("--validate")
+    return run_user_interactive(cmd, run_as_user=cfg.run_as_user)
+
+
+def steam_menu(cfg: uag.OrchestratorConfig, mnt: Path) -> bool:
+    """Interactive SteamLibrary management submenu. Returns True if drive may have changed."""
+    steam_dir = uag.resolve_case_insensitive_subdir(mnt, cfg.steam_subdir)
+    updater = cfg.repo_dir / "steamcmd" / "update_steam_library.py"
+    changed = False
+
+    while True:
+        print("\n--- SteamLibrary Manager ---")
+        installed = print_installed_steam_games(steam_dir)
+        print(
+            "\n  1) Install a Steam game (by AppID or name search)\n"
+            "  2) Update all outdated Steam games\n"
+            "  3) Check for Steam updates (read-only)\n"
+            "  4) Validate / repair an installed Steam game\n"
+            "  0) Back to main menu"
+        )
+        choice = prompt_input("Select option [0-4]: ")
+
+        if choice in ("0", "q", "back"):
+            return changed
+        elif choice == "1":
+            appid = resolve_steam_appid_interactive()
+            if not appid:
+                continue
+            branch = prompt_input("Branch [public]: ", "public")
+            validate = prompt_yes_no("Verify files (validate)?", default=False)
+            rc = run_steam_install_cli(cfg, steam_dir, appid, branch=branch, validate=validate)
+            if rc == 0:
+                changed = True
+            else:
+                print(f"[WARN] Steam install exited with status {rc}.")
+        elif choice == "2":
+            rc = run_user_interactive(
+                [cfg.python_bin, str(updater), str(steam_dir), "--steam-user", cfg.steam_user],
+                run_as_user=cfg.run_as_user,
+            )
+            if rc == 0:
+                changed = True
+        elif choice == "3":
+            run_user_interactive(
+                [
+                    cfg.python_bin,
+                    str(updater),
+                    str(steam_dir),
+                    "--steam-user",
+                    cfg.steam_user,
+                    "--check-only",
+                ],
+                run_as_user=cfg.run_as_user,
+            )
+        elif choice == "4":
+            if not installed:
+                continue
+            appid = prompt_input("Enter AppID to validate/repair: ")
+            if not appid.isdigit():
+                print("AppID must be numeric.")
+                continue
+            rc = run_steam_install_cli(cfg, steam_dir, appid, validate=True)
+            if rc == 0:
+                changed = True
+        else:
+            print("Unknown option.")
+
+
+def run_hoyo_install_cli(
+    cfg: uag.OrchestratorConfig,
+    hoyo_dir: Path,
+    biz_or_id: str,
+    audio_langs: str | None = None,
+) -> int:
+    updater = cfg.repo_dir / "hoyo_sophon" / "hoyo_nas_updater.py"
+    hoyo_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [cfg.python_bin, str(updater), str(hoyo_dir), "--install", biz_or_id]
+    if audio_langs:
+        cmd.extend(["--audio", audio_langs])
+    return run_user_interactive(cmd, run_as_user=cfg.run_as_user)
+
+
+def hoyo_menu(cfg: uag.OrchestratorConfig, mnt: Path) -> bool:
+    """Interactive HoYoPlay management submenu. Returns True if drive may have changed."""
+    hoyo_dir = uag.resolve_case_insensitive_subdir(mnt, cfg.hoyo_subdir)
+    updater = cfg.repo_dir / "hoyo_sophon" / "hoyo_nas_updater.py"
+    changed = False
+
+    while True:
+        print(f"\n--- HoYoPlay Manager ({hoyo_dir}) ---")
+        print(
+            "  1) Open HoYoPlay Interactive TUI (browse catalog, install, voice packs, uninstall)\n"
+            "  2) Quick CLI install a HoYo game (e.g. nap_global, hk4e_global, hkrpg_global)\n"
+            "  3) Update / sync all installed HoYo games\n"
+            "  4) Check HoYo game status (read-only)\n"
+            "  0) Back to main menu"
+        )
+        choice = prompt_input("Select option [0-4]: ")
+
+        if choice in ("0", "q", "back"):
+            return changed
+        elif choice == "1":
+            hoyo_dir.mkdir(parents=True, exist_ok=True)
+            rc = run_user_interactive(
+                [cfg.python_bin, str(updater), "--tui", str(hoyo_dir)],
+                run_as_user=cfg.run_as_user,
+            )
+            changed = True
+            if rc != 0:
+                print(f"[WARN] HoYoPlay TUI exited with status {rc}.")
+        elif choice == "2":
+            catalog = fetch_hoyo_catalog_summary()
+            if catalog:
+                print("\nAvailable HoYoPlay games (OSREL):")
+                for idx, (biz, name, ver) in enumerate(catalog, start=1):
+                    print(f"  {idx}) {name:<26} [{biz}]  v{ver}")
+            target = prompt_input(
+                "\nEnter number, biz ID (e.g. nap_global), or blank to cancel: "
+            )
+            if not target:
+                continue
+            if target.isdigit() and catalog:
+                num = int(target)
+                if 1 <= num <= len(catalog):
+                    target = catalog[num - 1][0]
+            audio = prompt_input(
+                "Voice packs comma-separated (ja-jp, en-us, zh-cn, ko-kr) [ja-jp]: ",
+                "ja-jp",
+            )
+            rc = run_hoyo_install_cli(cfg, hoyo_dir, target, audio_langs=audio)
+            if rc == 0:
+                changed = True
+        elif choice == "3":
+            if not hoyo_dir.is_dir():
+                print(f"HoYo directory does not exist yet: {hoyo_dir}")
+                continue
+            rc = run_user_interactive(
+                [cfg.python_bin, str(updater), "--cli", str(hoyo_dir)],
+                run_as_user=cfg.run_as_user,
+            )
+            if rc == 0:
+                changed = True
+        elif choice == "4":
+            if not hoyo_dir.is_dir():
+                print(f"HoYo directory does not exist yet: {hoyo_dir}")
+                continue
+            run_user_interactive(
+                [cfg.python_bin, str(updater), "--check-only", str(hoyo_dir)],
+                run_as_user=cfg.run_as_user,
+            )
+        else:
+            print("Unknown option.")
+
+
+def interactive_main_menu(
+    cfg: uag.OrchestratorConfig,
+    mnt: Path,
+    logger: uag.RunLogger,
+    initial_area: str | None = None,
+) -> bool:
+    """Top-level interactive menu while lv_game_master is safely mounted."""
+    changed = False
+
+    if initial_area == "steam":
+        changed |= steam_menu(cfg, mnt)
+    elif initial_area == "hoyo":
+        changed |= hoyo_menu(cfg, mnt)
+
+    while True:
+        pool_info = uag.get_lv_info(cfg.vg, cfg.thinpool_lv)
+        pool_line = ""
+        if pool_info and pool_info.data_percent is not None:
+            meta_s = (
+                f"{pool_info.metadata_percent:.2f}%"
+                if pool_info.metadata_percent is not None
+                else "N/A"
+            )
+            pool_line = (
+                f"\n  Thin pool {cfg.vg}/{cfg.thinpool_lv}: "
+                f"Data%={pool_info.data_percent:.2f}%, Meta%={meta_s}"
+            )
+
+        print(
+            "\n============================================================\n"
+            f"  NAS Game Drive Manager — Mounted at {mnt}"
+            f"{pool_line}\n"
+            "============================================================\n"
+            f"  1) Steam Games     ({mnt / cfg.steam_subdir})\n"
+            f"  2) HoYoPlay Games  ({mnt / cfg.hoyo_subdir})\n"
+            "  3) Update All Steam + HoYo Games\n"
+            "  0) Exit & Safely Unmount Drive"
+        )
+        choice = prompt_input("Select option [0-3]: ")
+
+        if choice in ("0", "q", "quit", "exit"):
+            break
+        elif choice == "1":
+            changed |= steam_menu(cfg, mnt)
+        elif choice == "2":
+            changed |= hoyo_menu(cfg, mnt)
+        elif choice == "3":
+            hoyo_res = uag.run_hoyo_update(cfg, mnt, logger)
+            steam_res = uag.run_steam_update(cfg, mnt, logger)
+            print(f"\nHoYo: {hoyo_res.status} ({hoyo_res.detail})")
+            print(f"Steam: {steam_res.status} ({steam_res.detail})")
+            changed = True
+        else:
+            print("Unknown option.")
+
+    return changed
+
+
+# ---------------------------------------------------------------------------
+# Entrypoint & Safe Mount/Unmount Lifecycle
+# ---------------------------------------------------------------------------
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Safely mount lv_game_master, interactively install/manage Steam or HoYoPlay "
+            "games, and guarantee clean unmount + partition teardown on exit."
+        )
+    )
+    parser.add_argument("--vg", default=uag.DEFAULT_VG, help=f"LVM VG (default: {uag.DEFAULT_VG})")
+    parser.add_argument(
+        "--master-lv",
+        default=uag.DEFAULT_MASTER_LV,
+        help=f"Master LV (default: {uag.DEFAULT_MASTER_LV})",
+    )
+    parser.add_argument(
+        "--thinpool",
+        default=uag.DEFAULT_THINPOOL_LV,
+        help=f"Thin pool LV (default: {uag.DEFAULT_THINPOOL_LV})",
+    )
+    parser.add_argument(
+        "--clones",
+        default=",".join(uag.DEFAULT_CLONES),
+        help=f"Comma-separated thin clones (default: {','.join(uag.DEFAULT_CLONES)})",
+    )
+    parser.add_argument(
+        "--mount-dir",
+        default=uag.DEFAULT_MOUNT_DIR,
+        help=f"Mountpoint (default: {uag.DEFAULT_MOUNT_DIR})",
+    )
+    parser.add_argument(
+        "--hoyo-subdir",
+        default=uag.DEFAULT_HOYO_SUBDIR,
+        help=f"HoYo folder inside master LV (default: {uag.DEFAULT_HOYO_SUBDIR})",
+    )
+    parser.add_argument(
+        "--steam-subdir",
+        default=uag.DEFAULT_STEAM_SUBDIR,
+        help=f"SteamLibrary folder inside master LV (default: {uag.DEFAULT_STEAM_SUBDIR})",
+    )
+    parser.add_argument(
+        "--vm-name",
+        default=uag.DEFAULT_VM_NAME,
+        help=f"Incus VM name that shares master LV (default: {uag.DEFAULT_VM_NAME})",
+    )
+    parser.add_argument(
+        "--run-as",
+        default=uag.resolve_default_run_as(),
+        help="Non-root user running SteamCMD & HoYoPlay (default: nasuser)",
+    )
+    parser.add_argument(
+        "--steam-user",
+        default=os.environ.get("STEAM_USER") or "auto",
+        help="Steam account username or 'auto' (default: auto)",
+    )
+    parser.add_argument(
+        "--lock-file",
+        default=uag.DEFAULT_LOCK_FILE,
+        help=f"Shared lock file (default: {uag.DEFAULT_LOCK_FILE})",
+    )
+
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--steam",
+        action="store_true",
+        help="Jump straight to the Steam management menu after mounting",
+    )
+    mode_group.add_argument(
+        "--hoyo",
+        action="store_true",
+        help="Jump straight to the HoYoPlay management menu after mounting",
+    )
+    mode_group.add_argument(
+        "--install-steam",
+        metavar="APPID",
+        help="Non-interactively install Steam AppID into SteamLibrary, then safely unmount",
+    )
+    mode_group.add_argument(
+        "--install-hoyo",
+        metavar="BIZ_OR_ID",
+        help="Non-interactively install HoYo game (e.g. nap_global), then safely unmount",
+    )
+
+    parser.add_argument(
+        "--branch",
+        default="public",
+        help="Steam branch used with --install-steam (default: public)",
+    )
+    parser.add_argument(
+        "--validate",
+        action="store_true",
+        help="Verify files when using --install-steam",
+    )
+    parser.add_argument(
+        "--audio",
+        default="ja-jp",
+        help="Voice pack(s) used with --install-hoyo (default: ja-jp)",
+    )
+    refresh_group = parser.add_mutually_exclusive_group()
+    refresh_group.add_argument(
+        "--refresh-clones",
+        action="store_true",
+        help="Automatically refresh idle PC clones after safely unmounting",
+    )
+    refresh_group.add_argument(
+        "--no-refresh-clones",
+        action="store_true",
+        help="Skip prompting/refreshing PC clones after unmounting",
+    )
+    parser.add_argument(
+        "--no-fstrim",
+        action="store_true",
+        help="Skip fstrim before unmounting",
+    )
+    return parser
+
+
+def run_manager(
+    cfg: uag.OrchestratorConfig,
+    args: argparse.Namespace,
+    logger: uag.RunLogger,
+) -> int:
+    if os.geteuid() != 0:
+        logger.log(
+            "[ERROR] Must run via sudo (e.g. `sudo ./manage_games.py`) to safely mount/unmount "
+            f"{cfg.master_dev_path}. Game installers automatically drop privileges to '{cfg.run_as_user}'."
+        )
+        return 1
+
+    try:
+        uag.check_thinpool_headroom(cfg, logger)
+        vm_state = uag.get_incus_vm_state(cfg.vm_name, cfg.run_as_user)
+        logger.log(f"[PREFLIGHT] Incus VM '{cfg.vm_name}' state: {vm_state}")
+        if vm_state != "STOPPED":
+            raise uag.SafetyAbortError(
+                f"VM '{cfg.vm_name}' is '{vm_state}' (expected 'STOPPED'). "
+                "Stop tiny10 before mounting the game drive."
+            )
+    except uag.SafetyAbortError as exc:
+        logger.log(f"[ABORT] {exc}")
+        return 1
+
+    if args.install_steam and not str(args.install_steam).strip().isdigit():
+        logger.log(f"[ERROR] --install-steam AppID must be numeric, got '{args.install_steam}'.")
+        return 1
+
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+
+    def _handle_sigterm(signum, frame):  # pragma: no cover - signal path
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+
+    rc = 0
+    changed = False
+    try:
+        with uag.MasterVolumeMount(cfg, logger) as mnt:
+            if args.install_steam:
+                steam_dir = uag.resolve_case_insensitive_subdir(mnt, cfg.steam_subdir)
+                rc = run_steam_install_cli(
+                    cfg,
+                    steam_dir,
+                    str(args.install_steam).strip(),
+                    branch=args.branch,
+                    validate=args.validate,
+                )
+                changed = rc == 0
+            elif args.install_hoyo:
+                hoyo_dir = uag.resolve_case_insensitive_subdir(mnt, cfg.hoyo_subdir)
+                rc = run_hoyo_install_cli(
+                    cfg,
+                    hoyo_dir,
+                    str(args.install_hoyo).strip(),
+                    audio_langs=args.audio,
+                )
+                changed = rc == 0
+            else:
+                initial_area = "steam" if args.steam else ("hoyo" if args.hoyo else None)
+                changed = interactive_main_menu(cfg, mnt, logger, initial_area=initial_area)
+    except KeyboardInterrupt:
+        logger.log("\n[WARN] Interrupted — drive safely unmounted.")
+        rc = 130
+    finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
+
+    # Confirm master LV is completely unmounted and closed after exiting MasterVolumeMount
+    try:
+        uag.verify_master_quiescent(cfg)
+        logger.log(f"[SAFE] Verified {cfg.master_dev_path} is unmounted and closed.")
+    except uag.SafetyAbortError as exc:
+        logger.log(f"[ERROR] Master volume did not quiesce cleanly: {exc}")
+        return 1
+
+    # Optionally refresh idle PC clones now that lv_game_master is closed
+    should_refresh = False
+    if args.refresh_clones:
+        should_refresh = True
+    elif args.no_refresh_clones or rc not in (0,):
+        should_refresh = False
+    elif changed and sys.stdin.isatty() and sys.stdout.isatty():
+        should_refresh = prompt_yes_no(
+            f"\nRefresh idle PC thin clones ({', '.join(cfg.clones)}) now?",
+            default=False,
+        )
+
+    if should_refresh:
+        results = uag.refresh_all_clones(cfg, logger)
+        for r in results:
+            logger.log(f"  Clone | {r.name:<14} | {r.status:<8} | {r.detail}")
+        if any(r.status == "FAILED" for r in results):
+            rc = 1
+
+    return rc
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    clones = tuple(c.strip() for c in args.clones.split(",") if c.strip())
+    if not clones:
+        parser.error("--clones must specify at least one LV name.")
+
+    cfg = uag.OrchestratorConfig(
+        vg=args.vg,
+        master_lv=args.master_lv,
+        thinpool_lv=args.thinpool,
+        clones=clones,
+        mount_dir=Path(args.mount_dir),
+        hoyo_subdir=args.hoyo_subdir,
+        steam_subdir=args.steam_subdir,
+        vm_name=args.vm_name,
+        run_as_user=args.run_as,
+        steam_user=args.steam_user,
+        lock_file=Path(args.lock_file),
+        run_fstrim=not args.no_fstrim,
+    )
+
+    lock = uag.ExclusiveLock(cfg.lock_file)
+    if not lock.acquire():
+        print(
+            f"[ERROR] Another updater or manager session holds {lock.active_path}. Exiting.",
+            file=sys.stderr,
+        )
+        return 1
+
+    logger = uag.RunLogger(cfg.log_dir, retention=cfg.log_retention, owner_user=cfg.run_as_user)
+    try:
+        logger.open()
+        return run_manager(cfg, args, logger)
+    finally:
+        logger.close()
+        lock.release()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

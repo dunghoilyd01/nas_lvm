@@ -298,10 +298,13 @@ def extract_app_vdf_blocks(raw_output: str, target_appids: set[str]) -> dict[str
 # ---------------------------------------------------------------------------
 
 
-def resolve_steamapps_dir(library_path: Path) -> Path:
+def resolve_steamapps_dir(library_path: Path, create_if_missing: bool = False) -> Path:
     """Locate the `steamapps` directory inside a SteamLibrary path (case-insensitive)."""
     if not library_path.exists():
-        raise FileNotFoundError(f"SteamLibrary path does not exist: {library_path}")
+        if create_if_missing:
+            library_path.mkdir(parents=True, exist_ok=True)
+        else:
+            raise FileNotFoundError(f"SteamLibrary path does not exist: {library_path}")
 
     if library_path.name.lower() == "steamapps" and library_path.is_dir():
         return library_path.resolve()
@@ -315,6 +318,10 @@ def resolve_steamapps_dir(library_path: Path) -> Path:
         key=lambda p: p.name,
     )
     if not matches:
+        if create_if_missing:
+            steamapps = library_path / "steamapps"
+            (steamapps / "common").mkdir(parents=True, exist_ok=True)
+            return steamapps.resolve()
         raise FileNotFoundError(
             f"Could not find 'steamapps' folder inside {library_path}. "
             "Verify that game_master is mounted and points to SteamLibrary."
@@ -1316,6 +1323,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Pass 'validate' to SteamCMD app_update (slower; verifies all existing files).",
     )
     parser.add_argument(
+        "--install",
+        dest="install_appids",
+        help="Comma-separated AppIDs to install (or update in-place) into this SteamLibrary.",
+    )
+    parser.add_argument(
+        "--branch",
+        default="public",
+        help="Branch name used when installing a new AppID via --install (default: public).",
+    )
+    parser.add_argument(
         "--appids",
         help="Comma-separated list of AppIDs to check/update (default: all installed games).",
     )
@@ -1338,6 +1355,14 @@ def main(argv: list[str] | None = None) -> int:
     if not args.library_path:
         parser.error("library_path is required (pass as positional argument or set STEAM_LIBRARY_PATH).")
 
+    install_ids = parse_id_csv(args.install_appids)
+    if install_ids is not None:
+        bad_ids = [aid for aid in sorted(install_ids) if not aid.isdigit()]
+        if bad_ids:
+            parser.error(f"--install AppID(s) must be numeric, got: {', '.join(bad_ids)}")
+        if args.appids:
+            parser.error("Cannot combine --install with --appids.")
+
     lock_path = Path(args.lock_file).expanduser()
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     lock_fp = lock_path.open("a+")
@@ -1349,14 +1374,36 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_ERROR
 
     try:
-        steamapps_dir = resolve_steamapps_dir(Path(args.library_path).expanduser())
+        steamapps_dir = resolve_steamapps_dir(
+            Path(args.library_path).expanduser(),
+            create_if_missing=(install_ids is not None),
+        )
         print(f"[INFO] Scanning SteamLibrary manifests in: {steamapps_dir}")
 
+        include_ids = install_ids if install_ids is not None else parse_id_csv(args.appids)
         apps = scan_installed_apps(
             steamapps_dir=steamapps_dir,
-            include_appids=parse_id_csv(args.appids),
+            include_appids=include_ids,
             exclude_appids=parse_id_csv(args.exclude_appids),
         )
+        if install_ids is not None:
+            existing_ids = {app.appid for app in apps}
+            for aid in sorted(install_ids, key=int):
+                if aid not in existing_ids:
+                    apps.append(
+                        InstalledApp(
+                            appid=aid,
+                            name=f"App {aid}",
+                            installdir="",
+                            local_buildid="0",
+                            state_flags="0",
+                            branch=args.branch,
+                            manifest_path=steamapps_dir / f"appmanifest_{aid}.acf",
+                            had_platform_override=False,
+                        )
+                    )
+            apps.sort(key=lambda a: int(a.appid))
+
         if not apps:
             print("[INFO] No appmanifest_*.acf files matched in SteamLibrary.")
             return EXIT_OK_NO_UPDATES
@@ -1402,6 +1449,12 @@ def main(argv: list[str] | None = None) -> int:
             platform=args.platform,
         )
         print_status_table(results)
+
+        if install_ids is not None and args.validate and not args.check_only:
+            for r in results:
+                if not r.needs_update:
+                    r.needs_update = True
+                    r.reason = "validate requested"
 
         outdated = [r for r in results if r.needs_update]
         unavailable_count = sum(1 for r in results if r.remote_buildid is None)

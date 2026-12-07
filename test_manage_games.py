@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Unit and lifecycle tests for manage_games.py."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import manage_games as mg
+import update_all_games as uag
+
+
+class _SilentLogger(uag.RunLogger):
+    def __init__(self, tmp_dir: Path) -> None:
+        super().__init__(tmp_dir)
+        self.lines: list[str] = []
+
+    def log(self, message: str) -> None:
+        self.lines.append(str(message))
+
+
+class TestManageGames(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self.tmp.name)
+        self.logger = _SilentLogger(self.tmp_path / "logs")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_interactive_menu_mounts_installs_steam_and_hoyo_then_unmounts(self) -> None:
+        mnt = self.tmp_path / "mnt"
+        (mnt / "SteamLibrary" / "steamapps").mkdir(parents=True)
+        (mnt / "hoyo").mkdir(parents=True)
+
+        cfg = uag.OrchestratorConfig(mount_dir=mnt, log_dir=self.tmp_path / "logs")
+        events: list[str] = []
+
+        class FakeMount:
+            def __init__(self, _cfg, _logger) -> None:
+                pass
+
+            def __enter__(self) -> Path:
+                events.append("mount")
+                return mnt
+
+            def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                events.append(f"unmount:{exc_type is None}")
+
+        ran_cmds: list[list[str]] = []
+
+        def fake_interactive(cmd: list[str], run_as_user: str, extra_env=None) -> int:
+            ran_cmds.append(list(cmd))
+            events.append(f"run:{Path(cmd[1]).name}")
+            return 0
+
+        # Sequence:
+        # 1 (Steam menu) -> 1 (Install Steam) -> 730 (AppID) -> "" (default branch public) -> n (no validate) -> 0 (Back)
+        # -> 2 (HoYo menu) -> 1 (Launch TUI) -> 0 (Back)
+        # -> 0 (Exit & unmount)
+        inputs = iter(["1", "1", "730", "", "n", "0", "2", "1", "0", "0"])
+        args = mg.build_arg_parser().parse_args(["--no-refresh-clones"])
+        healthy_pool = uag.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 47.5, 38.2)
+
+        with (
+            patch.object(mg.os, "geteuid", return_value=0),
+            patch.object(uag, "get_lv_info", return_value=healthy_pool),
+            patch.object(uag, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(uag, "MasterVolumeMount", FakeMount),
+            patch.object(uag, "verify_master_quiescent", side_effect=lambda _c: events.append("quiescent")),
+            patch.object(mg, "run_user_interactive", side_effect=fake_interactive),
+            patch("builtins.input", side_effect=lambda _p="": next(inputs)),
+        ):
+            rc = mg.run_manager(cfg, args, self.logger)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            events,
+            [
+                "mount",
+                "run:update_steam_library.py",
+                "run:hoyo_nas_updater.py",
+                "unmount:True",
+                "quiescent",
+            ],
+        )
+        self.assertIn("--install", ran_cmds[0])
+        self.assertIn("730", ran_cmds[0])
+        self.assertIn("--tui", ran_cmds[1])
+
+    def test_ctrl_c_still_unmounts_safely_and_verifies_quiescent(self) -> None:
+        mnt = self.tmp_path / "mnt_interrupt"
+        (mnt / "SteamLibrary").mkdir(parents=True)
+        cfg = uag.OrchestratorConfig(mount_dir=mnt, log_dir=self.tmp_path / "logs")
+        events: list[str] = []
+
+        class FakeMount:
+            def __init__(self, _cfg, _logger) -> None:
+                pass
+
+            def __enter__(self) -> Path:
+                events.append("mount")
+                return mnt
+
+            def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                events.append(f"unmount:{exc_type.__name__ if exc_type else 'clean'}")
+
+        args = mg.build_arg_parser().parse_args(["--install-steam", "730"])
+        healthy_pool = uag.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 47.5, 38.2)
+
+        with (
+            patch.object(mg.os, "geteuid", return_value=0),
+            patch.object(uag, "get_lv_info", return_value=healthy_pool),
+            patch.object(uag, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(uag, "MasterVolumeMount", FakeMount),
+            patch.object(uag, "verify_master_quiescent", side_effect=lambda _c: events.append("quiescent")),
+            patch.object(mg, "run_user_interactive", side_effect=KeyboardInterrupt),
+        ):
+            rc = mg.run_manager(cfg, args, self.logger)
+
+        self.assertEqual(rc, 130)
+        self.assertEqual(events, ["mount", "unmount:KeyboardInterrupt", "quiescent"])
+
+    def test_aborts_before_mount_when_tiny10_running(self) -> None:
+        cfg = uag.OrchestratorConfig(log_dir=self.tmp_path / "logs")
+        args = mg.build_arg_parser().parse_args([])
+        healthy_pool = uag.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 47.5, 38.2)
+
+        with (
+            patch.object(mg.os, "geteuid", return_value=0),
+            patch.object(uag, "get_lv_info", return_value=healthy_pool),
+            patch.object(uag, "get_incus_vm_state", return_value="RUNNING"),
+            patch.object(uag, "MasterVolumeMount") as mock_mount,
+        ):
+            rc = mg.run_manager(cfg, args, self.logger)
+
+        self.assertEqual(rc, 1)
+        mock_mount.assert_not_called()
+
+    def test_non_interactive_hoyo_install_with_clone_refresh(self) -> None:
+        mnt = self.tmp_path / "mnt_hoyo"
+        (mnt / "hoyo").mkdir(parents=True)
+        cfg = uag.OrchestratorConfig(mount_dir=mnt, log_dir=self.tmp_path / "logs")
+        events: list[str] = []
+
+        class FakeMount:
+            def __init__(self, _cfg, _logger) -> None:
+                pass
+
+            def __enter__(self) -> Path:
+                events.append("mount")
+                return mnt
+
+            def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                events.append("unmount")
+
+        args = mg.build_arg_parser().parse_args(
+            ["--install-hoyo", "nap_global", "--audio", "en-us,ja-jp", "--refresh-clones"]
+        )
+        healthy_pool = uag.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 47.5, 38.2)
+        captured_cmds: list[list[str]] = []
+
+        def fake_interactive(cmd: list[str], run_as_user: str, extra_env=None) -> int:
+            captured_cmds.append(list(cmd))
+            events.append("install_hoyo")
+            return 0
+
+        with (
+            patch.object(mg.os, "geteuid", return_value=0),
+            patch.object(uag, "get_lv_info", return_value=healthy_pool),
+            patch.object(uag, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(uag, "MasterVolumeMount", FakeMount),
+            patch.object(uag, "verify_master_quiescent", side_effect=lambda _c: events.append("quiescent")),
+            patch.object(
+                uag,
+                "refresh_all_clones",
+                side_effect=lambda _c, _l: (events.append("refresh_clones"), [uag.StepResult("lv_game_pc1", "OK", "ok")])[1],
+            ),
+            patch.object(mg, "run_user_interactive", side_effect=fake_interactive),
+        ):
+            rc = mg.run_manager(cfg, args, self.logger)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(events, ["mount", "install_hoyo", "unmount", "quiescent", "refresh_clones"])
+        self.assertIn("--install", captured_cmds[0])
+        self.assertIn("nap_global", captured_cmds[0])
+        self.assertIn("--audio", captured_cmds[0])
+        self.assertIn("en-us,ja-jp", captured_cmds[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

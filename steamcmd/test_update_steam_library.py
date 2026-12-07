@@ -535,6 +535,57 @@ class TestSteamLibraryUpdater(unittest.TestCase):
             self.assertEqual(len(failed), 1)
             self.assertIn("No license on 'steamuser'", failed[0][1])
 
+    def test_install_new_appid_creates_steamapps_and_installs_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib_dir = root / "SteamLibrary"  # does not exist yet
+            steamcmd_root = root / "steamcmd_home"
+            (steamcmd_root / "linux32").mkdir(parents=True)
+            (steamcmd_root / "linux32" / "steamcmd").write_text("", encoding="utf-8")
+
+            fake_steamcmd = steamcmd_root / "steamcmd.sh"
+            fake_steamcmd.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "from pathlib import Path\n"
+                f"steam_root = Path({str(steamcmd_root)!r})\n"
+                "content = Path(sys.argv[2]).read_text(encoding='utf-8')\n"
+                "if 'app_info_print 730' in content:\n"
+                "    print('\"730\"\\n{\\n  \"depots\" { \"branches\" { \"public\" { \"buildid\" \"777888\" } } }\\n}')\n"
+                "if 'app_update 730' in content:\n"
+                "    sa = steam_root / 'steamapps'\n"
+                "    (sa / 'appmanifest_730.acf').write_text(\n"
+                "        '\"AppState\"\\n{\\n\\t\"appid\"\\t\\t\"730\"\\n\\t\"name\"\\t\\t\"CS2\"\\n'\n"
+                "        '\\t\"installdir\"\\t\\t\"CS2\"\\n\\t\"StateFlags\"\\t\\t\"4\"\\n\\t\"buildid\"\\t\\t\"777888\"\\n}\\n',\n"
+                "        encoding='utf-8',\n"
+                "    )\n",
+                encoding="utf-8",
+            )
+            fake_steamcmd.chmod(fake_steamcmd.stat().st_mode | stat.S_IXUSR)
+
+            lock_file = root / "install.lock"
+            rc = usl.main(
+                [
+                    str(lib_dir),
+                    "--install",
+                    "730",
+                    "--steamcmd",
+                    str(fake_steamcmd),
+                    "--steam-user",
+                    "my_nas_user",
+                    "--check-method",
+                    "steamcmd",
+                    "--lock-file",
+                    str(lock_file),
+                ]
+            )
+            self.assertEqual(rc, usl.EXIT_OK_UPDATED)
+            acf = usl.parse_manifest_file(lib_dir / "steamapps" / "appmanifest_730.acf")
+            self.assertIsNotNone(acf)
+            assert acf is not None
+            self.assertEqual(acf.local_buildid, "777888")
+            self.assertEqual(acf.state_flags, "4")
+
 
 if __name__ == "__main__":
     unittest.main()

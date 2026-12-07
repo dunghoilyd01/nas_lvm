@@ -369,6 +369,10 @@ def build_user_command(
             f"LOGNAME={run_as_user}",
             f"PATH={base_env['PATH']}",
         ]
+        for passthrough in ("TERM", "COLORTERM"):
+            val = os.environ.get(passthrough)
+            if val:
+                env_pairs.append(f"{passthrough}={val}")
         if extra_env:
             for k, v in extra_env.items():
                 env_pairs.append(f"{k}={v}")
