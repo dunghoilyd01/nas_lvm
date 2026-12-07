@@ -528,7 +528,9 @@ class SophonDownloaderBackend(SophonBackend):
                 *self._base_opts(entry, main_branch.branch),
             ]
             run_streaming_command(cmd, log_cb)
-        apply_deletefiles_and_hdiff(game_dir, game_dir, self.hpatchz_bin, log_cb)
+            # Apply and clean per-package hdifffiles.txt / deletefiles.txt immediately
+            # so subsequent packages (e.g. voice packs) do not overwrite earlier manifests.
+            apply_deletefiles_and_hdiff(game_dir, game_dir, self.hpatchz_bin, log_cb)
 
     def predownload(
         self,
@@ -545,29 +547,58 @@ class SophonDownloaderBackend(SophonBackend):
         use_full = from_version not in pre_branch.diff_tags
         cores = core_packages if core_packages is not None else default_core_packages(entry.biz)
         packages = [*cores, *(lang.lower() for lang in audio_langs)]
-        for pkg in packages:
-            if use_full:
-                cmd = [
-                    *self.cmd_prefix,
-                    "full",
-                    entry.game_id,
-                    pkg,
-                    pre_branch.tag,
-                    str(payload_dir),
-                    *self._base_opts(entry, pre_branch.branch),
-                ]
-            else:
-                cmd = [
-                    *self.cmd_prefix,
-                    "update",
-                    entry.game_id,
-                    pkg,
-                    from_version,
-                    pre_branch.tag,
-                    str(payload_dir),
-                    *self._base_opts(entry, pre_branch.branch),
-                ]
-            run_streaming_command(cmd, log_cb)
+
+        hdiff_path = payload_dir / "hdifffiles.txt"
+        delete_path = payload_dir / "deletefiles.txt"
+        merged_hdiff: list[str] = []
+        merged_delete: list[str] = []
+
+        def _collect_manifest_lines(path: Path, acc: list[str]) -> None:
+            if not path.is_file():
+                return
+            seen = set(acc)
+            for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = raw.strip()
+                if line and line not in seen:
+                    acc.append(line)
+                    seen.add(line)
+            path.unlink(missing_ok=True)
+
+        _collect_manifest_lines(hdiff_path, merged_hdiff)
+        _collect_manifest_lines(delete_path, merged_delete)
+        try:
+            for pkg in packages:
+                if use_full:
+                    cmd = [
+                        *self.cmd_prefix,
+                        "full",
+                        entry.game_id,
+                        pkg,
+                        pre_branch.tag,
+                        str(payload_dir),
+                        *self._base_opts(entry, pre_branch.branch),
+                    ]
+                else:
+                    cmd = [
+                        *self.cmd_prefix,
+                        "update",
+                        entry.game_id,
+                        pkg,
+                        from_version,
+                        pre_branch.tag,
+                        str(payload_dir),
+                        *self._base_opts(entry, pre_branch.branch),
+                    ]
+                run_streaming_command(cmd, log_cb)
+                _collect_manifest_lines(hdiff_path, merged_hdiff)
+                _collect_manifest_lines(delete_path, merged_delete)
+        finally:
+            _collect_manifest_lines(hdiff_path, merged_hdiff)
+            _collect_manifest_lines(delete_path, merged_delete)
+            if merged_hdiff:
+                hdiff_path.write_text("\n".join(merged_hdiff) + "\n", encoding="utf-8")
+            if merged_delete:
+                delete_path.write_text("\n".join(merged_delete) + "\n", encoding="utf-8")
 
     def extract_predownload(
         self,
@@ -661,8 +692,11 @@ def resolve_backend(
         candidates = [
             _expand_opt(os.environ.get("SOPHON_TOOLS_BIN")),
             str(local_bin_dir / "sophon-tools"),
+            str(local_bin_dir / "sophon-cli"),
             "/usr/local/bin/sophon-tools",
+            "/usr/local/bin/sophon-cli",
             shutil.which("sophon-tools"),
+            shutil.which("sophon-cli"),
         ]
         for c in candidates:
             if c and Path(c).is_file() and os.access(c, os.X_OK):

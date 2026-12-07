@@ -7,10 +7,13 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+import sys
 import tempfile
 from typing import Any
 import unittest
 from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from hoyo_nas.api import (
     BranchInfo,
@@ -956,6 +959,98 @@ print(f"Mock downloaded {{mode}} {{game_id}} {{pkg}} -> {{ver}}")
         detected = scan_installed_games(self.root, cat)
         self.assertEqual(detected["hk4e_global"].audio_langs, ["en-us", "ko-kr"])
         self.assertEqual(detected["hyg_global"].audio_langs, ["ja-jp"])
+
+    def test_sophon_downloader_multipackage_preserves_all_hdiff_and_deletefiles(self) -> None:
+        # Mock hpatchz that combines target + hdiff text into output path
+        fake_hpatchz = Path(self.tmp.name) / "hpatchz_multi"
+        fake_hpatchz.write_text(
+            "#!/usr/bin/env python3\n"
+            "from pathlib import Path\n"
+            "import sys\n"
+            "old = Path(sys.argv[2]).read_text(encoding='utf-8')\n"
+            "diff = Path(sys.argv[3]).read_text(encoding='utf-8')\n"
+            "Path(sys.argv[4]).write_text(f'{old}+{diff}', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        fake_hpatchz.chmod(fake_hpatchz.stat().st_mode | stat.S_IXUSR)
+
+        # Mock Sophon.Downloader that OVERWRITES hdifffiles.txt and deletefiles.txt on each pkg
+        multi_sd = Path(self.tmp.name) / "Sophon.Downloader.Multi"
+        multi_sd.write_text(
+            "#!/usr/bin/env python3\n"
+            "from pathlib import Path\n"
+            "import sys\n"
+            "action, _gid, pkg = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+            "out_dir = Path(sys.argv[6] if action == 'update' else sys.argv[5])\n"
+            "out_dir.mkdir(parents=True, exist_ok=True)\n"
+            "if pkg == 'game':\n"
+            "    (out_dir / 'core.bin.hdiff').write_text('CORE_PATCH', encoding='utf-8')\n"
+            "    (out_dir / 'hdifffiles.txt').write_text('{\"remoteName\": \"core.bin\"}\\n', encoding='utf-8')\n"
+            "    (out_dir / 'deletefiles.txt').write_text('old_core.bin\\n', encoding='utf-8')\n"
+            "elif pkg == 'ja-jp':\n"
+            "    (out_dir / 'voice_jp.pck.hdiff').write_text('JP_PATCH', encoding='utf-8')\n"
+            "    (out_dir / 'hdifffiles.txt').write_text('{\"remoteName\": \"voice_jp.pck\"}\\n', encoding='utf-8')\n"
+            "    (out_dir / 'deletefiles.txt').write_text('old_voice_jp.pck\\n', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        multi_sd.chmod(multi_sd.stat().st_mode | stat.S_IXUSR)
+
+        backend = SophonDownloaderBackend([str(multi_sd)], hpatchz_bin=str(fake_hpatchz))
+        entry = make_catalog(genshin_live="5.5.0", genshin_pre="5.6.0")[0]
+        assert entry.main_branch is not None and entry.pre_download_branch is not None
+
+        # 1) Test update_live across ['game', 'ja-jp']
+        live_dir = self.root / "MultiLiveGame"
+        live_dir.mkdir(parents=True)
+        (live_dir / "core.bin").write_text("CORE_V1", encoding="utf-8")
+        (live_dir / "voice_jp.pck").write_text("JP_V1", encoding="utf-8")
+        (live_dir / "old_core.bin").write_text("OBSOLETE_CORE", encoding="utf-8")
+        (live_dir / "old_voice_jp.pck").write_text("OBSOLETE_JP", encoding="utf-8")
+
+        backend.update_live(
+            entry=entry,
+            main_branch=entry.main_branch,
+            from_version="5.4.0",
+            audio_langs=["ja-jp"],
+            game_dir=live_dir,
+            cache_dir=self.root / "cache_live",
+            log_cb=lambda _m: None,
+        )
+        self.assertEqual((live_dir / "core.bin").read_text(encoding="utf-8"), "CORE_V1+CORE_PATCH")
+        self.assertEqual((live_dir / "voice_jp.pck").read_text(encoding="utf-8"), "JP_V1+JP_PATCH")
+        self.assertFalse((live_dir / "old_core.bin").exists())
+        self.assertFalse((live_dir / "old_voice_jp.pck").exists())
+
+        # 2) Test predownload + extract_predownload across ['game', 'ja-jp']
+        pre_game_dir = self.root / "MultiPreGame"
+        pre_game_dir.mkdir(parents=True)
+        (pre_game_dir / "core.bin").write_text("CORE_V2", encoding="utf-8")
+        (pre_game_dir / "voice_jp.pck").write_text("JP_V2", encoding="utf-8")
+        (pre_game_dir / "old_core.bin").write_text("OBSOLETE_CORE", encoding="utf-8")
+        (pre_game_dir / "old_voice_jp.pck").write_text("OBSOLETE_JP", encoding="utf-8")
+        pre_cache = self.root / "cache_pre"
+
+        backend.predownload(
+            entry=entry,
+            pre_branch=entry.pre_download_branch,
+            from_version="5.5.0",
+            audio_langs=["ja-jp"],
+            cache_dir=pre_cache,
+            log_cb=lambda _m: None,
+        )
+        backend.extract_predownload(
+            entry=entry,
+            main_branch=entry.pre_download_branch,
+            from_version="5.5.0",
+            audio_langs=["ja-jp"],
+            game_dir=pre_game_dir,
+            cache_dir=pre_cache,
+            log_cb=lambda _m: None,
+        )
+        self.assertEqual((pre_game_dir / "core.bin").read_text(encoding="utf-8"), "CORE_V2+CORE_PATCH")
+        self.assertEqual((pre_game_dir / "voice_jp.pck").read_text(encoding="utf-8"), "JP_V2+JP_PATCH")
+        self.assertFalse((pre_game_dir / "old_core.bin").exists())
+        self.assertFalse((pre_game_dir / "old_voice_jp.pck").exists())
 
 
 if __name__ == "__main__":
