@@ -1,0 +1,428 @@
+"""HoYoPlay (HYP) & Sophon Chunk/Patch HTTP API client (stdlib only)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import http.client
+import json
+import re
+import time
+from typing import Any
+import urllib.error
+import urllib.parse
+import urllib.request
+
+USER_AGENT = "HYPContainer/1.3.4.182"
+VOICE_LANG_FIELD_RE = re.compile(r"^[a-z]{2,3}-[a-z]{2,4}$")
+
+
+@dataclass(frozen=True)
+class RegionEndpoint:
+    code: str          # "OSREL" or "CNREL"
+    label: str         # "Global" or "China"
+    launcher_id: str
+    hyp_base: str
+    sophon_base: str
+
+
+REGIONS: dict[str, RegionEndpoint] = {
+    "OSREL": RegionEndpoint(
+        code="OSREL",
+        label="Global",
+        launcher_id="VYTpXlbWo8",
+        hyp_base="https://sg-hyp-api.hoyoverse.com/hyp/hyp-connect/api",
+        sophon_base="https://sg-downloader-api.hoyoverse.com/downloader/sophon_chunk/api",
+    ),
+    "CNREL": RegionEndpoint(
+        code="CNREL",
+        label="China",
+        launcher_id="jGHBHlcOq1",
+        hyp_base="https://hyp-api.mihoyo.com/hyp/hyp-connect/api",
+        sophon_base="https://downloader-api.mihoyo.com/downloader/sophon_chunk/api",
+    ),
+}
+
+# Mapping from biz prefix to short gameId used by tools like SophonDownloader
+BIZ_TO_SHORT_ID: dict[str, str] = {
+    "hk4e": "hk4e",
+    "hkrpg": "hkrpg",
+    "nap": "nap",
+    "bh3": "bh3",
+    "hyg": "hyg",
+}
+
+# Well-known fallback metadata if getGameConfigs omits fields
+KNOWN_GAME_DEFAULTS: dict[str, dict[str, str]] = {
+    "hyg_global": {
+        "exe": "PetitPlanet.exe",
+        "dir": "Petit Planet Game",
+        "cps": "mihoyo",
+    },
+    "hyg_cn": {
+        "exe": "PetitPlanet.exe",
+        "dir": "Petit Planet Game",
+        "cps": "mihoyo",
+    },
+    "hk4e_global": {
+        "exe": "GenshinImpact.exe",
+        "dir": "Genshin Impact game",
+        "cps": "mihoyo",
+    },
+    "hk4e_cn": {
+        "exe": "YuanShen.exe",
+        "dir": "Genshin Impact Game",
+        "cps": "mihoyo",
+    },
+    "hkrpg_global": {
+        "exe": "StarRail.exe",
+        "dir": "Star Rail Games",
+        "cps": "mihoyo",
+    },
+    "hkrpg_cn": {
+        "exe": "StarRail.exe",
+        "dir": "Star Rail Game",
+        "cps": "mihoyo",
+    },
+    "nap_global": {
+        "exe": "ZenlessZoneZero.exe",
+        "dir": "ZenlessZoneZero Game",
+        "cps": "mihoyo",
+    },
+    "nap_cn": {
+        "exe": "ZenlessZoneZero.exe",
+        "dir": "ZenlessZoneZero Game",
+        "cps": "mihoyo",
+    },
+    "bh3_global": {
+        "exe": "BH3.exe",
+        "dir": "Honkai Impact 3rd game",
+        "cps": "mihoyo",
+    },
+    "bh3_cn": {
+        "exe": "BH3.exe",
+        "dir": "BH3",
+        "cps": "mihoyo",
+    },
+}
+
+
+@dataclass
+class BranchInfo:
+    branch: str
+    package_id: str
+    password: str
+    tag: str
+    diff_tags: list[str] = field(default_factory=list)
+
+
+@dataclass
+class SophonCategoryManifest:
+    category_id: str
+    category_name: str
+    matching_field: str  # "game", "en-us", "ja-jp", "zh-cn", "ko-kr", etc.
+    manifest_id: str
+    manifest_checksum: str
+    manifest_url_prefix: str
+    chunk_url_prefix: str
+    compressed_size: int
+    uncompressed_size: int
+
+
+@dataclass
+class RemoteGameCatalogEntry:
+    region: str  # "OSREL" or "CNREL"
+    game_id: str
+    biz: str
+    name: str
+    exe_file_name: str
+    default_install_dir: str
+    audio_pkg_scan_dir: str
+    main_branch: BranchInfo | None = None
+    pre_download_branch: BranchInfo | None = None
+
+    @property
+    def short_id(self) -> str:
+        prefix = self.biz.split("_", 1)[0]
+        return BIZ_TO_SHORT_ID.get(prefix, self.game_id)
+
+    @property
+    def supports_voice_packs(self) -> bool:
+        """Return False for titles like Honkai Impact 3rd (bh3) that bundle audio inside core/asb."""
+        return not self.biz.lower().startswith("bh3")
+
+
+def is_voice_pack_field(matching_field: str) -> bool:
+    """Return True for base voice-over locale fields (e.g. 'ja-jp', 'en-us', 'zh-cn', 'ko-kr')."""
+    cleaned = matching_field.strip().lower()
+    return bool(VOICE_LANG_FIELD_RE.match(cleaned))
+
+
+def is_core_package_field(matching_field: str) -> bool:
+    """Return True for core non-voice, non-quest Sophon categories (e.g. 'game', 'asb')."""
+    cleaned = matching_field.strip().lower()
+    if not cleaned or is_voice_pack_field(cleaned):
+        return False
+    # Exclude ZZZ modular numeric quest packs ('10108') and quest voice packs ('ja-jp-10100')
+    if cleaned.isdigit() or "-" in cleaned:
+        return False
+    return True
+
+
+def default_core_packages(biz: str) -> list[str]:
+    """Fallback core package list when Sophon getBuild manifests are not queried."""
+    if biz.strip().lower().startswith("bh3"):
+        return ["game", "asb"]
+    return ["game"]
+
+
+def classify_sophon_manifests(
+    manifests: list[SophonCategoryManifest],
+    biz: str = "",
+) -> tuple[list[str], list[str]]:
+    """Split Sophon getBuild manifests into (core_packages, voice_packages)."""
+    if not manifests:
+        core = default_core_packages(biz)
+        voices = [] if biz.strip().lower().startswith("bh3") else ["ja-jp", "en-us", "zh-cn", "ko-kr"]
+        return core, voices
+
+    core_seen: list[str] = []
+    voice_seen: list[str] = []
+    for m in manifests:
+        mf = m.matching_field.strip().lower()
+        if not mf:
+            continue
+        if is_voice_pack_field(mf):
+            if mf not in voice_seen:
+                voice_seen.append(mf)
+        elif is_core_package_field(mf):
+            if mf not in core_seen:
+                core_seen.append(mf)
+
+    # Ensure 'game' is ordered first among core packages (e.g. ['game', 'asb'])
+    core_ordered = sorted(core_seen, key=lambda x: (0 if x == "game" else 1, x))
+    if not core_ordered:
+        core_ordered = default_core_packages(biz)
+    return core_ordered, voice_seen
+
+
+class HoyoApiError(RuntimeError):
+    """Raised when HoYoPlay or Sophon API returns an HTTP or retcode error."""
+
+
+class HoyoApiClient:
+    """HTTP client for HoYoPlay catalog, branch, and Sophon manifest endpoints."""
+
+    def __init__(self, timeout: float = 20.0, retries: int = 3) -> None:
+        self.timeout = timeout
+        self.retries = max(1, retries)
+
+    def _request_json(
+        self,
+        url: str,
+        method: str = "GET",
+        body: bytes | None = None,
+    ) -> dict[str, Any]:
+        last_err: Exception | None = None
+        headers = {
+            "User-Agent": USER_AGENT,
+            "Accept": "application/json",
+        }
+        if method == "POST":
+            headers["Content-Type"] = "application/json"
+            if body is None:
+                body = b""
+
+        for attempt in range(1, self.retries + 1):
+            req = urllib.request.Request(url, data=body, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                payload = json.loads(raw)
+                if not isinstance(payload, dict):
+                    raise HoyoApiError(f"API error: unexpected JSON response type ({url})")
+                if payload.get("retcode", -1) != 0:
+                    raise HoyoApiError(
+                        f"API error {payload.get('retcode')}: {payload.get('message')} ({url})"
+                    )
+                data = payload.get("data")
+                return data if isinstance(data, dict) else {}
+            except HoyoApiError:
+                raise
+            except (
+                urllib.error.URLError,
+                http.client.HTTPException,
+                TimeoutError,
+                OSError,
+                json.JSONDecodeError,
+            ) as exc:
+                last_err = exc
+                if attempt < self.retries:
+                    time.sleep(min(2.0, 0.5 * attempt))
+        raise HoyoApiError(f"Failed requesting {url}: {last_err}") from last_err
+
+    @staticmethod
+    def _parse_branch(raw: dict[str, Any] | None, fallback_branch: str) -> BranchInfo | None:
+        if not raw or not raw.get("tag"):
+            return None
+        return BranchInfo(
+            branch=str(raw.get("branch") or fallback_branch),
+            package_id=str(raw.get("package_id") or ""),
+            password=str(raw.get("password") or ""),
+            tag=str(raw["tag"]),
+            diff_tags=[str(t) for t in (raw.get("diff_tags") or [])],
+        )
+
+    def fetch_catalog(
+        self,
+        regions: list[str] | None = None,
+        language: str = "en-us",
+    ) -> list[RemoteGameCatalogEntry]:
+        """Fetch all HoYoPlay games, launch configs, and live/predownload branches."""
+        target_regions = regions or ["OSREL"]
+        entries: list[RemoteGameCatalogEntry] = []
+
+        for reg_code in target_regions:
+            endpoint = REGIONS.get(reg_code.upper())
+            if not endpoint:
+                raise ValueError(
+                    f"Unknown HoYoPlay region '{reg_code}'. Valid regions: {', '.join(REGIONS)}"
+                )
+
+            q = urllib.parse.urlencode(
+                {"launcher_id": endpoint.launcher_id, "language": language}
+            )
+            games_data = self._request_json(f"{endpoint.hyp_base}/getGames?{q}")
+            branches_data = self._request_json(f"{endpoint.hyp_base}/getGameBranches?{q}")
+
+            # getGameConfigs is optional enrichment; tolerate errors gracefully
+            configs_by_id: dict[str, dict[str, Any]] = {}
+            try:
+                cfg_data = self._request_json(f"{endpoint.hyp_base}/getGameConfigs?{q}")
+                for cfg in cfg_data.get("launch_configs") or []:
+                    game_obj = cfg.get("game") if isinstance(cfg.get("game"), dict) else {}
+                    gid = str(game_obj.get("id") or cfg.get("game_id") or "")
+                    if gid:
+                        configs_by_id[gid] = cfg
+            except HoyoApiError:
+                pass
+
+            branches_by_id: dict[str, dict[str, Any]] = {}
+            for b in branches_data.get("game_branches") or []:
+                game_obj = b.get("game") if isinstance(b.get("game"), dict) else {}
+                gid = str(game_obj.get("id") or b.get("game_id") or "")
+                if gid:
+                    branches_by_id[gid] = b
+
+            for g in games_data.get("games") or []:
+                gid = str(g.get("id") or "")
+                biz = str(g.get("biz") or "")
+                if not gid or not biz:
+                    continue
+
+                display = g.get("display") or {}
+                name = str(display.get("name") or g.get("name") or biz)
+
+                cfg = configs_by_id.get(gid) or {}
+                defaults = KNOWN_GAME_DEFAULTS.get(biz) or {}
+
+                exe_name = str(cfg.get("exe_file_name") or defaults.get("exe") or "")
+                default_dir = str(
+                    cfg.get("installation_dir")
+                    or defaults.get("dir")
+                    or f"{name} Game"
+                )
+                audio_scan_dir = str(cfg.get("audio_pkg_scan_dir") or "")
+
+                b_raw = branches_by_id.get(gid) or {}
+                main_b = self._parse_branch(b_raw.get("main"), "main")
+                pre_b = self._parse_branch(b_raw.get("pre_download"), "predownload")
+
+                # Only include games actually distributed via Sophon branches
+                if main_b is None:
+                    continue
+
+                entries.append(
+                    RemoteGameCatalogEntry(
+                        region=endpoint.code,
+                        game_id=gid,
+                        biz=biz,
+                        name=name,
+                        exe_file_name=exe_name,
+                        default_install_dir=default_dir,
+                        audio_pkg_scan_dir=audio_scan_dir,
+                        main_branch=main_b,
+                        pre_download_branch=pre_b,
+                    )
+                )
+
+        return entries
+
+    def fetch_sophon_build(
+        self,
+        region: str,
+        branch_info: BranchInfo,
+    ) -> list[SophonCategoryManifest]:
+        """Query Sophon getBuild for exact category manifests and byte sizes."""
+        endpoint = REGIONS.get(region.upper())
+        if not endpoint:
+            raise ValueError(f"Unknown HoYoPlay region '{region}'. Valid regions: {', '.join(REGIONS)}")
+        q = urllib.parse.urlencode(
+            {
+                "branch": branch_info.branch,
+                "package_id": branch_info.package_id,
+                "password": branch_info.password,
+            }
+        )
+        data = self._request_json(f"{endpoint.sophon_base}/getBuild?{q}", method="GET")
+        return self._parse_manifests(data)
+
+    def fetch_sophon_patch_build(
+        self,
+        region: str,
+        branch_info: BranchInfo,
+    ) -> dict[str, Any]:
+        """Query Sophon getPatchBuild (POST) for incremental patch metadata."""
+        endpoint = REGIONS.get(region.upper())
+        if not endpoint:
+            raise ValueError(f"Unknown HoYoPlay region '{region}'. Valid regions: {', '.join(REGIONS)}")
+        q = urllib.parse.urlencode(
+            {
+                "branch": branch_info.branch,
+                "package_id": branch_info.package_id,
+                "password": branch_info.password,
+            }
+        )
+        return self._request_json(f"{endpoint.sophon_base}/getPatchBuild?{q}", method="POST")
+
+    @staticmethod
+    def _parse_manifests(data: dict[str, Any]) -> list[SophonCategoryManifest]:
+        result: list[SophonCategoryManifest] = []
+        for m in data.get("manifests") or []:
+            manifest_obj = m.get("manifest") or {}
+            manifest_dl = m.get("manifest_download") or {}
+            chunk_dl = m.get("chunk_download") or {}
+            stats = m.get("stats") or {}
+            result.append(
+                SophonCategoryManifest(
+                    category_id=str(m.get("category_id") or ""),
+                    category_name=str(m.get("category_name") or ""),
+                    matching_field=str(m.get("matching_field") or ""),
+                    manifest_id=str(manifest_obj.get("id") or ""),
+                    manifest_checksum=str(manifest_obj.get("checksum") or ""),
+                    manifest_url_prefix=str(manifest_dl.get("url_prefix") or ""),
+                    chunk_url_prefix=str(chunk_dl.get("url_prefix") or ""),
+                    compressed_size=int(stats.get("compressed_size") or 0),
+                    uncompressed_size=int(stats.get("uncompressed_size") or 0),
+                )
+            )
+        return result
+
+
+def format_bytes(num_bytes: int | float) -> str:
+    """Human-readable binary size string (e.g. 74.2 GiB)."""
+    val = float(max(0, num_bytes))
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if val < 1024.0 or unit == "TiB":
+            return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return f"{val:.1f} TiB"

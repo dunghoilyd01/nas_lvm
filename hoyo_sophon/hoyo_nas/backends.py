@@ -1,0 +1,720 @@
+"""Pluggable Sophon CLI execution backends (sophon-tools & SophonDownloader)."""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+import errno
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+from typing import Callable
+
+from .api import REGIONS, BranchInfo, RemoteGameCatalogEntry, default_core_packages
+
+LogCallback = Callable[[str], None]
+
+
+class BackendError(RuntimeError):
+    """Raised when a Sophon backend binary is missing or exits non-zero."""
+
+
+def run_streaming_command(
+    cmd: list[str],
+    log_cb: LogCallback,
+    cwd: Path | None = None,
+) -> None:
+    """Run subprocess and stream stdout/stderr lines (splitting CR/LF progress updates)."""
+    log_cb(f"$ {shlex.join(cmd)}")
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
+        )
+    except OSError as exc:
+        raise BackendError(f"Failed to launch {cmd[0]}: {exc}") from exc
+
+    try:
+        assert proc.stdout is not None
+        buf = bytearray()
+        while True:
+            chunk = proc.stdout.read(256)
+            if not chunk:
+                break
+            for b in chunk:
+                if b in (10, 13):  # \n or \r
+                    if buf:
+                        line = buf.decode("utf-8", errors="replace").strip()
+                        if line:
+                            log_cb(line)
+                        buf.clear()
+                else:
+                    buf.append(b)
+        if buf:
+            line = buf.decode("utf-8", errors="replace").strip()
+            if line:
+                log_cb(line)
+        rc = proc.wait()
+    except BaseException:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            except OSError:
+                pass
+        raise
+    finally:
+        if proc.stdout is not None:
+            proc.stdout.close()
+
+    if rc != 0:
+        raise BackendError(f"Command exited with status {rc}: {shlex.join(cmd)}")
+
+
+def overlay_directory_atomic(src_dir: Path, dst_dir: Path, log_cb: LogCallback) -> None:
+    """Move/overlay all staged files from src_dir into dst_dir, using os.replace when possible."""
+    for root, dirs, files in os.walk(src_dir):
+        rel_root = Path(root).relative_to(src_dir)
+        target_root = dst_dir / rel_root
+        target_root.mkdir(parents=True, exist_ok=True)
+        for d in dirs:
+            (target_root / d).mkdir(parents=True, exist_ok=True)
+        for fname in files:
+            if rel_root == Path(".") and fname in ("deletefiles.txt", "hdifffiles.txt"):
+                continue
+            src_file = Path(root) / fname
+            dst_file = target_root / fname
+            try:
+                os.replace(src_file, dst_file)
+            except OSError as exc:
+                if exc.errno != errno.EXDEV:
+                    raise
+                # Cross-filesystem atomic fallback via sibling temp file
+                dst_tmp = dst_file.with_name(f".{dst_file.name}.nas_tmp")
+                try:
+                    shutil.copy2(src_file, dst_tmp)
+                    os.replace(dst_tmp, dst_file)
+                except Exception:
+                    dst_tmp.unlink(missing_ok=True)
+                    raise
+                src_file.unlink(missing_ok=True)
+    log_cb(f"Extracted staged files from {src_dir} -> {dst_dir}")
+
+
+def _is_within_dir(base_resolved: Path, candidate: Path) -> bool:
+    """Return True if candidate resolves strictly inside base_resolved."""
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        return False
+    return base_resolved in resolved.parents
+
+
+def apply_deletefiles_and_hdiff(
+    staging_payload_dir: Path,
+    game_dir: Path,
+    hpatchz_bin: str | None,
+    log_cb: LogCallback,
+) -> None:
+    """Process optional hdifffiles.txt and deletefiles.txt inside a staged update directory."""
+    game_resolved = game_dir.resolve()
+    staging_resolved = staging_payload_dir.resolve()
+    same_dir = staging_resolved == game_resolved
+
+    hdiff_list = staging_payload_dir / "hdifffiles.txt"
+    if hdiff_list.is_file():
+        local_hpatchz = Path(__file__).resolve().parent.parent / "bin" / "hpatchz"
+        patcher = (
+            hpatchz_bin
+            or (str(local_hpatchz) if local_hpatchz.is_file() and os.access(local_hpatchz, os.X_OK) else None)
+            or shutil.which("hpatchz")
+        )
+        for raw_line in hdiff_list.read_text(encoding="utf-8", errors="ignore").splitlines():
+            raw_line = raw_line.strip()
+            if not raw_line:
+                continue
+            try:
+                rec = json.loads(raw_line)
+                if isinstance(rec, dict):
+                    rel_raw = str(rec.get("remoteName") or "")
+                elif isinstance(rec, str):
+                    rel_raw = rec
+                else:
+                    continue
+            except json.JSONDecodeError:
+                rel_raw = raw_line
+            rel_name = rel_raw.replace("\\", "/").lstrip("/")
+            if not rel_name or ".." in Path(rel_name).parts:
+                continue
+            hdiff_file = staging_payload_dir / f"{rel_name}.hdiff"
+            target_file = game_dir / rel_name
+            if not _is_within_dir(staging_resolved, hdiff_file) or not _is_within_dir(game_resolved, target_file):
+                continue
+            if hdiff_file.is_file() and target_file.is_file():
+                if not patcher:
+                    raise BackendError(
+                        f"Found binary diff {hdiff_file.name} but 'hpatchz' is not installed."
+                    )
+                patched_tmp = target_file.with_name(f"{target_file.name}.patched_tmp")
+                try:
+                    run_streaming_command(
+                        [patcher, "-f", str(target_file), str(hdiff_file), str(patched_tmp)],
+                        log_cb,
+                    )
+                    os.replace(patched_tmp, target_file)
+                except Exception:
+                    patched_tmp.unlink(missing_ok=True)
+                    raise
+                hdiff_file.unlink(missing_ok=True)
+        if same_dir:
+            hdiff_list.unlink(missing_ok=True)
+
+    del_list = staging_payload_dir / "deletefiles.txt"
+    if del_list.is_file():
+        removed_count = 0
+        for line in del_list.read_text(encoding="utf-8", errors="ignore").splitlines():
+            rel = line.strip().replace("\\", "/").lstrip("/")
+            if not rel or ".." in Path(rel).parts:
+                continue
+            victim = game_dir / rel
+            if not _is_within_dir(game_resolved, victim):
+                continue
+            if victim.is_file() or victim.is_symlink():
+                try:
+                    victim.unlink()
+                    removed_count += 1
+                except OSError:
+                    pass
+        if removed_count:
+            log_cb(f"Removed {removed_count} obsolete files listed in deletefiles.txt")
+        if same_dir:
+            del_list.unlink(missing_ok=True)
+
+
+class SophonBackend(ABC):
+    """Abstract interface for Sophon game download, update, predownload, and extraction."""
+
+    name: str = "abstract"
+
+    @abstractmethod
+    def download_packages(
+        self,
+        entry: RemoteGameCatalogEntry,
+        branch: BranchInfo,
+        packages: list[str],
+        game_dir: Path,
+        cache_dir: Path,
+        log_cb: LogCallback,
+    ) -> None:
+        """Download specific Sophon packages (e.g. ['game', 'ja-jp'] or ['en-us']) into game_dir."""
+
+    def download_full(
+        self,
+        entry: RemoteGameCatalogEntry,
+        branch: BranchInfo,
+        audio_langs: list[str],
+        game_dir: Path,
+        cache_dir: Path,
+        log_cb: LogCallback,
+        core_packages: list[str] | None = None,
+    ) -> None:
+        """Download full core package(s) and requested audio packs into game_dir."""
+        cores = core_packages if core_packages is not None else default_core_packages(entry.biz)
+        packages = [*cores, *(lang.lower() for lang in audio_langs)]
+        self.download_packages(entry, branch, packages, game_dir, cache_dir, log_cb)
+
+    @abstractmethod
+    def update_live(
+        self,
+        entry: RemoteGameCatalogEntry,
+        main_branch: BranchInfo,
+        from_version: str,
+        audio_langs: list[str],
+        game_dir: Path,
+        cache_dir: Path,
+        log_cb: LogCallback,
+        core_packages: list[str] | None = None,
+    ) -> None:
+        """Immediately update an installed game from from_version to main_branch.tag."""
+
+    @abstractmethod
+    def predownload(
+        self,
+        entry: RemoteGameCatalogEntry,
+        pre_branch: BranchInfo,
+        from_version: str,
+        audio_langs: list[str],
+        cache_dir: Path,
+        log_cb: LogCallback,
+        core_packages: list[str] | None = None,
+    ) -> None:
+        """Download predownload assets into cache_dir ONLY without modifying live game_dir."""
+
+    @abstractmethod
+    def extract_predownload(
+        self,
+        entry: RemoteGameCatalogEntry,
+        main_branch: BranchInfo,
+        from_version: str,
+        audio_langs: list[str],
+        game_dir: Path,
+        cache_dir: Path,
+        log_cb: LogCallback,
+        core_packages: list[str] | None = None,
+    ) -> None:
+        """Apply/extract previously predownloaded cache_dir onto game_dir during maintenance."""
+
+
+class SophonToolsBackend(SophonBackend):
+    """Backend for dawn-winery/sophon-tools Rust CLI (with customizable command templates)."""
+
+    name = "sophon-tools"
+
+    def __init__(
+        self,
+        binary_path: str,
+        threads: int = 0,
+        download_template: str | None = None,
+        update_template: str | None = None,
+        predownload_template: str | None = None,
+    ) -> None:
+        self.binary_path = binary_path
+        self.threads = threads
+        # Templates allow adapting to any upstream CLI flag changes via env vars without code edits
+        self.download_template = (
+            download_template
+            or os.environ.get("SOPHON_TOOLS_DOWNLOAD_CMD")
+            or "{bin} download --region {region} --game {biz} --package {package} "
+            "--branch {branch} --package-id {package_id} --password {password} "
+            "--version {to_ver} --output {output_dir} --temp {cache_dir}{threads_arg}"
+        )
+        self.update_template = (
+            update_template
+            or os.environ.get("SOPHON_TOOLS_UPDATE_CMD")
+            or "{bin} update --region {region} --game {biz} --package {package} "
+            "--branch {branch} --package-id {package_id} --password {password} "
+            "--from {from_ver} --to {to_ver} --output {output_dir} --temp {cache_dir}{threads_arg}"
+        )
+        self.predownload_template = (
+            predownload_template
+            or os.environ.get("SOPHON_TOOLS_PREDOWNLOAD_CMD")
+            or "{bin} predownload --region {region} --game {biz} --package {package} "
+            "--branch {branch} --package-id {package_id} --password {password} "
+            "--from {from_ver} --to {to_ver} --temp {cache_dir}{threads_arg}"
+        )
+
+    def _format_cmd(self, template: str, **kwargs: str) -> list[str]:
+        threads_arg = f" --threads {self.threads}" if self.threads > 0 else ""
+        quoted = {k: shlex.quote(str(v)) for k, v in kwargs.items()}
+        quoted["bin"] = shlex.quote(self.binary_path)
+        quoted["threads_arg"] = threads_arg
+        rendered = template.format(**quoted)
+        return shlex.split(rendered)
+
+    def download_packages(
+        self,
+        entry: RemoteGameCatalogEntry,
+        branch: BranchInfo,
+        packages: list[str],
+        game_dir: Path,
+        cache_dir: Path,
+        log_cb: LogCallback,
+    ) -> None:
+        game_dir.mkdir(parents=True, exist_ok=True)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        for pkg in packages:
+            cmd = self._format_cmd(
+                self.download_template,
+                region=entry.region,
+                biz=entry.biz,
+                game_id=entry.game_id,
+                short_id=entry.short_id,
+                package=pkg.lower(),
+                branch=branch.branch,
+                package_id=branch.package_id,
+                password=branch.password,
+                to_ver=branch.tag,
+                output_dir=str(game_dir),
+                cache_dir=str(cache_dir),
+            )
+            run_streaming_command(cmd, log_cb)
+
+    def update_live(
+        self,
+        entry: RemoteGameCatalogEntry,
+        main_branch: BranchInfo,
+        from_version: str,
+        audio_langs: list[str],
+        game_dir: Path,
+        cache_dir: Path,
+        log_cb: LogCallback,
+        core_packages: list[str] | None = None,
+    ) -> None:
+        # If local version has no ldiff patch available (empty diff_tags or too old), fall back to full chunk verify/download
+        if from_version not in main_branch.diff_tags:
+            log_cb(
+                f"[{entry.biz}] Local v{from_version} not in diff_tags {main_branch.diff_tags}; "
+                f"falling back to full Sophon chunk verification/download."
+            )
+            self.download_full(
+                entry, main_branch, audio_langs, game_dir, cache_dir, log_cb, core_packages=core_packages
+            )
+            return
+
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cores = core_packages if core_packages is not None else default_core_packages(entry.biz)
+        packages = [*cores, *(lang.lower() for lang in audio_langs)]
+        for pkg in packages:
+            cmd = self._format_cmd(
+                self.update_template,
+                region=entry.region,
+                biz=entry.biz,
+                game_id=entry.game_id,
+                short_id=entry.short_id,
+                package=pkg,
+                branch=main_branch.branch,
+                package_id=main_branch.package_id,
+                password=main_branch.password,
+                from_ver=from_version,
+                to_ver=main_branch.tag,
+                output_dir=str(game_dir),
+                cache_dir=str(cache_dir),
+            )
+            run_streaming_command(cmd, log_cb)
+
+    def predownload(
+        self,
+        entry: RemoteGameCatalogEntry,
+        pre_branch: BranchInfo,
+        from_version: str,
+        audio_langs: list[str],
+        cache_dir: Path,
+        log_cb: LogCallback,
+        core_packages: list[str] | None = None,
+    ) -> None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cores = core_packages if core_packages is not None else default_core_packages(entry.biz)
+        packages = [*cores, *(lang.lower() for lang in audio_langs)]
+        for pkg in packages:
+            cmd = self._format_cmd(
+                self.predownload_template,
+                region=entry.region,
+                biz=entry.biz,
+                game_id=entry.game_id,
+                short_id=entry.short_id,
+                package=pkg,
+                branch=pre_branch.branch,
+                package_id=pre_branch.package_id,
+                password=pre_branch.password,
+                from_ver=from_version,
+                to_ver=pre_branch.tag,
+                output_dir=str(cache_dir),
+                cache_dir=str(cache_dir),
+            )
+            run_streaming_command(cmd, log_cb)
+
+    def extract_predownload(
+        self,
+        entry: RemoteGameCatalogEntry,
+        main_branch: BranchInfo,
+        from_version: str,
+        audio_langs: list[str],
+        game_dir: Path,
+        cache_dir: Path,
+        log_cb: LogCallback,
+        core_packages: list[str] | None = None,
+    ) -> None:
+        # Reuses ldiff chunks already cached inside cache_dir from predownload()!
+        log_cb(
+            f"[{entry.biz}] Extracting cached predownload {from_version} -> {main_branch.tag} "
+            f"using cache {cache_dir}"
+        )
+        self.update_live(
+            entry, main_branch, from_version, audio_langs, game_dir, cache_dir, log_cb,
+            core_packages=core_packages,
+        )
+
+
+class SophonDownloaderBackend(SophonBackend):
+    """Backend for DangoRepo/SophonDownloader (.NET CLI built on Hi3Helper.Sophon)."""
+
+    name = "sophon-downloader"
+
+    def __init__(
+        self,
+        cmd_prefix: list[str],
+        threads: int = 0,
+        hpatchz_bin: str | None = None,
+    ) -> None:
+        # e.g. ["/opt/sophon-downloader/Sophon.Downloader"] or ["dotnet", "/path/Sophon.Downloader.dll"]
+        self.cmd_prefix = cmd_prefix
+        self.threads = threads
+        self.hpatchz_bin = hpatchz_bin
+
+    def _base_opts(self, entry: RemoteGameCatalogEntry, branch_name: str) -> list[str]:
+        launcher_id = REGIONS[entry.region].launcher_id
+        opts = [
+            f"--region={entry.region}",
+            f"--branch={branch_name}",
+            f"--launcherId={launcher_id}",
+            "--silent",
+        ]
+        if self.threads > 0:
+            opts.append(f"--threads={self.threads}")
+        return opts
+
+    def download_packages(
+        self,
+        entry: RemoteGameCatalogEntry,
+        branch: BranchInfo,
+        packages: list[str],
+        game_dir: Path,
+        cache_dir: Path,
+        log_cb: LogCallback,
+    ) -> None:
+        game_dir.mkdir(parents=True, exist_ok=True)
+        for pkg in packages:
+            cmd = [
+                *self.cmd_prefix,
+                "full",
+                entry.game_id,
+                pkg.lower(),
+                branch.tag,
+                str(game_dir),
+                *self._base_opts(entry, branch.branch),
+            ]
+            run_streaming_command(cmd, log_cb)
+
+    def update_live(
+        self,
+        entry: RemoteGameCatalogEntry,
+        main_branch: BranchInfo,
+        from_version: str,
+        audio_langs: list[str],
+        game_dir: Path,
+        cache_dir: Path,
+        log_cb: LogCallback,
+        core_packages: list[str] | None = None,
+    ) -> None:
+        if from_version not in main_branch.diff_tags:
+            log_cb(
+                f"[{entry.biz}] Local v{from_version} not in diff_tags {main_branch.diff_tags}; "
+                f"running full Sophon chunk sync."
+            )
+            self.download_full(
+                entry, main_branch, audio_langs, game_dir, cache_dir, log_cb, core_packages=core_packages
+            )
+            return
+
+        cores = core_packages if core_packages is not None else default_core_packages(entry.biz)
+        packages = [*cores, *(lang.lower() for lang in audio_langs)]
+        for pkg in packages:
+            cmd = [
+                *self.cmd_prefix,
+                "update",
+                entry.game_id,
+                pkg,
+                from_version,
+                main_branch.tag,
+                str(game_dir),
+                *self._base_opts(entry, main_branch.branch),
+            ]
+            run_streaming_command(cmd, log_cb)
+        apply_deletefiles_and_hdiff(game_dir, game_dir, self.hpatchz_bin, log_cb)
+
+    def predownload(
+        self,
+        entry: RemoteGameCatalogEntry,
+        pre_branch: BranchInfo,
+        from_version: str,
+        audio_langs: list[str],
+        cache_dir: Path,
+        log_cb: LogCallback,
+        core_packages: list[str] | None = None,
+    ) -> None:
+        payload_dir = cache_dir / "payload"
+        payload_dir.mkdir(parents=True, exist_ok=True)
+        use_full = from_version not in pre_branch.diff_tags
+        cores = core_packages if core_packages is not None else default_core_packages(entry.biz)
+        packages = [*cores, *(lang.lower() for lang in audio_langs)]
+        for pkg in packages:
+            if use_full:
+                cmd = [
+                    *self.cmd_prefix,
+                    "full",
+                    entry.game_id,
+                    pkg,
+                    pre_branch.tag,
+                    str(payload_dir),
+                    *self._base_opts(entry, pre_branch.branch),
+                ]
+            else:
+                cmd = [
+                    *self.cmd_prefix,
+                    "update",
+                    entry.game_id,
+                    pkg,
+                    from_version,
+                    pre_branch.tag,
+                    str(payload_dir),
+                    *self._base_opts(entry, pre_branch.branch),
+                ]
+            run_streaming_command(cmd, log_cb)
+
+    def extract_predownload(
+        self,
+        entry: RemoteGameCatalogEntry,
+        main_branch: BranchInfo,
+        from_version: str,
+        audio_langs: list[str],
+        game_dir: Path,
+        cache_dir: Path,
+        log_cb: LogCallback,
+        core_packages: list[str] | None = None,
+    ) -> None:
+        payload_dir = cache_dir / "payload"
+        if not payload_dir.is_dir():
+            log_cb(f"[{entry.biz}] Staged payload missing in {payload_dir}; running live update.")
+            self.update_live(
+                entry, main_branch, from_version, audio_langs, game_dir, cache_dir, log_cb,
+                core_packages=core_packages,
+            )
+            return
+
+        apply_deletefiles_and_hdiff(payload_dir, game_dir, self.hpatchz_bin, log_cb)
+        overlay_directory_atomic(payload_dir, game_dir, log_cb)
+
+
+def _resolve_dotnet_bin() -> str:
+    dotnet = shutil.which("dotnet")
+    if dotnet:
+        return dotnet
+    if Path("/usr/bin/dotnet").is_file() and os.access("/usr/bin/dotnet", os.X_OK):
+        return "/usr/bin/dotnet"
+    raise BackendError(
+        "Specified Sophon.Downloader .dll requires the 'dotnet' runtime, which was not found on PATH."
+    )
+
+
+def _resolve_explicit_bin_path(raw_path: str) -> Path:
+    candidate = Path(raw_path).expanduser()
+    if candidate.is_file():
+        return candidate
+    found = shutil.which(raw_path)
+    if found:
+        return Path(found)
+    raise BackendError(f"Specified --sophon-bin not found: {raw_path}")
+
+
+def resolve_backend(
+    backend_choice: str = "auto",
+    sophon_bin: str | None = None,
+    threads: int = 0,
+) -> SophonBackend:
+    """Locate and instantiate the requested Sophon CLI backend."""
+    script_root = Path(__file__).resolve().parent.parent
+    local_bin_dir = script_root / "bin"
+    choice = backend_choice.lower()
+
+    if choice not in ("auto", "sophon-tools", "sophon-downloader"):
+        raise BackendError(f"Unknown backend '{backend_choice}'")
+
+    # Explicit --sophon-bin must be validated rather than silently ignored,
+    # and in 'auto' mode infer backend type from the binary name/extension.
+    if sophon_bin:
+        bin_path = _resolve_explicit_bin_path(sophon_bin)
+        name_lower = bin_path.name.lower()
+        is_dll = name_lower.endswith(".dll")
+        if not is_dll and not os.access(bin_path, os.X_OK):
+            raise BackendError(f"Specified --sophon-bin is not executable: {bin_path}")
+
+        inferred_choice = choice
+        if inferred_choice == "auto":
+            if is_dll or "downloader" in name_lower:
+                inferred_choice = "sophon-downloader"
+            else:
+                inferred_choice = "sophon-tools"
+
+        if inferred_choice == "sophon-tools":
+            if is_dll:
+                raise BackendError(
+                    f"Cannot use .NET assembly '{bin_path}' with --backend sophon-tools; "
+                    "use --backend sophon-downloader or --backend auto."
+                )
+            return SophonToolsBackend(str(bin_path), threads=threads)
+
+        cmd_prefix = [_resolve_dotnet_bin(), str(bin_path)] if is_dll else [str(bin_path)]
+        return SophonDownloaderBackend(cmd_prefix, threads=threads)
+
+    def _expand_opt(val: str | None) -> str | None:
+        return str(Path(val).expanduser()) if val else None
+
+    def find_sophon_tools() -> str | None:
+        candidates = [
+            _expand_opt(os.environ.get("SOPHON_TOOLS_BIN")),
+            str(local_bin_dir / "sophon-tools"),
+            "/usr/local/bin/sophon-tools",
+            shutil.which("sophon-tools"),
+        ]
+        for c in candidates:
+            if c and Path(c).is_file() and os.access(c, os.X_OK):
+                return c
+        return None
+
+    def find_sophon_downloader() -> list[str] | None:
+        env_bin = _expand_opt(os.environ.get("SOPHON_DOWNLOADER_BIN"))
+        for c in (
+            env_bin,
+            str(local_bin_dir / "Sophon.Downloader"),
+            str(local_bin_dir / "SophonDownloader" / "Sophon.Downloader"),
+            "/usr/local/bin/Sophon.Downloader",
+            shutil.which("Sophon.Downloader"),
+            shutil.which("sophon-downloader"),
+        ):
+            if c and Path(c).is_file():
+                if c.lower().endswith(".dll"):
+                    return [_resolve_dotnet_bin(), c]
+                if os.access(c, os.X_OK):
+                    return [c]
+        for dll in (
+            local_bin_dir / "Sophon.Downloader.dll",
+            local_bin_dir / "SophonDownloader" / "Sophon.Downloader.dll",
+        ):
+            if dll.is_file():
+                return [_resolve_dotnet_bin(), str(dll)]
+        return None
+
+    if choice == "sophon-tools":
+        st = find_sophon_tools()
+        if not st:
+            raise BackendError(
+                "sophon-tools binary not found. Run ./setup_backend.sh sophon-tools or pass --sophon-bin."
+            )
+        return SophonToolsBackend(st, threads=threads)
+
+    if choice == "sophon-downloader":
+        sd = find_sophon_downloader()
+        if not sd:
+            raise BackendError(
+                "Sophon.Downloader not found. Run ./setup_backend.sh sophon-downloader or pass --sophon-bin."
+            )
+        return SophonDownloaderBackend(sd, threads=threads)
+
+    st = find_sophon_tools()
+    if st:
+        return SophonToolsBackend(st, threads=threads)
+    sd = find_sophon_downloader()
+    if sd:
+        return SophonDownloaderBackend(sd, threads=threads)
+    raise BackendError(
+        "No Sophon backend binary found (checked sophon-tools and Sophon.Downloader). "
+        "Run './setup_backend.sh' first or specify --sophon-bin /path/to/binary."
+    )

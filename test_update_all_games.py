@@ -1,0 +1,629 @@
+#!/usr/bin/env python3
+"""Comprehensive unit & integration tests for update_all_games.py and install_schedule.sh."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from unittest.mock import MagicMock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import update_all_games as uag
+
+
+def _cp(rc: int = 0, stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(args=[], returncode=rc, stdout=stdout, stderr=stderr)
+
+
+class _SilentLogger(uag.RunLogger):
+    def __init__(self, tmp_dir: Path) -> None:
+        super().__init__(tmp_dir)
+        self.lines: list[str] = []
+
+    def log(self, message: str) -> None:
+        self.lines.append(str(message))
+
+
+# ---------------------------------------------------------------------------
+# Fake rtslib_fb hierarchy for LIO iSCSI clone refresh tests
+# ---------------------------------------------------------------------------
+
+
+class _FakeMappedLUN:
+    def __init__(self, node_acl, mapped_lun: int, tpg_lun, write_protect: bool = False) -> None:
+        self.node_acl = node_acl
+        self.mapped_lun = int(mapped_lun)
+        self.tpg_lun = tpg_lun
+        self.write_protect = bool(write_protect)
+        node_acl.mapped_luns.append(self)
+
+
+class _FakeNodeACL:
+    def __init__(self, node_wwn: str, session=None) -> None:
+        self.node_wwn = node_wwn
+        self.session = session
+        self.mapped_luns: list[_FakeMappedLUN] = []
+
+
+class _FakeLUN:
+    def __init__(self, tpg, storage_object, lun: int) -> None:
+        self.parent_tpg = tpg
+        self.storage_object = storage_object
+        self.lun = int(lun)
+        self.deleted = False
+        tpg.luns.append(self)
+
+    def delete(self) -> None:
+        self.deleted = True
+        if self in self.parent_tpg.luns:
+            self.parent_tpg.luns.remove(self)
+
+
+class _FakeTPG:
+    def __init__(self, target, tag: int = 1) -> None:
+        self.parent_target = target
+        self.tag = tag
+        self.luns: list[_FakeLUN] = []
+        self.node_acls: list[_FakeNodeACL] = []
+        target.tpgs.append(self)
+
+
+class _FakeFabric:
+    def __init__(self, name: str = "iscsi") -> None:
+        self.name = name
+
+
+class _FakeTarget:
+    def __init__(self, wwn: str, fabric: str = "iscsi") -> None:
+        self.wwn = wwn
+        self.fabric_module = _FakeFabric(fabric)
+        self.tpgs: list[_FakeTPG] = []
+
+
+class _FakeBlockSO:
+    def __init__(
+        self,
+        name: str,
+        dev: str,
+        wwn: str | None = None,
+        readonly: bool = False,
+        attributes: dict | None = None,
+        registry: list | None = None,
+    ) -> None:
+        self.plugin = "block"
+        self.name = name
+        self.udev_path = dev
+        self.wwn = wwn or f"auto-wwn-{name}"
+        self.readonly = readonly
+        self.attributes = dict(attributes or {})
+        self.deleted = False
+        self._registry = registry
+        if registry is not None:
+            registry.append(self)
+
+    def dump(self) -> dict:
+        return {
+            "plugin": self.plugin,
+            "name": self.name,
+            "dev": self.udev_path,
+            "wwn": self.wwn,
+            "readonly": self.readonly,
+            "attributes": dict(self.attributes),
+        }
+
+    def set_attribute(self, key: str, val: str) -> None:
+        self.attributes[key] = val
+
+    def delete(self) -> None:
+        self.deleted = True
+        if self._registry is not None and self in self._registry:
+            self._registry.remove(self)
+
+
+def _make_fake_rtslib(storage_objects: list[_FakeBlockSO], targets: list[_FakeTarget]):
+    mod = types.SimpleNamespace()
+    mod.saved_count = 0
+
+    class FakeRTSRoot:
+        @property
+        def storage_objects(self):
+            return list(storage_objects)
+
+        @property
+        def targets(self):
+            return list(targets)
+
+        @property
+        def tpgs(self):
+            out = []
+            for t in targets:
+                out.extend(t.tpgs)
+            return out
+
+        def save_to_file(self) -> None:
+            mod.saved_count += 1
+
+    def create_block_so(name: str, dev: str, wwn: str | None = None, readonly: bool = False):
+        return _FakeBlockSO(
+            name=name,
+            dev=dev,
+            wwn=wwn,
+            readonly=readonly,
+            registry=storage_objects,
+        )
+
+    mod.RTSRoot = FakeRTSRoot
+    mod.BlockStorageObject = create_block_so
+    mod.LUN = _FakeLUN
+    mod.MappedLUN = _FakeMappedLUN
+    return mod
+
+
+# ---------------------------------------------------------------------------
+# Unit & Integration Tests
+# ---------------------------------------------------------------------------
+
+
+class TestUpdateAllGames(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self.tmp.name)
+        self.logger = _SilentLogger(self.tmp_path / "logs")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_parse_kpartx_and_select_largest_ntfs_skips_msr(self) -> None:
+        kpartx_out = (
+            "add map vg_raid0-lv_game_masterp1 (253:10): 0 32768 linear 253:1 2048\n"
+            "add map vg_raid0-lv_game_masterp2 (253:11): 0 3350000000 linear 253:1 34816\n"
+        )
+        parts = uag.parse_kpartx_output(kpartx_out)
+        self.assertEqual(
+            parts,
+            [
+                "/dev/mapper/vg_raid0-lv_game_masterp1",
+                "/dev/mapper/vg_raid0-lv_game_masterp2",
+            ],
+        )
+
+        # p1 is MSR (no filesystem), p2 is 1.56T NTFS
+        types_map = {
+            "/dev/mapper/vg_raid0-lv_game_masterp1": "",
+            "/dev/mapper/vg_raid0-lv_game_masterp2": "ntfs",
+        }
+        sizes_map = {
+            "/dev/mapper/vg_raid0-lv_game_masterp1": 16 * 1024 * 1024,
+            "/dev/mapper/vg_raid0-lv_game_masterp2": 1600 * 1024**3,
+        }
+        with (
+            patch.object(uag, "probe_blkid_type", side_effect=lambda d: types_map[d]),
+            patch.object(uag, "get_blockdev_size", side_effect=lambda d: sizes_map[d]),
+        ):
+            chosen = uag.select_largest_ntfs_partition(parts)
+        self.assertEqual(chosen, "/dev/mapper/vg_raid0-lv_game_masterp2")
+
+    def test_case_insensitive_subdir_resolution(self) -> None:
+        mnt = self.tmp_path / "mnt"
+        (mnt / "HoYo").mkdir(parents=True)
+        (mnt / "steamlibrary").mkdir(parents=True)
+        self.assertEqual(uag.resolve_case_insensitive_subdir(mnt, "hoyo"), mnt / "HoYo")
+        self.assertEqual(
+            uag.resolve_case_insensitive_subdir(mnt, "SteamLibrary"), mnt / "steamlibrary"
+        )
+
+    def test_thinpool_headroom_guard(self) -> None:
+        cfg = uag.OrchestratorConfig()
+        healthy = uag.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 47.99, 38.36)
+        with patch.object(uag, "get_lv_info", return_value=healthy):
+            self.assertIsNotNone(uag.check_thinpool_headroom(cfg, self.logger))
+
+        full_data = uag.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 96.5, 40.0)
+        with patch.object(uag, "get_lv_info", return_value=full_data):
+            with self.assertRaises(uag.SafetyAbortError):
+                uag.check_thinpool_headroom(cfg, self.logger)
+
+        full_meta = uag.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 50.0, 95.1)
+        with patch.object(uag, "get_lv_info", return_value=full_meta):
+            with self.assertRaises(uag.SafetyAbortError):
+                uag.check_thinpool_headroom(cfg, self.logger)
+
+    def test_master_mount_kpartx_lifecycle_and_teardown(self) -> None:
+        cfg = uag.OrchestratorConfig(mount_dir=self.tmp_path / "game_master")
+        calls: list[list[str]] = []
+        mounted_state = {"is_mounted": False}
+
+        def fake_run_capture(cmd: list[str], env=None, timeout=None):
+            calls.append(list(cmd))
+            if cmd[0] == "mountpoint":
+                return _cp(0 if mounted_state["is_mounted"] else 1)
+            if cmd[0] == "kpartx" and "-avs" in cmd:
+                return _cp(
+                    0,
+                    "add map vg_raid0-lv_game_masterp1 (253:10): 0 32768 linear 253:1 2048\n"
+                    "add map vg_raid0-lv_game_masterp2 (253:11): 0 3350000000 linear 253:1 34816\n",
+                )
+            if cmd[0] == "mount":
+                mounted_state["is_mounted"] = True
+                return _cp(0)
+            if cmd[0] == "fstrim":
+                return _cp(0, "/mnt/game_master: 12.5 GiB trimmed")
+            if cmd[0] == "umount":
+                mounted_state["is_mounted"] = False
+                return _cp(0)
+            return _cp(0)
+
+        master_info = uag.LvInfo("vg_raid0", "lv_game_master", "Vwi-a-tz--", "", "thinpool_game", 50.62, None)
+        blkid_map = {
+            "/dev/vg_raid0/lv_game_master": "",
+            "/dev/mapper/vg_raid0-lv_game_masterp1": "",
+            "/dev/mapper/vg_raid0-lv_game_masterp2": "ntfs",
+        }
+        with (
+            patch.object(uag, "run_capture", side_effect=fake_run_capture),
+            patch.object(uag, "get_lv_info", return_value=master_info),
+            patch.object(uag, "find_mounted_children", return_value=[]),
+            patch.object(uag, "probe_blkid_type", side_effect=lambda d: blkid_map[d]),
+            patch.object(uag, "get_blockdev_size", return_value=10**12),
+            patch.object(uag, "lookup_user_info", return_value=(1000, 1000, "/home/nasuser")),
+            patch.object(uag, "detect_ntfs_driver", return_value=("ntfs3", "iocharset=utf8")),
+            patch.object(uag.shutil, "which", side_effect=lambda name: f"/sbin/{name}"),
+        ):
+            with uag.MasterVolumeMount(cfg, self.logger) as mnt:
+                self.assertEqual(mnt, cfg.mount_dir)
+                self.assertTrue(mounted_state["is_mounted"])
+
+        self.assertFalse(mounted_state["is_mounted"])
+        cmd_names = [c[0] for c in calls]
+        self.assertIn("kpartx", cmd_names)
+        self.assertIn("fstrim", cmd_names)
+        self.assertIn("sync", cmd_names)
+        self.assertIn("umount", cmd_names)
+        # Ensure kpartx -dvs ran AFTER umount
+        umount_idx = max(i for i, c in enumerate(calls) if c[0] == "umount")
+        kpartx_del_idx = max(i for i, c in enumerate(calls) if c[0] == "kpartx" and "-dvs" in c)
+        self.assertGreater(kpartx_del_idx, umount_idx)
+
+    def test_master_mount_losetup_fallback_when_no_kpartx(self) -> None:
+        cfg = uag.OrchestratorConfig(mount_dir=self.tmp_path / "game_master_loop")
+        calls: list[list[str]] = []
+        mounted_state = {"is_mounted": False}
+
+        def fake_run_capture(cmd: list[str], env=None, timeout=None):
+            calls.append(list(cmd))
+            if cmd[0] == "mountpoint":
+                return _cp(0 if mounted_state["is_mounted"] else 1)
+            if cmd[0] == "losetup" and "--partscan" in cmd:
+                return _cp(0, "/dev/loop7\n")
+            if cmd[0] == "lsblk" and "/dev/loop7" in cmd:
+                return _cp(0, "/dev/loop7 loop\n/dev/loop7p1 part\n")
+            if cmd[0] == "mount":
+                mounted_state["is_mounted"] = True
+                return _cp(0)
+            if cmd[0] == "umount":
+                mounted_state["is_mounted"] = False
+                return _cp(0)
+            return _cp(0)
+
+        master_info = uag.LvInfo("vg_raid0", "lv_game_master", "Vwi-a-tz--", "", "thinpool_game", 50.62, None)
+        with (
+            patch.object(uag, "run_capture", side_effect=fake_run_capture),
+            patch.object(uag, "get_lv_info", return_value=master_info),
+            patch.object(uag, "find_mounted_children", return_value=[]),
+            patch.object(
+                uag,
+                "probe_blkid_type",
+                side_effect=lambda d: "ntfs" if d == "/dev/loop7p1" else "",
+            ),
+            patch.object(uag, "get_blockdev_size", return_value=10**12),
+            patch.object(uag, "lookup_user_info", return_value=(1000, 1000, "/home/nasuser")),
+            patch.object(uag, "detect_ntfs_driver", return_value=("ntfs3", "iocharset=utf8")),
+            patch.object(
+                uag.shutil,
+                "which",
+                side_effect=lambda name: None if name == "kpartx" else f"/sbin/{name}",
+            ),
+        ):
+            with uag.MasterVolumeMount(cfg, self.logger):
+                self.assertTrue(mounted_state["is_mounted"])
+
+        self.assertTrue(any(c[:2] == ["losetup", "-d"] and "/dev/loop7" in c for c in calls))
+
+    def test_lio_session_detection_catches_demo_mode_and_static_acls(self) -> None:
+        cfgfs = self.tmp_path / "configfs"
+        iqn = "iqn.2026-01.lan.nas-host:game-pc1"
+        tpg = cfgfs / "iscsi" / iqn / "tpgt_1"
+        tpg.mkdir(parents=True)
+
+        # Initially idle
+        self.assertEqual(uag.check_lio_tpg_active_sessions(iqn, 1, configfs_root=cfgfs), [])
+
+        # Dynamic (demo-mode) session active
+        (tpg / "dynamic_sessions").write_text("iqn.1991-05.com.microsoft:gaming-pc1\n", encoding="utf-8")
+        dyn = uag.check_lio_tpg_active_sessions(iqn, 1, configfs_root=cfgfs)
+        self.assertTrue(any(s.startswith("dynamic:") for s in dyn))
+        (tpg / "dynamic_sessions").write_text("", encoding="utf-8")
+
+        # Static ACL session active
+        acl_dir = tpg / "acls" / "iqn.1991-05.com.microsoft:gaming-pc1"
+        acl_dir.mkdir(parents=True)
+        (acl_dir / "info").write_text(
+            "InitiatorName: iqn.1991-05.com.microsoft:gaming-pc1\n"
+            "Session State: TARG_SESS_STATE_LOGGED_IN\n",
+            encoding="utf-8",
+        )
+        acl_sess = uag.check_lio_tpg_active_sessions(iqn, 1, configfs_root=cfgfs)
+        self.assertTrue(any(s.startswith("acl:") for s in acl_sess))
+
+        # Static ACL present, no active session
+        (acl_dir / "info").write_text("No active iSCSI Session for Initiator Endpoint\n", encoding="utf-8")
+        self.assertEqual(uag.check_lio_tpg_active_sessions(iqn, 1, configfs_root=cfgfs), [])
+
+        # Fabric statistics fallback
+        stats_dir = cfgfs / "iscsi" / iqn / "fabric_statistics" / "iscsi_instance"
+        stats_dir.mkdir(parents=True)
+        (stats_dir / "sessions").write_text("1\n", encoding="utf-8")
+        self.assertEqual(
+            uag.check_lio_tpg_active_sessions(iqn, 1, configfs_root=cfgfs),
+            ["fabric_sessions:1"],
+        )
+
+    def test_lio_clone_refresh_preserves_wwn_and_skips_active_pc(self) -> None:
+        cfg = uag.OrchestratorConfig(clones=("lv_game_pc1", "lv_game_pc2"))
+        cfgfs = self.tmp_path / "configfs"
+
+        storage_objects: list[_FakeBlockSO] = []
+        targets: list[_FakeTarget] = []
+
+        # PC1: idle, with explicit WWN and static ACL MappedLUN
+        so1 = _FakeBlockSO(
+            name="game_pc1",
+            dev="/dev/vg_raid0/lv_game_pc1",
+            wwn="11111111-2222-3333-4444-555555555555",
+            attributes={"emulate_tpu": "1"},
+            registry=storage_objects,
+        )
+        t1 = _FakeTarget("iqn.2026-01.lan.nas-host:game-pc1")
+        tpg1 = _FakeTPG(t1, tag=1)
+        lun1 = _FakeLUN(tpg1, so1, lun=0)
+        acl1 = _FakeNodeACL("iqn.1991-05.com.microsoft:pc1", session=None)
+        _FakeMappedLUN(acl1, mapped_lun=0, tpg_lun=lun1, write_protect=False)
+        tpg1.node_acls.append(acl1)
+        targets.append(t1)
+
+        # PC2: busy (active demo-mode session in configfs)
+        so2 = _FakeBlockSO(
+            name="game_pc2",
+            dev="/dev/vg_raid0/lv_game_pc2",
+            wwn="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            registry=storage_objects,
+        )
+        t2 = _FakeTarget("iqn.2026-01.lan.nas-host:game-pc2")
+        tpg2 = _FakeTPG(t2, tag=1)
+        _FakeLUN(tpg2, so2, lun=0)
+        targets.append(t2)
+        (cfgfs / "iscsi" / t2.wwn / "tpgt_1").mkdir(parents=True)
+        (cfgfs / "iscsi" / t2.wwn / "tpgt_1" / "dynamic_sessions").write_text(
+            "iqn.1991-05.com.microsoft:pc2\n", encoding="utf-8"
+        )
+
+        fake_rtslib = _make_fake_rtslib(storage_objects, targets)
+        lvm_cmds: list[list[str]] = []
+
+        def fake_run_capture(cmd: list[str], env=None, timeout=None):
+            lvm_cmds.append(list(cmd))
+            return _cp(0)
+
+        closed_clone = uag.LvInfo("vg_raid0", "lv_game_pc1", "Vwi-a-tz--", "lv_game_master", "thinpool_game", 44.4, None)
+        with (
+            patch.object(uag, "run_capture", side_effect=fake_run_capture),
+            patch.object(uag, "get_lv_info", return_value=closed_clone),
+        ):
+            res1 = uag._refresh_clone_via_lio(cfg, "lv_game_pc1", self.logger, fake_rtslib, cfgfs)
+            res2 = uag._refresh_clone_via_lio(cfg, "lv_game_pc2", self.logger, fake_rtslib, cfgfs)
+
+        assert res1 is not None and res2 is not None
+        self.assertEqual(res1.status, "OK")
+        self.assertEqual(res2.status, "SKIPPED")
+
+        # Verify lvremove + lvcreate --setactivationskip n ran ONLY for pc1
+        self.assertIn(["lvremove", "-y", "vg_raid0/lv_game_pc1"], lvm_cmds)
+        self.assertIn(
+            [
+                "lvcreate",
+                "--snapshot",
+                "--setactivationskip",
+                "n",
+                "--name",
+                "lv_game_pc1",
+                "vg_raid0/lv_game_master",
+            ],
+            lvm_cmds,
+        )
+        self.assertFalse(any("lv_game_pc2" in " ".join(c) for c in lvm_cmds))
+
+        # Verify PC1 backstore was re-attached with the EXACT original WWN and saved
+        recreated_so1 = next(so for so in storage_objects if so.name == "game_pc1")
+        self.assertIsNot(recreated_so1, so1)
+        self.assertEqual(recreated_so1.wwn, "11111111-2222-3333-4444-555555555555")
+        self.assertEqual(recreated_so1.attributes.get("emulate_tpu"), "1")
+        self.assertEqual(len(tpg1.luns), 1)
+        self.assertIs(tpg1.luns[0].storage_object, recreated_so1)
+        self.assertEqual(fake_rtslib.saved_count, 1)
+
+    def test_parse_tgtadm_and_refresh_idle_vs_busy(self) -> None:
+        tgt_output = """
+Target 1: iqn.2026-01.lan.nas-host:game-pc1
+    System information:
+        Driver: iscsi
+        State: ready
+    I_T nexus information:
+    LUN information:
+        LUN: 0
+            Type: controller
+            Backing store path: None
+        LUN: 1
+            Type: disk
+            SCSI ID: IET 00010001
+            SCSI SN: beaf11
+            Backing store path: /dev/vg_raid0/lv_game_pc1
+Target 2: iqn.2026-01.lan.nas-host:game-pc2
+    I_T nexus information:
+        I_T nexus: 4
+            Initiator: iqn.1991-05.com.microsoft:pc2
+    LUN information:
+        LUN: 1
+            Type: disk
+            SCSI ID: IET 00020001
+            SCSI SN: beaf21
+            Backing store path: /dev/vg_raid0/lv_game_pc2
+"""
+        parsed = uag.parse_tgtadm_targets(tgt_output)
+        self.assertEqual(len(parsed), 2)
+        self.assertEqual(parsed[0].tid, 1)
+        self.assertEqual(parsed[0].lun, 1)
+        self.assertEqual(parsed[0].active_sessions, [])
+        self.assertEqual(parsed[0].scsi_sn, "beaf11")
+        self.assertEqual(len(parsed[1].active_sessions), 1)
+
+        cfg = uag.OrchestratorConfig()
+        cmds: list[list[str]] = []
+
+        def fake_run_capture(cmd: list[str], env=None, timeout=None):
+            cmds.append(list(cmd))
+            if cmd[0] == "tgtadm" and "show" in cmd:
+                return _cp(0, tgt_output)
+            return _cp(0)
+
+        idle_lv = uag.LvInfo("vg_raid0", "lv_game_pc1", "Vwi-a-tz--", "lv_game_master", "thinpool_game", 44.0, None)
+        with (
+            patch.object(uag.shutil, "which", return_value="/usr/sbin/tgtadm"),
+            patch.object(uag, "run_capture", side_effect=fake_run_capture),
+            patch.object(uag, "get_lv_info", return_value=idle_lv),
+        ):
+            r1 = uag._refresh_clone_via_tgt(cfg, "lv_game_pc1", self.logger)
+            r2 = uag._refresh_clone_via_tgt(cfg, "lv_game_pc2", self.logger)
+
+        assert r1 is not None and r2 is not None
+        self.assertEqual(r1.status, "OK")
+        self.assertEqual(r2.status, "SKIPPED")
+        self.assertTrue(any(c[0] == "tgtadm" and "delete" in c for c in cmds))
+        self.assertTrue(any(c[0] == "tgtadm" and "new" in c for c in cmds))
+        self.assertTrue(
+            any(c[0] == "tgtadm" and "update" in c and "scsi_id=IET 00010001,scsi_sn=beaf11" in c for c in cmds)
+        )
+
+    def test_orchestrate_enforces_strict_phase_order(self) -> None:
+        repo = self.tmp_path / "repo"
+        (repo / "hoyo_sophon").mkdir(parents=True)
+        (repo / "steamcmd").mkdir(parents=True)
+        (repo / "fco").mkdir(parents=True)
+        (repo / "hoyo_sophon" / "hoyo_nas_updater.py").write_text("", encoding="utf-8")
+        (repo / "steamcmd" / "update_steam_library.py").write_text("", encoding="utf-8")
+        (repo / "fco" / "update-fco.sh").write_text("", encoding="utf-8")
+
+        mnt = self.tmp_path / "mnt"
+        (mnt / "hoyo").mkdir(parents=True)
+        (mnt / "SteamLibrary").mkdir(parents=True)
+
+        cfg = uag.OrchestratorConfig(
+            repo_dir=repo,
+            mount_dir=mnt,
+            log_dir=self.tmp_path / "logs",
+            run_as_user="nasuser",
+        )
+
+        events: list[str] = []
+
+        class FakeMount:
+            def __init__(self, _cfg, _logger) -> None:
+                pass
+
+            def __enter__(self) -> Path:
+                events.append("mount")
+                return mnt
+
+            def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                events.append("unmount")
+
+        def fake_stream(cmd: list[str], _logger, prefix: str = "", env=None) -> int:
+            events.append(f"run:{prefix}:{cmd[-1]}")
+            return 0
+
+        def fake_refresh(_cfg, _logger):
+            events.append("refresh_clones")
+            return [uag.StepResult(c, "OK", "ok") for c in cfg.clones]
+
+        healthy_pool = uag.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 48.0, 38.0)
+        closed_master = uag.LvInfo("vg_raid0", "lv_game_master", "Vwi-a-tz--", "", "thinpool_game", 50.6, None)
+
+        def fake_lv_info(vg: str, lv: str):
+            return healthy_pool if lv == "thinpool_game" else closed_master
+
+        with (
+            patch.object(uag.os, "geteuid", return_value=0),
+            patch.object(uag, "get_lv_info", side_effect=fake_lv_info),
+            patch.object(uag, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(uag, "is_mountpoint", return_value=False),
+            patch.object(uag, "find_mounted_children", return_value=[]),
+            patch.object(uag, "MasterVolumeMount", FakeMount),
+            patch.object(uag, "build_user_command", side_effect=lambda cmd, run_as_user, extra_env=None: (cmd, {})),
+            patch.object(uag, "run_streaming", side_effect=fake_stream),
+            patch.object(uag, "refresh_all_clones", side_effect=fake_refresh),
+        ):
+            rc = uag.orchestrate(cfg, self.logger)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            events,
+            [
+                "mount",
+                f"run:[HoYo]:{mnt / 'hoyo'}",
+                "run:[Steam]:auto",
+                "unmount",
+                f"run:[FCO]:{repo / 'fco' / 'update-fco.sh'}",
+                "refresh_clones",
+            ],
+        )
+
+    def test_orchestrate_aborts_when_tiny10_is_running(self) -> None:
+        cfg = uag.OrchestratorConfig(log_dir=self.tmp_path / "logs")
+        healthy_pool = uag.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 48.0, 38.0)
+        with (
+            patch.object(uag.os, "geteuid", return_value=0),
+            patch.object(uag, "get_lv_info", return_value=healthy_pool),
+            patch.object(uag, "get_incus_vm_state", return_value="RUNNING"),
+        ):
+            rc = uag.orchestrate(cfg, self.logger)
+        self.assertEqual(rc, 1)
+        self.assertTrue(any("RUNNING" in line for line in self.logger.lines))
+
+    def test_install_schedule_print_systemd_and_cron(self) -> None:
+        installer = Path(__file__).resolve().parent / "install_schedule.sh"
+
+        res_sd = subprocess.run(
+            ["bash", str(installer), "--print"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("OnCalendar=*-*-* 04,06,08:00:00", res_sd.stdout)
+        self.assertIn("Persistent=false", res_sd.stdout)
+        self.assertIn("update_all_games.py --run-as nasuser", res_sd.stdout)
+
+        res_cron = subprocess.run(
+            ["bash", str(installer), "--cron", "--print"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("0 4,6,8 * * *", res_cron.stdout)
+        self.assertIn("update_all_games.py", res_cron.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

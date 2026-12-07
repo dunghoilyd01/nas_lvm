@@ -1,0 +1,477 @@
+#!/usr/bin/env python3
+"""End-to-end unit and PTY integration tests for update_steam_library.py."""
+
+from pathlib import Path
+import stat
+import sys
+import tempfile
+import textwrap
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import update_steam_library as usl
+
+
+class TestSteamLibraryUpdater(unittest.TestCase):
+    def test_vdf_parser_escapes_and_comments(self) -> None:
+        sample = textwrap.dedent(
+            r'''
+            // Manifest header comment
+            "AppState"
+            {
+                "appid"     "730"
+                "name"      "Counter-Strike \"2\""
+                "installdir"    "Counter-Strike Global Offensive"
+                "WinPath"   "D:\\SteamLibrary\\"
+                "buildid"   "16000000"
+                "StateFlags"    "4"
+                "UserConfig"
+                {
+                    "BetaKey"   "public"
+                }
+            }
+            '''
+        )
+        parsed = usl.parse_vdf(sample)
+        app_state = parsed["AppState"]
+        self.assertEqual(app_state["appid"], "730")
+        self.assertEqual(app_state["name"], 'Counter-Strike "2"')
+        self.assertEqual(app_state["WinPath"], "D:\\SteamLibrary\\")
+        self.assertEqual(app_state["buildid"], "16000000")
+
+    def test_extract_app_vdf_blocks_handles_ansi_and_inner_braces(self) -> None:
+        raw_pty_stream = (
+            "\x1b[1mSteam>\x1b[0mapp_info_print 730\r\n"
+            'AppID : 730, change number : 12345/0\r\n'
+            '"730"\r\n'
+            "{\r\n"
+            '\t"common"\r\n'
+            "\t{\r\n"
+            '\t\t"name"\t\t"Game {With Braces} In Name"\r\n'
+            "\t}\r\n"
+            '\t"depots"\r\n'
+            "\t{\r\n"
+            '\t\t"branches"\r\n'
+            "\t\t{\r\n"
+            '\t\t\t"public"\r\n'
+            "\t\t\t{\r\n"
+            '\t\t\t\t"buildid"\t\t"17000123"\r\n'
+            "\t\t\t}\r\n"
+            '\t\t\t"staging"\r\n'
+            "\t\t\t{\r\n"
+            '\t\t\t\t"buildid"\t\t"17999999"\r\n'
+            "\t\t\t}\r\n"
+            "\t\t}\r\n"
+            "\t}\r\n"
+            "}\r\n"
+        )
+        blocks = usl.extract_app_vdf_blocks(raw_pty_stream, {"730"})
+        self.assertIn("730", blocks)
+        parsed = usl.parse_vdf(blocks["730"])
+        self.assertEqual(
+            usl.extract_branch_buildid_from_appinfo(parsed["730"], "public"),
+            "17000123",
+        )
+        self.assertEqual(
+            usl.extract_branch_buildid_from_appinfo(parsed["730"], "staging"),
+            "17999999",
+        )
+
+    def test_end_to_end_check_and_update_with_mock_steamcmd(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib_dir = root / "SteamLibrary"
+            steamapps = lib_dir / "steamapps"
+            (steamapps / "common").mkdir(parents=True)
+
+            # Windows libraryfolder.vdf that must be preserved untouched
+            win_libfolder = lib_dir / "libraryfolder.vdf"
+            win_libfolder_bytes = b'"libraryfolder"\r\n{\r\n\t"label"\t\t"GAMES"\r\n}\r\n'
+            win_libfolder.write_bytes(win_libfolder_bytes)
+
+            # Game 1 (730): Up-to-date (buildid 100 == remote 100, StateFlags 4)
+            (steamapps / "appmanifest_730.acf").write_text(
+                '"AppState"\n{\n\t"appid"\t\t"730"\n\t"name"\t\t"CS2"\n'
+                '\t"installdir"\t\t"CS2"\n\t"StateFlags"\t\t"4"\n\t"buildid"\t\t"100"\n}\n',
+                encoding="utf-8",
+            )
+
+            # Game 2 (570): Outdated (buildid 200 != remote 250, StateFlags 4)
+            (steamapps / "appmanifest_570.acf").write_text(
+                '"AppState"\n{\n\t"appid"\t\t"570"\n\t"name"\t\t"Dota 2"\n'
+                '\t"installdir"\t\t"dota 2 beta"\n\t"StateFlags"\t\t"4"\n\t"buildid"\t\t"200"\n}\n',
+                encoding="utf-8",
+            )
+
+            # Game 3 (440): Same buildid 300, but StateFlags=6 (incomplete update) on custom beta branch
+            (steamapps / "appmanifest_440.acf").write_text(
+                '"AppState"\n{\n\t"appid"\t\t"440"\n\t"name"\t\t"Team Fortress 2"\n'
+                '\t"installdir"\t\t"Team Fortress 2"\n\t"StateFlags"\t\t"6"\n\t"buildid"\t\t"300"\n'
+                '\t"UserConfig"\n\t{\n\t\t"BetaKey"\t\t"prerelease"\n\t}\n}\n',
+                encoding="utf-8",
+            )
+
+            # Mock SteamCMD directory & executable script
+            steamcmd_root = root / "steamcmd_home"
+            (steamcmd_root / "linux32").mkdir(parents=True)
+            (steamcmd_root / "linux32" / "steamcmd").write_text("", encoding="utf-8")
+
+            fake_steamcmd = steamcmd_root / "steamcmd.sh"
+            mock_code = (
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "from pathlib import Path\n"
+                f"steam_root = Path({str(steamcmd_root)!r})\n"
+                "content = Path(sys.argv[2]).read_text(encoding='utf-8')\n"
+                "if 'app_info_print' in content:\n"
+                "    specs = [('730', '100', '100'), ('570', '250', '250'), ('440', '290', '300')]\n"
+                "    for appid, pub_bid, beta_bid in specs:\n"
+                "        block = (\n"
+                "            f'\"{appid}\"\\n{{\\n  \"depots\"\\n  {{\\n    \"branches\"\\n    {{\\n'\n"
+                "            f'      \"public\" {{ \"buildid\" \"{pub_bid}\" }}\\n'\n"
+                "            f'      \"prerelease\" {{ \"buildid\" \"{beta_bid}\" }}\\n'\n"
+                "            f'    }}\\n  }}\\n}}'\n"
+                "        )\n"
+                "        print(block)\n"
+                "if 'app_update' in content:\n"
+                "    assert '@sSteamCmdForcePlatformType windows' in content\n"
+                "    sa = steam_root / 'steamapps'\n"
+                "    (sa / 'libraryfolders.vdf').write_text('\"libraryfolders\" {}', encoding='utf-8')\n"
+                "    if 'app_update 570' in content:\n"
+                "        (sa / 'appmanifest_570.acf').write_text(\n"
+                "            '\"AppState\"\\n{\\n\\t\"appid\"\\t\\t\"570\"\\n\\t\"name\"\\t\\t\"Dota 2\"\\n'\n"
+                "            '\\t\"installdir\"\\t\\t\"dota 2 beta\"\\n\\t\"StateFlags\"\\t\\t\"4\"\\n\\t\"buildid\"\\t\\t\"250\"\\n'\n"
+                "            '\\t\"UserConfig\"\\n\\t{\\n\\t\\t\"platform_override_dest\"\\t\\t\"linux\"\\n'\n"
+                "            '\\t\\t\"platform_override_source\"\\t\\t\"windows\"\\n\\t}\\n}\\n',\n"
+                "            encoding='utf-8',\n"
+                "        )\n"
+                "    if 'app_update 440 -beta prerelease' in content:\n"
+                "        (sa / 'appmanifest_440.acf').write_text(\n"
+                "            '\"AppState\"\\n{\\n\\t\"appid\"\\t\\t\"440\"\\n\\t\"name\"\\t\\t\"Team Fortress 2\"\\n'\n"
+                "            '\\t\"installdir\"\\t\\t\"Team Fortress 2\"\\n\\t\"StateFlags\"\\t\\t\"4\"\\n\\t\"buildid\"\\t\\t\"300\"\\n'\n"
+                "            '\\t\"UserConfig\"\\n\\t{\\n\\t\\t\"BetaKey\"\\t\\t\"prerelease\"\\n\\t}\\n}\\n',\n"
+                "            encoding='utf-8',\n"
+                "        )\n"
+            )
+            fake_steamcmd.write_text(mock_code, encoding="utf-8")
+            fake_steamcmd.chmod(fake_steamcmd.stat().st_mode | stat.S_IXUSR)
+
+            lock_file = root / "test.lock"
+
+            # 1) Check-only with --fail-on-outdated should return exit code 10 without touching files
+            rc_check = usl.main(
+                [
+                    str(lib_dir),
+                    "--steamcmd",
+                    str(fake_steamcmd),
+                    "--steam-user",
+                    "my_nas_user",
+                    "--check-method",
+                    "steamcmd",
+                    "--check-only",
+                    "--fail-on-outdated",
+                    "--lock-file",
+                    str(lock_file),
+                ]
+            )
+            self.assertEqual(rc_check, usl.EXIT_OUTDATED_CHECK_ONLY)
+
+            # 2) Full update run should update 570 and 440, leave 730 untouched,
+            #    clean up libraryfolders.vdf, preserve libraryfolder.vdf, and strip platform_override
+            rc_update = usl.main(
+                [
+                    str(lib_dir),
+                    "--steamcmd",
+                    str(fake_steamcmd),
+                    "--steam-user",
+                    "my_nas_user",
+                    "--check-method",
+                    "steamcmd",
+                    "--lock-file",
+                    str(lock_file),
+                ]
+            )
+            self.assertEqual(rc_update, usl.EXIT_OK_UPDATED)
+            self.assertEqual(win_libfolder.read_bytes(), win_libfolder_bytes)
+            self.assertFalse((steamapps / "libraryfolders.vdf").exists())
+
+            acf_570_raw = (steamapps / "appmanifest_570.acf").read_text(encoding="utf-8")
+            self.assertNotIn("platform_override_dest", acf_570_raw)
+            self.assertNotIn("platform_override_source", acf_570_raw)
+            acf_570 = usl.parse_manifest_file(steamapps / "appmanifest_570.acf")
+            assert acf_570 is not None
+            self.assertEqual(acf_570.local_buildid, "250")
+            self.assertEqual(acf_570.state_flags, "4")
+
+            # 3) Subsequent check-only with --fail-on-outdated should now return 0 (all up-to-date!)
+            rc_after = usl.main(
+                [
+                    str(lib_dir),
+                    "--steamcmd",
+                    str(fake_steamcmd),
+                    "--steam-user",
+                    "my_nas_user",
+                    "--check-method",
+                    "steamcmd",
+                    "--check-only",
+                    "--fail-on-outdated",
+                    "--lock-file",
+                    str(lock_file),
+                ]
+            )
+            self.assertEqual(rc_after, usl.EXIT_OK_NO_UPDATES)
+
+    def test_vdf_parser_handles_quoted_braces_as_values(self) -> None:
+        sample = (
+            '"730"\n'
+            "{\n"
+            '\t"launch"\n'
+            "\t{\n"
+            '\t\t"open"\t\t"{"\n'
+            '\t\t"close"\t\t"}"\n'
+            "\t}\n"
+            '\t"depots"\n'
+            "\t{\n"
+            '\t\t"branches"\n'
+            "\t\t{\n"
+            '\t\t\t"public"\n'
+            "\t\t\t{\n"
+            '\t\t\t\t"buildid"\t\t"999888"\n'
+            "\t\t\t}\n"
+            "\t\t}\n"
+            "\t}\n"
+            "}\n"
+        )
+        parsed = usl.parse_vdf(sample)
+        self.assertEqual(parsed["730"]["launch"]["open"], "{")
+        self.assertEqual(parsed["730"]["launch"]["close"], "}")
+        self.assertEqual(
+            usl.extract_branch_buildid_from_appinfo(parsed["730"], "public"),
+            "999888",
+        )
+
+    def test_extract_app_vdf_blocks_ignores_nested_depot_matching_other_appid(self) -> None:
+        raw = (
+            '"228980"\n'
+            "{\n"
+            '\t"depots"\n'
+            "\t{\n"
+            '\t\t"branches"\n'
+            "\t\t{\n"
+            '\t\t\t"public"\n'
+            "\t\t\t{\n"
+            '\t\t\t\t"buildid"\t\t"11111"\n'
+            "\t\t\t}\n"
+            "\t\t}\n"
+            "\t}\n"
+            "}\n"
+            '"730"\n'
+            "{\n"
+            '\t"depots"\n'
+            "\t{\n"
+            '\t\t"228980"\n'
+            "\t\t{\n"
+            '\t\t\t"sharedinstall"\t\t"1"\n'
+            "\t\t}\n"
+            '\t\t"branches"\n'
+            "\t\t{\n"
+            '\t\t\t"public"\n'
+            "\t\t\t{\n"
+            '\t\t\t\t"buildid"\t\t"22222"\n'
+            "\t\t\t}\n"
+            "\t\t}\n"
+            "\t}\n"
+            "}\n"
+        )
+        blocks = usl.extract_app_vdf_blocks(raw, {"228980", "730"})
+        parsed_redist = usl.parse_vdf(blocks["228980"])
+        parsed_cs = usl.parse_vdf(blocks["730"])
+        self.assertEqual(
+            usl.extract_branch_buildid_from_appinfo(parsed_redist["228980"], "public"),
+            "11111",
+        )
+        self.assertEqual(
+            usl.extract_branch_buildid_from_appinfo(parsed_cs["730"], "public"),
+            "22222",
+        )
+
+    def test_run_steamcmd_pty_enforces_timeout_on_silent_hang(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            hang_script = Path(tmp) / "hang_steamcmd.sh"
+            hang_script.write_text("#!/usr/bin/env bash\nsleep 30\n", encoding="utf-8")
+            hang_script.chmod(hang_script.stat().st_mode | stat.S_IXUSR)
+            with self.assertRaises(TimeoutError):
+                usl.run_steamcmd_pty(hang_script, ["quit"], timeout_sec=1)
+
+    def test_fetch_buildids_raises_when_steamcmd_exits_zero_with_no_results(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            empty_script = Path(tmp) / "empty_steamcmd.sh"
+            empty_script.write_text("#!/usr/bin/env bash\necho 'FAILED (Rate Limit Exceeded)'\nexit 0\n", encoding="utf-8")
+            empty_script.chmod(empty_script.stat().st_mode | stat.S_IXUSR)
+            app = usl.InstalledApp(
+                appid="730",
+                name="CS2",
+                installdir="CS2",
+                local_buildid="100",
+                state_flags="4",
+                branch="public",
+                manifest_path=Path(tmp) / "appmanifest_730.acf",
+                had_platform_override=False,
+            )
+            with self.assertRaises(RuntimeError) as ctx:
+                usl.fetch_buildids_via_steamcmd(empty_script, [app], "my_user", "windows")
+            self.assertIn("Rate Limit Exceeded", str(ctx.exception))
+
+    def test_strip_platform_override_preserves_crlf(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            acf = Path(tmp) / "appmanifest_730.acf"
+            acf.write_bytes(
+                b'"AppState"\r\n{\r\n\t"appid"\t\t"730"\r\n'
+                b'\t"UserConfig"\r\n\t{\r\n\t\t"platform_override_dest"\t\t"linux"\r\n'
+                b'\t\t"platform_override_source"\t\t"windows"\r\n\t}\r\n}\r\n'
+            )
+            usl.strip_injected_platform_override(acf)
+            raw = acf.read_bytes()
+            self.assertNotIn(b"platform_override_dest", raw)
+            self.assertIn(b'"AppState"\r\n{\r\n', raw)
+
+    def test_post_update_build_verification_hotfix_and_rollback(self) -> None:
+        app = usl.InstalledApp(
+            appid="730",
+            name="CS2",
+            installdir="CS2",
+            local_buildid="100",
+            state_flags="4",
+            branch="public",
+            manifest_path=Path("/tmp/appmanifest_730.acf"),
+            had_platform_override=False,
+        )
+        # Valve pushed hotfix 111 while expected was 110 -> should succeed
+        item_hotfix = usl.CheckResult(app=app, remote_buildid="110", source="webapi", needs_update=True, reason="outdated")
+        self.assertTrue(usl._is_post_update_build_ok(item_hotfix, "111"))
+        self.assertFalse(usl._is_post_update_build_ok(item_hotfix, "100"))
+
+        # Valve rolled back from 200 -> 190: staying at 200 must fail; reaching 190 succeeds
+        app_rb = usl.InstalledApp(**{**app.__dict__, "local_buildid": "200"})
+        item_rb = usl.CheckResult(app=app_rb, remote_buildid="190", source="steamcmd", needs_update=True, reason="rollback")
+        self.assertFalse(usl._is_post_update_build_ok(item_rb, "200"))
+        self.assertTrue(usl._is_post_update_build_ok(item_rb, "190"))
+
+    def test_auto_check_falls_back_to_webapi_and_fails_on_total_outage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            steamapps = root / "SteamLibrary" / "steamapps"
+            steamapps.mkdir(parents=True)
+            (steamapps / "appmanifest_730.acf").write_text(
+                '"AppState"\n{\n\t"appid"\t\t"730"\n\t"name"\t\t"CS2"\n'
+                '\t"installdir"\t\t"CS2"\n\t"StateFlags"\t\t"4"\n\t"buildid"\t\t"100"\n}\n',
+                encoding="utf-8",
+            )
+            lock_file = root / "test.lock"
+
+            # Missing steamcmd with --check-method auto --check-only falls back to webapi
+            with (
+                patch.object(usl, "find_steamcmd_binary", side_effect=FileNotFoundError("not installed")),
+                patch.object(usl, "fetch_buildid_via_webapi", return_value="100"),
+            ):
+                rc = usl.main([str(root / "SteamLibrary"), "--check-only", "--lock-file", str(lock_file)])
+                self.assertEqual(rc, usl.EXIT_OK_NO_UPDATES)
+
+            # Complete remote outage returns EXIT_ERROR rather than falsely claiming up-to-date
+            with patch.object(usl, "fetch_buildid_via_webapi", return_value=None):
+                rc_err = usl.main(
+                    [
+                        str(root / "SteamLibrary"),
+                        "--check-method",
+                        "webapi",
+                        "--check-only",
+                        "--lock-file",
+                        str(lock_file),
+                    ]
+                )
+                self.assertEqual(rc_err, usl.EXIT_ERROR)
+
+    def test_detect_cached_steam_user_from_config_vdf_and_loginusers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_dir = root / "config"
+            cfg_dir.mkdir()
+            (cfg_dir / "config.vdf").write_text(
+                textwrap.dedent(
+                    """
+                    "InstallConfigStore"
+                    {
+                        "Software"
+                        {
+                            "Valve"
+                            {
+                                "Steam"
+                                {
+                                    "Accounts"
+                                    {
+                                        "old_account"
+                                        {
+                                            "SteamID" "76561198000000001"
+                                        }
+                                        "cached_gamer"
+                                        {
+                                            "SteamID" "76561198000000002"
+                                        }
+                                    }
+                                    "ConnectCache"
+                                    {
+                                        "abcd1234" "deadbeef"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    """
+                ),
+                encoding="utf-8",
+            )
+            (cfg_dir / "loginusers.vdf").write_text(
+                textwrap.dedent(
+                    """
+                    "users"
+                    {
+                        "76561198000000001"
+                        {
+                            "AccountName" "old_account"
+                            "MostRecent" "0"
+                            "Timestamp" "1700000000"
+                        }
+                        "76561198000000002"
+                        {
+                            "AccountName" "cached_gamer"
+                            "MostRecent" "1"
+                            "Timestamp" "1760000000"
+                        }
+                    }
+                    """
+                ),
+                encoding="utf-8",
+            )
+
+            detected = usl.detect_cached_steam_user(steamcmd_root=root, extra_config_dirs=[])
+            self.assertIsNotNone(detected)
+            assert detected is not None
+            self.assertEqual(detected[0], "cached_gamer")
+            self.assertEqual(detected[1], (cfg_dir / "config.vdf").resolve())
+
+            # Fallback to loginusers.vdf when config.vdf has no Accounts section
+            (cfg_dir / "config.vdf").unlink()
+            detected_lu = usl.detect_cached_steam_user(steamcmd_root=root, extra_config_dirs=[])
+            self.assertIsNotNone(detected_lu)
+            assert detected_lu is not None
+            self.assertEqual(detected_lu[0], "cached_gamer")
+            self.assertEqual(detected_lu[1], (cfg_dir / "loginusers.vdf").resolve())
+
+            # No cached login anywhere returns None
+            (cfg_dir / "loginusers.vdf").unlink()
+            self.assertIsNone(usl.detect_cached_steam_user(steamcmd_root=root, extra_config_dirs=[]))
+
+
+if __name__ == "__main__":
+    unittest.main()

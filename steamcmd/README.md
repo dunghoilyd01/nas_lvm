@@ -1,0 +1,62 @@
+# SteamLibrary NAS Auto-Updater (`steamcmd/update_steam_library.py`)
+
+Checks every installed Steam game (`appmanifest_*.acf`) inside a mounted `SteamLibrary` folder against Valve's latest `buildid` and updates outdated or incomplete games **in place** using `steamcmd` on a Linux NAS for Windows client PCs.
+
+## Prerequisites on the Linux NAS
+
+1. **Python 3.10+** (uses Python standard library only — no `pip` packages needed).
+2. **SteamCMD** installed on the Linux NAS (e.g., `/opt/steamcmd/steamcmd.sh` or `apt install steamcmd`).
+3. **One-time Steam Account Login Cache**:
+   Most PC Steam games require an account that owns them (unlike dedicated servers). Log in interactively **once** as the Linux user that will run the script so SteamCMD caches your Steam Guard session token:
+   ```bash
+   steamcmd +login <your_steam_username> +quit
+   ```
+4. **Exclusive Mount Warning (LVM / iSCSI)**:
+   Ensure `game_master` is **not** mounted read-write by any Windows PC at the same time it is mounted on the Linux NAS. After updating `game_master` and unmounting it on the NAS, recreate/refresh the LVM thin snapshots for idle client PCs so they pick up the new blocks.
+
+## Usage
+
+Make executable:
+```bash
+chmod +x steamcmd/update_steam_library.py
+```
+
+### 1. Check-Only / Dry Run (no files modified)
+```bash
+./steamcmd/update_steam_library.py /mnt/game_master/SteamLibrary --steam-user <your_steam_username> --check-only
+```
+
+Fast HTTP check via `api.steamcmd.net` (no SteamCMD login needed for public store games):
+```bash
+./steamcmd/update_steam_library.py /mnt/game_master/SteamLibrary --check-method webapi --check-only
+```
+
+Exit with code `10` when updates are available (useful for wrapper scripts deciding whether to mount RW / recreate LVM thin clones):
+```bash
+./steamcmd/update_steam_library.py /mnt/game_master/SteamLibrary --check-method webapi --check-only --fail-on-outdated
+```
+
+### 2. Check & Update All Outdated Games
+```bash
+./steamcmd/update_steam_library.py /mnt/game_master/SteamLibrary --steam-user <your_steam_username>
+```
+
+### Key Options
+
+| Flag | Description |
+| :--- | :--- |
+| `--steam-user <user>` | Steam username, or `auto` to auto-detect your cached SteamCMD login from `config/config.vdf` (or `STEAM_USER` env var; default: `auto`, falls back to `anonymous`). |
+| `--platform windows` | Forces `@sSteamCmdForcePlatformType windows` (default: `windows`). |
+| `--check-method auto` | `auto` (SteamCMD + `api.steamcmd.net` fallback), `steamcmd`, or `webapi`. |
+| `--check-only` | Report status table without downloading or modifying files. |
+| `--fail-on-outdated` | With `--check-only`, return exit code `10` if any game needs updating. |
+| `--validate` | Run full file hash verification (`validate`) during `app_update`. |
+| `--appids 730,570` | Only check/update specific comma-separated AppIDs. |
+| `--exclude-appids 228980` | Skip specific comma-separated AppIDs. |
+| `--steamcmd /path/to/steamcmd.sh` | Explicit path to `steamcmd` binary/script. |
+| `--steamcmd-root /path/to/dir` | Explicit SteamCMD runtime directory whose `steamapps` symlink is managed. |
+
+## How Windows Compatibility is Preserved
+
+- **In-place layout via Linux symlink**: Instead of `+force_install_dir` (which flattens game files or nests duplicate `steamapps/` directories), the script links `<steamcmd_root>/steamapps -> <SteamLibrary>/steamapps` on the **Linux** filesystem. SteamCMD updates `<SteamLibrary>/steamapps/appmanifest_<appid>.acf` and `<SteamLibrary>/steamapps/common/<Game>` directly without writing Linux symlinks onto NTFS.
+- **Metadata protection**: Snapshots and restores `libraryfolder.vdf` / `libraryfolders.vdf` and strips Linux-injected `platform_override_dest` / `platform_override_source` entries so Windows Steam clients immediately recognize the updated games as `Play` without re-verifying.

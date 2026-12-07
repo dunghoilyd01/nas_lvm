@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""Unit and shell integration tests for fco_update.py and update-fco.sh."""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from unittest.mock import MagicMock, patch
+
+
+def _load_fco_module():
+    """Import fco_update.py with a stubbed pyautogui module (runs cleanly headless on Linux)."""
+    fake_pyautogui = types.ModuleType("pyautogui")
+
+    class ImageNotFoundException(Exception):
+        pass
+
+    fake_pyautogui.ImageNotFoundException = ImageNotFoundException  # type: ignore[attr-defined]
+    fake_pyautogui.FAILSAFE = True  # type: ignore[attr-defined]
+    fake_pyautogui.locateCenterOnScreen = MagicMock(return_value=None)  # type: ignore[attr-defined]
+    fake_pyautogui.click = MagicMock()  # type: ignore[attr-defined]
+    fake_pyautogui.screenshot = MagicMock()  # type: ignore[attr-defined]
+
+    script_path = Path(__file__).resolve().parent / "fco_update.py"
+    spec = importlib.util.spec_from_file_location("fco_update", script_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    with patch.dict(sys.modules, {"pyautogui": fake_pyautogui}):
+        spec.loader.exec_module(mod)
+    return mod, fake_pyautogui
+
+
+class TestFcoUpdater(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self.tmp.name)
+        self.fco, self.pyautogui = _load_fco_module()
+        self.fco.BASE_DIR = str(self.tmp_path)
+        self.fco.AUTO_SHUTDOWN = False
+        self.status_file = self.tmp_path / "com1.log"
+        self.fco.COM_PORT = str(self.status_file)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _seed_templates(self) -> None:
+        for tpl in self.fco.REQUIRED_TEMPLATES:
+            (self.tmp_path / tpl).write_bytes(b"PNG")
+
+    def test_missing_templates_fail_fast(self) -> None:
+        with self.assertRaises(SystemExit) as ctx:
+            self.fco.main()
+        self.assertEqual(ctx.exception.code, 1)
+        com_lines = self.status_file.read_text(encoding="utf-8").splitlines()
+        self.assertIn("[*] Template 'no_update.png': MISSING", com_lines)
+        self.assertIn("STATUS=ERROR_MISSING_TEMPLATES", com_lines)
+        self.assertEqual(com_lines[-1], "STATUS=ERROR_MISSING_TEMPLATES")
+
+    def test_timeout_takes_screenshot_before_terminating_updater(self) -> None:
+        self._seed_templates()
+        events: list[str] = []
+
+        def fake_find_center(name: str, confidence: float = 0.8):
+            if name == "btn_update.png":
+                return (100, 200)
+            return None
+
+        def fake_screenshot(filename: str) -> None:
+            events.append(f"screenshot:{filename}")
+
+        def fake_terminate(proc) -> None:
+            events.append("terminate")
+
+        with (
+            patch.object(self.fco, "wait_for_internet", return_value=True),
+            patch.object(self.fco, "launch_gxxupdate", return_value=MagicMock()),
+            patch.object(self.fco, "find_center", side_effect=fake_find_center),
+            patch.object(self.fco, "save_debug_screenshot", side_effect=fake_screenshot),
+            patch.object(self.fco, "terminate_updater", side_effect=fake_terminate),
+            patch.object(self.fco, "UPDATE_TIMEOUT", 0),
+            patch.object(self.fco.time, "sleep", return_value=None),
+        ):
+            self.fco.main()
+
+        self.assertIn("screenshot:last_error.png", events)
+        self.assertIn("terminate", events)
+        self.assertLess(events.index("screenshot:last_error.png"), events.index("terminate"))
+        com_lines = self.status_file.read_text(encoding="utf-8").splitlines()
+        self.assertTrue(any("Clicked 'Update app selected'" in line for line in com_lines))
+        self.assertEqual(com_lines[-1], "STATUS=ERROR_TIMEOUT")
+
+    def test_serial_tee_streams_logs_and_skips_cr_countdown(self) -> None:
+        self._seed_templates()
+        self.fco.AUTO_SHUTDOWN = True
+        self.fco.SHUTDOWN_COUNTDOWN = 2
+
+        with (
+            patch.object(self.fco, "wait_for_internet", return_value=True),
+            patch.object(self.fco, "launch_gxxupdate", return_value=MagicMock()),
+            patch.object(
+                self.fco,
+                "find_center",
+                side_effect=lambda name, confidence=0.8: (10, 10) if name == "no_update.png" else None,
+            ),
+            patch.object(self.fco, "terminate_updater"),
+            patch.object(self.fco.subprocess, "run"),
+            patch.object(self.fco.time, "sleep", return_value=None),
+        ):
+            self.fco.main()
+
+        com_text = self.status_file.read_text(encoding="utf-8")
+        self.assertIn("[+] FC Online is already up to date.", com_text)
+        self.assertIn("\nSTATUS=NO_UPDATE\n", com_text)
+        self.assertNotIn("Shutting down in", com_text)
+        self.assertIn("Initiating clean Windows shutdown", com_text)
+
+    def test_version_sort_key_orders_numeric_builds(self) -> None:
+        paths = [
+            r"C:\Garena\2.0.1909.900\gxxupdate.exe",
+            r"C:\Garena\2.0.1909.2618\gxxupdate.exe",
+            r"C:\Garena\backup\gxxupdate.exe",
+        ]
+        # Test with POSIX-like dirs on Linux
+        unix_paths = [p.replace("\\", "/") for p in paths]
+        ordered = sorted(unix_paths, key=self.fco._version_sort_key)
+        self.assertTrue(ordered[-1].endswith("/2.0.1909.2618/gxxupdate.exe"))
+
+    def test_update_fco_shell_com_logging_timestamped_file_and_mount_guard(self) -> None:
+        script_src = Path(__file__).resolve().parent / "update-fco.sh"
+        run_dir = self.tmp_path / "run_updated"
+        run_dir.mkdir()
+        patched_script = run_dir / "update-fco.sh"
+        status_log = self.tmp_path / "fco_status.log"
+        lock_file = self.tmp_path / "fco.lock"
+        fake_bin = self.tmp_path / "bin"
+        fake_bin.mkdir()
+        state_counter = self.tmp_path / "domstate_count"
+        vm_started_flag = self.tmp_path / "vm_started"
+        unused_mount_dir = self.tmp_path / "mnt_game_master"
+        unused_mount_dir.mkdir()
+
+        # Patch paths & MAX_WAIT_ITERATIONS for isolated test run
+        body = script_src.read_text(encoding="utf-8")
+        body = body.replace('STATUS_FILE="/tmp/fco_vm_status.log"', f'STATUS_FILE="{status_log}"')
+        body = body.replace('LOCK_FILE="/tmp/update-fco.lock"', f'LOCK_FILE="{lock_file}"')
+        body = body.replace("MAX_WAIT_ITERATIONS=600", "MAX_WAIT_ITERATIONS=5")
+        body = body.replace("sleep 10", "sleep 0")
+        patched_script.write_text(body, encoding="utf-8")
+        patched_script.chmod(patched_script.stat().st_mode | stat.S_IXUSR)
+
+        def write_tool(name: str, code: str) -> None:
+            p = fake_bin / name
+            p.write_text(f"#!/usr/bin/env bash\n{code}\n", encoding="utf-8")
+            p.chmod(p.stat().st_mode | stat.S_IXUSR)
+
+        # Fake host tools: neither mountpoint nor block partitions are mounted initially
+        write_tool("mountpoint", "exit 1")
+        write_tool("lsblk", 'echo "/dev/vg_nas/lv-game-master"')
+        write_tool("findmnt", "exit 1")
+
+        # Fake incus:
+        #   config show tiny10 --expanded: reports /dev/vg_nas/lv-game-master attached
+        #   call 1 (initial check): STOPPED
+        #   start: writes initial NUL-prefixed Python log + partial line
+        #   call 2 (poll 1): RUNNING, appends rest of line + final STATUS=UPDATED
+        #   call 3 (poll 2): STOPPED
+        write_tool(
+            "incus",
+            f"""
+if [[ "$1" == "list" ]]; then
+  c=0
+  [[ -f "{state_counter}" ]] && c=$(cat "{state_counter}")
+  c=$((c + 1))
+  echo "$c" > "{state_counter}"
+  if (( c == 1 )); then
+    echo "STOPPED"
+  elif (( c == 2 )); then
+    printf 'ing patch...\\r\\n[+] FC Online update completed successfully!\\r\\nSTATUS=UPDATED\\r\\n' >> "{status_log}"
+    echo "RUNNING"
+  else
+    echo "STOPPED"
+  fi
+elif [[ "$1" == "config" && "$2" == "show" ]]; then
+  cat <<'YAML'
+name: tiny10
+devices:
+  root:
+    path: /
+    pool: default
+    type: disk
+  gamemaster:
+    source: /dev/vg_nas/lv-game-master
+    type: disk
+YAML
+elif [[ "$1" == "start" ]]; then
+  touch "{vm_started_flag}"
+  printf '\\000\\000[*] Template ok\\r\\n[*] Download' > "{status_log}"
+fi
+""",
+        )
+
+        env = os.environ.copy()
+        env["PATH"] = f"{fake_bin}:{env['PATH']}"
+        env["MOUNT_DIR"] = str(unused_mount_dir)
+
+        res = subprocess.run(["bash", str(patched_script)], env=env, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+
+        # Verify dd-mm-yy-hhmmss.log created in the same folder as update-fco.sh
+        logs = [p for p in run_dir.iterdir() if p.suffix == ".log"]
+        self.assertEqual(len(logs), 1, msg=f"Expected 1 timestamped log file, found {logs}")
+        self.assertRegex(logs[0].name, r"^\d{2}-\d{2}-\d{2}-\d{6}\.log$")
+        saved_log = logs[0].read_text(encoding="utf-8")
+
+        # Verify VM COM1 logs (including joined partial line!) and host logs were saved & printed
+        self.assertIn("Starting Windows Updater VM 'tiny10'...", saved_log)
+        self.assertIn("[VM] [*] Template ok", saved_log)
+        self.assertIn("[VM] [*] Downloading patch...", saved_log)
+        self.assertIn("[VM] [+] FC Online update completed successfully!", saved_log)
+        self.assertIn("[VM] STATUS=UPDATED", saved_log)
+        self.assertEqual(saved_log.count("[VM] [*] Template ok"), 1)
+        self.assertIn("New FC Online update applied successfully!", saved_log)
+        self.assertIn("[VM] [*] Downloading patch...", res.stdout)
+
+        # Test Guard A: Abort BEFORE incus start when MOUNT_DIR is mounted
+        vm_started_flag.unlink(missing_ok=True)
+        write_tool("mountpoint", "exit 0")
+        res_mnt = subprocess.run(["bash", str(patched_script)], env=env, capture_output=True, text=True)
+        self.assertEqual(res_mnt.returncode, 1)
+        self.assertFalse(vm_started_flag.exists(), "incus start must NOT run when MOUNT_DIR is mounted")
+        self.assertIn("currently mounted on Linux host", res_mnt.stdout)
+
+        # Test Guard B: Abort BEFORE incus start when an attached partition (via incus config show -> lsblk) is mounted
+        write_tool("mountpoint", "exit 1")
+        write_tool(
+            "lsblk",
+            'echo "/dev/mapper/vg_nas-lv--game--master"\n'
+            'echo "/dev/mapper/vg_nas-lv--game--masterp1 /mnt/other_mount"',
+        )
+        res_part = subprocess.run(["bash", str(patched_script)], env=env, capture_output=True, text=True)
+        self.assertEqual(res_part.returncode, 1)
+        self.assertFalse(vm_started_flag.exists(), "incus start must NOT run when attached LV partition is mounted")
+        self.assertIn("is mounted on Linux host at '/mnt/other_mount'", res_part.stdout)
+
+        # Restore unmounted mocks and test Guard C (already RUNNING) + STATUS=ERROR_TIMEOUT
+        write_tool("lsblk", 'echo "/dev/vg_nas/lv-game-master"')
+        write_tool("incus", '[[ "$1" == "list" ]] && echo "RUNNING"')
+        res_running = subprocess.run(["bash", str(patched_script)], env=env, capture_output=True, text=True)
+        self.assertEqual(res_running.returncode, 1)
+        self.assertFalse(vm_started_flag.exists())
+        self.assertIn("currently in state 'RUNNING'", res_running.stdout)
+
+        err_dir = self.tmp_path / "run_error"
+        err_dir.mkdir()
+        err_script = err_dir / "update-fco.sh"
+        err_script.write_text(body, encoding="utf-8")
+        err_script.chmod(err_script.stat().st_mode | stat.S_IXUSR)
+        write_tool(
+            "incus",
+            f"""
+if [[ "$1" == "list" ]]; then
+  echo "STOPPED"
+elif [[ "$1" == "config" && "$2" == "show" ]]; then
+  echo "name: tiny10"
+elif [[ "$1" == "start" ]]; then
+  printf '[*] Checking...\\n[-] Error: Update timed out\\nSTATUS=ERROR_TIMEOUT\\n' > "{status_log}"
+fi
+""",
+        )
+        res_err = subprocess.run(["bash", str(err_script)], env=env, capture_output=True, text=True)
+        self.assertEqual(res_err.returncode, 1)
+        err_logs = [p for p in err_dir.iterdir() if p.suffix == ".log"]
+        self.assertEqual(len(err_logs), 1)
+        self.assertRegex(err_logs[0].name, r"^\d{2}-\d{2}-\d{2}-\d{6}\.log$")
+        err_saved = err_logs[0].read_text(encoding="utf-8")
+        self.assertIn("[VM] [-] Error: Update timed out", err_saved)
+        self.assertIn("VM reported: 'STATUS=ERROR_TIMEOUT'", err_saved)
+
+
+if __name__ == "__main__":
+    unittest.main()

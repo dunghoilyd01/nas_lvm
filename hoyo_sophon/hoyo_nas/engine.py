@@ -1,0 +1,562 @@
+"""Sync, update, predownload, extraction, install, and uninstall orchestration engine."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import Enum
+import fcntl
+import hashlib
+from pathlib import Path
+import shutil
+from typing import Callable, TextIO
+
+from .api import BranchInfo, HoyoApiClient, HoyoApiError, RemoteGameCatalogEntry, classify_sophon_manifests
+from .backends import BackendError, SophonBackend
+from .scanner import (
+    CACHE_DIRNAME,
+    DEFAULT_AUDIO_LANG,
+    InstalledGame,
+    PredownloadState,
+    clear_predownload_state,
+    normalize_audio_langs,
+    refresh_armed_marker,
+    save_predownload_state,
+    scan_installed_games,
+    write_game_meta,
+    write_or_update_config_ini,
+)
+
+# Exit codes (aligned with steam-library-updater conventions for NAS LVM/iSCSI wrappers)
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_ACTION_NEEDED = 10
+
+
+class GameAction(str, Enum):
+    NOT_INSTALLED = "NOT_INSTALLED"
+    UP_TO_DATE = "UP_TO_DATE"
+    EXTRACT_PREDOWNLOAD = "EXTRACT_PREDOWNLOAD"   # Maintenance started & predownload is cached!
+    UPDATE_AVAILABLE = "UPDATE_AVAILABLE"         # Live version > local version
+    PREDOWNLOAD_AVAILABLE = "PREDOWNLOAD_AVAIL"   # Predownload open & not yet cached
+    PREDOWNLOAD_STAGED = "PREDOWNLOAD_READY"      # Predownload cached, waiting for maintenance
+
+
+@dataclass
+class GameStatusPlan:
+    catalog: RemoteGameCatalogEntry
+    installed: InstalledGame | None
+    action: GameAction
+    detail: str
+
+    @property
+    def needs_sync_work(self) -> bool:
+        return self.action in (
+            GameAction.EXTRACT_PREDOWNLOAD,
+            GameAction.UPDATE_AVAILABLE,
+            GameAction.PREDOWNLOAD_AVAILABLE,
+        )
+
+
+class FileLock:
+    """Non-blocking exclusive flock guard preventing overlapping cron runs."""
+
+    def __init__(self, games_root: Path) -> None:
+        digest = hashlib.sha1(str(games_root.resolve()).encode("utf-8")).hexdigest()[:12]
+        self.lock_path = Path(f"/tmp/hoyo_sophon_nas_{digest}.lock")
+        self._fp: TextIO | None = None
+
+    def __enter__(self) -> FileLock:
+        fp = self.lock_path.open("a+")
+        try:
+            fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            fp.close()
+            raise RuntimeError(
+                f"Another hoyo_nas_updater instance is already running ({self.lock_path})"
+            ) from exc
+        self._fp = fp
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self._fp is not None:
+            try:
+                fcntl.flock(self._fp.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            finally:
+                try:
+                    self._fp.close()
+                except OSError:
+                    pass
+                self._fp = None
+
+
+class HoyoNasEngine:
+    """Core state-machine coordinator for NAS HoYoPlay game management."""
+
+    def __init__(
+        self,
+        games_root: Path,
+        api: HoyoApiClient,
+        regions: list[str] | None = None,
+        staging_reflink: bool = False,
+    ) -> None:
+        self.games_root = games_root
+        self.api = api
+        self.regions = regions or ["OSREL"]
+        self.staging_reflink = staging_reflink
+
+    def build_status_plans(
+        self,
+        only_biz: set[str] | None = None,
+    ) -> list[GameStatusPlan]:
+        """Fetch live HoYoPlay catalog and compute status/action for every game."""
+        catalog = self.api.fetch_catalog(regions=self.regions)
+        installed_map = scan_installed_games(self.games_root, catalog)
+
+        only_norm = {x.strip().lower() for x in only_biz if x.strip()} if only_biz else None
+        plans: list[GameStatusPlan] = []
+        for entry in catalog:
+            if only_norm and not (
+                {entry.biz.lower(), entry.short_id.lower(), entry.game_id.lower()} & only_norm
+            ):
+                continue
+
+            inst = installed_map.get(entry.biz)
+            main_b = entry.main_branch
+            pre_b = entry.pre_download_branch
+            assert main_b is not None
+
+            if inst is None:
+                plans.append(
+                    GameStatusPlan(
+                        catalog=entry,
+                        installed=None,
+                        action=GameAction.NOT_INSTALLED,
+                        detail=f"Available v{main_b.tag}",
+                    )
+                )
+                continue
+
+            local_ver = inst.local_version
+            pre_state = inst.predownload
+
+            # Case 1: Server live version differs from local installed version!
+            if main_b.tag != local_ver:
+                if (
+                    pre_state is not None
+                    and pre_state.status == "ready"
+                    and pre_state.target_version == main_b.tag
+                    and (not pre_state.from_version or pre_state.from_version == local_ver)
+                    and set(pre_state.audio_langs) >= set(inst.audio_langs)
+                ):
+                    plans.append(
+                        GameStatusPlan(
+                            catalog=entry,
+                            installed=inst,
+                            action=GameAction.EXTRACT_PREDOWNLOAD,
+                            detail=f"Maintenance live! Ready to extract cached v{main_b.tag} (from v{local_ver})",
+                        )
+                    )
+                else:
+                    plans.append(
+                        GameStatusPlan(
+                            catalog=entry,
+                            installed=inst,
+                            action=GameAction.UPDATE_AVAILABLE,
+                            detail=f"Update immediately: v{local_ver} -> v{main_b.tag}",
+                        )
+                    )
+                continue
+
+            # Case 2: Local version matches main.tag -> check if predownload is available!
+            if pre_b is not None and pre_b.tag and pre_b.tag != local_ver:
+                if (
+                    pre_state is not None
+                    and pre_state.status == "ready"
+                    and pre_state.target_version == pre_b.tag
+                    and set(pre_state.audio_langs) >= set(inst.audio_langs)
+                ):
+                    plans.append(
+                        GameStatusPlan(
+                            catalog=entry,
+                            installed=inst,
+                            action=GameAction.PREDOWNLOAD_STAGED,
+                            detail=f"v{pre_b.tag} predownloaded; waiting for server maintenance",
+                        )
+                    )
+                else:
+                    plans.append(
+                        GameStatusPlan(
+                            catalog=entry,
+                            installed=inst,
+                            action=GameAction.PREDOWNLOAD_AVAILABLE,
+                            detail=f"Predownload available: v{local_ver} -> v{pre_b.tag}",
+                        )
+                    )
+                continue
+
+            # Case 3: Fully up-to-date and no predownload active
+            plans.append(
+                GameStatusPlan(
+                    catalog=entry,
+                    installed=inst,
+                    action=GameAction.UP_TO_DATE,
+                    detail=f"Up to date (v{local_ver})",
+                )
+            )
+
+        return plans
+
+    def _default_target_dir_for_new_install(self, entry: RemoteGameCatalogEntry) -> Path:
+        """Place new installs in <games_root>/games/<dir> if HoYoPlay layout exists, else <games_root>/<dir>."""
+        if (self.games_root / "games").is_dir():
+            return self.games_root / "games" / entry.default_install_dir
+        return self.games_root / entry.default_install_dir
+
+    def _resolve_manifest_packages(
+        self,
+        entry: RemoteGameCatalogEntry,
+        branch: BranchInfo,
+    ) -> tuple[list[str], list[str]]:
+        """Return (core_packages, available_voice_packages) for a game branch via Sophon getBuild."""
+        try:
+            manifests = self.api.fetch_sophon_build(entry.region, branch)
+        except HoyoApiError:
+            manifests = []
+        return classify_sophon_manifests(manifests, entry.biz)
+
+    @staticmethod
+    def _effective_audio_langs(
+        entry: RemoteGameCatalogEntry,
+        requested_langs: list[str],
+        avail_voices: list[str],
+        log_cb: Callable[[str], None] | None = None,
+    ) -> list[str]:
+        """Resolve valid voice packs for a game, skipping voice packs for bundled-audio titles (e.g. bh3)."""
+        if not avail_voices or not entry.supports_voice_packs:
+            if requested_langs and log_cb:
+                log_cb(
+                    f"[{entry.biz}] {entry.name} bundles audio inside core packages; "
+                    "skipping separate voice-pack selection."
+                )
+            return []
+
+        langs = normalize_audio_langs(requested_langs) or [DEFAULT_AUDIO_LANG]
+        avail_set = {v.lower() for v in avail_voices}
+        invalid = [l for l in langs if l not in avail_set]
+        if invalid:
+            raise BackendError(
+                f"Voice pack(s) {invalid} not available for {entry.name} "
+                f"(available: {', '.join(avail_voices)})"
+            )
+        return langs
+
+    def execute_plan(
+        self,
+        plan: GameStatusPlan,
+        backend: SophonBackend,
+        log_cb: Callable[[str], None],
+    ) -> None:
+        """Execute the pending action (extract predownload, live update, or predownload) for one game."""
+        entry = plan.catalog
+        inst = plan.installed
+        if inst is None:
+            return
+
+        main_b = entry.main_branch
+        pre_b = entry.pre_download_branch
+        assert main_b is not None
+
+        if plan.action == GameAction.EXTRACT_PREDOWNLOAD:
+            assert inst.predownload is not None
+            cache_dir = inst.predownload.cache_dir
+            core_pkgs, avail_voices = self._resolve_manifest_packages(entry, main_b)
+            active_langs = [l for l in inst.audio_langs if l in avail_voices] if avail_voices else []
+            log_cb(
+                f"==> [{entry.name}] Server maintenance detected (main={main_b.tag})! "
+                f"Extracting predownloaded update {inst.local_version} -> {main_b.tag}..."
+            )
+            self._run_with_optional_staging(
+                inst.install_path,
+                lambda target_dir: (
+                    backend.extract_predownload(
+                        entry=entry,
+                        main_branch=main_b,
+                        from_version=inst.local_version,
+                        audio_langs=active_langs,
+                        game_dir=target_dir,
+                        cache_dir=cache_dir,
+                        log_cb=log_cb,
+                        core_packages=core_pkgs,
+                    ),
+                    write_or_update_config_ini(target_dir, main_b.tag, entry.biz),
+                    write_game_meta(target_dir, entry, active_langs),
+                ),
+                log_cb=log_cb,
+            )
+            clear_predownload_state(self.games_root, entry.biz)
+            log_cb(f"==> [{entry.name}] Successfully extracted & updated to v{main_b.tag}!")
+
+        elif plan.action == GameAction.UPDATE_AVAILABLE:
+            # Clean any outdated/mismatched predownload cache first
+            if inst.predownload is not None and inst.predownload.target_version != main_b.tag:
+                clear_predownload_state(self.games_root, entry.biz)
+
+            core_pkgs, avail_voices = self._resolve_manifest_packages(entry, main_b)
+            active_langs = [l for l in inst.audio_langs if l in avail_voices] if avail_voices else []
+            audio_note = ", ".join(active_langs) if active_langs else "bundled"
+            cache_dir = self.games_root / CACHE_DIRNAME / entry.biz / main_b.tag
+            log_cb(
+                f"==> [{entry.name}] Updating immediately: v{inst.local_version} -> v{main_b.tag} "
+                f"(core: {', '.join(core_pkgs)} | audio: {audio_note})..."
+            )
+            self._run_with_optional_staging(
+                inst.install_path,
+                lambda target_dir: (
+                    backend.update_live(
+                        entry=entry,
+                        main_branch=main_b,
+                        from_version=inst.local_version,
+                        audio_langs=active_langs,
+                        game_dir=target_dir,
+                        cache_dir=cache_dir,
+                        log_cb=log_cb,
+                        core_packages=core_pkgs,
+                    ),
+                    write_or_update_config_ini(target_dir, main_b.tag, entry.biz),
+                    write_game_meta(target_dir, entry, active_langs),
+                ),
+                log_cb=log_cb,
+            )
+            clear_predownload_state(self.games_root, entry.biz)
+            log_cb(f"==> [{entry.name}] Successfully updated to v{main_b.tag}!")
+
+            # If a predownload for the NEXT version is already live, download it immediately too
+            if pre_b is not None and pre_b.tag and pre_b.tag != main_b.tag:
+                updated_inst = InstalledGame(
+                    biz=inst.biz,
+                    region=inst.region,
+                    game_id=inst.game_id,
+                    name=inst.name,
+                    install_path=inst.install_path,
+                    local_version=main_b.tag,
+                    audio_langs=list(active_langs),
+                    predownload=None,
+                )
+                followup = GameStatusPlan(
+                    catalog=entry,
+                    installed=updated_inst,
+                    action=GameAction.PREDOWNLOAD_AVAILABLE,
+                    detail=f"Predownload available: v{main_b.tag} -> v{pre_b.tag}",
+                )
+                self.execute_plan(followup, backend, log_cb)
+
+        elif plan.action == GameAction.PREDOWNLOAD_AVAILABLE:
+            assert pre_b is not None
+            core_pkgs, avail_voices = self._resolve_manifest_packages(entry, pre_b)
+            active_langs = [l for l in inst.audio_langs if l in avail_voices] if avail_voices else []
+            # Clean up any stale cache directories from older target versions before downloading new one
+            biz_cache = self.games_root / CACHE_DIRNAME / entry.biz
+            if biz_cache.is_dir():
+                for child in biz_cache.iterdir():
+                    if child.is_dir() and child.name != pre_b.tag:
+                        shutil.rmtree(child, ignore_errors=True)
+
+            cache_dir = biz_cache / pre_b.tag
+            log_cb(
+                f"==> [{entry.name}] Predownload v{pre_b.tag} available! "
+                f"Downloading into cache ({cache_dir})..."
+            )
+            in_prog = PredownloadState(
+                biz=entry.biz,
+                from_version=inst.local_version,
+                target_version=pre_b.tag,
+                branch_package_id=pre_b.package_id,
+                audio_langs=list(active_langs),
+                backend=backend.name,
+                status="downloading",
+                cache_dir=cache_dir,
+            )
+            save_predownload_state(self.games_root, in_prog)
+
+            backend.predownload(
+                entry=entry,
+                pre_branch=pre_b,
+                from_version=inst.local_version,
+                audio_langs=active_langs,
+                cache_dir=cache_dir,
+                log_cb=log_cb,
+                core_packages=core_pkgs,
+            )
+
+            in_prog.status = "ready"
+            save_predownload_state(self.games_root, in_prog)
+            log_cb(
+                f"==> [{entry.name}] Predownload v{pre_b.tag} cached & ready! "
+                f"Will auto-extract as soon as server maintenance starts."
+            )
+
+    def _run_with_optional_staging(
+        self,
+        game_dir: Path,
+        work_fn: Callable[[Path], object],
+        log_cb: Callable[[str], None],
+    ) -> None:
+        """Optionally clone via CoW reflink (Btrfs/XFS) before mutating, else update in-place (NTFS/ext4)."""
+        if not self.staging_reflink:
+            work_fn(game_dir)
+            return
+
+        import subprocess
+
+        staging_dir = game_dir.parent / f"{game_dir.name}.staging"
+        old_dir = game_dir.parent / f"{game_dir.name}.old"
+        shutil.rmtree(staging_dir, ignore_errors=True)
+        cp_res = subprocess.run(
+            ["cp", "-a", "--reflink=always", str(game_dir), str(staging_dir)],
+            capture_output=True,
+            text=True,
+        )
+        if cp_res.returncode != 0:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            log_cb("Filesystem does not support CoW reflinks; updating game directory in-place.")
+            work_fn(game_dir)
+            return
+
+        moved_to_old = False
+        try:
+            work_fn(staging_dir)
+            shutil.rmtree(old_dir, ignore_errors=True)
+            game_dir.rename(old_dir)
+            moved_to_old = True
+            staging_dir.rename(game_dir)
+            moved_to_old = False
+            shutil.rmtree(old_dir, ignore_errors=True)
+        except Exception:
+            if moved_to_old and old_dir.exists() and not game_dir.exists():
+                try:
+                    old_dir.rename(game_dir)
+                except OSError:
+                    pass
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            raise
+
+    def install_game(
+        self,
+        entry: RemoteGameCatalogEntry,
+        audio_langs: list[str],
+        backend: SophonBackend,
+        log_cb: Callable[[str], None],
+        custom_dir: Path | None = None,
+    ) -> Path:
+        """Download and install a new HoYoverse game into games_root."""
+        main_b = entry.main_branch
+        if main_b is None:
+            raise BackendError(f"No main Sophon branch available for {entry.name}")
+
+        target_dir = custom_dir or self._default_target_dir_for_new_install(entry)
+        cache_dir = self.games_root / CACHE_DIRNAME / entry.biz / main_b.tag
+        core_pkgs, avail_voices = self._resolve_manifest_packages(entry, main_b)
+        langs = self._effective_audio_langs(entry, audio_langs, avail_voices, log_cb)
+        audio_label = ", ".join(langs) if langs else "bundled"
+
+        log_cb(
+            f"==> Installing {entry.name} ({entry.biz}) v{main_b.tag} -> {target_dir} "
+            f"[core: {', '.join(core_pkgs)} | audio: {audio_label}]"
+        )
+        self.games_root.mkdir(parents=True, exist_ok=True)
+        backend.download_full(
+            entry=entry,
+            branch=main_b,
+            audio_langs=langs,
+            game_dir=target_dir,
+            cache_dir=cache_dir,
+            log_cb=log_cb,
+            core_packages=core_pkgs,
+        )
+        write_or_update_config_ini(target_dir, main_b.tag, entry.biz)
+        write_game_meta(target_dir, entry, langs)
+        clear_predownload_state(self.games_root, entry.biz)
+        log_cb(f"==> Installed {entry.name} v{main_b.tag} at {target_dir}")
+        return target_dir
+
+    def install_or_add_voice_packs(
+        self,
+        plan: GameStatusPlan,
+        audio_langs: list[str],
+        backend: SophonBackend,
+        log_cb: Callable[[str], None],
+        merge_existing: bool = False,
+    ) -> Path:
+        """Install a new game with selected voice packs, or download missing voice packs for an installed game."""
+        entry = plan.catalog
+        inst = plan.installed
+
+        if inst is None:
+            return self.install_game(entry, audio_langs, backend, log_cb)
+
+        main_b = entry.main_branch
+        if main_b is None:
+            raise BackendError(f"No main Sophon branch available for {entry.name}")
+
+        core_pkgs, avail_voices = self._resolve_manifest_packages(entry, main_b)
+        if not avail_voices or not entry.supports_voice_packs:
+            if inst.local_version != main_b.tag:
+                return self.install_game(entry, [], backend, log_cb, custom_dir=inst.install_path)
+            log_cb(f"==> [{entry.name}] Audio is bundled inside core packages ({', '.join(core_pkgs)}).")
+            write_game_meta(inst.install_path, entry, [])
+            return inst.install_path
+
+        requested = self._effective_audio_langs(entry, audio_langs, avail_voices, log_cb)
+        final_langs = (
+            sorted(set(inst.audio_langs) | set(requested))
+            if merge_existing
+            else requested
+        )
+
+        # If the installed game is outdated, bring the full game + all target voice packs to main_b.tag
+        if inst.local_version != main_b.tag:
+            return self.install_game(entry, final_langs, backend, log_cb, custom_dir=inst.install_path)
+
+        missing_langs = [lang for lang in final_langs if lang not in inst.audio_langs]
+        cache_dir = self.games_root / CACHE_DIRNAME / entry.biz / main_b.tag
+        if missing_langs:
+            log_cb(
+                f"==> [{entry.name}] Downloading selected voice pack(s): {', '.join(missing_langs)} "
+                f"-> {inst.install_path}"
+            )
+            backend.download_packages(
+                entry=entry,
+                branch=main_b,
+                packages=missing_langs,
+                game_dir=inst.install_path,
+                cache_dir=cache_dir,
+                log_cb=log_cb,
+            )
+        else:
+            log_cb(f"==> [{entry.name}] Selected voice pack(s) already installed: {', '.join(final_langs)}")
+
+        write_game_meta(inst.install_path, entry, final_langs)
+        log_cb(f"==> [{entry.name}] Active voice pack(s): {', '.join(final_langs)}")
+        return inst.install_path
+
+    def uninstall_game(
+        self,
+        inst: InstalledGame,
+        log_cb: Callable[[str], None],
+    ) -> None:
+        """Safely remove an installed HoYoverse game folder and its predownload cache."""
+        root_resolved = self.games_root.resolve()
+        target_resolved = inst.install_path.resolve()
+
+        if target_resolved == root_resolved or root_resolved not in target_resolved.parents:
+            raise ValueError(
+                f"Refusing to delete {target_resolved}: not strictly inside {root_resolved}"
+            )
+
+        log_cb(f"==> Uninstalling {inst.name} ({inst.biz}) from {inst.install_path}...")
+        shutil.rmtree(inst.install_path)
+        clear_predownload_state(self.games_root, inst.biz)
+        refresh_armed_marker(self.games_root)
+        log_cb(f"==> Removed {inst.name} ({inst.biz}).")

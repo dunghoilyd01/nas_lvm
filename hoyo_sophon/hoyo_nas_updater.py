@@ -1,0 +1,361 @@
+#!/usr/bin/env python3
+"""
+HoYoPlay Sophon NAS Auto-Updater & Interactive Terminal UI (TUI)
+
+Features:
+  1. Scans a NAS games directory for all installed HoYoverse games (Genshin Impact,
+     Honkai: Star Rail, Zenless Zone Zero, Honkai Impact 3rd, and future HoYoPlay titles).
+  2. Immediately updates any outdated game when live main.tag > local config.ini version.
+  3. Immediately extracts/applies cached predownloads as soon as server maintenance starts.
+  4. Immediately downloads newly opened predownloads into .sophon_cache without touching
+     live playable game files.
+  5. Interactive terminal TUI (--tui) fetching the live HoYoPlay game catalog to install
+     new games (with voice-pack selection & sizes), update, predownload, or uninstall.
+
+Zero external Python package dependencies (Python 3.10+ standard library only).
+"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+import sys
+import time
+
+from hoyo_nas.api import REGIONS, HoyoApiClient, HoyoApiError
+from hoyo_nas.backends import BackendError, resolve_backend
+from hoyo_nas.engine import (
+    EXIT_ACTION_NEEDED,
+    EXIT_ERROR,
+    EXIT_OK,
+    FileLock,
+    GameAction,
+    GameStatusPlan,
+    HoyoNasEngine,
+)
+from hoyo_nas.scanner import (
+    ARMED_MARKER_FILENAME,
+    CACHE_DIRNAME,
+    DEFAULT_AUDIO_LANG,
+    clear_predownload_state,
+    normalize_audio_langs,
+    refresh_armed_marker,
+)
+from hoyo_nas.tui import HoyoNasTui
+
+
+def log_stdout(msg: str) -> None:
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{stamp}] {msg}", flush=True)
+
+
+def print_status_table(plans: list[GameStatusPlan], installed_only: bool = False) -> None:
+    rows = [p for p in plans if (p.installed is not None or not installed_only)]
+    if not rows:
+        print("No installed HoYoPlay games detected in target directory.")
+        return
+
+    hdr = (
+        f"{'GAME':<26} {'BIZ':<14} {'LOCAL':<9} {'LIVE':<9} "
+        f"{'PREDL':<9} {'ACTION':<20} {'DETAIL'}"
+    )
+    print(hdr)
+    print("-" * len(hdr))
+    for p in rows:
+        inst = p.installed
+        loc = inst.local_version if inst else "-"
+        live = p.catalog.main_branch.tag if p.catalog.main_branch else "-"
+        pre = p.catalog.pre_download_branch.tag if p.catalog.pre_download_branch else "-"
+        print(
+            f"{p.catalog.name[:25]:<26} {p.catalog.biz:<14} {loc:<9} {live:<9} "
+            f"{pre:<9} {p.action.value:<20} {p.detail}"
+        )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="HoYoPlay Sophon NAS Auto-Updater & Interactive Terminal UI",
+    )
+    parser.add_argument(
+        "games_dir",
+        nargs="?",
+        type=Path,
+        help="Root directory containing HoYoPlay game folders (e.g. /mnt/game_master/HoYoPlay)",
+    )
+    parser.add_argument(
+        "-c",
+        "--cli",
+        "-a",
+        "--auto",
+        "--sync",
+        dest="cli_auto",
+        action="store_true",
+        help=(
+            "Run headlessly in the terminal on <games_dir>: automatically check and execute "
+            "updates, predownloads, and maintenance predownload extractions"
+        ),
+    )
+    parser.add_argument(
+        "--tui",
+        action="store_true",
+        help="Launch interactive terminal UI to browse, install, update, or remove HoYo games (default on TTY)",
+    )
+    parser.add_argument(
+        "--check-only",
+        action="store_true",
+        help="Check updates, predownloads, and maintenance extraction readiness without modifying files",
+    )
+    parser.add_argument(
+        "--fail-on-outdated",
+        action="store_true",
+        help="With --check-only, exit with code 10 if any update, extraction, or predownload is pending",
+    )
+    parser.add_argument(
+        "--watch-maintenance",
+        action="store_true",
+        help="Fast-exit in 1ms unless a predownload is staged (.predownload_armed); ideal for */2 cron",
+    )
+    parser.add_argument(
+        "--install",
+        metavar="BIZ_OR_ID",
+        help="Headlessly download & install a game by biz/short ID (e.g. hk4e_global, hkrpg_global, nap_global)",
+    )
+    parser.add_argument(
+        "--audio",
+        default=DEFAULT_AUDIO_LANG,
+        help=(
+            f"Comma-separated voice packs for --install (default: {DEFAULT_AUDIO_LANG}; "
+            "e.g. ja-jp,en-us,zh-cn,ko-kr or shorthands jp,en,cn,kr)"
+        ),
+    )
+    parser.add_argument(
+        "--uninstall",
+        metavar="BIZ_OR_ID",
+        help="Remove/uninstall an installed game by biz/short ID",
+    )
+    parser.add_argument(
+        "--yes",
+        "-y",
+        action="store_true",
+        help="Skip confirmation prompt when using --uninstall",
+    )
+    parser.add_argument(
+        "--games",
+        help="Comma-separated biz/short IDs to restrict sync/check to (e.g. hk4e_global,nap_global)",
+    )
+    parser.add_argument(
+        "--regions",
+        default="OSREL",
+        help="Comma-separated HoYoPlay regions to query: OSREL (Global), CNREL (China), or OSREL,CNREL",
+    )
+    parser.add_argument(
+        "--backend",
+        choices=("auto", "sophon-tools", "sophon-downloader"),
+        default="auto",
+        help="Sophon execution backend (default: auto)",
+    )
+    parser.add_argument(
+        "--sophon-bin",
+        help="Explicit path to sophon-tools or Sophon.Downloader binary/dll",
+    )
+    parser.add_argument(
+        "--threads",
+        type=int,
+        default=0,
+        help="Concurrent download worker threads passed to Sophon backend (0 = backend default)",
+    )
+    parser.add_argument(
+        "--staging-reflink",
+        action="store_true",
+        help="Clone via CoW reflink (Btrfs/XFS) before patching and swap atomically (auto-falls back on NTFS/ext4)",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    has_headless_flag = bool(
+        args.cli_auto
+        or args.check_only
+        or args.watch_maintenance
+        or args.install
+        or args.uninstall
+    )
+    if args.tui and has_headless_flag:
+        parser.error(
+            "Cannot combine --tui with headless CLI flags "
+            "(--cli/--auto, --check-only, --watch-maintenance, --install, --uninstall)."
+        )
+    if args.install and args.uninstall:
+        parser.error("Cannot combine --install with --uninstall.")
+    if args.threads < 0:
+        parser.error("--threads must be >= 0.")
+
+    # Decide TUI vs headless terminal CLI mode:
+    # - Explicit --cli / --auto / --sync (or other headless flags) always runs in terminal CLI mode.
+    # - Explicit --tui, or interactive TTY without headless flags, launches the TUI.
+    is_interactive_tty = sys.stdin.isatty() and sys.stdout.isatty()
+    use_tui = bool(args.tui or (not has_headless_flag and is_interactive_tty))
+
+    if not use_tui and args.games_dir is None:
+        parser.error("a folder path (games_dir) is required when running in terminal CLI mode (e.g. --cli /path/to/folder).")
+
+    games_root: Path = (args.games_dir if args.games_dir is not None else Path.cwd()).expanduser()
+    regions = [r.strip().upper() for r in args.regions.split(",") if r.strip()]
+    if not regions:
+        parser.error("--regions must specify at least one region (OSREL, CNREL).")
+    invalid_regions = [r for r in regions if r not in REGIONS]
+    if invalid_regions:
+        parser.error(
+            f"Unknown region(s): {', '.join(invalid_regions)}. Valid regions: {', '.join(REGIONS)}."
+        )
+    only_biz = (
+        {g.strip().lower() for g in args.games.split(",") if g.strip()}
+        if args.games
+        else None
+    )
+
+    # Ultra-fast exit for 2-minute maintenance watcher cron when no predownload is staged
+    if args.watch_maintenance:
+        armed_file = games_root / CACHE_DIRNAME / ARMED_MARKER_FILENAME
+        if not armed_file.is_file():
+            return EXIT_OK
+
+    api = HoyoApiClient()
+    engine = HoyoNasEngine(
+        games_root=games_root,
+        api=api,
+        regions=regions,
+        staging_reflink=args.staging_reflink,
+    )
+
+    if use_tui:
+        tui = HoyoNasTui(
+            engine=engine,
+            backend_choice=args.backend,
+            sophon_bin=args.sophon_bin,
+            threads=args.threads,
+        )
+        try:
+            return tui.run()
+        except KeyboardInterrupt:
+            return 130
+
+    try:
+        with FileLock(games_root):
+            # Headless --install (fresh game install OR adding selected voice packs to installed game)
+            if args.install:
+                target_key = args.install.strip().lower()
+                plans = engine.build_status_plans()
+                match_plan = next(
+                    (
+                        p
+                        for p in plans
+                        if target_key
+                        in (p.catalog.biz.lower(), p.catalog.short_id.lower(), p.catalog.game_id.lower())
+                    ),
+                    None,
+                )
+                if not match_plan:
+                    print(f"Error: Game '{args.install}' not found in {regions} catalog.", file=sys.stderr)
+                    return EXIT_ERROR
+                langs = normalize_audio_langs(args.audio.split(",")) or [DEFAULT_AUDIO_LANG]
+                backend = resolve_backend(args.backend, args.sophon_bin, args.threads)
+                engine.install_or_add_voice_packs(
+                    match_plan, langs, backend, log_stdout, merge_existing=True
+                )
+                return EXIT_OK
+
+            # Headless --uninstall
+            if args.uninstall:
+                target_key = args.uninstall.strip().lower()
+                plans = engine.build_status_plans()
+                match_plan = next(
+                    (
+                        p
+                        for p in plans
+                        if p.installed is not None
+                        and target_key
+                        in (p.catalog.biz.lower(), p.catalog.short_id.lower(), p.catalog.game_id.lower())
+                    ),
+                    None,
+                )
+                if not match_plan or match_plan.installed is None:
+                    print(f"Error: Installed game '{args.uninstall}' not found in {games_root}.", file=sys.stderr)
+                    return EXIT_ERROR
+                inst = match_plan.installed
+                if not args.yes:
+                    try:
+                        ans = input(f"Delete '{inst.name}' at {inst.install_path}? [y/N]: ").strip().lower()
+                    except EOFError:
+                        print(
+                            "Aborted (non-interactive stdin; pass --yes to confirm).",
+                            file=sys.stderr,
+                        )
+                        return EXIT_ERROR
+                    if ans != "y":
+                        print("Aborted.")
+                        return EXIT_OK
+                engine.uninstall_game(inst, log_stdout)
+                return EXIT_OK
+
+            # Default: Check & Auto-Sync all installed games in games_dir
+            plans = engine.build_status_plans(only_biz=only_biz)
+            print_status_table(plans, installed_only=True)
+
+            # Priority order: 1) Extract ready predownloads (maintenance!) -> 2) Live updates -> 3) New predownloads
+            priority = {
+                GameAction.EXTRACT_PREDOWNLOAD: 0,
+                GameAction.UPDATE_AVAILABLE: 1,
+                GameAction.PREDOWNLOAD_AVAILABLE: 2,
+            }
+            actionable = sorted(
+                [p for p in plans if p.needs_sync_work],
+                key=lambda p: priority.get(p.action, 99),
+            )
+
+            if args.check_only:
+                if actionable and args.fail_on_outdated:
+                    return EXIT_ACTION_NEEDED
+                return EXIT_OK
+
+            # Clean stale predownload caches for games that are already up to date (e.g. updated externally)
+            for plan in plans:
+                if (
+                    plan.action == GameAction.UP_TO_DATE
+                    and plan.installed is not None
+                    and plan.installed.predownload is not None
+                ):
+                    clear_predownload_state(games_root, plan.catalog.biz)
+            if args.watch_maintenance:
+                refresh_armed_marker(games_root)
+
+            if not actionable:
+                log_stdout("All installed HoYoPlay games are up to date (no pending updates or predownloads).")
+                return EXIT_OK
+
+            backend = resolve_backend(args.backend, args.sophon_bin, args.threads)
+            log_stdout(f"Using Sophon backend: {backend.name} ({len(actionable)} game(s) require action)")
+
+            errors = 0
+            for plan in actionable:
+                try:
+                    engine.execute_plan(plan, backend, log_stdout)
+                except Exception as exc:
+                    errors += 1
+                    log_stdout(f"ERROR processing {plan.catalog.name} ({plan.catalog.biz}): {exc}")
+
+            return EXIT_ERROR if errors else EXIT_OK
+
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        return 130
+    except (HoyoApiError, BackendError, RuntimeError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+
+
+if __name__ == "__main__":
+    sys.exit(main())
