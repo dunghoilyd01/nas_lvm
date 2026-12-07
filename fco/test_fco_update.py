@@ -360,6 +360,34 @@ fi
             )
             self.assertEqual(res_ok.returncode, 0, msg=res_ok.stdout + res_ok.stderr)
             self.assertIn("No new FC Online patch available", res_ok.stdout)
+
+            # 3) If QEMU creates an unreadable file (simulating root:root 0600), emit a single clean
+            #    diagnostic instead of spamming bash `< ...: Permission denied` every iteration
+            if os.geteuid() != 0:
+                cnt_file = sticky_dir.parent / "unreadable_count"
+                incus_0600 = fake_bin / "incus"
+                incus_0600.write_text(
+                    f'#!/usr/bin/env bash\n'
+                    f'if [[ "$1" == "list" ]]; then\n'
+                    f'  c=0; [[ -f "{cnt_file}" ]] && c=$(cat "{cnt_file}")\n'
+                    f'  c=$((c + 1)); echo "$c" > "{cnt_file}"\n'
+                    f'  if (( c == 2 )); then echo "RUNNING"; else echo "STOPPED"; fi\n'
+                    f'elif [[ "$1" == "start" ]]; then\n'
+                    f'  chmod 0644 "{status_log}"\n'
+                    f'  printf "STATUS=NO_UPDATE\\n" > "{status_log}"\n'
+                    f'  chmod 0000 "{status_log}"\n'
+                    f'fi\n',
+                    encoding="utf-8",
+                )
+                incus_0600.chmod(0o755)
+                res_unreadable = subprocess.run(
+                    ["bash", str(patched_script)], env=env, capture_output=True, text=True
+                )
+                self.assertEqual(res_unreadable.returncode, 1)
+                self.assertNotIn("Permission denied", res_unreadable.stderr + res_unreadable.stdout)
+                self.assertEqual(res_unreadable.stdout.count("WARN: Serial log"), 1)
+                self.assertIn("is unreadable by", res_unreadable.stdout)
+                self.assertEqual(res_unreadable.stdout.count("0600 root:root"), 2)
         finally:
             sticky_dir.chmod(0o755)
             status_log.chmod(0o644)

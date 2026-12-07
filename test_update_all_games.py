@@ -739,6 +739,25 @@ Target 2: iqn.2026-01.lan.nas-host:game-pc2
             ro_dir.chmod(0o755)
             lock_file.chmod(0o644)
 
+    def test_prepare_fco_status_file_sets_root_group_0640_and_replaces_stale(self) -> None:
+        status_path = self.tmp_path / "fco_vm_status.log"
+        status_path.write_text("stale content", encoding="utf-8")
+        fchown_calls: list[tuple[int, int]] = []
+        fchmod_calls: list[int] = []
+
+        with (
+            patch.object(uag.os, "geteuid", return_value=0),
+            patch.object(uag, "lookup_user_info", return_value=(1000, 1000, "/home/nasuser")),
+            patch.object(uag.os, "fchown", side_effect=lambda _fd, uid, gid: fchown_calls.append((uid, gid))),
+            patch.object(uag.os, "fchmod", side_effect=lambda _fd, mode: fchmod_calls.append(mode)),
+        ):
+            uag._prepare_fco_status_file(status_path, "nasuser", self.logger)
+
+        self.assertTrue(status_path.is_file())
+        self.assertEqual(status_path.read_text(encoding="utf-8"), "")
+        self.assertEqual(fchown_calls, [(0, 1000)])
+        self.assertEqual(fchmod_calls, [0o640])
+
 
 if __name__ == "__main__":
     unittest.main()

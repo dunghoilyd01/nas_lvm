@@ -26,6 +26,7 @@ MAX_WAIT_ITERATIONS=600   # 600 * 10s = 100 minutes max wait
 LOG_FILE=""
 VM_LOG_LINES=0
 STALE_STATUS_SIG=""
+WARNED_UNREADABLE=0
 
 log() {
   local msg="[$(date '+%Y-%m-%d %H:%M:%S')] $*"
@@ -48,9 +49,16 @@ run_logged() {
 
 status_file_ready() {
   [[ -f "$STATUS_FILE" ]] || return 1
+  if [[ ! -r "$STATUS_FILE" ]]; then
+    if (( WARNED_UNREADABLE == 0 )); then
+      WARNED_UNREADABLE=1
+      log "WARN: Serial log '$STATUS_FILE' exists but is not readable by $(id -un) (likely mode 0600 root:root)."
+    fi
+    return 1
+  fi
   if [[ -n "$STALE_STATUS_SIG" ]]; then
     local cur_sig
-    cur_sig="$(stat -c '%Y:%Z:%s' "$STATUS_FILE" 2>/dev/null || true)"
+    cur_sig="$(stat -c '%y|%z|%s' "$STATUS_FILE" 2>/dev/null || stat -c '%Y:%Z:%s' "$STATUS_FILE" 2>/dev/null || true)"
     if [[ "$cur_sig" == "$STALE_STATUS_SIG" ]]; then
       return 1
     fi
@@ -66,17 +74,17 @@ flush_vm_com_log() {
   status_file_ready || return 0
 
   local cleaned complete_lines
-  cleaned=$(tr -d '\r\0' < "$STATUS_FILE" 2>/dev/null || true)
+  cleaned=$( { tr -d '\r\0' < "$STATUS_FILE"; } 2>/dev/null || true )
   [[ -n "$cleaned" ]] || return 0
 
-  complete_lines=$(tr -d '\r\0' < "$STATUS_FILE" 2>/dev/null | wc -l)
+  complete_lines=$( { tr -d '\r\0' < "$STATUS_FILE"; } 2>/dev/null | wc -l || echo 0 )
   if (( complete_lines < VM_LOG_LINES )); then
     VM_LOG_LINES=0
   fi
 
   if (( complete_lines > VM_LOG_LINES )); then
     local new_lines
-    new_lines=$(tr -d '\r\0' < "$STATUS_FILE" 2>/dev/null | sed -n "$((VM_LOG_LINES + 1)),${complete_lines}p")
+    new_lines=$( { tr -d '\r\0' < "$STATUS_FILE"; } 2>/dev/null | sed -n "$((VM_LOG_LINES + 1)),${complete_lines}p" || true )
     if [[ -n "$new_lines" ]]; then
       while IFS= read -r line; do
         [[ -n "$line" ]] && log "[VM] $line"
@@ -192,12 +200,13 @@ ensure_host_unmounted
 # (pre-creating as non-root would block root QEMU open(O_CREAT) under fs.protected_regular=2;
 #  truncating a root-owned file as non-root would fail under set -e).
 STALE_STATUS_SIG=""
+WARNED_UNREADABLE=0
 rm -f "$STATUS_FILE" 2>/dev/null || true
 if [[ -e "$STATUS_FILE" ]]; then
-  if : > "$STATUS_FILE" 2>/dev/null; then
+  if { : > "$STATUS_FILE"; } 2>/dev/null; then
     rm -f "$STATUS_FILE" 2>/dev/null || true
-  else
-    STALE_STATUS_SIG="$(stat -c '%Y:%Z:%s' "$STATUS_FILE" 2>/dev/null || true)"
+  elif [[ -s "$STATUS_FILE" ]]; then
+    STALE_STATUS_SIG="$(stat -c '%y|%z|%s' "$STATUS_FILE" 2>/dev/null || stat -c '%Y:%Z:%s' "$STATUS_FILE" 2>/dev/null || true)"
   fi
 fi
 log "Starting Windows Updater VM '$VM_NAME'..."
@@ -226,7 +235,10 @@ fi
 # Strip NUL/CR bytes that SeaBIOS/Windows serial init can emit on COM1
 CLEAN_STATUS=""
 if status_file_ready; then
-  CLEAN_STATUS=$(tr -d '\r\0' < "$STATUS_FILE" 2>/dev/null || true)
+  CLEAN_STATUS=$( { tr -d '\r\0' < "$STATUS_FILE"; } 2>/dev/null || true )
+elif [[ -f "$STATUS_FILE" && ! -r "$STATUS_FILE" ]]; then
+  log "ERROR: Serial log '$STATUS_FILE' is unreadable by $(id -un) (QEMU likely created it with mode 0600 root:root). Run via 'sudo $(dirname "$SCRIPT_DIR")/update_all_games.py --only fco' so permissions are pre-configured."
+  exit 1
 fi
 VM_STATUS_LINE=$(grep -E '^STATUS=' <<< "$CLEAN_STATUS" | tail -n 1 || true)
 VM_REPORT="${VM_STATUS_LINE:-$(awk 'NF { last=$0 } END { print last }' <<< "$CLEAN_STATUS")}"

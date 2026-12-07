@@ -973,6 +973,37 @@ def verify_master_quiescent(cfg: OrchestratorConfig) -> None:
         )
 
 
+def _prepare_fco_status_file(status_path: Path, run_as_user: str, logger: RunLogger) -> None:
+    """
+    Reset and pre-create QEMU's COM1 serial log as `root:<run_as_gid>` (mode 0640)
+    when running as root. Because `root` owns the inode, Linux `fs.protected_regular`
+    allows QEMU (`root`) to open it with `O_CREAT|O_TRUNC` in sticky `/tmp` while
+    preserving group ownership and `0640` permissions so unprivileged `update-fco.sh`
+    (`run_as_user`) can read live VM logs instead of hitting EACCES on a QEMU-created 0600 file.
+    """
+    if os.geteuid() != 0:
+        return
+    try:
+        if status_path.is_symlink() or status_path.exists():
+            status_path.unlink(missing_ok=True)
+        gid = 0
+        if run_as_user and run_as_user != "root":
+            try:
+                _uid, gid, _home = lookup_user_info(run_as_user)
+            except KeyError:
+                gid = 0
+        mode = 0o640 if gid else 0o644
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(status_path), flags, mode)
+        try:
+            os.fchown(fd, 0, gid)
+            os.fchmod(fd, mode)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        logger.log(f"[WARN] Could not prepare {status_path}: {exc}")
+
+
 def run_fco_update(cfg: OrchestratorConfig, logger: RunLogger) -> StepResult:
     updater = cfg.repo_dir / "fco" / "update-fco.sh"
     if not updater.is_file():
@@ -981,13 +1012,9 @@ def run_fco_update(cfg: OrchestratorConfig, logger: RunLogger) -> StepResult:
     verify_master_quiescent(cfg)
     logger.log(f"=== [Phase 2] Updating FC Online via Incus VM '{cfg.vm_name}' ===")
 
-    # Remove any previous root/QEMU-owned COM1 log in sticky /tmp before dropping
-    # privileges to run_as_user so neither update-fco.sh nor QEMU hits EACCES.
-    if os.geteuid() == 0:
-        try:
-            Path("/tmp/fco_vm_status.log").unlink(missing_ok=True)
-        except OSError:
-            pass
+    # Pre-create COM1 log as root:<run_as_gid> (0640) before dropping privileges to
+    # run_as_user so neither QEMU (O_CREAT in sticky /tmp) nor update-fco.sh (read) hits EACCES.
+    _prepare_fco_status_file(Path("/tmp/fco_vm_status.log"), cfg.run_as_user, logger)
 
     cmd, env = build_user_command(
         ["bash", str(updater)],
