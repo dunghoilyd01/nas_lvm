@@ -191,6 +191,72 @@ class TestManageGames(unittest.TestCase):
         self.assertIn("--audio", captured_cmds[0])
         self.assertIn("en-us,ja-jp", captured_cmds[0])
 
+    def test_fetch_hoyo_catalog_summary_passes_region_list_not_char_sequence(self) -> None:
+        from hoyo_nas.api import HoyoApiClient
+
+        responses = {
+            "getGames": {
+                "games": [
+                    {"id": "U5hbdsT9W7", "biz": "nap_global", "display": {"name": "Zenless Zone Zero"}}
+                ]
+            },
+            "getGameBranches": {
+                "game_branches": [
+                    {
+                        "game": {"id": "U5hbdsT9W7", "biz": "nap_global"},
+                        "main": {
+                            "package_id": "pkg1",
+                            "branch": "main",
+                            "password": "pw1",
+                            "tag": "1.7.0",
+                            "diff_tags": ["1.6.0"],
+                        },
+                    }
+                ]
+            },
+            "getGameConfigs": {
+                "launch_configs": [
+                    {
+                        "game": {"id": "U5hbdsT9W7"},
+                        "exe_file_name": "ZenlessZoneZero.exe",
+                        "installation_dir": "ZenlessZoneZero Game",
+                    }
+                ]
+            },
+        }
+
+        def fake_request_json(_self, url: str, method: str = "GET", body=None):
+            for key, val in responses.items():
+                if key in url:
+                    return val
+            return {}
+
+        with patch.object(HoyoApiClient, "_request_json", fake_request_json):
+            summary = mg.fetch_hoyo_catalog_summary(("OSREL",))
+
+        self.assertEqual(summary, [("nap_global", "Zenless Zone Zero", "1.7.0")])
+
+    def test_ensure_user_writable_dir_chowns_created_dirs_when_root(self) -> None:
+        target = self.tmp_path / "new_mnt" / "hoyo"
+        chowned: list[tuple[Path, int, int]] = []
+        fake_pw = type("FakePw", (), {"pw_uid": 1000, "pw_gid": 1000})()
+
+        with (
+            patch.object(mg.os, "geteuid", return_value=0),
+            patch.object(mg.pwd, "getpwnam", return_value=fake_pw),
+            patch.object(mg.os, "chown", side_effect=lambda p, u, g: chowned.append((Path(p), u, g))),
+        ):
+            mg.ensure_user_writable_dir(target, "nasuser")
+
+        self.assertTrue(target.is_dir())
+        self.assertEqual(
+            chowned,
+            [
+                (self.tmp_path / "new_mnt", 1000, 1000),
+                (target, 1000, 1000),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

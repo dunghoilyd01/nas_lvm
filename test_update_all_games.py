@@ -41,6 +41,10 @@ class _FakeMappedLUN:
         self.write_protect = bool(write_protect)
         node_acl.mapped_luns.append(self)
 
+    def delete(self) -> None:
+        if self in self.node_acl.mapped_luns:
+            self.node_acl.mapped_luns.remove(self)
+
 
 class _FakeNodeACL:
     def __init__(self, node_wwn: str, session=None) -> None:
@@ -623,6 +627,117 @@ Target 2: iqn.2026-01.lan.nas-host:game-pc2
         )
         self.assertIn("0 4,6,8 * * *", res_cron.stdout)
         self.assertIn("update_all_games.py", res_cron.stdout)
+
+    def test_lio_restore_prunes_auto_added_mapped_luns_and_normalizes_dm_path(self) -> None:
+        cfg = uag.OrchestratorConfig(clones=("lv_game_pc1",))
+        cfgfs = self.tmp_path / "configfs_multi_acl"
+
+        storage_objects: list[_FakeBlockSO] = []
+        targets: list[_FakeTarget] = []
+
+        # Shared TPG hosting LUN 0 (pc1, initially recorded as /dev/dm-14) and LUN 1 (pc2)
+        so1 = _FakeBlockSO(
+            name="game_pc1",
+            dev="/dev/dm-14",
+            wwn="11111111-2222-3333-4444-555555555555",
+            registry=storage_objects,
+        )
+        so2 = _FakeBlockSO(
+            name="game_pc2",
+            dev="/dev/vg_raid0/lv_game_pc2",
+            wwn="22222222-3333-4444-5555-666666666666",
+            registry=storage_objects,
+        )
+        shared_target = _FakeTarget("iqn.2026-01.lan.nas-host:shared-games")
+        shared_tpg = _FakeTPG(shared_target, tag=1)
+        lun0 = _FakeLUN(shared_tpg, so1, lun=0)
+        lun1 = _FakeLUN(shared_tpg, so2, lun=1)
+
+        acl_pc1 = _FakeNodeACL("iqn.1991-05.com.microsoft:pc1")
+        acl_pc2 = _FakeNodeACL("iqn.1991-05.com.microsoft:pc2")
+        _FakeMappedLUN(acl_pc1, mapped_lun=0, tpg_lun=lun0, write_protect=False)
+        _FakeMappedLUN(acl_pc2, mapped_lun=0, tpg_lun=lun1, write_protect=False)
+        shared_tpg.node_acls.extend([acl_pc1, acl_pc2])
+        targets.append(shared_target)
+
+        fake_rtslib = _make_fake_rtslib(storage_objects, targets)
+
+        # Simulate LIO default auto_add_mapped_luns=1 when LUN(tpg, ...) is called
+        class AutoMapLUN(_FakeLUN):
+            def __init__(self, tpg, storage_object, lun: int) -> None:
+                super().__init__(tpg, storage_object, lun)
+                for acl in tpg.node_acls:
+                    # LIO auto-maps new TPG LUN into every NodeACL if mapped_lun slot is free
+                    used = {ml.mapped_lun for ml in acl.mapped_luns}
+                    slot = lun if lun not in used else max(used, default=-1) + 1
+                    _FakeMappedLUN(acl, mapped_lun=slot, tpg_lun=self, write_protect=False)
+
+        orig_delete = lun0.delete
+
+        def delete_lun_and_mapped() -> None:
+            orig_delete()
+            for acl in shared_tpg.node_acls:
+                for ml in list(acl.mapped_luns):
+                    if ml.tpg_lun is lun0:
+                        ml.delete()
+
+        lun0.delete = delete_lun_and_mapped  # type: ignore[method-assign]
+        fake_rtslib.LUN = AutoMapLUN
+
+        closed_clone = uag.LvInfo(
+            "vg_raid0", "lv_game_pc1", "Vwi-a-tz--", "lv_game_master", "thinpool_game", 44.4, None
+        )
+        with (
+            patch.object(
+                uag,
+                "clone_dev_identities",
+                return_value={"/dev/vg_raid0/lv_game_pc1", "/dev/dm-14"},
+            ),
+            patch.object(uag, "run_capture", return_value=_cp(0)),
+            patch.object(uag, "get_lv_info", return_value=closed_clone),
+        ):
+            res = uag._refresh_clone_via_lio(cfg, "lv_game_pc1", self.logger, fake_rtslib, cfgfs)
+
+        assert res is not None
+        self.assertEqual(res.status, "OK")
+
+        # Ephemeral /dev/dm-14 must be normalized to stable /dev/vg_raid0/lv_game_pc1
+        recreated_so1 = next(so for so in storage_objects if so.name == "game_pc1")
+        self.assertEqual(recreated_so1.udev_path, "/dev/vg_raid0/lv_game_pc1")
+
+        # PC1 keeps mapped_lun=0 -> tpg_lun=0, and PC2 must NOT receive an auto-mapped tpg_lun=0!
+        self.assertEqual(
+            [(ml.mapped_lun, uag._extract_mapped_tpg_lun_index(ml)) for ml in acl_pc1.mapped_luns],
+            [(0, 0)],
+        )
+        self.assertEqual(
+            [(ml.mapped_lun, uag._extract_mapped_tpg_lun_index(ml)) for ml in acl_pc2.mapped_luns],
+            [(0, 1)],
+        )
+
+    def test_exclusive_lock_locks_readonly_existing_inode_without_splitting(self) -> None:
+        ro_dir = self.tmp_path / "ro_lock_dir"
+        ro_dir.mkdir()
+        lock_file = ro_dir / "nas-game-updater.lock"
+        lock_file.write_text("1234\n", encoding="utf-8")
+        lock_file.chmod(0o444)
+        ro_dir.chmod(0o555)
+
+        lock1 = uag.ExclusiveLock(lock_file)
+        lock2 = uag.ExclusiveLock(lock_file)
+        try:
+            self.assertTrue(lock1.acquire())
+            self.assertEqual(lock1.active_path, lock_file)
+
+            # Second contender must detect contention on the SAME lock_file rather than
+            # falling back to /tmp/nas-game-updater.lock
+            self.assertFalse(lock2.acquire())
+            self.assertEqual(lock2.active_path, lock_file)
+        finally:
+            lock2.release()
+            lock1.release()
+            ro_dir.chmod(0o755)
+            lock_file.chmod(0o644)
 
 
 if __name__ == "__main__":
