@@ -758,6 +758,393 @@ Target 2: iqn.2026-01.lan.nas-host:game-pc2
         self.assertEqual(fchown_calls, [(0, 1000)])
         self.assertEqual(fchmod_calls, [0o640])
 
+    def test_inspect_and_format_open_lv_holders(self) -> None:
+        sys_block = self.tmp_path / "sys_block"
+        cfgfs = self.tmp_path / "configfs"
+        proc_root = self.tmp_path / "proc"
+
+        # Fake sysfs DM holders (kpartx partition maps) on dm-5
+        (sys_block / "dm-5" / "holders" / "dm-10").mkdir(parents=True)
+        (sys_block / "dm-5" / "holders" / "dm-11").mkdir(parents=True)
+        (sys_block / "dm-10" / "dm").mkdir(parents=True)
+        (sys_block / "dm-11" / "dm").mkdir(parents=True)
+        (sys_block / "dm-10" / "dm" / "name").write_text("vg_raid0-lv_game_masterp1\n", encoding="utf-8")
+        (sys_block / "dm-11" / "dm" / "name").write_text("vg_raid0-lv_game_masterp2\n", encoding="utf-8")
+
+        # Fake loop holder pointing to /dev/vg_raid0/lv_game_master
+        (sys_block / "loop3" / "loop").mkdir(parents=True)
+        (sys_block / "loop3" / "loop" / "backing_file").write_text(
+            "/dev/vg_raid0/lv_game_master\n", encoding="utf-8"
+        )
+
+        # Fake LIO configfs backstore referencing /dev/vg_raid0/lv_game_master
+        (cfgfs / "core" / "iblock_0" / "game_master").mkdir(parents=True)
+        (cfgfs / "core" / "iblock_0" / "game_master" / "udev_path").write_text(
+            "/dev/vg_raid0/lv_game_master\n", encoding="utf-8"
+        )
+
+        # Fake /proc/<pid>/fd symlink pointing to /dev/dm-5
+        fd_dir = proc_root / "4321" / "fd"
+        fd_dir.mkdir(parents=True)
+        (proc_root / "4321" / "comm").write_text("qemu-system-x86\n", encoding="utf-8")
+        (fd_dir / "7").symlink_to("/dev/dm-5")
+
+        def fake_realpath(path: str) -> str:
+            if path in ("/dev/vg_raid0/lv_game_master", "/dev/mapper/vg_raid0-lv_game_master"):
+                return "/dev/dm-5"
+            return path
+
+        with (
+            patch.object(uag.os.path, "realpath", side_effect=fake_realpath),
+            patch.object(uag, "find_mounted_children", return_value=[]),
+            patch.object(uag, "find_tgt_holders", return_value=[]),
+        ):
+            holders = uag.inspect_lv_holders(
+                "vg_raid0",
+                "lv_game_master",
+                sys_block_root=sys_block,
+                configfs_root=cfgfs,
+                proc_root=proc_root,
+            )
+
+        self.assertEqual(
+            holders.dm_holders,
+            [("vg_raid0-lv_game_masterp1", "dm-10"), ("vg_raid0-lv_game_masterp2", "dm-11")],
+        )
+        self.assertEqual(holders.loop_devs, [("/dev/loop3", "/dev/vg_raid0/lv_game_master")])
+        self.assertEqual(holders.lio_backstores, [("iblock_0/game_master", "/dev/vg_raid0/lv_game_master")])
+        self.assertEqual(holders.processes, [(4321, "qemu-system-x86", "/dev/dm-5")])
+
+        msg = uag.format_open_lv_error("vg_raid0", "lv_game_master", "Vwi-aotz--", holders=holders)
+        self.assertIn("vg_raid0-lv_game_masterp1", msg)
+        self.assertIn("sudo kpartx -dvs /dev/vg_raid0/lv_game_master", msg)
+        self.assertIn("sudo losetup -d /dev/loop3", msg)
+        self.assertIn("iblock_0/game_master", msg)
+        self.assertIn("qemu-system-x86 (pid 4321)", msg)
+
+        empty_msg = uag.format_open_lv_error(
+            "vg_raid0", "lv_game_master", "Vwi-aotz--", holders=uag.OpenLvHolders()
+        )
+        self.assertIn("sudo dmsetup ls --tree", empty_msg)
+        self.assertIn("sudo targetcli ls /backstores", empty_msg)
+
+    def test_master_mount_retries_transient_kpartx_teardown_busy(self) -> None:
+        cfg = uag.OrchestratorConfig(mount_dir=self.tmp_path / "game_master_retry")
+        kpartx_del_attempts = {"n": 0}
+        mounted_state = {"is_mounted": False}
+
+        def fake_run_capture(cmd: list[str], env=None, timeout=None):
+            if cmd[0] == "mountpoint":
+                return _cp(0 if mounted_state["is_mounted"] else 1)
+            if cmd[0] == "kpartx" and "-avs" in cmd:
+                return _cp(0, "add map vg_raid0-lv_game_masterp1 (253:10): 0 1000 linear 253:1 2048\n")
+            if cmd[0] == "mount":
+                mounted_state["is_mounted"] = True
+                return _cp(0)
+            if cmd[0] == "umount":
+                mounted_state["is_mounted"] = False
+                return _cp(0)
+            if cmd[0] == "kpartx" and "-dvs" in cmd:
+                kpartx_del_attempts["n"] += 1
+                if kpartx_del_attempts["n"] == 1:
+                    return _cp(1, "", "device-mapper: remove ioctl failed: Device or resource busy")
+                return _cp(0)
+            return _cp(0)
+
+        master_info = uag.LvInfo("vg_raid0", "lv_game_master", "Vwi-a-tz--", "", "thinpool_game", 50.62, None)
+        with (
+            patch.object(uag, "run_capture", side_effect=fake_run_capture),
+            patch.object(uag, "get_lv_info", return_value=master_info),
+            patch.object(uag, "find_mounted_children", return_value=[]),
+            patch.object(
+                uag,
+                "probe_blkid_type",
+                side_effect=lambda d: "ntfs" if d.endswith("p1") else "",
+            ),
+            patch.object(uag, "get_blockdev_size", return_value=10**12),
+            patch.object(uag, "lookup_user_info", return_value=(1000, 1000, "/home/nasuser")),
+            patch.object(uag, "detect_ntfs_driver", return_value=("ntfs3", "iocharset=utf8")),
+            patch.object(uag.shutil, "which", side_effect=lambda name: f"/sbin/{name}"),
+            patch.object(uag.time, "sleep"),
+        ):
+            with uag.MasterVolumeMount(cfg, self.logger):
+                self.assertTrue(mounted_state["is_mounted"])
+
+        self.assertEqual(kpartx_del_attempts["n"], 2)
+
+    def test_master_mount_reports_other_mountpoint_and_open_lv_holders(self) -> None:
+        cfg = uag.OrchestratorConfig(mount_dir=self.tmp_path / "game_master_open")
+        open_master = uag.LvInfo("vg_raid0", "lv_game_master", "Vwi-aotz--", "", "thinpool_game", 50.62, None)
+
+        # Case 1: Partition mounted at a different mountpoint
+        with (
+            patch.object(uag, "is_mountpoint", return_value=False),
+            patch.object(uag, "get_lv_info", return_value=open_master),
+            patch.object(
+                uag,
+                "find_mounted_children",
+                return_value=[("/dev/mapper/vg_raid0-lv_game_masterp2", "/mnt/manual_ntfs")],
+            ),
+        ):
+            with self.assertRaises(uag.SafetyAbortError) as ctx:
+                with uag.MasterVolumeMount(cfg, self.logger):
+                    pass
+        self.assertIn("/mnt/manual_ntfs", str(ctx.exception))
+
+        # Case 2: Not mounted, held open by LIO backstore
+        fake_holders = uag.OpenLvHolders(
+            lio_backstores=[("iblock_0/game_master", "/dev/vg_raid0/lv_game_master")]
+        )
+        with (
+            patch.object(uag, "is_mountpoint", return_value=False),
+            patch.object(uag, "get_lv_info", return_value=open_master),
+            patch.object(uag, "find_mounted_children", return_value=[]),
+            patch.object(uag, "inspect_lv_holders", return_value=fake_holders),
+        ):
+            with self.assertRaises(uag.SafetyAbortError) as ctx2:
+                with uag.MasterVolumeMount(cfg, self.logger):
+                    pass
+        self.assertIn("lio-backstore: iblock_0/game_master", str(ctx2.exception))
+        self.assertIn("targetcli", str(ctx2.exception))
+
+    def test_master_iscsi_quiesce_detaches_idle_and_restores_wwn_and_pc_admin_acl(self) -> None:
+        cfg = uag.OrchestratorConfig(mount_dir=self.tmp_path / "mnt_master_iscsi")
+        cfgfs = self.tmp_path / "configfs_master"
+
+        storage_objects: list[_FakeBlockSO] = []
+        targets: list[_FakeTarget] = []
+
+        so_master = _FakeBlockSO(
+            name="game-master",
+            dev="/dev/vg_raid0/lv_game_master",
+            wwn="99999999-aaaa-bbbb-cccc-dddddddddddd",
+            attributes={"emulate_tpu": "1"},
+            registry=storage_objects,
+        )
+        t_master = _FakeTarget("iqn.2026-01.lan.nas-host:game-master")
+        tpg_master = _FakeTPG(t_master, tag=1)
+        lun_master = _FakeLUN(tpg_master, so_master, lun=0)
+        acl_admin = _FakeNodeACL("iqn.1991-05.com.microsoft:admin-pc")
+        _FakeMappedLUN(acl_admin, mapped_lun=0, tpg_lun=lun_master, write_protect=False)
+        tpg_master.node_acls.append(acl_admin)
+        targets.append(t_master)
+
+        # Simulate rtslib-fb LUN.delete() also deleting child MappedLUNs
+        orig_del = lun_master.delete
+
+        def del_lun_and_mapped() -> None:
+            orig_del()
+            for acl in tpg_master.node_acls:
+                for ml in list(acl.mapped_luns):
+                    if ml.tpg_lun is lun_master:
+                        ml.delete()
+
+        lun_master.delete = del_lun_and_mapped  # type: ignore[method-assign]
+
+        acl_dir = cfgfs / "iscsi" / t_master.wwn / "tpgt_1" / "acls" / acl_admin.node_wwn
+        acl_dir.mkdir(parents=True)
+        (acl_dir / "info").write_text("No active iSCSI Session for Initiator Endpoint\n", encoding="utf-8")
+
+        fake_rtslib = _make_fake_rtslib(storage_objects, targets)
+        closed_master = uag.LvInfo(
+            "vg_raid0", "lv_game_master", "Vwi-a-tz--", "", "thinpool_game", 50.6, None
+        )
+
+        # 1) Normal detach -> work -> restore without clone refresh (no save_to_file rewrite needed)
+        with (
+            patch.object(uag, "get_lv_info", return_value=closed_master),
+            patch.object(uag, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(uag, "is_mountpoint", return_value=False),
+            patch.object(uag, "find_mounted_children", return_value=[]),
+            patch.object(uag, "udev_settle"),
+        ):
+            with uag.MasterIscsiQuiesce(cfg, self.logger, rtslib_mod=fake_rtslib, configfs_root=cfgfs) as q:
+                self.assertTrue(q.has_detached)
+                self.assertEqual(storage_objects, [])
+                self.assertEqual(tpg_master.luns, [])
+                self.assertEqual(acl_admin.mapped_luns, [])
+                self.assertEqual(fake_rtslib.saved_count, 0)
+
+        self.assertEqual(len(storage_objects), 1)
+        restored = storage_objects[0]
+        self.assertEqual(restored.name, "game-master")
+        self.assertEqual(restored.wwn, "99999999-aaaa-bbbb-cccc-dddddddddddd")
+        self.assertEqual(restored.udev_path, "/dev/vg_raid0/lv_game_master")
+        self.assertEqual(restored.attributes.get("emulate_tpu"), "1")
+        self.assertEqual(len(tpg_master.luns), 1)
+        self.assertEqual(len(acl_admin.mapped_luns), 1)
+        self.assertEqual(acl_admin.mapped_luns[0].mapped_lun, 0)
+        self.assertFalse(acl_admin.mapped_luns[0].write_protect)
+        self.assertEqual(fake_rtslib.saved_count, 0)
+
+        # 2) If mark_lio_save_needed() was set (clones refreshed), save_to_file runs AFTER game-master is back
+        saved_so_names: list[list[str]] = []
+        orig_save = fake_rtslib.RTSRoot.save_to_file
+
+        def spy_save(self_root) -> None:
+            saved_so_names.append([s.name for s in storage_objects])
+            orig_save(self_root)
+
+        fake_rtslib.RTSRoot.save_to_file = spy_save  # type: ignore[method-assign]
+        with (
+            patch.object(uag, "get_lv_info", return_value=closed_master),
+            patch.object(uag, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(uag, "is_mountpoint", return_value=False),
+            patch.object(uag, "find_mounted_children", return_value=[]),
+            patch.object(uag, "udev_settle"),
+        ):
+            with uag.MasterIscsiQuiesce(cfg, self.logger, rtslib_mod=fake_rtslib, configfs_root=cfgfs) as q:
+                q.mark_lio_save_needed()
+
+        self.assertEqual(saved_so_names, [["game-master"]])
+
+    def test_master_iscsi_quiesce_aborts_when_pc_admin_connected(self) -> None:
+        cfg = uag.OrchestratorConfig()
+        cfgfs = self.tmp_path / "configfs_busy_admin"
+        storage_objects: list[_FakeBlockSO] = []
+        targets: list[_FakeTarget] = []
+
+        so_master = _FakeBlockSO(
+            name="game-master",
+            dev="/dev/vg_raid0/lv_game_master",
+            wwn="99999999-aaaa-bbbb-cccc-dddddddddddd",
+            registry=storage_objects,
+        )
+        t_master = _FakeTarget("iqn.2026-01.lan.nas-host:game-master")
+        tpg_master = _FakeTPG(t_master, tag=1)
+        _FakeLUN(tpg_master, so_master, lun=0)
+        acl_admin = _FakeNodeACL("iqn.1991-05.com.microsoft:admin-pc")
+        tpg_master.node_acls.append(acl_admin)
+        targets.append(t_master)
+
+        acl_dir = cfgfs / "iscsi" / t_master.wwn / "tpgt_1" / "acls" / acl_admin.node_wwn
+        acl_dir.mkdir(parents=True)
+        (acl_dir / "info").write_text(
+            "InitiatorName: iqn.1991-05.com.microsoft:admin-pc\n"
+            "Session State: TARG_SESS_STATE_LOGGED_IN\n",
+            encoding="utf-8",
+        )
+
+        fake_rtslib = _make_fake_rtslib(storage_objects, targets)
+        with self.assertRaises(uag.SafetyAbortError) as ctx:
+            with uag.MasterIscsiQuiesce(cfg, self.logger, rtslib_mod=fake_rtslib, configfs_root=cfgfs):
+                pass
+
+        self.assertIn("admin-pc", str(ctx.exception))
+        # Must NOT have detached the active backstore!
+        self.assertEqual(len(storage_objects), 1)
+        self.assertEqual(len(tpg_master.luns), 1)
+
+    def test_master_iscsi_quiesce_skips_reattach_if_tiny10_still_running(self) -> None:
+        cfg = uag.OrchestratorConfig()
+        cfgfs = self.tmp_path / "configfs_vm_stuck"
+        storage_objects: list[_FakeBlockSO] = []
+        targets: list[_FakeTarget] = []
+
+        so_master = _FakeBlockSO(
+            name="game-master",
+            dev="/dev/vg_raid0/lv_game_master",
+            registry=storage_objects,
+        )
+        t_master = _FakeTarget("iqn.2026-01.lan.nas-host:game-master")
+        tpg_master = _FakeTPG(t_master, tag=1)
+        _FakeLUN(tpg_master, so_master, lun=0)
+        targets.append(t_master)
+        (cfgfs / "iscsi" / t_master.wwn / "tpgt_1").mkdir(parents=True)
+
+        fake_rtslib = _make_fake_rtslib(storage_objects, targets)
+        closed_master = uag.LvInfo("vg_raid0", "lv_game_master", "Vwi-a-tz--", "", "thinpool_game", 50.6, None)
+
+        with (
+            patch.object(uag, "get_lv_info", return_value=closed_master),
+            patch.object(uag, "get_incus_vm_state", return_value="RUNNING"),
+            patch.object(uag, "is_mountpoint", return_value=False),
+            patch.object(uag, "find_mounted_children", return_value=[]),
+            patch.object(uag, "udev_settle"),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                with uag.MasterIscsiQuiesce(cfg, self.logger, rtslib_mod=fake_rtslib, configfs_root=cfgfs):
+                    pass
+
+        self.assertIn("not quiescent", str(ctx.exception))
+        self.assertEqual(storage_objects, [])
+        self.assertEqual(fake_rtslib.saved_count, 0)
+
+    def test_master_iscsi_quiesce_dry_run_and_verify_quiescent_allows_idle_lio(self) -> None:
+        cfg = uag.OrchestratorConfig(dry_run=True)
+        cfgfs = self.tmp_path / "configfs_dry"
+        storage_objects: list[_FakeBlockSO] = []
+        targets: list[_FakeTarget] = []
+
+        so_master = _FakeBlockSO(
+            name="game-master",
+            dev="/dev/vg_raid0/lv_game_master",
+            registry=storage_objects,
+        )
+        t_master = _FakeTarget("iqn.2026-01.lan.nas-host:game-master")
+        tpg_master = _FakeTPG(t_master, tag=1)
+        _FakeLUN(tpg_master, so_master, lun=0)
+        targets.append(t_master)
+        (cfgfs / "iscsi" / t_master.wwn / "tpgt_1").mkdir(parents=True)
+
+        fake_rtslib = _make_fake_rtslib(storage_objects, targets)
+        open_master = uag.LvInfo("vg_raid0", "lv_game_master", "Vwi-aotz--", "", "thinpool_game", 50.6, None)
+        only_lio = uag.OpenLvHolders(
+            lio_backstores=[("iblock_0/game-master", "/dev/vg_raid0/lv_game_master")]
+        )
+
+        with (
+            patch.object(uag, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(uag, "is_mountpoint", return_value=False),
+            patch.object(uag, "find_mounted_children", return_value=[]),
+            patch.object(uag, "get_lv_info", return_value=open_master),
+            patch.object(uag, "inspect_lv_holders", return_value=only_lio),
+        ):
+            with uag.MasterIscsiQuiesce(cfg, self.logger, rtslib_mod=fake_rtslib, configfs_root=cfgfs) as q:
+                self.assertFalse(q.has_detached)
+                self.assertTrue(q.dry_run_would_detach)
+                self.assertEqual(len(storage_objects), 1)
+                uag.verify_master_quiescent(cfg, allow_dry_run_lio_open=q.dry_run_would_detach)
+
+    def test_clone_refresh_defers_lio_save_when_requested(self) -> None:
+        cfg = uag.OrchestratorConfig(clones=("lv_game_pc1",))
+        cfgfs = self.tmp_path / "configfs_defer"
+        storage_objects: list[_FakeBlockSO] = []
+        targets: list[_FakeTarget] = []
+
+        so1 = _FakeBlockSO(
+            name="game-pc1",
+            dev="/dev/vg_raid0/lv_game_pc1",
+            wwn="11111111-2222-3333-4444-555555555555",
+            registry=storage_objects,
+        )
+        t1 = _FakeTarget("iqn.2026-11.lan.nas:game-pc1")
+        tpg1 = _FakeTPG(t1, tag=1)
+        _FakeLUN(tpg1, so1, lun=0)
+        targets.append(t1)
+        (cfgfs / "iscsi" / t1.wwn / "tpgt_1").mkdir(parents=True)
+
+        fake_rtslib = _make_fake_rtslib(storage_objects, targets)
+        closed_clone = uag.LvInfo(
+            "vg_raid0", "lv_game_pc1", "Vwi-a-tz--", "lv_game_master", "thinpool_game", 44.4, None
+        )
+        with (
+            patch.object(uag, "run_capture", return_value=_cp(0)),
+            patch.object(uag, "get_lv_info", return_value=closed_clone),
+        ):
+            res = uag._refresh_clone_via_lio(
+                cfg,
+                "lv_game_pc1",
+                self.logger,
+                fake_rtslib,
+                cfgfs,
+                defer_lio_save=True,
+            )
+
+        assert res is not None
+        self.assertEqual(res.status, "OK")
+        self.assertEqual(fake_rtslib.saved_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

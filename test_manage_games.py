@@ -257,6 +257,107 @@ class TestManageGames(unittest.TestCase):
             ],
         )
 
+    def test_aborts_cleanly_without_traceback_when_master_lv_open(self) -> None:
+        cfg = uag.OrchestratorConfig(log_dir=self.tmp_path / "logs")
+        args = mg.build_arg_parser().parse_args([])
+        healthy_pool = uag.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 48.94, 26.12)
+
+        class FailingOpenMount:
+            def __init__(self, _cfg, _logger) -> None:
+                pass
+
+            def __enter__(self) -> Path:
+                raise uag.SafetyAbortError(
+                    "Master LV vg_raid0/lv_game_master is currently open (attr=Vwi-aotz--). "
+                    "Detected holder(s): dm-holder: vg_raid0-lv_game_masterp1 (/dev/dm-10)."
+                )
+
+            def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                pass
+
+        with (
+            patch.object(mg.os, "geteuid", return_value=0),
+            patch.object(uag, "get_lv_info", return_value=healthy_pool),
+            patch.object(uag, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(uag, "MasterVolumeMount", FailingOpenMount),
+            patch.object(uag, "verify_master_quiescent") as mock_quiescent,
+        ):
+            rc = mg.run_manager(cfg, args, self.logger)
+
+        self.assertEqual(rc, 1)
+        mock_quiescent.assert_not_called()
+        self.assertTrue(
+            any("[ABORT] Master LV vg_raid0/lv_game_master is currently open" in ln for ln in self.logger.lines)
+        )
+
+    def test_quiesces_master_iscsi_around_mount_and_defers_save_for_clones(self) -> None:
+        mnt = self.tmp_path / "mnt_hoyo_iscsi"
+        (mnt / "hoyo").mkdir(parents=True)
+        cfg = uag.OrchestratorConfig(mount_dir=mnt, log_dir=self.tmp_path / "logs")
+        events: list[str] = []
+
+        class FakeMasterIscsi:
+            def __init__(self, _cfg, _logger) -> None:
+                self.has_detached = False
+
+            def __enter__(self):
+                self.has_detached = True
+                events.append("iscsi_detach")
+                return self
+
+            def mark_lio_save_needed(self) -> None:
+                events.append("mark_lio_save_needed")
+
+            def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                events.append("iscsi_restore")
+
+        class FakeMount:
+            def __init__(self, _cfg, _logger) -> None:
+                pass
+
+            def __enter__(self) -> Path:
+                events.append("mount")
+                return mnt
+
+            def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                events.append("unmount")
+
+        args = mg.build_arg_parser().parse_args(
+            ["--install-hoyo", "nap_global", "--refresh-clones"]
+        )
+        healthy_pool = uag.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 48.94, 26.12)
+
+        def fake_refresh(_c, _l, defer_lio_save: bool = False):
+            events.append(f"refresh_clones:defer={defer_lio_save}")
+            return [uag.StepResult("lv_game_pc1", "OK", "ok")]
+
+        with (
+            patch.object(mg.os, "geteuid", return_value=0),
+            patch.object(uag, "get_lv_info", return_value=healthy_pool),
+            patch.object(uag, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(uag, "MasterIscsiQuiesce", FakeMasterIscsi),
+            patch.object(uag, "MasterVolumeMount", FakeMount),
+            patch.object(uag, "verify_master_quiescent", side_effect=lambda _c: events.append("quiescent")),
+            patch.object(uag, "refresh_all_clones", side_effect=fake_refresh),
+            patch.object(mg, "run_user_interactive", side_effect=lambda *a, **kw: (events.append("install_hoyo"), 0)[1]),
+        ):
+            rc = mg.run_manager(cfg, args, self.logger)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            events,
+            [
+                "iscsi_detach",
+                "mount",
+                "install_hoyo",
+                "unmount",
+                "quiescent",
+                "refresh_clones:defer=True",
+                "mark_lio_save_needed",
+                "iscsi_restore",
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,7 +6,7 @@ Safely mounts `vg_raid0/lv_game_master` on `/mnt/game_master` (after verifying
 `tiny10` is STOPPED and acquiring the shared updater lock), gives you an
 interactive menu to install or manage **Steam** and **HoYoPlay** games as
 `nasuser`, and ALWAYS cleanly flushes, unmounts `/mnt/game_master`, and
-detaches `kpartx`/`losetup` partition mappings on exit (or Ctrl+C / SIGTERM).
+detaches `kpartx`/`losetup` partition mappings on exit (or Ctrl+C / SIGTERM / SIGHUP).
 
 Optionally offers to refresh idle iSCSI thin clones (`lv_game_pc1..3`) after
 the master volume has been safely unmounted.
@@ -628,70 +628,94 @@ def run_manager(
         return 1
 
     prev_sigterm = signal.getsignal(signal.SIGTERM)
+    has_sighup = hasattr(signal, "SIGHUP")
+    prev_sighup = signal.getsignal(signal.SIGHUP) if has_sighup else None
+    install_sighup = has_sighup and prev_sighup != signal.SIG_IGN
 
-    def _handle_sigterm(signum, frame):  # pragma: no cover - signal path
+    def _handle_term_signal(signum, frame):  # pragma: no cover - signal path
         raise SystemExit(128 + signum)
 
-    signal.signal(signal.SIGTERM, _handle_sigterm)
+    signal.signal(signal.SIGTERM, _handle_term_signal)
+    if install_sighup:
+        signal.signal(signal.SIGHUP, _handle_term_signal)
 
     rc = 0
     changed = False
     try:
-        with uag.MasterVolumeMount(cfg, logger) as mnt:
-            if args.install_steam:
-                steam_dir = uag.resolve_case_insensitive_subdir(mnt, cfg.steam_subdir)
-                rc = run_steam_install_cli(
-                    cfg,
-                    steam_dir,
-                    str(args.install_steam).strip(),
-                    branch=args.branch,
-                    validate=args.validate,
-                )
-                changed = rc == 0
-            elif args.install_hoyo:
-                hoyo_dir = uag.resolve_case_insensitive_subdir(mnt, cfg.hoyo_subdir)
-                rc = run_hoyo_install_cli(
-                    cfg,
-                    hoyo_dir,
-                    str(args.install_hoyo).strip(),
-                    audio_langs=args.audio,
-                )
-                changed = rc == 0
-            else:
-                initial_area = "steam" if args.steam else ("hoyo" if args.hoyo else None)
-                changed = interactive_main_menu(cfg, mnt, logger, initial_area=initial_area)
-    except KeyboardInterrupt:
-        logger.log("\n[WARN] Interrupted — drive safely unmounted.")
-        rc = 130
+        with uag.MasterIscsiQuiesce(cfg, logger) as master_iscsi:
+            try:
+                with uag.MasterVolumeMount(cfg, logger) as mnt:
+                    if args.install_steam:
+                        steam_dir = uag.resolve_case_insensitive_subdir(mnt, cfg.steam_subdir)
+                        rc = run_steam_install_cli(
+                            cfg,
+                            steam_dir,
+                            str(args.install_steam).strip(),
+                            branch=args.branch,
+                            validate=args.validate,
+                        )
+                        changed = rc == 0
+                    elif args.install_hoyo:
+                        hoyo_dir = uag.resolve_case_insensitive_subdir(mnt, cfg.hoyo_subdir)
+                        rc = run_hoyo_install_cli(
+                            cfg,
+                            hoyo_dir,
+                            str(args.install_hoyo).strip(),
+                            audio_langs=args.audio,
+                        )
+                        changed = rc == 0
+                    else:
+                        initial_area = "steam" if args.steam else ("hoyo" if args.hoyo else None)
+                        changed = interactive_main_menu(cfg, mnt, logger, initial_area=initial_area)
+            except KeyboardInterrupt:
+                logger.log("\n[WARN] Interrupted — drive safely unmounted.")
+                rc = 130
+
+            # Confirm master LV is completely unmounted and closed after exiting MasterVolumeMount
+            try:
+                uag.verify_master_quiescent(cfg)
+                logger.log(f"[SAFE] Verified {cfg.master_dev_path} is unmounted and closed.")
+            except uag.SafetyAbortError as exc:
+                raise RuntimeError(f"Master volume did not quiesce cleanly: {exc}") from exc
+
+            # Optionally refresh idle PC clones now that lv_game_master is closed
+            should_refresh = False
+            if args.refresh_clones:
+                should_refresh = True
+            elif args.no_refresh_clones or rc not in (0,):
+                should_refresh = False
+            elif changed and sys.stdin.isatty() and sys.stdout.isatty():
+                try:
+                    should_refresh = prompt_yes_no(
+                        f"\nRefresh idle PC thin clones ({', '.join(cfg.clones)}) now?",
+                        default=False,
+                    )
+                except KeyboardInterrupt:
+                    logger.log("\n[WARN] Interrupted before clone refresh.")
+                    rc = 130
+                    should_refresh = False
+
+            if should_refresh:
+                if master_iscsi.has_detached:
+                    results = uag.refresh_all_clones(cfg, logger, defer_lio_save=True)
+                else:
+                    results = uag.refresh_all_clones(cfg, logger)
+                for r in results:
+                    logger.log(f"  Clone | {r.name:<14} | {r.status:<8} | {r.detail}")
+                if any(r.status == "OK" for r in results):
+                    master_iscsi.mark_lio_save_needed()
+                if any(r.status == "FAILED" for r in results):
+                    rc = 1
+    except uag.SafetyAbortError as exc:
+        logger.log(f"[ABORT] {exc}")
+        return 1
+    except RuntimeError as exc:
+        logger.log(f"[ERROR] {exc}")
+        return 1
     finally:
         signal.signal(signal.SIGTERM, prev_sigterm)
-
-    # Confirm master LV is completely unmounted and closed after exiting MasterVolumeMount
-    try:
-        uag.verify_master_quiescent(cfg)
-        logger.log(f"[SAFE] Verified {cfg.master_dev_path} is unmounted and closed.")
-    except uag.SafetyAbortError as exc:
-        logger.log(f"[ERROR] Master volume did not quiesce cleanly: {exc}")
-        return 1
-
-    # Optionally refresh idle PC clones now that lv_game_master is closed
-    should_refresh = False
-    if args.refresh_clones:
-        should_refresh = True
-    elif args.no_refresh_clones or rc not in (0,):
-        should_refresh = False
-    elif changed and sys.stdin.isatty() and sys.stdout.isatty():
-        should_refresh = prompt_yes_no(
-            f"\nRefresh idle PC thin clones ({', '.join(cfg.clones)}) now?",
-            default=False,
-        )
-
-    if should_refresh:
-        results = uag.refresh_all_clones(cfg, logger)
-        for r in results:
-            logger.log(f"  Clone | {r.name:<14} | {r.status:<8} | {r.detail}")
-        if any(r.status == "FAILED" for r in results):
-            rc = 1
+        if install_sighup and prev_sighup is not None:
+            signal.signal(signal.SIGHUP, prev_sighup)
 
     return rc
 

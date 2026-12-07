@@ -46,6 +46,7 @@ import pwd
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -102,6 +103,27 @@ class LvInfo:
     @property
     def dev_path(self) -> str:
         return f"/dev/{self.vg}/{self.lv}"
+
+
+@dataclass
+class OpenLvHolders:
+    mounts: list[tuple[str, str]] = field(default_factory=list)
+    dm_holders: list[tuple[str, str]] = field(default_factory=list)
+    loop_devs: list[tuple[str, str]] = field(default_factory=list)
+    lio_backstores: list[tuple[str, str]] = field(default_factory=list)
+    tgt_luns: list[str] = field(default_factory=list)
+    processes: list[tuple[int, str, str]] = field(default_factory=list)
+
+    @property
+    def any_found(self) -> bool:
+        return bool(
+            self.mounts
+            or self.dm_holders
+            or self.loop_devs
+            or self.lio_backstores
+            or self.tgt_luns
+            or self.processes
+        )
 
 
 @dataclass
@@ -570,6 +592,287 @@ def find_mounted_children(dev_path: str) -> list[tuple[str, str]]:
     return mounted
 
 
+def find_sysfs_dm_holders(
+    dev_path: str,
+    sys_block_root: Path = Path("/sys/block"),
+) -> list[tuple[str, str]]:
+    """Return [(dm_name, kernel_name)] for block devices holding `dev_path` in sysfs."""
+    try:
+        real_name = Path(os.path.realpath(dev_path)).name
+    except OSError:
+        real_name = Path(dev_path).name
+    holders_dir = sys_block_root / real_name / "holders"
+    if not holders_dir.is_dir():
+        return []
+    found: list[tuple[str, str]] = []
+    try:
+        entries = sorted(holders_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+    for entry in entries:
+        kernel_name = entry.name
+        dm_name = _read_text_safe(sys_block_root / kernel_name / "dm" / "name") or kernel_name
+        found.append((dm_name, kernel_name))
+    return found
+
+
+def find_loop_holders(
+    vg: str,
+    lv: str,
+    sys_block_root: Path = Path("/sys/block"),
+) -> list[tuple[str, str]]:
+    """Return [(/dev/loopN, backing_file)] for loop devices backed by `<vg>/<lv>`."""
+    target_ids = clone_dev_identities(vg, lv)
+    found: list[tuple[str, str]] = []
+    seen_loops: set[str] = set()
+
+    if sys_block_root.is_dir():
+        try:
+            loop_dirs = sorted(sys_block_root.glob("loop*"), key=lambda p: p.name)
+        except OSError:
+            loop_dirs = []
+        for loop_dir in loop_dirs:
+            backing = _read_text_safe(loop_dir / "loop" / "backing_file")
+            if not backing:
+                continue
+            clean_backing = backing[:-10] if backing.endswith(" (deleted)") else backing
+            if target_ids & canonical_dev_identities(clean_backing):
+                loop_dev = f"/dev/{loop_dir.name}"
+                seen_loops.add(loop_dev)
+                found.append((loop_dev, backing))
+
+    if not found and sys_block_root == Path("/sys/block") and shutil.which("losetup"):
+        res = run_capture(["losetup", "-O", "NAME,BACK-FILE", "-n"], timeout=15)
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                parts = line.strip().split(None, 1)
+                if len(parts) < 2:
+                    continue
+                loop_dev, backing = parts[0].strip(), parts[1].strip()
+                if loop_dev in seen_loops:
+                    continue
+                clean_backing = backing[:-10] if backing.endswith(" (deleted)") else backing
+                if target_ids & canonical_dev_identities(clean_backing):
+                    seen_loops.add(loop_dev)
+                    found.append((loop_dev, backing))
+
+    return found
+
+
+def find_lio_backstore_holders(
+    vg: str,
+    lv: str,
+    configfs_root: Path = Path("/sys/kernel/config/target"),
+) -> list[tuple[str, str]]:
+    """Return [(hba/name, udev_path)] for LIO configfs backstores referencing `<vg>/<lv>`."""
+    core_dir = configfs_root / "core"
+    if not core_dir.is_dir():
+        return []
+    target_ids = clone_dev_identities(vg, lv)
+    found: list[tuple[str, str]] = []
+    try:
+        hba_dirs = sorted(core_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+    for hba_dir in hba_dirs:
+        if not hba_dir.is_dir():
+            continue
+        try:
+            so_dirs = sorted(hba_dir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for so_dir in so_dirs:
+            if not so_dir.is_dir():
+                continue
+            udev_path = _read_text_safe(so_dir / "udev_path")
+            if udev_path and (target_ids & canonical_dev_identities(udev_path)):
+                found.append((f"{hba_dir.name}/{so_dir.name}", udev_path))
+    return found
+
+
+def find_tgt_holders(vg: str, lv: str) -> list[str]:
+    """Return list of tgt LUN descriptions referencing `<vg>/<lv>`."""
+    if not shutil.which("tgtadm"):
+        return []
+    res = run_capture(["tgtadm", "--lld", "iscsi", "--op", "show", "--mode", "target"], timeout=10)
+    if res.returncode != 0:
+        return []
+    target_ids = clone_dev_identities(vg, lv)
+    return [
+        f"tid={spec.tid}/lun={spec.lun} ({spec.target_iqn})"
+        for spec in parse_tgtadm_targets(res.stdout)
+        if target_ids & canonical_dev_identities(spec.backing_store)
+    ]
+
+
+def find_process_holders(
+    dev_paths: list[str],
+    proc_root: Path = Path("/proc"),
+) -> list[tuple[int, str, str]]:
+    """Return [(pid, comm, fd_target)] for userspace processes holding any of `dev_paths` open."""
+    if not proc_root.is_dir():
+        return []
+    target_paths: set[str] = set()
+    target_rdevs: set[int] = set()
+    for p in dev_paths:
+        target_paths.update(canonical_dev_identities(p))
+        try:
+            st = os.stat(p)
+            if stat.S_ISBLK(st.st_mode):
+                target_rdevs.add(st.st_rdev)
+        except OSError:
+            pass
+
+    if not target_paths and not target_rdevs:
+        return []
+
+    my_pid = os.getpid()
+    found: list[tuple[int, str, str]] = []
+    try:
+        proc_entries = list(proc_root.iterdir())
+    except OSError:
+        return []
+
+    for proc_dir in proc_entries:
+        if not proc_dir.name.isdigit():
+            continue
+        pid = int(proc_dir.name)
+        if pid == my_pid:
+            continue
+        fd_dir = proc_dir / "fd"
+        try:
+            fds = list(fd_dir.iterdir())
+        except OSError:
+            continue
+        for fd_entry in fds:
+            try:
+                link = os.readlink(fd_entry)
+            except OSError:
+                continue
+            clean_link = link[:-10] if link.endswith(" (deleted)") else link
+            matched = clean_link in target_paths
+            if not matched and target_rdevs and clean_link.startswith(("/dev/", "/run/", "/var/", "/tmp/")):
+                try:
+                    fd_st = os.stat(fd_entry)
+                    matched = stat.S_ISBLK(fd_st.st_mode) and fd_st.st_rdev in target_rdevs
+                except OSError:
+                    matched = False
+            if matched:
+                comm = _read_text_safe(proc_dir / "comm") or "unknown"
+                found.append((pid, comm, link))
+                break
+
+    found.sort(key=lambda item: item[0])
+    return found
+
+
+def inspect_lv_holders(
+    vg: str,
+    lv: str,
+    sys_block_root: Path = Path("/sys/block"),
+    configfs_root: Path = Path("/sys/kernel/config/target"),
+    proc_root: Path = Path("/proc"),
+) -> OpenLvHolders:
+    """Read-only inspection of mounts, DM/kpartx maps, loops, iSCSI backstores, and processes holding `<vg>/<lv>`."""
+    dev_path = f"/dev/{vg}/{lv}"
+    dm_holders = find_sysfs_dm_holders(dev_path, sys_block_root=sys_block_root)
+    loop_devs = find_loop_holders(vg, lv, sys_block_root=sys_block_root)
+
+    mounts = list(find_mounted_children(dev_path))
+    seen_mounts = set(mounts)
+    for loop_dev, _backing in loop_devs:
+        for item in find_mounted_children(loop_dev):
+            if item not in seen_mounts:
+                seen_mounts.add(item)
+                mounts.append(item)
+
+    lio_backstores = find_lio_backstore_holders(vg, lv, configfs_root=configfs_root)
+    tgt_luns = find_tgt_holders(vg, lv)
+
+    proc_targets = [dev_path, lv_mapper_path(vg, lv)]
+    for dm_name, kernel_name in dm_holders:
+        proc_targets.append(f"/dev/{kernel_name}")
+        proc_targets.append(f"/dev/mapper/{dm_name}")
+    for loop_dev, _backing in loop_devs:
+        proc_targets.append(loop_dev)
+    processes = find_process_holders(proc_targets, proc_root=proc_root)
+
+    return OpenLvHolders(
+        mounts=mounts,
+        dm_holders=dm_holders,
+        loop_devs=loop_devs,
+        lio_backstores=lio_backstores,
+        tgt_luns=tgt_luns,
+        processes=processes,
+    )
+
+
+def format_open_lv_error(
+    vg: str,
+    lv: str,
+    attr: str,
+    vm_name: str = DEFAULT_VM_NAME,
+    holders: OpenLvHolders | None = None,
+) -> str:
+    """Build an actionable diagnostic message explaining why `<vg>/<lv>` is open."""
+    dev_path = f"/dev/{vg}/{lv}"
+    info = holders if holders is not None else inspect_lv_holders(vg, lv)
+    base = f"Master LV {vg}/{lv} is currently open (attr={attr})."
+
+    if not info.any_found:
+        return (
+            f"{base} No userspace/DM/loop/iSCSI holder was automatically identified. "
+            f"Ensure {vm_name} is stopped and inspect active holders with: "
+            f"`sudo lsblk {dev_path}`, `sudo dmsetup ls --tree`, `sudo losetup -a`, "
+            f"`sudo targetcli ls /backstores`, and `sudo lsof {dev_path}` "
+            f"(if stale kpartx maps remain, run `sudo kpartx -dvs {dev_path}`)."
+        )
+
+    details: list[str] = []
+    hints: list[str] = []
+
+    if info.mounts:
+        desc = ", ".join(f"{d}->{m}" for d, m in info.mounts)
+        details.append(f"mounted: {desc}")
+        mnt_args = " ".join(m for _, m in info.mounts)
+        hints.append(f"unmount first (`sudo umount {mnt_args}`)")
+
+    if info.dm_holders:
+        desc = ", ".join(f"{name} (/dev/{kern})" for name, kern in info.dm_holders)
+        details.append(f"dm-holder: {desc}")
+        escaped_prefix = f"{vg.replace('-', '--')}-{lv.replace('-', '--')}"
+        if any(name.startswith(escaped_prefix) for name, _ in info.dm_holders):
+            hints.append(f"detach partition maps (`sudo kpartx -dvs {dev_path}`)")
+        else:
+            dm_names = " ".join(name for name, _ in info.dm_holders)
+            hints.append(f"remove DM holder(s) (`sudo dmsetup remove {dm_names}`)")
+
+    if info.loop_devs:
+        desc = ", ".join(f"{loop} ({backing})" for loop, backing in info.loop_devs)
+        details.append(f"loop: {desc}")
+        loop_args = " ".join(loop for loop, _ in info.loop_devs)
+        hints.append(f"detach loop device(s) (`sudo losetup -d {loop_args}`)")
+
+    if info.lio_backstores:
+        desc = ", ".join(name for name, _ in info.lio_backstores)
+        details.append(f"lio-backstore: {desc}")
+        hints.append(
+            f"remove the LIO backstore pointing to {vg}/{lv} in `targetcli` "
+            "(only thin clones should be exposed via iSCSI)"
+        )
+
+    if info.tgt_luns:
+        details.append(f"tgt-lun: {', '.join(info.tgt_luns)}")
+        hints.append(f"remove the tgt LUN referencing {vg}/{lv} via `tgtadm`")
+
+    if info.processes:
+        desc = ", ".join(f"{comm} (pid {pid})" for pid, comm, _ in info.processes)
+        details.append(f"process: {desc}")
+        hints.append(f"stop the process(es) holding {dev_path} (e.g. VM '{vm_name}' or disk tool)")
+
+    return f"{base} Detected holder(s): {'; '.join(details)}. Remediation: {'; '.join(hints)}."
+
+
 def udev_settle() -> None:
     if shutil.which("udevadm"):
         run_capture(["udevadm", "settle"], timeout=30)
@@ -719,18 +1022,20 @@ class MasterVolumeMount:
             raise SafetyAbortError(
                 f"Master LV {self.cfg.vg}/{self.cfg.master_lv} is inactive (attr={lv_info.attr})."
             )
-        if lv_info.is_open:
-            raise SafetyAbortError(
-                f"Master LV {self.cfg.vg}/{self.cfg.master_lv} is currently open "
-                f"(attr={lv_info.attr}). Ensure {self.cfg.vm_name} is stopped and no manual "
-                f"partition mappings remain (`sudo kpartx -dvs {master_dev}`)."
-            )
-
         mounted_kids = find_mounted_children(master_dev)
         if mounted_kids:
             desc = ", ".join(f"{d}->{m}" for d, m in mounted_kids)
             raise SafetyAbortError(
                 f"Master LV {master_dev} already has mounted partition(s): {desc}"
+            )
+        if lv_info.is_open:
+            raise SafetyAbortError(
+                format_open_lv_error(
+                    self.cfg.vg,
+                    self.cfg.master_lv,
+                    lv_info.attr,
+                    vm_name=self.cfg.vm_name,
+                )
             )
 
         try:
@@ -773,6 +1078,8 @@ class MasterVolumeMount:
         if shutil.which("kpartx"):
             res = run_capture(["kpartx", "-avs", master_dev], timeout=30)
             if res.returncode != 0:
+                if find_sysfs_dm_holders(master_dev):
+                    self.mapper_mode = "kpartx"
                 raise RuntimeError(
                     f"kpartx failed on {master_dev}: {(res.stderr or res.stdout).strip()}"
                 )
@@ -869,26 +1176,48 @@ class MasterVolumeMount:
         if not self.mounted:
             udev_settle()
             if self.mapper_mode == "kpartx":
-                res = run_capture(["kpartx", "-dvs", self.cfg.master_dev_path], timeout=30)
-                if res.returncode != 0:
-                    errors.append(
-                        f"kpartx -dvs {self.cfg.master_dev_path} failed: "
-                        f"{(res.stderr or res.stdout).strip()}"
+                detached = False
+                last_kpartx_err = ""
+                for attempt in range(1, 4):
+                    res = run_capture(["kpartx", "-dvs", self.cfg.master_dev_path], timeout=30)
+                    if res.returncode == 0:
+                        detached = True
+                        break
+                    last_kpartx_err = (res.stderr or res.stdout).strip()
+                    self.logger.log(
+                        f"[MOUNT] kpartx -dvs attempt {attempt}/3 busy ({last_kpartx_err}); retrying..."
                     )
-                else:
+                    udev_settle()
+                    time.sleep(1)
+                if detached:
                     self.mapper_mode = "none"
                     udev_settle()
-            elif self.mapper_mode == "losetup" and self.loop_dev:
-                res = run_capture(["losetup", "-d", self.loop_dev], timeout=30)
-                if res.returncode != 0:
-                    errors.append(
-                        f"losetup -d {self.loop_dev} failed: "
-                        f"{(res.stderr or res.stdout).strip()}"
-                    )
                 else:
+                    errors.append(
+                        f"kpartx -dvs {self.cfg.master_dev_path} failed: {last_kpartx_err}"
+                    )
+            elif self.mapper_mode == "losetup" and self.loop_dev:
+                detached = False
+                last_loop_err = ""
+                for attempt in range(1, 4):
+                    res = run_capture(["losetup", "-d", self.loop_dev], timeout=30)
+                    if res.returncode == 0:
+                        detached = True
+                        break
+                    last_loop_err = (res.stderr or res.stdout).strip()
+                    self.logger.log(
+                        f"[MOUNT] losetup -d {self.loop_dev} attempt {attempt}/3 busy ({last_loop_err}); retrying..."
+                    )
+                    udev_settle()
+                    time.sleep(1)
+                if detached:
                     self.loop_dev = None
                     self.mapper_mode = "none"
                     udev_settle()
+                else:
+                    errors.append(
+                        f"losetup -d {self.loop_dev} failed: {last_loop_err}"
+                    )
 
         if errors:
             raise RuntimeError("Teardown error(s): " + "; ".join(errors))
@@ -951,7 +1280,10 @@ def run_steam_update(cfg: OrchestratorConfig, mount_dir: Path, logger: RunLogger
     return StepResult("Steam", "FAILED", f"Exit code {rc} ({steam_dir})")
 
 
-def verify_master_quiescent(cfg: OrchestratorConfig) -> None:
+def verify_master_quiescent(
+    cfg: OrchestratorConfig,
+    allow_dry_run_lio_open: bool = False,
+) -> None:
     """Ensure tiny10 is STOPPED and lv_game_master is completely unmounted & closed."""
     vm_state = get_incus_vm_state(cfg.vm_name, cfg.run_as_user)
     if vm_state != "STOPPED":
@@ -968,8 +1300,25 @@ def verify_master_quiescent(cfg: OrchestratorConfig) -> None:
     if lv_info is None:
         raise SafetyAbortError(f"Master LV {cfg.vg}/{cfg.master_lv} not found.")
     if lv_info.is_open:
+        if cfg.dry_run and allow_dry_run_lio_open:
+            holders = inspect_lv_holders(cfg.vg, cfg.master_lv)
+            only_lio = (
+                bool(holders.lio_backstores)
+                and not holders.mounts
+                and not holders.dm_holders
+                and not holders.loop_devs
+                and not holders.tgt_luns
+                and not holders.processes
+            )
+            if only_lio:
+                return
         raise SafetyAbortError(
-            f"Master LV {cfg.vg}/{cfg.master_lv} is still open (attr={lv_info.attr})."
+            format_open_lv_error(
+                cfg.vg,
+                cfg.master_lv,
+                lv_info.attr,
+                vm_name=cfg.vm_name,
+            )
         )
 
 
@@ -1199,20 +1548,19 @@ def recreate_thin_snapshot(
     udev_settle()
 
 
-def _refresh_clone_via_lio(
-    cfg: OrchestratorConfig,
-    clone_lv: str,
-    logger: RunLogger,
+def _collect_lio_backups_for_lv(
+    vg: str,
+    lv_name: str,
     rtslib_mod: Any,
     configfs_root: Path = Path("/sys/kernel/config/target"),
-) -> StepResult | None:
+) -> tuple[list[tuple[Any, list[Any], LioStorageBackup]], list[str]]:
     """
-    If LIO (`rtslib_fb`) exposes `clone_lv`, check active sessions, detach LUN+backstore,
-    recreate LVM thin snapshot, and restore exact backstore (including WWN) + LUNs.
-    Returns None if no LIO storage object references `clone_lv`.
+    Find all LIO storage objects referencing `<vg>/<lv_name>`, collect full backup
+    specs (including WWN, attributes, LUNs, and NodeACL MappedLUNs), and detect any
+    active iSCSI sessions across attached TPGs.
     """
     root = rtslib_mod.RTSRoot()
-    target_ids = clone_dev_identities(cfg.vg, clone_lv)
+    target_ids = clone_dev_identities(vg, lv_name)
 
     matched_sos: list[Any] = []
     for so in list(root.storage_objects):
@@ -1223,7 +1571,7 @@ def _refresh_clone_via_lio(
             matched_sos.append(so)
 
     if not matched_sos:
-        return None
+        return [], []
 
     # Build a lookup of all LUNs attached to each storage object by traversing
     # root.targets -> target.tpgs -> tpg.luns (works across all rtslib-fb versions).
@@ -1237,7 +1585,6 @@ def _refresh_clone_via_lio(
                 key = (str(getattr(lun_so, "plugin", "")), str(getattr(lun_so, "name", "")))
                 luns_by_so.setdefault(key, []).append((target, tpg, lun))
 
-    # Gather backup specs & check active iSCSI sessions across every attached TPG
     backups: list[tuple[Any, list[Any], LioStorageBackup]] = []
     active_reasons: list[str] = []
 
@@ -1245,8 +1592,8 @@ def _refresh_clone_via_lio(
         so_dump = so.dump() if hasattr(so, "dump") else {}
         plugin = str(getattr(so, "plugin", so_dump.get("plugin", "block")))
         name = str(getattr(so, "name", so_dump.get("name", "")))
-        raw_dev = str(getattr(so, "udev_path", so_dump.get("dev", f"/dev/{cfg.vg}/{clone_lv}")))
-        dev = _normalize_clone_backing_dev(raw_dev, cfg.vg, clone_lv)
+        raw_dev = str(getattr(so, "udev_path", so_dump.get("dev", f"/dev/{vg}/{lv_name}")))
+        dev = _normalize_clone_backing_dev(raw_dev, vg, lv_name)
         wwn = getattr(so, "wwn", so_dump.get("wwn"))
         readonly = bool(so_dump.get("readonly", False))
         write_back = bool(so_dump.get("write_back", False))
@@ -1319,6 +1666,222 @@ def _refresh_clone_via_lio(
             )
         )
 
+    return backups, active_reasons
+
+
+class MasterIscsiQuiesce:
+    """
+    If `vg_raid0/lv_game_master` is exported via an LIO iSCSI backstore (for example,
+    an admin target for `admin-pc`), verify zero active iSCSI sessions exist,
+    temporarily detach the LUN + backstore across host-mount / VM-update / clone-refresh
+    phases (without overwriting saveconfig.json while detached), and re-attach it with
+    its exact original WWN, attributes, and ACL MappedLUNs on exit.
+    """
+
+    def __init__(
+        self,
+        cfg: OrchestratorConfig,
+        logger: RunLogger,
+        rtslib_mod: Any | None = None,
+        configfs_root: Path = Path("/sys/kernel/config/target"),
+    ) -> None:
+        self.cfg = cfg
+        self.logger = logger
+        self._explicit_rtslib = rtslib_mod
+        self._rtslib_mod: Any | None = None
+        self.configfs_root = configfs_root
+        self._detached: list[LioStorageBackup] = []
+        self._lio_save_needed = False
+        self.dry_run_would_detach = False
+        self.restore_errors: list[str] = []
+
+    @property
+    def has_detached(self) -> bool:
+        return bool(self._detached)
+
+    def mark_lio_save_needed(self) -> None:
+        """Record that LIO configfs was modified (e.g. clone refresh) and needs saveconfig after restore."""
+        self._lio_save_needed = True
+
+    def __enter__(self) -> MasterIscsiQuiesce:
+        rtslib_mod = self._explicit_rtslib if self._explicit_rtslib is not None else _import_rtslib()
+        if rtslib_mod is None or not self.configfs_root.is_dir():
+            return self
+        self._rtslib_mod = rtslib_mod
+
+        backups, active_reasons = _collect_lio_backups_for_lv(
+            self.cfg.vg,
+            self.cfg.master_lv,
+            rtslib_mod,
+            configfs_root=self.configfs_root,
+        )
+        if not backups:
+            return self
+
+        if active_reasons:
+            detail = "; ".join(active_reasons)
+            raise SafetyAbortError(
+                f"Master LV {self.cfg.vg}/{self.cfg.master_lv} has active LIO iSCSI session(s): "
+                f"{detail}. Disconnect the iSCSI client before mounting or updating."
+            )
+
+        so_names = ", ".join(spec.name for _, _, spec in backups)
+        if self.cfg.dry_run:
+            self.dry_run_would_detach = True
+            self.logger.log(
+                f"[DRY-RUN] Master LV {self.cfg.vg}/{self.cfg.master_lv} is idle in LIO "
+                f"(backstore: {so_names}); would temporarily detach and re-attach preserving WWN & ACLs."
+            )
+            return self
+
+        self.logger.log(
+            f"[ISCSI] Temporarily detaching idle LIO backstore(s) [{so_names}] "
+            f"for {self.cfg.vg}/{self.cfg.master_lv}..."
+        )
+        try:
+            for so, lun_objs, spec in backups:
+                for lun in lun_objs:
+                    lun.delete()
+                so.delete()
+                self._detached.append(spec)
+        except BaseException:
+            self._restore(ignore_quiescent_check=True, raise_on_error=False)
+            raise
+
+        udev_settle()
+        # Wait briefly for kernel DM open_count to drop to 0 after LIO closes the block device
+        for _ in range(20):
+            lv_info = get_lv_info(self.cfg.vg, self.cfg.master_lv)
+            if lv_info is None or not lv_info.is_open:
+                break
+            time.sleep(0.25)
+
+        return self
+
+    def _restore(self, ignore_quiescent_check: bool = False, raise_on_error: bool = True) -> None:
+        if not self._detached or self._rtslib_mod is None:
+            return
+
+        specs = list(self._detached)
+        so_names = ", ".join(s.name for s in specs)
+        self.restore_errors = []
+
+        if not ignore_quiescent_check:
+            vm_state = get_incus_vm_state(self.cfg.vm_name, self.cfg.run_as_user)
+            host_mounted = is_mountpoint(self.cfg.mount_dir)
+            mounted_kids = find_mounted_children(self.cfg.master_dev_path)
+            if vm_state != "STOPPED" or host_mounted or mounted_kids:
+                reasons: list[str] = []
+                if vm_state != "STOPPED":
+                    reasons.append(f"VM '{self.cfg.vm_name}' is {vm_state}")
+                if host_mounted:
+                    reasons.append(f"{self.cfg.mount_dir} is still mounted")
+                if mounted_kids:
+                    reasons.append(
+                        "mounted children: " + ", ".join(f"{d}->{m}" for d, m in mounted_kids)
+                    )
+                msg = (
+                    f"Skipping LIO re-attach of [{so_names}] for {self.cfg.vg}/{self.cfg.master_lv} "
+                    f"because master volume is not quiescent ({'; '.join(reasons)}). "
+                    "Once quiesced, restore with `sudo targetctl restore`."
+                )
+                self.logger.log(f"[WARN] {msg}")
+                self.restore_errors.append(msg)
+                self._detached.clear()
+                if raise_on_error:
+                    raise RuntimeError(msg)
+                return
+
+            # Wait briefly for any transient post-umount / post-QEMU close before re-opening in LIO
+            for _ in range(8):
+                lv_info = get_lv_info(self.cfg.vg, self.cfg.master_lv)
+                if lv_info is None or not lv_info.is_open:
+                    break
+                udev_settle()
+                time.sleep(0.25)
+
+            lv_info = get_lv_info(self.cfg.vg, self.cfg.master_lv)
+            if lv_info is None:
+                msg = f"Master LV {self.cfg.vg}/{self.cfg.master_lv} not found; skipping LIO re-attach."
+                self.logger.log(f"[ERROR] {msg}")
+                self.restore_errors.append(msg)
+                self._detached.clear()
+                if raise_on_error:
+                    raise RuntimeError(msg)
+                return
+            if lv_info.is_open:
+                msg = (
+                    f"Skipping LIO re-attach of [{so_names}]: "
+                    + format_open_lv_error(
+                        self.cfg.vg,
+                        self.cfg.master_lv,
+                        lv_info.attr,
+                        vm_name=self.cfg.vm_name,
+                    )
+                )
+                self.logger.log(f"[WARN] {msg}")
+                self.restore_errors.append(msg)
+                self._detached.clear()
+                if raise_on_error:
+                    raise RuntimeError(msg)
+                return
+
+        for spec in specs:
+            try:
+                _restore_lio_storage_object(
+                    self._rtslib_mod,
+                    spec,
+                    self.logger,
+                    log_prefix="[ISCSI]",
+                )
+            except Exception as rest_exc:
+                self.restore_errors.append(f"{spec.name}: {rest_exc}")
+
+        self._detached.clear()
+
+        if self.restore_errors:
+            msg = "Failed to re-attach master LIO backstore(s): " + "; ".join(self.restore_errors)
+            self.logger.log(f"[ERROR] {msg}")
+            if raise_on_error:
+                raise RuntimeError(msg)
+            return
+
+        self.logger.log(
+            f"[ISCSI] Re-attached LIO backstore(s) [{so_names}] "
+            f"for {self.cfg.vg}/{self.cfg.master_lv} cleanly."
+        )
+        if self._lio_save_needed:
+            try:
+                self._rtslib_mod.RTSRoot().save_to_file()
+            except Exception as save_exc:
+                self.logger.log(f"[WARN] Could not persist LIO saveconfig.json: {save_exc}")
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self._restore(ignore_quiescent_check=False, raise_on_error=(exc_type is None))
+
+
+def _refresh_clone_via_lio(
+    cfg: OrchestratorConfig,
+    clone_lv: str,
+    logger: RunLogger,
+    rtslib_mod: Any,
+    configfs_root: Path = Path("/sys/kernel/config/target"),
+    defer_lio_save: bool = False,
+) -> StepResult | None:
+    """
+    If LIO (`rtslib_fb`) exposes `clone_lv`, check active sessions, detach LUN+backstore,
+    recreate LVM thin snapshot, and restore exact backstore (including WWN) + LUNs.
+    Returns None if no LIO storage object references `clone_lv`.
+    """
+    backups, active_reasons = _collect_lio_backups_for_lv(
+        cfg.vg,
+        clone_lv,
+        rtslib_mod,
+        configfs_root=configfs_root,
+    )
+    if not backups:
+        return None
+
     if active_reasons:
         detail = "; ".join(active_reasons)
         logger.log(
@@ -1358,10 +1921,11 @@ def _refresh_clone_via_lio(
                     _restore_lio_storage_object(rtslib_mod, spec, logger)
                 except Exception as rest_exc:
                     restore_errors.append(f"{spec.name}: {rest_exc}")
-            try:
-                rtslib_mod.RTSRoot().save_to_file()
-            except Exception as save_exc:
-                logger.log(f"[WARN] Could not persist LIO saveconfig.json: {save_exc}")
+            if not defer_lio_save:
+                try:
+                    rtslib_mod.RTSRoot().save_to_file()
+                except Exception as save_exc:
+                    logger.log(f"[WARN] Could not persist LIO saveconfig.json: {save_exc}")
 
     if lvm_err is not None:
         if isinstance(lvm_err, (KeyboardInterrupt, SystemExit)):
@@ -1383,6 +1947,7 @@ def _restore_lio_storage_object(
     rtslib_mod: Any,
     spec: LioStorageBackup,
     logger: RunLogger,
+    log_prefix: str = "[CLONE]",
 ) -> None:
     if spec.plugin == "block":
         so = _call_with_supported_kwargs(
@@ -1430,7 +1995,7 @@ def _restore_lio_storage_object(
             )
         new_lun = rtslib_mod.LUN(tpg, storage_object=so, lun=lun_spec.lun_index)
         logger.log(
-            f"[CLONE] Re-attached LUN {new_lun.lun} -> {lun_spec.target_wwn}/tpg{lun_spec.tpg_tag}"
+            f"{log_prefix} Re-attached LUN {new_lun.lun} -> {lun_spec.target_wwn}/tpg{lun_spec.tpg_tag}"
         )
 
         # Reconcile NodeACL MappedLUNs: when LIO auto_add_mapped_luns=1 (default) is active
@@ -1687,10 +2252,17 @@ def refresh_single_clone(
     clone_lv: str,
     logger: RunLogger,
     rtslib_mod: Any | None,
+    defer_lio_save: bool = False,
 ) -> StepResult:
     """Refresh one LVM thin clone cleanly across LIO, tgt, or standalone LVM."""
     if rtslib_mod is not None and Path("/sys/kernel/config/target").is_dir():
-        lio_res = _refresh_clone_via_lio(cfg, clone_lv, logger, rtslib_mod)
+        lio_res = _refresh_clone_via_lio(
+            cfg,
+            clone_lv,
+            logger,
+            rtslib_mod,
+            defer_lio_save=defer_lio_save,
+        )
         if lio_res is not None:
             return lio_res
 
@@ -1720,14 +2292,30 @@ def refresh_single_clone(
     return StepResult(clone_lv, "OK", "Refreshed LVM thin snapshot")
 
 
-def refresh_all_clones(cfg: OrchestratorConfig, logger: RunLogger) -> list[StepResult]:
+def refresh_all_clones(
+    cfg: OrchestratorConfig,
+    logger: RunLogger,
+    defer_lio_save: bool = False,
+    allow_dry_run_lio_open: bool = False,
+) -> list[StepResult]:
     logger.log(f"=== [Phase 3] Refreshing LVM thin clones: {', '.join(cfg.clones)} ===")
-    verify_master_quiescent(cfg)
+    if allow_dry_run_lio_open:
+        verify_master_quiescent(cfg, allow_dry_run_lio_open=True)
+    else:
+        verify_master_quiescent(cfg)
 
     rtslib_mod = _import_rtslib()
     results: list[StepResult] = []
     for clone_lv in cfg.clones:
-        results.append(refresh_single_clone(cfg, clone_lv, logger, rtslib_mod))
+        results.append(
+            refresh_single_clone(
+                cfg,
+                clone_lv,
+                logger,
+                rtslib_mod,
+                defer_lio_save=defer_lio_save,
+            )
+        )
     return results
 
 
@@ -1889,70 +2477,88 @@ def orchestrate(cfg: OrchestratorConfig, logger: RunLogger) -> int:
     clone_results: list[StepResult] = []
     had_fatal_error = False
 
-    # Phase 1: Host-mounted updates (HoYo + Steam in one single mount/unmount cycle)
-    need_host_mount = cfg.run_hoyo or cfg.run_steam
-    if need_host_mount:
-        if cfg.dry_run:
-            if cfg.run_hoyo:
-                logger.log(
-                    f"[DRY-RUN] Would mount {cfg.master_dev_path} -> {cfg.mount_dir} and update "
-                    f"HoYo games in {cfg.mount_dir / cfg.hoyo_subdir}"
-                )
-                update_results.append(StepResult("HoYo", "DRY_RUN", cfg.hoyo_subdir))
-            if cfg.run_steam:
-                logger.log(
-                    f"[DRY-RUN] Would update Steam games in {cfg.mount_dir / cfg.steam_subdir} "
-                    f"(steam-user={cfg.steam_user})"
-                )
-                update_results.append(StepResult("Steam", "DRY_RUN", cfg.steam_subdir))
-        else:
-            try:
-                with MasterVolumeMount(cfg, logger) as mnt:
+    try:
+        with MasterIscsiQuiesce(cfg, logger) as master_iscsi:
+            # Phase 1: Host-mounted updates (HoYo + Steam in one single mount/unmount cycle)
+            need_host_mount = cfg.run_hoyo or cfg.run_steam
+            if need_host_mount:
+                if cfg.dry_run:
                     if cfg.run_hoyo:
-                        update_results.append(run_hoyo_update(cfg, mnt, logger))
+                        logger.log(
+                            f"[DRY-RUN] Would mount {cfg.master_dev_path} -> {cfg.mount_dir} and update "
+                            f"HoYo games in {cfg.mount_dir / cfg.hoyo_subdir}"
+                        )
+                        update_results.append(StepResult("HoYo", "DRY_RUN", cfg.hoyo_subdir))
                     if cfg.run_steam:
-                        update_results.append(run_steam_update(cfg, mnt, logger))
-            except Exception as exc:
-                had_fatal_error = True
-                logger.log(f"[ERROR] Phase 1 host mount/update failed: {exc}")
-                update_results.append(StepResult("Phase1-Mount", "FAILED", str(exc)))
+                        logger.log(
+                            f"[DRY-RUN] Would update Steam games in {cfg.mount_dir / cfg.steam_subdir} "
+                            f"(steam-user={cfg.steam_user})"
+                        )
+                        update_results.append(StepResult("Steam", "DRY_RUN", cfg.steam_subdir))
+                else:
+                    try:
+                        with MasterVolumeMount(cfg, logger) as mnt:
+                            if cfg.run_hoyo:
+                                update_results.append(run_hoyo_update(cfg, mnt, logger))
+                            if cfg.run_steam:
+                                update_results.append(run_steam_update(cfg, mnt, logger))
+                    except Exception as exc:
+                        had_fatal_error = True
+                        logger.log(f"[ERROR] Phase 1 host mount/update failed: {exc}")
+                        update_results.append(StepResult("Phase1-Mount", "FAILED", str(exc)))
 
-    # Phase 2: Windows VM update (FC Online via tiny10)
-    if cfg.run_fco:
-        if had_fatal_error:
-            logger.log("[WARN] Skipping Phase 2 (FCO) because Phase 1 mount/teardown failed.")
-            update_results.append(StepResult("FCO", "SKIPPED", "Skipped after Phase 1 mount error"))
-        elif cfg.dry_run:
-            logger.log(
-                f"[DRY-RUN] Would run {cfg.repo_dir / 'fco' / 'update-fco.sh'} for VM '{cfg.vm_name}'"
-            )
-            update_results.append(StepResult("FCO", "DRY_RUN", f"VM {cfg.vm_name}"))
-        else:
-            try:
-                update_results.append(run_fco_update(cfg, logger))
-            except Exception as exc:
-                had_fatal_error = True
-                logger.log(f"[ERROR] Phase 2 (FCO) aborted: {exc}")
-                update_results.append(StepResult("FCO", "FAILED", str(exc)))
+            # Phase 2: Windows VM update (FC Online via tiny10)
+            if cfg.run_fco:
+                if had_fatal_error:
+                    logger.log("[WARN] Skipping Phase 2 (FCO) because Phase 1 mount/teardown failed.")
+                    update_results.append(StepResult("FCO", "SKIPPED", "Skipped after Phase 1 mount error"))
+                elif cfg.dry_run:
+                    logger.log(
+                        f"[DRY-RUN] Would run {cfg.repo_dir / 'fco' / 'update-fco.sh'} for VM '{cfg.vm_name}'"
+                    )
+                    update_results.append(StepResult("FCO", "DRY_RUN", f"VM {cfg.vm_name}"))
+                else:
+                    try:
+                        update_results.append(run_fco_update(cfg, logger))
+                    except Exception as exc:
+                        had_fatal_error = True
+                        logger.log(f"[ERROR] Phase 2 (FCO) aborted: {exc}")
+                        update_results.append(StepResult("FCO", "FAILED", str(exc)))
 
-    any_update_failed = had_fatal_error or any(r.status == "FAILED" for r in update_results)
+            any_update_failed = had_fatal_error or any(r.status == "FAILED" for r in update_results)
 
-    # Phase 3: Refresh the 3 LVM thin clones (only if master is quiescent!)
-    if cfg.run_clones:
-        if any_update_failed and not cfg.refresh_on_partial_error:
-            logger.log(
-                "[WARN] Skipping clone refresh because --no-refresh-on-error is set and an update failed."
-            )
-            for c in cfg.clones:
-                clone_results.append(StepResult(c, "SKIPPED", "Skipped due to updater error"))
-        else:
-            try:
-                clone_results = refresh_all_clones(cfg, logger)
-            except Exception as exc:
-                had_fatal_error = True
-                logger.log(f"[ERROR] Phase 3 clone refresh aborted: {exc}")
-                for c in cfg.clones:
-                    clone_results.append(StepResult(c, "FAILED", str(exc)))
+            # Phase 3: Refresh the 3 LVM thin clones (only if master is quiescent!)
+            if cfg.run_clones:
+                if any_update_failed and not cfg.refresh_on_partial_error:
+                    logger.log(
+                        "[WARN] Skipping clone refresh because --no-refresh-on-error is set and an update failed."
+                    )
+                    for c in cfg.clones:
+                        clone_results.append(StepResult(c, "SKIPPED", "Skipped due to updater error"))
+                else:
+                    try:
+                        if master_iscsi.has_detached or master_iscsi.dry_run_would_detach:
+                            clone_results = refresh_all_clones(
+                                cfg,
+                                logger,
+                                defer_lio_save=master_iscsi.has_detached,
+                                allow_dry_run_lio_open=master_iscsi.dry_run_would_detach,
+                            )
+                        else:
+                            clone_results = refresh_all_clones(cfg, logger)
+                        if any(r.status == "OK" for r in clone_results):
+                            master_iscsi.mark_lio_save_needed()
+                    except Exception as exc:
+                        had_fatal_error = True
+                        logger.log(f"[ERROR] Phase 3 clone refresh aborted: {exc}")
+                        for c in cfg.clones:
+                            clone_results.append(StepResult(c, "FAILED", str(exc)))
+    except SafetyAbortError as exc:
+        logger.log(f"[ABORT] {exc}")
+        return 1
+    except Exception as exc:
+        had_fatal_error = True
+        logger.log(f"[ERROR] Master LIO iSCSI quiesce/restore error: {exc}")
 
     # Post-run thin pool status
     try:
@@ -1969,6 +2575,7 @@ def orchestrate(cfg: OrchestratorConfig, logger: RunLogger) -> int:
     logger.log(f"Finished in {elapsed}s.")
     logger.log("=============================================")
 
+    any_update_failed = had_fatal_error or any(r.status == "FAILED" for r in update_results)
     any_clone_failed = any(r.status == "FAILED" for r in clone_results)
     return 1 if (any_update_failed or any_clone_failed) else 0
 
@@ -2025,11 +2632,16 @@ def main(argv: list[str] | None = None) -> int:
 
     logger = RunLogger(cfg.log_dir, retention=cfg.log_retention, owner_user=cfg.run_as_user)
     prev_sigterm = signal.getsignal(signal.SIGTERM)
+    has_sighup = hasattr(signal, "SIGHUP")
+    prev_sighup = signal.getsignal(signal.SIGHUP) if has_sighup else None
+    install_sighup = has_sighup and prev_sighup != signal.SIG_IGN
 
-    def _handle_sigterm(signum, _frame):  # pragma: no cover - signal path
+    def _handle_term_signal(signum, _frame):  # pragma: no cover - signal path
         raise SystemExit(128 + signum)
 
-    signal.signal(signal.SIGTERM, _handle_sigterm)
+    signal.signal(signal.SIGTERM, _handle_term_signal)
+    if install_sighup:
+        signal.signal(signal.SIGHUP, _handle_term_signal)
     try:
         log_path = logger.open()
         if log_path is not None:
@@ -2043,6 +2655,8 @@ def main(argv: list[str] | None = None) -> int:
         raise
     finally:
         signal.signal(signal.SIGTERM, prev_sigterm)
+        if install_sighup and prev_sighup is not None:
+            signal.signal(signal.SIGHUP, prev_sighup)
         logger.close()
         lock.release()
 
