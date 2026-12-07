@@ -1051,6 +1051,26 @@ def _resolve_post_update_manifest(steamapps_dir: Path, item: CheckResult) -> Pat
     return item.app.manifest_path
 
 
+def _extract_app_license_states(cleaned_output: str) -> dict[str, str]:
+    """Parse `App Status <appid>` blocks for `license state: ...` lines."""
+    states: dict[str, str] = {}
+    current_appid: str | None = None
+    for raw_line in cleaned_output.splitlines():
+        line = raw_line.strip()
+        m_hdr = re.match(r"^App Status\s+(\d+)\b", line)
+        if m_hdr:
+            current_appid = m_hdr.group(1)
+            continue
+        if current_appid is not None:
+            m_lic = re.match(r"^-\s*license state:\s*(.+)$", line, re.IGNORECASE)
+            if m_lic:
+                states[current_appid] = m_lic.group(1).strip()
+                continue
+            if line and not line.startswith("-") and not line.startswith('"'):
+                current_appid = None
+    return states
+
+
 def _is_post_update_build_ok(item: CheckResult, refreshed_buildid: str) -> bool:
     """Verify updated buildid matches expected remote buildid or moved forward to a newer hotfix."""
     if item.remote_buildid is None:
@@ -1105,9 +1125,14 @@ def update_outdated_apps(
         f"@sSteamCmdForcePlatformType {platform}",
         "@sSteamCmdForcePlatformBitness 64",
         f"login {steam_user}",
+        "app_info_update 1",
     ]
 
     for item in outdated:
+        # Claim free/F2P licenses onto the updater account when a shared NAS game was
+        # originally installed by a different PC's Steam account (LastOwner mismatch).
+        if steam_user.lower() != "anonymous":
+            lines.append(f"app_license_request {item.app.appid}")
         cmd_parts = ["app_update", item.app.appid]
         if item.app.branch and item.app.branch.lower() != "public":
             _validate_runscript_arg(item.app.branch, f"branch for AppID {item.app.appid}")
@@ -1115,6 +1140,7 @@ def update_outdated_apps(
         if validate:
             cmd_parts.append("validate")
         lines.append(" ".join(cmd_parts))
+        lines.append(f"app_status {item.app.appid}")
 
     lines.append("quit")
 
@@ -1142,6 +1168,7 @@ def update_outdated_apps(
     cleaned_out = strip_ansi(raw_output)
     output_lines = cleaned_out.splitlines()
     login_err = _detect_login_error(cleaned_out)
+    license_states = _extract_app_license_states(cleaned_out)
     succeeded: list[CheckResult] = []
     failed: list[tuple[CheckResult, str]] = []
 
@@ -1163,8 +1190,14 @@ def update_outdated_apps(
                 f"Post-update StateFlags={refreshed.state_flags}, "
                 f"buildid={refreshed.local_buildid} (expected {item.remote_buildid or 'StateFlags=4'})"
             )
+            lic_state = license_states.get(item.app.appid, "")
             if login_err:
                 detail += f" [Login failed: {login_err}]"
+            elif lic_state.lower() == "no license":
+                detail += (
+                    f" [No license on '{steam_user}' — paid/restricted game owned by another "
+                    f"Steam account, or add free license in Steam / skip with --exclude-appids {item.app.appid}]"
+                )
             elif any(
                 f"App '{item.app.appid}'" in line and "No subscription" in line
                 for line in output_lines

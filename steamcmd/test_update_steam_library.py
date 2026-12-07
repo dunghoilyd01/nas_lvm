@@ -136,6 +136,8 @@ class TestSteamLibraryUpdater(unittest.TestCase):
                 "        print(block)\n"
                 "if 'app_update' in content:\n"
                 "    assert '@sSteamCmdForcePlatformType windows' in content\n"
+                "    assert 'app_license_request 570' in content\n"
+                "    assert 'app_status 570' in content\n"
                 "    sa = steam_root / 'steamapps'\n"
                 "    (sa / 'libraryfolders.vdf').write_text('\"libraryfolders\" {}', encoding='utf-8')\n"
                 "    if 'app_update 570' in content:\n"
@@ -471,6 +473,67 @@ class TestSteamLibraryUpdater(unittest.TestCase):
             # No cached login anywhere returns None
             (cfg_dir / "loginusers.vdf").unlink()
             self.assertIsNone(usl.detect_cached_steam_user(steamcmd_root=root, extra_config_dirs=[]))
+
+    def test_update_reports_no_license_from_app_status(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib_dir = root / "SteamLibrary"
+            steamapps = lib_dir / "steamapps"
+            (steamapps / "common").mkdir(parents=True)
+            (steamapps / "appmanifest_4162040.acf").write_text(
+                '"AppState"\n{\n\t"appid"\t\t"4162040"\n\t"name"\t\t"Zenless Zone Zero"\n'
+                '\t"installdir"\t\t"Zenless Zone Zero"\n\t"StateFlags"\t\t"4"\n\t"buildid"\t\t"26537137"\n}\n',
+                encoding="utf-8",
+            )
+            steamcmd_root = root / "steamcmd_home"
+            (steamcmd_root / "linux32").mkdir(parents=True)
+            (steamcmd_root / "linux32" / "steamcmd").write_text("", encoding="utf-8")
+            fake_steamcmd = steamcmd_root / "steamcmd.sh"
+            fake_steamcmd.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "from pathlib import Path\n"
+                "content = Path(sys.argv[2]).read_text(encoding='utf-8')\n"
+                "assert 'app_license_request 4162040' in content\n"
+                "print(\"Success! App '4162040' already up to date.\")\n"
+                "print('App Status 4162040 \"Zenless Zone Zero\":')\n"
+                "print(' - license state: no License')\n"
+                "print(' - release state: released')\n",
+                encoding="utf-8",
+            )
+            fake_steamcmd.chmod(fake_steamcmd.stat().st_mode | stat.S_IXUSR)
+
+            app = usl.InstalledApp(
+                appid="4162040",
+                name="Zenless Zone Zero",
+                installdir="Zenless Zone Zero",
+                local_buildid="26537137",
+                state_flags="4",
+                branch="public",
+                manifest_path=steamapps / "appmanifest_4162040.acf",
+                had_platform_override=False,
+            )
+            outdated = [
+                usl.CheckResult(
+                    app=app,
+                    remote_buildid="26722404",
+                    source="steamcmd",
+                    needs_update=True,
+                    reason="buildid 26537137 -> 26722404",
+                )
+            ]
+            succeeded, failed = usl.update_outdated_apps(
+                steamcmd_bin=fake_steamcmd,
+                steamcmd_root=steamcmd_root,
+                steamapps_dir=steamapps,
+                outdated=outdated,
+                steam_user="steamuser",
+                platform="windows",
+                validate=False,
+            )
+            self.assertEqual(succeeded, [])
+            self.assertEqual(len(failed), 1)
+            self.assertIn("No license on 'steamuser'", failed[0][1])
 
 
 if __name__ == "__main__":
