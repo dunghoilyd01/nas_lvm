@@ -1,9 +1,5 @@
 __pycache__/
-*/__pycache__
-<<<<<<< HEAD
-*/__pycache__/
+**/__pycache__/
+*.py[cod]
+*$py.class
 README.md
-=======
-
-*/__pycache__/
->>>>>>> 48f9ff838ecd31aa15aed877a63eeaa81d1c09fb
