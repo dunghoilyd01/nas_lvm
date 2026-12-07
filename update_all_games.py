@@ -45,10 +45,15 @@ from pathlib import Path
 import pwd
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
 from typing import Any
+
+# Avoid writing root-owned __pycache__/*.pyc inside the user's repo when invoked via sudo/systemd
+if os.geteuid() == 0:
+    sys.dont_write_bytecode = True
 
 # Default PATH including /usr/games (Ubuntu apt steamcmd) and /snap/bin (snap incus)
 ENRICHED_PATH = (
@@ -268,12 +273,25 @@ class ExclusiveLock:
 
         last_err: OSError | None = None
         for path in candidates:
+            writable = True
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 fp = path.open("a+")
             except OSError as exc:
-                last_err = exc
-                continue
+                # If the lock file already exists (e.g. root-owned 0644 in /run/lock when
+                # running --dry-run as non-root, or user-owned in sticky /tmp under
+                # fs.protected_regular=2), open read-only so flock locks the SAME inode
+                # instead of silently splitting across a second fallback lock file.
+                if path.is_file():
+                    try:
+                        fp = path.open("r")
+                        writable = False
+                    except OSError as ro_exc:
+                        last_err = ro_exc
+                        continue
+                else:
+                    last_err = exc
+                    continue
             try:
                 fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -282,13 +300,14 @@ class ExclusiveLock:
                 return False
             self._fp = fp
             self.active_path = path
-            try:
-                fp.seek(0)
-                fp.truncate()
-                fp.write(f"{os.getpid()}\n")
-                fp.flush()
-            except OSError:
-                pass
+            if writable:
+                try:
+                    fp.seek(0)
+                    fp.truncate()
+                    fp.write(f"{os.getpid()}\n")
+                    fp.flush()
+                except OSError:
+                    pass
             return True
 
         raise RuntimeError(f"Could not create lock file {self.requested_path}: {last_err}")
@@ -703,7 +722,8 @@ class MasterVolumeMount:
         if lv_info.is_open:
             raise SafetyAbortError(
                 f"Master LV {self.cfg.vg}/{self.cfg.master_lv} is currently open "
-                f"(attr={lv_info.attr}). Ensure tiny10 is stopped and nothing holds it."
+                f"(attr={lv_info.attr}). Ensure {self.cfg.vm_name} is stopped and no manual "
+                f"partition mappings remain (`sudo kpartx -dvs {master_dev}`)."
             )
 
         mounted_kids = find_mounted_children(master_dev)
@@ -961,6 +981,14 @@ def run_fco_update(cfg: OrchestratorConfig, logger: RunLogger) -> StepResult:
     verify_master_quiescent(cfg)
     logger.log(f"=== [Phase 2] Updating FC Online via Incus VM '{cfg.vm_name}' ===")
 
+    # Remove any previous root/QEMU-owned COM1 log in sticky /tmp before dropping
+    # privileges to run_as_user so neither update-fco.sh nor QEMU hits EACCES.
+    if os.geteuid() == 0:
+        try:
+            Path("/tmp/fco_vm_status.log").unlink(missing_ok=True)
+        except OSError:
+            pass
+
     cmd, env = build_user_command(
         ["bash", str(updater)],
         run_as_user=cfg.run_as_user,
@@ -1074,6 +1102,27 @@ def _import_rtslib() -> Any | None:
         return None
 
 
+def _normalize_clone_backing_dev(dev_path: str, vg: str, clone_lv: str) -> str:
+    """
+    Replace ephemeral `/dev/dm-<N>` device paths (whose kernel minor can change across
+    `lvremove` + `lvcreate`) with the stable `/dev/<vg>/<clone_lv>` symlink.
+    """
+    stable = f"/dev/{vg}/{clone_lv}"
+    if re.match(r"^/dev/dm-\d+$", dev_path.strip()):
+        return stable
+    return dev_path
+
+
+def _extract_mapped_tpg_lun_index(ml: Any) -> int | None:
+    try:
+        return int(ml.tpg_lun.lun)
+    except AttributeError:
+        try:
+            return int(ml.tpg_lun)
+        except (TypeError, ValueError):
+            return None
+
+
 def recreate_thin_snapshot(
     vg: str,
     master_lv: str,
@@ -1169,7 +1218,8 @@ def _refresh_clone_via_lio(
         so_dump = so.dump() if hasattr(so, "dump") else {}
         plugin = str(getattr(so, "plugin", so_dump.get("plugin", "block")))
         name = str(getattr(so, "name", so_dump.get("name", "")))
-        dev = str(getattr(so, "udev_path", so_dump.get("dev", f"/dev/{cfg.vg}/{clone_lv}")))
+        raw_dev = str(getattr(so, "udev_path", so_dump.get("dev", f"/dev/{cfg.vg}/{clone_lv}")))
+        dev = _normalize_clone_backing_dev(raw_dev, cfg.vg, clone_lv)
         wwn = getattr(so, "wwn", so_dump.get("wwn"))
         readonly = bool(so_dump.get("readonly", False))
         write_back = bool(so_dump.get("write_back", False))
@@ -1287,6 +1337,8 @@ def _refresh_clone_via_lio(
                 logger.log(f"[WARN] Could not persist LIO saveconfig.json: {save_exc}")
 
     if lvm_err is not None:
+        if isinstance(lvm_err, (KeyboardInterrupt, SystemExit)):
+            raise lvm_err
         extra = f" (restore errors: {'; '.join(restore_errors)})" if restore_errors else ""
         return StepResult(clone_lv, "FAILED", f"{lvm_err}{extra}")
     if restore_errors:
@@ -1354,30 +1406,46 @@ def _restore_lio_storage_object(
             f"[CLONE] Re-attached LUN {new_lun.lun} -> {lun_spec.target_wwn}/tpg{lun_spec.tpg_tag}"
         )
 
-        # Reconcile NodeACL MappedLUNs (respecting LIO auto_add_mapped_luns)
-        acls_by_wwn = {str(acl.node_wwn): acl for acl in list(getattr(tpg, "node_acls", []))}
+        # Reconcile NodeACL MappedLUNs: when LIO auto_add_mapped_luns=1 (default) is active
+        # on a multi-ACL TPG, `LUN(tpg, ...)` auto-maps the new LUN into EVERY NodeACL on the
+        # TPG. Prune any unsolicited mappings for `lun_spec.lun_index` so one PC's writable
+        # clone LUN never leaks into another PC's NodeACL, then restore desired mappings.
+        wanted_by_wwn: dict[str, dict[int, LioMappedLunSpec]] = {}
         for ml_spec in lun_spec.mapped_luns:
-            acl = acls_by_wwn.get(ml_spec.initiator_wwn)
-            if acl is None:
-                continue
-            existing_ml = None
+            wanted_by_wwn.setdefault(ml_spec.initiator_wwn, {})[ml_spec.mapped_lun] = ml_spec
+
+        for acl in list(getattr(tpg, "node_acls", [])):
+            wwn = str(acl.node_wwn)
+            wanted_for_acl = wanted_by_wwn.get(wwn, {})
+
             for ml in list(getattr(acl, "mapped_luns", [])):
-                if int(ml.mapped_lun) == ml_spec.mapped_lun:
-                    existing_ml = ml
-                    break
-            if existing_ml is not None:
-                try:
-                    existing_ml.write_protect = ml_spec.write_protect
-                except Exception:
-                    pass
-            else:
-                _call_with_supported_kwargs(
-                    rtslib_mod.MappedLUN,
-                    acl,
-                    mapped_lun=ml_spec.mapped_lun,
-                    tpg_lun=lun_spec.lun_index,
-                    write_protect=ml_spec.write_protect,
-                )
+                if _extract_mapped_tpg_lun_index(ml) != lun_spec.lun_index:
+                    continue
+                if int(ml.mapped_lun) not in wanted_for_acl and hasattr(ml, "delete"):
+                    ml.delete()
+
+            for mapped_idx, ml_spec in wanted_for_acl.items():
+                existing_ml = None
+                for ml in list(getattr(acl, "mapped_luns", [])):
+                    if (
+                        int(ml.mapped_lun) == mapped_idx
+                        and _extract_mapped_tpg_lun_index(ml) == lun_spec.lun_index
+                    ):
+                        existing_ml = ml
+                        break
+                if existing_ml is not None:
+                    try:
+                        existing_ml.write_protect = ml_spec.write_protect
+                    except Exception:
+                        pass
+                else:
+                    _call_with_supported_kwargs(
+                        rtslib_mod.MappedLUN,
+                        acl,
+                        mapped_lun=ml_spec.mapped_lun,
+                        tpg_lun=lun_spec.lun_index,
+                        write_protect=ml_spec.write_protect,
+                    )
 
 
 def parse_tgtadm_targets(output: str) -> list[TgtLunSpec]:
@@ -1527,6 +1595,7 @@ def _refresh_clone_via_tgt(
     finally:
         if get_lv_info(cfg.vg, clone_lv) is not None:
             for spec in detached:
+                backing_dev = _normalize_clone_backing_dev(spec.backing_store, cfg.vg, clone_lv)
                 add_res = run_capture(
                     [
                         "tgtadm",
@@ -1541,7 +1610,7 @@ def _refresh_clone_via_tgt(
                         "--lun",
                         str(spec.lun),
                         "--backing-store",
-                        spec.backing_store,
+                        backing_dev,
                     ],
                     timeout=30,
                 )
@@ -1576,6 +1645,8 @@ def _refresh_clone_via_tgt(
                     )
 
     if lvm_err is not None:
+        if isinstance(lvm_err, (KeyboardInterrupt, SystemExit)):
+            raise lvm_err
         extra = f" (restore errors: {'; '.join(restore_errors)})" if restore_errors else ""
         return StepResult(clone_lv, "FAILED", f"{lvm_err}{extra}")
     if restore_errors:
@@ -1926,6 +1997,12 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     logger = RunLogger(cfg.log_dir, retention=cfg.log_retention, owner_user=cfg.run_as_user)
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+
+    def _handle_sigterm(signum, _frame):  # pragma: no cover - signal path
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
     try:
         log_path = logger.open()
         if log_path is not None:
@@ -1934,7 +2011,11 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         logger.log("[WARN] Interrupted by signal.")
         return 130
+    except SystemExit as exc:
+        logger.log(f"[WARN] Terminated by signal/exit (code={exc.code}).")
+        raise
     finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
         logger.close()
         lock.release()
 

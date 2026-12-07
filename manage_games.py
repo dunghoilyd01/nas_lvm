@@ -18,6 +18,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import pwd
 import signal
 import subprocess
 import sys
@@ -25,6 +26,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any
+
+# Avoid writing root-owned __pycache__/*.pyc inside the user's repo when invoked via sudo
+if os.geteuid() == 0:
+    sys.dont_write_bytecode = True
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
@@ -103,6 +108,42 @@ def search_steam_store(query: str, timeout_sec: int = 10) -> list[dict[str, Any]
     return results
 
 
+def ensure_user_writable_dir(target_dir: Path, run_as_user: str) -> None:
+    """
+    Create `target_dir` (and any missing parents) and chown newly created directories
+    to `run_as_user` when running as root so unprivileged installers can write cleanly
+    on both NTFS and POSIX filesystems.
+    """
+    missing: list[Path] = []
+    cur = target_dir
+    while not cur.exists() and cur != cur.parent:
+        missing.append(cur)
+        cur = cur.parent
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    if os.geteuid() != 0 or not run_as_user or run_as_user == "root":
+        return
+    try:
+        pw = pwd.getpwnam(run_as_user)
+    except KeyError:
+        return
+
+    to_chown = list(reversed(missing))
+    if target_dir not in to_chown:
+        try:
+            if target_dir.stat().st_uid == 0:
+                to_chown.append(target_dir)
+        except OSError:
+            pass
+
+    for d in to_chown:
+        try:
+            os.chown(d, pw.pw_uid, pw.pw_gid)
+        except OSError:
+            pass
+
+
 def fetch_hoyo_catalog_summary(regions: tuple[str, ...] = ("OSREL",)) -> list[tuple[str, str, str]]:
     """Best-effort fetch of live HoYoPlay catalog entries [(biz, name, version)]."""
     try:
@@ -114,8 +155,8 @@ def fetch_hoyo_catalog_summary(regions: tuple[str, ...] = ("OSREL",)) -> list[tu
     out: list[tuple[str, str, str]] = []
     for region in regions:
         try:
-            entries = client.fetch_catalog(region)
-        except HoyoApiError:
+            entries = client.fetch_catalog([region])
+        except (HoyoApiError, ValueError, OSError):
             continue
         for entry in entries:
             ver = entry.main_branch.tag if entry.main_branch else "-"
@@ -195,8 +236,9 @@ def print_installed_steam_games(steam_dir: Path) -> list[usl.InstalledApp]:
         return []
 
     print(f"\nInstalled Steam games in {steamapps}:")
+    is_clean = getattr(usl, "is_clean_installed_state", lambda s: s == "4")
     for app in apps:
-        flag_note = "" if app.state_flags == "4" else f" [StateFlags={app.state_flags}]"
+        flag_note = "" if is_clean(app.state_flags) else f" [StateFlags={app.state_flags}]"
         print(
             f"  - {app.appid:<8} {app.name} (branch={app.branch}, build={app.local_buildid}){flag_note}"
         )
@@ -211,6 +253,7 @@ def run_steam_install_cli(
     validate: bool = False,
 ) -> int:
     updater = cfg.repo_dir / "steamcmd" / "update_steam_library.py"
+    ensure_user_writable_dir(steam_dir, cfg.run_as_user)
     cmd = [
         cfg.python_bin,
         str(updater),
@@ -298,7 +341,7 @@ def run_hoyo_install_cli(
     audio_langs: str | None = None,
 ) -> int:
     updater = cfg.repo_dir / "hoyo_sophon" / "hoyo_nas_updater.py"
-    hoyo_dir.mkdir(parents=True, exist_ok=True)
+    ensure_user_writable_dir(hoyo_dir, cfg.run_as_user)
     cmd = [cfg.python_bin, str(updater), str(hoyo_dir), "--install", biz_or_id]
     if audio_langs:
         cmd.extend(["--audio", audio_langs])
@@ -325,7 +368,7 @@ def hoyo_menu(cfg: uag.OrchestratorConfig, mnt: Path) -> bool:
         if choice in ("0", "q", "back"):
             return changed
         elif choice == "1":
-            hoyo_dir.mkdir(parents=True, exist_ok=True)
+            ensure_user_writable_dir(hoyo_dir, cfg.run_as_user)
             rc = run_user_interactive(
                 [cfg.python_bin, str(updater), "--tui", str(hoyo_dir)],
                 run_as_user=cfg.run_as_user,

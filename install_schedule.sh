@@ -86,6 +86,7 @@ Wants=network-online.target
 Type=oneshot
 User=root
 WorkingDirectory=${SCRIPT_DIR}
+Environment="PYTHONDONTWRITEBYTECODE=1"
 Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/snap/bin"
 ExecStart=${PYTHON_BIN} ${ORCHESTRATOR} --run-as ${RUN_AS_USER}${EXTRA_SUFFIX}
 TimeoutStartSec=0
@@ -125,7 +126,7 @@ render_cron_block() {
   cat <<EOF
 ${BEGIN_MARK}
 # Update HoYo, Steam, FCO (tiny10) and refresh LVM/iSCSI clones every 2h from 04:00 to 09:00 local time
-${CRON_SCHEDULE} ${q_py} ${q_orch} --run-as ${q_user}${extra_cron}
+${CRON_SCHEDULE} PYTHONDONTWRITEBYTECODE=1 ${q_py} ${q_orch} --run-as ${q_user}${extra_cron}
 ${END_MARK}
 EOF
 }
