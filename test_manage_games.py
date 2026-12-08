@@ -358,6 +358,64 @@ class TestManageGames(unittest.TestCase):
             ],
         )
 
+    def test_print_installed_steam_games_displays_dlcs_and_accepts_csv_install_steam(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        mnt = self.tmp_path / "mnt_dlc"
+        steamapps = mnt / "SteamLibrary" / "steamapps"
+        steamapps.mkdir(parents=True)
+        (steamapps / "appmanifest_570.acf").write_text(
+            '"AppState"\n{\n\t"appid"\t\t"570"\n\t"name"\t\t"Dota 2"\n'
+            '\t"installdir"\t\t"dota 2 beta"\n\t"StateFlags"\t\t"4"\n\t"buildid"\t\t"27217480"\n'
+            '\t"InstalledDepots"\n\t{\n\t\t"401535"\n\t\t{\n\t\t\t"manifest"\t\t"9001"\n\t\t\t"dlcappid"\t\t"476580"\n\t\t}\n\t}\n'
+            '\t"UserConfig"\n\t{\n\t\t"optionaldlc"\t\t"476580"\n\t}\n'
+            '\t"MountedConfig"\n\t{\n\t\t"optionaldlc"\t\t"476580"\n\t}\n}\n',
+            encoding="utf-8",
+        )
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            mg.print_installed_steam_games(mnt / "SteamLibrary")
+        output = buf.getvalue()
+        self.assertIn("Dota 2 (branch=public, build=27217480, dlcs=476580)", output)
+
+        cfg = uag.OrchestratorConfig(mount_dir=mnt, log_dir=self.tmp_path / "logs")
+        args = mg.build_arg_parser().parse_args(
+            ["--install-steam", "570, 476580", "--no-refresh-clones"]
+        )
+        healthy_pool = uag.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 48.0, 25.0)
+        captured: list[list[str]] = []
+
+        class FakeMount:
+            def __init__(self, _cfg, _logger) -> None:
+                pass
+
+            def __enter__(self) -> Path:
+                return mnt
+
+            def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                pass
+
+        with (
+            patch.object(mg.os, "geteuid", return_value=0),
+            patch.object(uag, "get_lv_info", return_value=healthy_pool),
+            patch.object(uag, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(uag, "MasterVolumeMount", FakeMount),
+            patch.object(uag, "verify_master_quiescent"),
+            patch.object(
+                mg,
+                "run_user_interactive",
+                side_effect=lambda cmd, **_kw: (captured.append(list(cmd)), 0)[1],
+            ),
+        ):
+            rc = mg.run_manager(cfg, args, self.logger)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(captured), 1)
+        idx = captured[0].index("--install")
+        self.assertEqual(captured[0][idx + 1], "570,476580")
+
 
 if __name__ == "__main__":
     unittest.main()

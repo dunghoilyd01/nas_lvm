@@ -663,6 +663,414 @@ class TestSteamLibraryUpdater(unittest.TestCase):
             self.assertTrue((steamcmd_root / "steamapps" / "local_marker.txt").is_file())
             self.assertEqual(list(steamcmd_root.glob("steamapps.bak.*")), [])
 
+    def test_patch_manifest_user_config_preserves_crlf_and_creates_section_if_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1) Existing UserConfig with CRLF; MountedConfig must stay untouched
+            acf1 = root / "appmanifest_570.acf"
+            acf1.write_bytes(
+                b'"AppState"\r\n'
+                b"{\r\n"
+                b'\t"appid"\t\t"570"\r\n'
+                b'\t"name"\t\t"Dota 2"\r\n'
+                b'\t"StateFlags"\t\t"4"\r\n'
+                b'\t"UserConfig"\r\n'
+                b"\t{\r\n"
+                b'\t\t"language"\t\t"english"\r\n'
+                b'\t\t"DisabledDLC"\t\t"476580"\r\n'
+                b"\t}\r\n"
+                b'\t"MountedConfig"\r\n'
+                b"\t{\r\n"
+                b'\t\t"language"\t\t"english"\r\n'
+                b"\t}\r\n"
+                b"}\r\n"
+            )
+            changed = usl.patch_manifest_user_config(
+                acf1, {"optionaldlc": "476580", "DisabledDLC": None}
+            )
+            self.assertTrue(changed)
+            raw_bytes = acf1.read_bytes()
+            self.assertIn(b"\r\n", raw_bytes)
+            parsed = usl.parse_manifest_file(acf1)
+            assert parsed is not None
+            self.assertEqual(parsed.user_optional_dlcs, ("476580",))
+            self.assertEqual(parsed.mounted_optional_dlcs, ())
+            self.assertEqual(parsed.disabled_dlcs, ())
+
+            # 2) Manifest without UserConfig gets a new UserConfig block cleanly
+            acf2 = root / "appmanifest_730.acf"
+            acf2.write_text(
+                '"AppState"\n{\n\t"appid"\t\t"730"\n\t"name"\t\t"CS2"\n\t"StateFlags"\t\t"4"\n}\n',
+                encoding="utf-8",
+            )
+            changed2 = usl.patch_manifest_user_config(acf2, {"optionaldlc": "313250,476580"})
+            self.assertTrue(changed2)
+            parsed2 = usl.parse_manifest_file(acf2)
+            assert parsed2 is not None
+            self.assertEqual(parsed2.user_optional_dlcs, ("313250", "476580"))
+
+    def test_install_optional_dlc_for_installed_parent_and_auto_validate_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib_dir = root / "SteamLibrary"
+            steamapps = lib_dir / "steamapps"
+            (steamapps / "common").mkdir(parents=True)
+
+            # Installed Dota 2 (570) already up-to-date on build 27217480, no Vulkan DLC yet
+            acf_570_path = steamapps / "appmanifest_570.acf"
+            acf_570_path.write_bytes(
+                b'"AppState"\r\n'
+                b"{\r\n"
+                b'\t"appid"\t\t"570"\r\n'
+                b'\t"name"\t\t"Dota 2"\r\n'
+                b'\t"installdir"\t\t"dota 2 beta"\r\n'
+                b'\t"StateFlags"\t\t"4"\r\n'
+                b'\t"buildid"\t\t"27217480"\r\n'
+                b'\t"InstalledDepots"\r\n'
+                b"\t{\r\n"
+                b'\t\t"373301"\r\n'
+                b"\t\t{\r\n"
+                b'\t\t\t"manifest"\t\t"1111111111111"\r\n'
+                b"\t\t}\r\n"
+                b"\t}\r\n"
+                b'\t"UserConfig"\r\n'
+                b"\t{\r\n"
+                b'\t\t"language"\t\t"english"\r\n'
+                b"\t}\r\n"
+                b'\t"MountedConfig"\r\n'
+                b"\t{\r\n"
+                b'\t\t"language"\t\t"english"\r\n'
+                b"\t}\r\n"
+                b"}\r\n"
+            )
+
+            steamcmd_root = root / "steamcmd_home"
+            (steamcmd_root / "linux32").mkdir(parents=True)
+            (steamcmd_root / "linux32" / "steamcmd").write_text("", encoding="utf-8")
+            log_file = root / "steamcmd_calls.log"
+
+            fake_steamcmd = steamcmd_root / "steamcmd.sh"
+            mock_code = (
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "from pathlib import Path\n"
+                f"steam_root = Path({str(steamcmd_root)!r})\n"
+                f"call_log = Path({str(log_file)!r})\n"
+                "content = Path(sys.argv[2]).read_text(encoding='utf-8')\n"
+                "with call_log.open('a', encoding='utf-8') as fp:\n"
+                "    fp.write('=== CALL ===\\n' + content + '\\n')\n"
+                "if 'app_info_print 476580' in content:\n"
+                "    print('\"476580\"')\n"
+                "    print('{')\n"
+                "    print('  \"common\" { \"name\" \"Dota 2 - Vulkan support\" \"type\" \"DLC\" \"parent\" \"570\" \"oslist\" \"windows\" }')\n"
+                "    print('  \"extended\" { \"dlcforappid\" \"570\" \"optionaldlc\" \"1\" }')\n"
+                "    print('}')\n"
+                "if 'app_info_print 570' in content:\n"
+                "    print('\"570\"')\n"
+                "    print('{')\n"
+                "    print('  \"common\" { \"name\" \"Dota 2\" \"type\" \"Game\" }')\n"
+                "    print('  \"depots\" {')\n"
+                "    print('    \"401535\" { \"dlcappid\" \"476580\" \"config\" { \"oslist\" \"windows\" } \"manifests\" { \"public\" { \"gid\" \"9001\" } } }')\n"
+                "    print('    \"401536\" { \"dlcappid\" \"476580\" \"config\" { \"oslist\" \"windows\" \"osarch\" \"64\" } \"manifests\" { \"public\" { \"gid\" \"9002\" } } }')\n"
+                "    print('    \"401537\" { \"dlcappid\" \"476580\" \"config\" { \"oslist\" \"linux\" } \"manifests\" { \"public\" { \"gid\" \"9003\" } } }')\n"
+                "    print('    \"branches\" { \"public\" { \"buildid\" \"27217480\" } }')\n"
+                "    print('  }')\n"
+                "    print('}')\n"
+                "if 'app_update' in content:\n"
+                "    assert 'app_update 476580' not in content, 'must never app_update DLC directly'\n"
+                "    assert 'app_license_request 476580' in content\n"
+                "    assert 'app_license_request 570' in content\n"
+                "    assert 'app_set_config 570 optionaldlc 476580' in content\n"
+                "    print('App Status 476580 \"Dota 2 - Vulkan support\":')\n"
+                "    print(' - license state: Subscribed,Free,Permanent,Legacy Free Sub')\n"
+                "    sa = steam_root / 'steamapps'\n"
+                "    if 'app_update 570 validate' in content:\n"
+                "        (sa / 'appmanifest_570.acf').write_bytes(\n"
+                "            b'\"AppState\"\\r\\n{\\r\\n\\t\"appid\"\\t\\t\"570\"\\r\\n\\t\"name\"\\t\\t\"Dota 2\"\\r\\n'\n"
+                "            b'\\t\"installdir\"\\t\\t\"dota 2 beta\"\\r\\n\\t\"StateFlags\"\\t\\t\"4\"\\r\\n\\t\"buildid\"\\t\\t\"27217480\"\\r\\n'\n"
+                "            b'\\t\"InstalledDepots\"\\r\\n\\t{\\r\\n\\t\\t\"373301\"\\r\\n\\t\\t{\\r\\n\\t\\t\\t\"manifest\"\\t\\t\"1111111111111\"\\r\\n\\t\\t}\\r\\n'\n"
+                "            b'\\t\\t\"401535\"\\r\\n\\t\\t{\\r\\n\\t\\t\\t\"manifest\"\\t\\t\"9001\"\\r\\n\\t\\t\\t\"dlcappid\"\\t\\t\"476580\"\\r\\n\\t\\t}\\r\\n'\n"
+                "            b'\\t\\t\"401536\"\\r\\n\\t\\t{\\r\\n\\t\\t\\t\"manifest\"\\t\\t\"9002\"\\r\\n\\t\\t\\t\"dlcappid\"\\t\\t\"476580\"\\r\\n\\t\\t}\\r\\n\\t}\\r\\n'\n"
+                "            b'\\t\"UserConfig\"\\r\\n\\t{\\r\\n\\t\\t\"language\"\\t\\t\"english\"\\r\\n\\t\\t\"optionaldlc\"\\t\\t\"476580\"\\r\\n'\n"
+                "            b'\\t\\t\"platform_override_dest\"\\t\\t\"linux\"\\r\\n\\t\\t\"platform_override_source\"\\t\\t\"windows\"\\r\\n\\t}\\r\\n'\n"
+                "            b'\\t\"MountedConfig\"\\r\\n\\t{\\r\\n\\t\\t\"language\"\\t\\t\"english\"\\r\\n\\t\\t\"optionaldlc\"\\t\\t\"476580\"\\r\\n\\t}\\r\\n}\\r\\n'\n"
+                "        )\n"
+                "    else:\n"
+                "        # Simulate SteamCMD skipping optionaldlc without validate on pass 1\n"
+                "        print(\"Success! App '570' already up to date.\")\n"
+            )
+            fake_steamcmd.write_text(mock_code, encoding="utf-8")
+            fake_steamcmd.chmod(fake_steamcmd.stat().st_mode | stat.S_IXUSR)
+
+            lock_file = root / "dlc.lock"
+            rc = usl.main(
+                [
+                    str(lib_dir),
+                    "--install",
+                    "476580",
+                    "--steamcmd",
+                    str(fake_steamcmd),
+                    "--steam-user",
+                    "steamuser",
+                    "--check-method",
+                    "steamcmd",
+                    "--lock-file",
+                    str(lock_file),
+                ]
+            )
+            self.assertEqual(rc, usl.EXIT_OK_UPDATED)
+
+            # Verify manifest has Vulkan DLC mounted & depots installed, and platform_override stripped
+            acf_raw = acf_570_path.read_text(encoding="utf-8")
+            self.assertNotIn("platform_override_dest", acf_raw)
+            parsed = usl.parse_manifest_file(acf_570_path)
+            assert parsed is not None
+            self.assertEqual(parsed.user_optional_dlcs, ("476580",))
+            self.assertEqual(parsed.mounted_optional_dlcs, ("476580",))
+            self.assertIn("476580", parsed.installed_dlc_appids)
+            self.assertIn("401535", parsed.installed_depots)
+            self.assertIn("401536", parsed.installed_depots)
+
+            # Verify pass 1 ran without validate and auto-retried pass 2 with validate
+            calls_text = log_file.read_text(encoding="utf-8")
+            self.assertIn("app_update 570\n", calls_text)
+            self.assertIn("app_update 570 validate\n", calls_text)
+
+            # Running --install 476580 a second time sees DLC already installed -> no app_update!
+            log_file.write_text("", encoding="utf-8")
+            rc2 = usl.main(
+                [
+                    str(lib_dir),
+                    "--install",
+                    "476580",
+                    "--steamcmd",
+                    str(fake_steamcmd),
+                    "--steam-user",
+                    "steamuser",
+                    "--check-method",
+                    "steamcmd",
+                    "--lock-file",
+                    str(lock_file),
+                ]
+            )
+            self.assertEqual(rc2, usl.EXIT_OK_NO_UPDATES)
+            self.assertNotIn("app_update", log_file.read_text(encoding="utf-8"))
+
+    def test_install_optional_dlc_merges_existing_optionaldlc_and_clears_disabled_dlc(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib_dir = root / "SteamLibrary"
+            steamapps = lib_dir / "steamapps"
+            (steamapps / "common").mkdir(parents=True)
+
+            acf_570_path = steamapps / "appmanifest_570.acf"
+            acf_570_path.write_text(
+                '"AppState"\n{\n\t"appid"\t\t"570"\n\t"name"\t\t"Dota 2"\n'
+                '\t"installdir"\t\t"dota 2 beta"\n\t"StateFlags"\t\t"4"\n\t"buildid"\t\t"27217480"\n'
+                '\t"UserConfig"\n\t{\n\t\t"language"\t\t"english"\n'
+                '\t\t"optionaldlc"\t\t"313250"\n\t\t"DisabledDLC"\t\t"476580,999000"\n\t}\n'
+                '\t"MountedConfig"\n\t{\n\t\t"language"\t\t"english"\n\t\t"optionaldlc"\t\t"313250"\n\t}\n}\n',
+                encoding="utf-8",
+            )
+
+            steamcmd_root = root / "steamcmd_home"
+            (steamcmd_root / "linux32").mkdir(parents=True)
+            (steamcmd_root / "linux32" / "steamcmd").write_text("", encoding="utf-8")
+            fake_steamcmd = steamcmd_root / "steamcmd.sh"
+            fake_steamcmd.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "from pathlib import Path\n"
+                f"steam_root = Path({str(steamcmd_root)!r})\n"
+                "content = Path(sys.argv[2]).read_text(encoding='utf-8')\n"
+                "if 'app_info_print 476580' in content:\n"
+                "    print('\"476580\"\\n{\\n  \"common\" { \"name\" \"Dota 2 - Vulkan support\" \"type\" \"DLC\" \"parent\" \"570\" \"oslist\" \"windows\" }\\n  \"extended\" { \"dlcforappid\" \"570\" \"optionaldlc\" \"1\" }\\n}')\n"
+                "if 'app_info_print 570' in content:\n"
+                "    print('\"570\"\\n{\\n  \"depots\" { \"401535\" { \"dlcappid\" \"476580\" \"config\" { \"oslist\" \"windows\" } } \"branches\" { \"public\" { \"buildid\" \"27217480\" } } }\\n}')\n"
+                "if 'app_update 570' in content:\n"
+                "    assert 'app_set_config 570 optionaldlc 313250,476580' in content\n"
+                "    assert 'app_set_config 570 DisabledDLC 999000' in content\n"
+                "    assert 'validate' not in content\n"
+                "    sa = steam_root / 'steamapps'\n"
+                "    (sa / 'appmanifest_570.acf').write_text(\n"
+                "        '\"AppState\"\\n{\\n\\t\"appid\"\\t\\t\"570\"\\n\\t\"name\"\\t\\t\"Dota 2\"\\n'\n"
+                "        '\\t\"installdir\"\\t\\t\"dota 2 beta\"\\n\\t\"StateFlags\"\\t\\t\"4\"\\n\\t\"buildid\"\\t\\t\"27217480\"\\n'\n"
+                "        '\\t\"InstalledDepots\"\\n\\t{\\n\\t\\t\"401535\"\\n\\t\\t{\\n\\t\\t\\t\"manifest\"\\t\\t\"9001\"\\n\\t\\t\\t\"dlcappid\"\\t\\t\"476580\"\\n\\t\\t}\\n\\t}\\n'\n"
+                "        '\\t\"UserConfig\"\\n\\t{\\n\\t\\t\"language\"\\t\\t\"english\"\\n\\t\\t\"optionaldlc\"\\t\\t\"313250,476580\"\\n\\t\\t\"DisabledDLC\"\\t\\t\"999000\"\\n\\t}\\n'\n"
+                "        '\\t\"MountedConfig\"\\n\\t{\\n\\t\\t\"language\"\\t\\t\"english\"\\n\\t\\t\"optionaldlc\"\\t\\t\"313250,476580\"\\n\\t\\t\"DisabledDLC\"\\t\\t\"999000\"\\n\\t}\\n}\\n',\n"
+                "        encoding='utf-8',\n"
+                "    )\n",
+                encoding="utf-8",
+            )
+            fake_steamcmd.chmod(fake_steamcmd.stat().st_mode | stat.S_IXUSR)
+
+            rc = usl.main(
+                [
+                    str(lib_dir),
+                    "--install",
+                    "476580",
+                    "--steamcmd",
+                    str(fake_steamcmd),
+                    "--steam-user",
+                    "steamuser",
+                    "--check-method",
+                    "steamcmd",
+                    "--lock-file",
+                    str(root / "merge.lock"),
+                ]
+            )
+            self.assertEqual(rc, usl.EXIT_OK_UPDATED)
+            parsed = usl.parse_manifest_file(acf_570_path)
+            assert parsed is not None
+            self.assertEqual(parsed.user_optional_dlcs, ("313250", "476580"))
+            self.assertEqual(parsed.disabled_dlcs, ("999000",))
+
+    def test_install_dlc_no_license_fails_cleanly_and_reverts_user_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib_dir = root / "SteamLibrary"
+            steamapps = lib_dir / "steamapps"
+            (steamapps / "common").mkdir(parents=True)
+
+            acf_570_path = steamapps / "appmanifest_570.acf"
+            acf_570_path.write_text(
+                '"AppState"\n{\n\t"appid"\t\t"570"\n\t"name"\t\t"Dota 2"\n'
+                '\t"installdir"\t\t"dota 2 beta"\n\t"StateFlags"\t\t"4"\n\t"buildid"\t\t"27217480"\n'
+                '\t"UserConfig"\n\t{\n\t\t"language"\t\t"english"\n\t\t"optionaldlc"\t\t"313250"\n\t}\n'
+                '\t"MountedConfig"\n\t{\n\t\t"language"\t\t"english"\n\t\t"optionaldlc"\t\t"313250"\n\t}\n}\n',
+                encoding="utf-8",
+            )
+
+            steamcmd_root = root / "steamcmd_home"
+            (steamcmd_root / "linux32").mkdir(parents=True)
+            (steamcmd_root / "linux32" / "steamcmd").write_text("", encoding="utf-8")
+            update_count_file = root / "update_count.txt"
+            fake_steamcmd = steamcmd_root / "steamcmd.sh"
+            fake_steamcmd.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "from pathlib import Path\n"
+                f"cnt_file = Path({str(update_count_file)!r})\n"
+                "content = Path(sys.argv[2]).read_text(encoding='utf-8')\n"
+                "if 'app_info_print 476580' in content:\n"
+                "    print('\"476580\"\\n{\\n  \"common\" { \"name\" \"Paid DLC\" \"type\" \"DLC\" \"parent\" \"570\" \"oslist\" \"windows\" }\\n  \"extended\" { \"dlcforappid\" \"570\" \"optionaldlc\" \"1\" }\\n}')\n"
+                "if 'app_info_print 570' in content:\n"
+                "    print('\"570\"\\n{\\n  \"depots\" { \"401535\" { \"dlcappid\" \"476580\" \"config\" { \"oslist\" \"windows\" } } \"branches\" { \"public\" { \"buildid\" \"27217480\" } } }\\n}')\n"
+                "if 'app_update 570' in content:\n"
+                "    n = int(cnt_file.read_text()) if cnt_file.exists() else 0\n"
+                "    cnt_file.write_text(str(n + 1))\n"
+                "    print(\"Success! App '570' already up to date.\")\n"
+                "    print('App Status 476580 \"Paid DLC\":')\n"
+                "    print(' - license state: no License')\n",
+                encoding="utf-8",
+            )
+            fake_steamcmd.chmod(fake_steamcmd.stat().st_mode | stat.S_IXUSR)
+
+            rc = usl.main(
+                [
+                    str(lib_dir),
+                    "--install",
+                    "476580",
+                    "--steamcmd",
+                    str(fake_steamcmd),
+                    "--steam-user",
+                    "steamuser",
+                    "--check-method",
+                    "steamcmd",
+                    "--lock-file",
+                    str(root / "nolic.lock"),
+                ]
+            )
+            self.assertEqual(rc, usl.EXIT_ERROR)
+            # Must NOT trigger pass 2 validate retry when DLC has no license
+            self.assertEqual(update_count_file.read_text(encoding="utf-8"), "1")
+            # Pre-patched optionaldlc must be reverted cleanly back to original ("313250",)
+            parsed = usl.parse_manifest_file(acf_570_path)
+            assert parsed is not None
+            self.assertEqual(parsed.user_optional_dlcs, ("313250",))
+
+    def test_install_dlc_installs_missing_parent_and_rejects_unsupported_platform(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib_dir = root / "SteamLibrary"
+            steamcmd_root = root / "steamcmd_home"
+            (steamcmd_root / "linux32").mkdir(parents=True)
+            (steamcmd_root / "linux32" / "steamcmd").write_text("", encoding="utf-8")
+
+            fake_steamcmd = steamcmd_root / "steamcmd.sh"
+            fake_steamcmd.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "from pathlib import Path\n"
+                f"steam_root = Path({str(steamcmd_root)!r})\n"
+                "content = Path(sys.argv[2]).read_text(encoding='utf-8')\n"
+                "if 'app_info_print 476580' in content:\n"
+                "    print('\"476580\"\\n{\\n  \"common\" { \"name\" \"Dota 2 - Vulkan support\" \"type\" \"DLC\" \"parent\" \"570\" \"oslist\" \"windows\" }\\n  \"extended\" { \"dlcforappid\" \"570\" \"optionaldlc\" \"1\" }\\n}')\n"
+                "if 'app_info_print 999888' in content:\n"
+                "    print('\"999888\"\\n{\\n  \"common\" { \"name\" \"Linux Only Pack\" \"type\" \"DLC\" \"parent\" \"570\" \"oslist\" \"linux\" }\\n  \"extended\" { \"dlcforappid\" \"570\" \"optionaldlc\" \"1\" }\\n}')\n"
+                "if 'app_info_print 570' in content:\n"
+                "    print('\"570\"\\n{\\n  \"common\" { \"name\" \"Dota 2\" \"type\" \"Game\" }\\n  \"depots\" { \"401535\" { \"dlcappid\" \"476580\" \"config\" { \"oslist\" \"windows\" } } \"branches\" { \"public\" { \"buildid\" \"27217480\" } } }\\n}')\n"
+                "if 'app_update 570' in content:\n"
+                "    assert 'app_set_config 570 optionaldlc 476580' in content\n"
+                "    sa = steam_root / 'steamapps'\n"
+                "    (sa / 'appmanifest_570.acf').write_text(\n"
+                "        '\"AppState\"\\n{\\n\\t\"appid\"\\t\\t\"570\"\\n\\t\"name\"\\t\\t\"Dota 2\"\\n'\n"
+                "        '\\t\"installdir\"\\t\\t\"dota 2 beta\"\\n\\t\"StateFlags\"\\t\\t\"4\"\\n\\t\"buildid\"\\t\\t\"27217480\"\\n'\n"
+                "        '\\t\"InstalledDepots\"\\n\\t{\\n\\t\\t\"401535\"\\n\\t\\t{\\n\\t\\t\\t\"manifest\"\\t\\t\"9001\"\\n\\t\\t\\t\"dlcappid\"\\t\\t\"476580\"\\n\\t\\t}\\n\\t}\\n'\n"
+                "        '\\t\"UserConfig\"\\n\\t{\\n\\t\\t\"optionaldlc\"\\t\\t\"476580\"\\n\\t}\\n'\n"
+                "        '\\t\"MountedConfig\"\\n\\t{\\n\\t\\t\"optionaldlc\"\\t\\t\"476580\"\\n\\t}\\n}\\n',\n"
+                "        encoding='utf-8',\n"
+                "    )\n",
+                encoding="utf-8",
+            )
+            fake_steamcmd.chmod(fake_steamcmd.stat().st_mode | stat.S_IXUSR)
+
+            # A) Linux-only DLC on --platform windows fails cleanly before app_update
+            rc_bad_os = usl.main(
+                [
+                    str(lib_dir),
+                    "--install",
+                    "999888",
+                    "--platform",
+                    "windows",
+                    "--steamcmd",
+                    str(fake_steamcmd),
+                    "--steam-user",
+                    "steamuser",
+                    "--check-method",
+                    "steamcmd",
+                    "--lock-file",
+                    str(root / "os.lock"),
+                ]
+            )
+            self.assertEqual(rc_bad_os, usl.EXIT_ERROR)
+            self.assertFalse((lib_dir / "steamapps" / "appmanifest_570.acf").exists())
+
+            # B) Installing 476580 into empty library installs parent 570 + optional DLC 476580
+            rc_fresh = usl.main(
+                [
+                    str(lib_dir),
+                    "--install",
+                    "476580",
+                    "--platform",
+                    "windows",
+                    "--steamcmd",
+                    str(fake_steamcmd),
+                    "--steam-user",
+                    "steamuser",
+                    "--check-method",
+                    "steamcmd",
+                    "--lock-file",
+                    str(root / "fresh.lock"),
+                ]
+            )
+            self.assertEqual(rc_fresh, usl.EXIT_OK_UPDATED)
+            parsed = usl.parse_manifest_file(lib_dir / "steamapps" / "appmanifest_570.acf")
+            assert parsed is not None
+            self.assertEqual(parsed.appid, "570")
+            self.assertEqual(parsed.mounted_optional_dlcs, ("476580",))
+            self.assertIn("476580", parsed.installed_dlc_appids)
+
 
 if __name__ == "__main__":
     unittest.main()

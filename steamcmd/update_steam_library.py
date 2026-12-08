@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import argparse
 import codecs
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import errno
 import fcntl
 import json
@@ -80,6 +80,40 @@ class InstalledApp:
     branch: str
     manifest_path: Path
     had_platform_override: bool
+    user_optional_dlcs: tuple[str, ...] = ()
+    mounted_optional_dlcs: tuple[str, ...] = ()
+    disabled_dlcs: tuple[str, ...] = ()
+    installed_depots: frozenset[str] = frozenset()
+    installed_dlc_appids: frozenset[str] = frozenset()
+
+
+@dataclass
+class DlcInstallRequest:
+    appid: str
+    name: str
+    parent_appid: str
+    is_optional_dlc: bool
+    expected_depots: frozenset[str] = frozenset()
+    oslist: tuple[str, ...] = ()
+
+
+@dataclass
+class RemoteAppInfo:
+    appid: str
+    name: str
+    app_type: str
+    buildid: str | None
+    parent_appid: str | None
+    is_optional_dlc: bool
+    oslist: tuple[str, ...] = ()
+    dlc_depots_by_dlc: dict[str, frozenset[str]] = field(default_factory=dict)
+    source: str = ""
+
+    @property
+    def is_dlc(self) -> bool:
+        if self.app_type.lower() == "dlc":
+            return True
+        return bool(self.parent_appid and self.buildid is None)
 
 
 @dataclass
@@ -89,6 +123,34 @@ class CheckResult:
     source: str
     needs_update: bool
     reason: str
+    requested_dlcs: tuple[DlcInstallRequest, ...] = ()
+
+
+def _parse_appid_csv_tuple(raw: Any) -> tuple[str, ...]:
+    """Parse a comma-separated list of numeric Steam AppIDs, preserving order."""
+    if not isinstance(raw, str):
+        return ()
+    seen: set[str] = set()
+    out: list[str] = []
+    for part in raw.split(","):
+        cleaned = part.strip()
+        if cleaned.isdigit() and cleaned not in seen:
+            seen.add(cleaned)
+            out.append(cleaned)
+    return tuple(out)
+
+
+def _merge_ordered_ids(*groups: Any) -> list[str]:
+    """Merge one or more iterables of numeric AppIDs, deduplicating while preserving order."""
+    seen: set[str] = set()
+    merged: list[str] = []
+    for group in groups:
+        for raw in group:
+            cleaned = str(raw).strip()
+            if cleaned.isdigit() and cleaned not in seen:
+                seen.add(cleaned)
+                merged.append(cleaned)
+    return merged
 
 
 # ---------------------------------------------------------------------------
@@ -303,7 +365,7 @@ def extract_app_vdf_blocks(raw_output: str, target_appids: set[str]) -> dict[str
                             if (
                                 prev is None
                                 or '"depots"' in block_str.lower()
-                                or '"depots"' not in prev.lower()
+                                or ('"depots"' not in prev.lower() and len(block_str) >= len(prev))
                             ):
                                 blocks[appid] = block_str
                         break
@@ -398,6 +460,26 @@ def parse_manifest_file(acf_path: Path) -> InstalledApp | None:
         or get_ci(mounted_cfg, "platform_override_source")
     )
 
+    user_optional_dlcs = _parse_appid_csv_tuple(get_ci(user_cfg, "optionaldlc"))
+    mounted_optional_dlcs = _parse_appid_csv_tuple(get_ci(mounted_cfg, "optionaldlc"))
+    raw_disabled = get_ci(user_cfg, "DisabledDLC")
+    if raw_disabled is None:
+        raw_disabled = get_ci(mounted_cfg, "DisabledDLC")
+    disabled_dlcs = _parse_appid_csv_tuple(raw_disabled)
+
+    installed_depots_set: set[str] = set()
+    installed_dlc_ids_set: set[str] = set()
+    installed_depots_node = get_ci(app_state, "InstalledDepots")
+    if isinstance(installed_depots_node, dict):
+        for depot_key, depot_val in installed_depots_node.items():
+            depot_id = str(depot_key).strip()
+            if depot_id.isdigit():
+                installed_depots_set.add(depot_id)
+            if isinstance(depot_val, dict):
+                dlc_id = _as_str(get_ci(depot_val, "dlcappid"))
+                if dlc_id.isdigit():
+                    installed_dlc_ids_set.add(dlc_id)
+
     return InstalledApp(
         appid=appid,
         name=name,
@@ -407,6 +489,11 @@ def parse_manifest_file(acf_path: Path) -> InstalledApp | None:
         branch=branch,
         manifest_path=acf_path,
         had_platform_override=had_override,
+        user_optional_dlcs=user_optional_dlcs,
+        mounted_optional_dlcs=mounted_optional_dlcs,
+        disabled_dlcs=disabled_dlcs,
+        installed_depots=frozenset(installed_depots_set),
+        installed_dlc_appids=frozenset(installed_dlc_ids_set),
     )
 
 
@@ -800,14 +887,112 @@ def extract_branch_buildid_from_appinfo(
     return None
 
 
-def fetch_buildids_via_steamcmd(
+def extract_dlc_depots_from_appinfo(
+    app_node: dict[str, Any],
+    branch: str,
+    platform: str,
+) -> dict[str, frozenset[str]]:
+    """Extract {dlc_appid: frozenset(depot_ids)} matching target platform from parent appinfo."""
+    depots = get_ci(app_node, "depots")
+    if not isinstance(depots, dict):
+        return {}
+
+    target_os = platform.strip().lower()
+    by_dlc: dict[str, set[str]] = {}
+    for depot_key, depot_val in depots.items():
+        depot_id = str(depot_key).strip()
+        if not depot_id.isdigit() or not isinstance(depot_val, dict):
+            continue
+        dlc_id = str(get_ci(depot_val, "dlcappid", "") or "").strip()
+        if not dlc_id.isdigit():
+            continue
+
+        cfg = get_ci(depot_val, "config")
+        if isinstance(cfg, dict):
+            oslist_raw = str(get_ci(cfg, "oslist", "") or "").strip().lower()
+            if oslist_raw:
+                os_tokens = {tok.strip() for tok in oslist_raw.split(",") if tok.strip()}
+                if target_os not in os_tokens:
+                    continue
+            osarch = str(get_ci(cfg, "osarch", "") or "").strip()
+            if osarch and osarch not in ("64",):
+                continue
+            lang = str(get_ci(cfg, "language", "") or "").strip().lower()
+            if lang and lang != "english":
+                continue
+            if str(get_ci(cfg, "lowviolence", "") or "").strip() == "1":
+                continue
+
+        manifests = get_ci(depot_val, "manifests")
+        if isinstance(manifests, dict):
+            if not manifests:
+                continue
+            branch_manifest = get_ci(manifests, branch)
+            if branch_manifest is None and branch.lower() != "public":
+                branch_manifest = get_ci(manifests, "public")
+            if branch_manifest is None:
+                continue
+
+        by_dlc.setdefault(dlc_id, set()).add(depot_id)
+
+    return {dlc_id: frozenset(ids) for dlc_id, ids in by_dlc.items()}
+
+
+def parse_remote_appinfo(
+    appid: str,
+    app_node: dict[str, Any],
+    branch: str,
+    platform: str,
+    source: str,
+) -> RemoteAppInfo:
+    """Parse buildid, DLC relationship, optionaldlc flag, and platform depots from appinfo."""
+    common = get_ci(app_node, "common")
+    extended = get_ci(app_node, "extended")
+
+    name = str(get_ci(common, "name", "") or "").strip()
+    app_type = str(get_ci(common, "type", "") or "").strip()
+    buildid = extract_branch_buildid_from_appinfo(app_node, branch)
+
+    dlcfor = str(get_ci(extended, "dlcforappid", "") or "").strip()
+    common_parent = str(get_ci(common, "parent", "") or "").strip()
+    parent_appid: str | None = None
+    if dlcfor.isdigit() and dlcfor != appid:
+        parent_appid = dlcfor
+    elif (
+        (app_type.lower() == "dlc" or buildid is None)
+        and common_parent.isdigit()
+        and common_parent != appid
+    ):
+        parent_appid = common_parent
+
+    is_optional_dlc = str(get_ci(extended, "optionaldlc", "") or "").strip() == "1"
+
+    oslist_raw = str(get_ci(common, "oslist", "") or "").strip().lower()
+    oslist = tuple(tok.strip() for tok in oslist_raw.split(",") if tok.strip())
+
+    dlc_depots_by_dlc = extract_dlc_depots_from_appinfo(app_node, branch, platform)
+
+    return RemoteAppInfo(
+        appid=appid,
+        name=name,
+        app_type=app_type,
+        buildid=buildid,
+        parent_appid=parent_appid,
+        is_optional_dlc=is_optional_dlc,
+        oslist=oslist,
+        dlc_depots_by_dlc=dlc_depots_by_dlc,
+        source=source,
+    )
+
+
+def fetch_appinfo_via_steamcmd(
     steamcmd_bin: Path,
     apps: list[InstalledApp],
     steam_user: str,
     platform: str,
     timeout_sec: int = 300,
-) -> dict[str, str]:
-    """Batch-query remote buildids for all apps in a single SteamCMD session."""
+) -> dict[str, RemoteAppInfo]:
+    """Batch-query remote appinfo metadata (buildids, DLC info, depots) via SteamCMD."""
     if not apps:
         return {}
 
@@ -848,17 +1033,23 @@ def fetch_buildids_via_steamcmd(
     target_ids = {app.appid for app in apps}
     vdf_blocks = extract_app_vdf_blocks(raw_output, target_ids)
 
-    results: dict[str, str] = {}
+    results: dict[str, RemoteAppInfo] = {}
     branch_by_id = {app.appid: app.branch for app in apps}
 
     for appid, block_text in vdf_blocks.items():
         parsed = parse_vdf(block_text)
         app_node = get_ci(parsed, appid)
-        if not isinstance(app_node, dict):
+        if not isinstance(app_node, dict) or not app_node:
             continue
-        bid = extract_branch_buildid_from_appinfo(app_node, branch_by_id[appid])
-        if bid:
-            results[appid] = bid
+        info = parse_remote_appinfo(
+            appid=appid,
+            app_node=app_node,
+            branch=branch_by_id[appid],
+            platform=platform,
+            source="steamcmd",
+        )
+        if info.buildid or info.is_dlc or info.name or info.app_type:
+            results[appid] = info
 
     if not results:
         snippet = cleaned.strip()[-600:]
@@ -869,8 +1060,36 @@ def fetch_buildids_via_steamcmd(
     return results
 
 
-def fetch_buildid_via_webapi(appid: str, branch: str, timeout_sec: int = 15) -> str | None:
-    """Query api.steamcmd.net/v1/info/<appid> for public/branch buildid."""
+def fetch_buildids_via_steamcmd(
+    steamcmd_bin: Path,
+    apps: list[InstalledApp],
+    steam_user: str,
+    platform: str,
+    timeout_sec: int = 300,
+) -> dict[str, str]:
+    """Batch-query remote buildids for all apps in a single SteamCMD session."""
+    if not apps:
+        return {}
+    infos = fetch_appinfo_via_steamcmd(
+        steamcmd_bin=steamcmd_bin,
+        apps=apps,
+        steam_user=steam_user,
+        platform=platform,
+        timeout_sec=timeout_sec,
+    )
+    results = {appid: info.buildid for appid, info in infos.items() if info.buildid}
+    if not results:
+        raise RuntimeError("SteamCMD returned app info without any branch buildid.")
+    return results
+
+
+def fetch_appinfo_via_webapi(
+    appid: str,
+    branch: str,
+    platform: str = "windows",
+    timeout_sec: int = 15,
+) -> RemoteAppInfo | None:
+    """Query api.steamcmd.net/v1/info/<appid> for full appinfo metadata."""
     url = f"https://api.steamcmd.net/v1/info/{appid}"
     req = urllib.request.Request(
         url,
@@ -890,7 +1109,277 @@ def fetch_buildid_via_webapi(appid: str, branch: str, timeout_sec: int = 15) -> 
     app_node = data.get(str(appid))
     if not isinstance(app_node, dict):
         return None
-    return extract_branch_buildid_from_appinfo(app_node, branch)
+    return parse_remote_appinfo(
+        appid=str(appid),
+        app_node=app_node,
+        branch=branch,
+        platform=platform,
+        source="webapi",
+    )
+
+
+def fetch_buildid_via_webapi(appid: str, branch: str, timeout_sec: int = 15) -> str | None:
+    """Query api.steamcmd.net/v1/info/<appid> for public/branch buildid."""
+    info = fetch_appinfo_via_webapi(appid, branch, timeout_sec=timeout_sec)
+    return info.buildid if info is not None else None
+
+
+def _is_dlc_installed_in_manifest(app: InstalledApp, dlc: DlcInstallRequest) -> bool:
+    """
+    Verify whether `dlc` is actively installed/mounted in parent `app`'s manifest.
+    Avoids false positives from pre-patched UserConfig before SteamCMD actually mounts/downloads.
+    """
+    if dlc.appid in app.disabled_dlcs:
+        return False
+
+    has_depot = (
+        dlc.appid in app.installed_dlc_appids
+        or bool(dlc.expected_depots and (dlc.expected_depots & app.installed_depots))
+    )
+
+    if dlc.is_optional_dlc:
+        in_mounted = dlc.appid in app.mounted_optional_dlcs
+        in_user = dlc.appid in app.user_optional_dlcs
+        if not (in_mounted or in_user):
+            return False
+        if not in_mounted and not has_depot:
+            return False
+
+    if dlc.expected_depots:
+        return has_depot
+
+    if not dlc.is_optional_dlc:
+        return dlc.appid in app.installed_dlc_appids
+
+    return True
+
+
+def _missing_requested_dlcs(
+    app: InstalledApp,
+    requested_dlcs: tuple[DlcInstallRequest, ...],
+) -> list[DlcInstallRequest]:
+    """Return requested DLCs not yet confirmed installed in `app`."""
+    return [dlc for dlc in requested_dlcs if not _is_dlc_installed_in_manifest(app, dlc)]
+
+
+def _query_remote_appinfos(
+    apps: list[InstalledApp],
+    check_method: str,
+    steamcmd_bin: Path | None,
+    steam_user: str,
+    platform: str,
+    label: str = "installed game(s)",
+) -> dict[str, RemoteAppInfo]:
+    """Query remote RemoteAppInfo for `apps` via SteamCMD and/or api.steamcmd.net."""
+    info_map: dict[str, RemoteAppInfo] = {}
+    if not apps:
+        return info_map
+
+    if check_method in ("auto", "steamcmd"):
+        if steamcmd_bin is None:
+            if check_method == "steamcmd":
+                raise RuntimeError("SteamCMD binary is required for check_method=" + check_method)
+            print(
+                "[WARN] SteamCMD binary not found; falling back to api.steamcmd.net for metadata lookup...",
+                file=sys.stderr,
+            )
+        else:
+            print(f"[INFO] Querying Valve servers via SteamCMD for {len(apps)} {label}...")
+            try:
+                sc_infos = fetch_appinfo_via_steamcmd(
+                    steamcmd_bin=steamcmd_bin,
+                    apps=apps,
+                    steam_user=steam_user,
+                    platform=platform,
+                )
+                info_map.update(sc_infos)
+            except (RuntimeError, TimeoutError) as exc:
+                if check_method == "steamcmd":
+                    raise
+                print(
+                    f"[WARN] SteamCMD check failed ({exc}); falling back to api.steamcmd.net...",
+                    file=sys.stderr,
+                )
+
+    if check_method in ("auto", "webapi"):
+        missing = [a for a in apps if a.appid not in info_map]
+        if missing:
+            if check_method == "auto":
+                print(
+                    f"[INFO] Falling back to api.steamcmd.net for {len(missing)} app(s) "
+                    "not yet in SteamCMD cache..."
+                )
+            else:
+                print(f"[INFO] Querying api.steamcmd.net for {len(missing)} {label}...")
+            for idx, app in enumerate(missing):
+                if idx > 0:
+                    time.sleep(0.2)  # Polite pacing
+                info = fetch_appinfo_via_webapi(app.appid, app.branch, platform=platform)
+                if info is not None:
+                    info_map[app.appid] = info
+
+    return info_map
+
+
+def resolve_install_targets(
+    steamapps_dir: Path,
+    install_ids: set[str],
+    default_branch: str,
+    check_method: str,
+    steamcmd_bin: Path | None,
+    steam_user: str,
+    platform: str,
+    exclude_appids: set[str] | None = None,
+) -> tuple[list[InstalledApp], dict[str, tuple[DlcInstallRequest, ...]], dict[str, RemoteAppInfo]]:
+    """
+    Resolve `--install` AppIDs, transparently mapping Steam DLCs (including `optionaldlc`
+    such as Dota 2 Vulkan Support 476580) onto their parent app (e.g. 570).
+    """
+    existing = scan_installed_apps(
+        steamapps_dir=steamapps_dir,
+        include_appids=install_ids,
+        exclude_appids=exclude_appids,
+    )
+    existing_by_id = {app.appid: app for app in existing}
+
+    initial_apps: list[InstalledApp] = []
+    for aid in sorted(install_ids, key=int):
+        if exclude_appids and aid in exclude_appids:
+            continue
+        if aid in existing_by_id:
+            initial_apps.append(existing_by_id[aid])
+        else:
+            initial_apps.append(
+                InstalledApp(
+                    appid=aid,
+                    name=f"App {aid}",
+                    installdir="",
+                    local_buildid="0",
+                    state_flags="0",
+                    branch=default_branch,
+                    manifest_path=steamapps_dir / f"appmanifest_{aid}.acf",
+                    had_platform_override=False,
+                )
+            )
+
+    if not initial_apps:
+        return [], {}, {}
+
+    info_map = _query_remote_appinfos(
+        apps=initial_apps,
+        check_method=check_method,
+        steamcmd_bin=steamcmd_bin,
+        steam_user=steam_user,
+        platform=platform,
+        label="requested app(s)",
+    )
+
+    resolved_by_id: dict[str, InstalledApp] = {}
+    dlc_infos_by_parent: dict[str, list[RemoteAppInfo]] = {}
+
+    for app in initial_apps:
+        info = info_map.get(app.appid)
+        if info is not None and info.is_dlc:
+            if not info.parent_appid:
+                dlc_label = info.name or f"AppID {app.appid}"
+                raise RuntimeError(
+                    f"AppID {app.appid} ({dlc_label}) is a Steam DLC, but its parent AppID "
+                    "could not be determined from Steam metadata."
+                )
+            dlc_kind = "an optional DLC" if info.is_optional_dlc else "a DLC"
+            dlc_label = info.name or f"DLC {app.appid}"
+            print(
+                f"[INFO] AppID {app.appid} ({dlc_label}) is {dlc_kind} for parent AppID "
+                f"{info.parent_appid}; installing via parent app {info.parent_appid}."
+            )
+            dlc_infos_by_parent.setdefault(info.parent_appid, []).append(info)
+        else:
+            if info is not None and info.name and app.name == f"App {app.appid}":
+                app.name = info.name
+            resolved_by_id[app.appid] = app
+
+    # Ensure every parent app referenced by a DLC is loaded (or queued for fresh install)
+    missing_parent_apps: list[InstalledApp] = []
+    for parent_id in sorted(dlc_infos_by_parent.keys(), key=int):
+        if parent_id not in resolved_by_id:
+            found_parents = scan_installed_apps(
+                steamapps_dir=steamapps_dir,
+                include_appids={parent_id},
+            )
+            if found_parents:
+                resolved_by_id[parent_id] = found_parents[0]
+            else:
+                resolved_by_id[parent_id] = InstalledApp(
+                    appid=parent_id,
+                    name=f"App {parent_id}",
+                    installdir="",
+                    local_buildid="0",
+                    state_flags="0",
+                    branch=default_branch,
+                    manifest_path=steamapps_dir / f"appmanifest_{parent_id}.acf",
+                    had_platform_override=False,
+                )
+        if parent_id not in info_map:
+            missing_parent_apps.append(resolved_by_id[parent_id])
+
+    if missing_parent_apps:
+        parent_infos = _query_remote_appinfos(
+            apps=missing_parent_apps,
+            check_method=check_method,
+            steamcmd_bin=steamcmd_bin,
+            steam_user=steam_user,
+            platform=platform,
+            label="parent app(s)",
+        )
+        info_map.update(parent_infos)
+
+    requested_dlcs_by_parent: dict[str, tuple[DlcInstallRequest, ...]] = {}
+    for parent_id, dlc_infos in dlc_infos_by_parent.items():
+        parent_app = resolved_by_id[parent_id]
+        parent_info = info_map.get(parent_id)
+        if parent_info is not None and parent_info.name and parent_app.name == f"App {parent_id}":
+            parent_app.name = parent_info.name
+        if not parent_app.manifest_path.is_file():
+            print(
+                f"[INFO] Parent AppID {parent_id} ({parent_app.name}) is not installed yet; "
+                "it will be installed along with its requested DLC(s)."
+            )
+
+        requests: list[DlcInstallRequest] = []
+        for dlc_info in sorted(dlc_infos, key=lambda d: int(d.appid)):
+            expected_depots = (
+                parent_info.dlc_depots_by_dlc.get(dlc_info.appid, frozenset())
+                if parent_info is not None
+                else frozenset()
+            )
+            if dlc_info.oslist and platform.lower() not in dlc_info.oslist:
+                os_str = ",".join(dlc_info.oslist)
+                dlc_label = dlc_info.name or f"DLC {dlc_info.appid}"
+                if not expected_depots:
+                    raise RuntimeError(
+                        f"DLC {dlc_info.appid} ({dlc_label}) declares oslist={os_str}, "
+                        f"which does not support target platform '{platform}'. "
+                        f"Pass --platform {dlc_info.oslist[0]} if intended."
+                    )
+                print(
+                    f"[WARN] DLC {dlc_info.appid} ({dlc_label}) declares oslist={os_str}, "
+                    f"which does not list '{platform}', but matching depot(s) exist; proceeding...",
+                    file=sys.stderr,
+                )
+            requests.append(
+                DlcInstallRequest(
+                    appid=dlc_info.appid,
+                    name=dlc_info.name or f"DLC {dlc_info.appid}",
+                    parent_appid=parent_id,
+                    is_optional_dlc=dlc_info.is_optional_dlc,
+                    expected_depots=expected_depots,
+                    oslist=dlc_info.oslist,
+                )
+            )
+        requested_dlcs_by_parent[parent_id] = tuple(requests)
+
+    resolved_apps = sorted(resolved_by_id.values(), key=lambda a: int(a.appid))
+    return resolved_apps, requested_dlcs_by_parent, info_map
 
 
 def evaluate_updates(
@@ -899,11 +1388,21 @@ def evaluate_updates(
     steamcmd_bin: Path | None,
     steam_user: str,
     platform: str,
+    prefetched_info: dict[str, RemoteAppInfo] | None = None,
+    requested_dlcs_by_parent: dict[str, tuple[DlcInstallRequest, ...]] | None = None,
 ) -> list[CheckResult]:
-    """Compare all installed apps against remote Steam buildids."""
+    """Compare all installed apps (and any requested DLCs) against remote Steam state."""
     remote_map: dict[str, tuple[str, str]] = {}
 
-    if check_method in ("auto", "steamcmd"):
+    if prefetched_info:
+        for app in apps:
+            info = prefetched_info.get(app.appid)
+            if info is not None and info.buildid:
+                remote_map[app.appid] = (info.buildid, info.source or "steamcmd")
+
+    unfetched = [a for a in apps if a.appid not in remote_map]
+
+    if unfetched and check_method in ("auto", "steamcmd"):
         if steamcmd_bin is None:
             if check_method == "steamcmd":
                 raise RuntimeError("SteamCMD binary is required for check_method=" + check_method)
@@ -912,16 +1411,17 @@ def evaluate_updates(
                 file=sys.stderr,
             )
         else:
-            print(f"[INFO] Querying Valve servers via SteamCMD for {len(apps)} installed game(s)...")
+            print(f"[INFO] Querying Valve servers via SteamCMD for {len(unfetched)} installed game(s)...")
             try:
-                sc_results = fetch_buildids_via_steamcmd(
+                sc_infos = fetch_appinfo_via_steamcmd(
                     steamcmd_bin=steamcmd_bin,
-                    apps=apps,
+                    apps=unfetched,
                     steam_user=steam_user,
                     platform=platform,
                 )
-                for appid, bid in sc_results.items():
-                    remote_map[appid] = (bid, "steamcmd")
+                for appid, info in sc_infos.items():
+                    if info.buildid:
+                        remote_map[appid] = (info.buildid, "steamcmd")
             except (RuntimeError, TimeoutError) as exc:
                 if check_method == "steamcmd":
                     raise
@@ -952,48 +1452,47 @@ def evaluate_updates(
         remote_entry = remote_map.get(app.appid)
         remote_bid = remote_entry[0] if remote_entry else None
         source = remote_entry[1] if remote_entry else "unavailable"
+        req_dlcs = (requested_dlcs_by_parent or {}).get(app.appid, ())
+        missing_dlcs = _missing_requested_dlcs(app, req_dlcs) if req_dlcs else []
 
         # EAppState bitmask: 4 (FullyInstalled) or 68 (SharedOnly | FullyInstalled)
         if not is_clean_installed_state(app.state_flags):
-            results.append(
-                CheckResult(
-                    app=app,
-                    remote_buildid=remote_bid,
-                    source=source,
-                    needs_update=True,
-                    reason=f"StateFlags={app.state_flags} (incomplete/pending update)",
-                )
-            )
+            needs_update = True
+            reason = f"StateFlags={app.state_flags} (incomplete/pending update)"
         elif remote_bid is None:
-            results.append(
-                CheckResult(
-                    app=app,
-                    remote_buildid=None,
-                    source=source,
-                    needs_update=False,
-                    reason="Remote buildid unavailable (skipped)",
-                )
-            )
+            needs_update = False
+            reason = "Remote buildid unavailable (skipped)"
         elif app.local_buildid != remote_bid:
-            results.append(
-                CheckResult(
-                    app=app,
-                    remote_buildid=remote_bid,
-                    source=source,
-                    needs_update=True,
-                    reason=f"buildid {app.local_buildid} -> {remote_bid}",
-                )
-            )
+            needs_update = True
+            reason = f"buildid {app.local_buildid} -> {remote_bid}"
         else:
-            results.append(
-                CheckResult(
-                    app=app,
-                    remote_buildid=remote_bid,
-                    source=source,
-                    needs_update=False,
-                    reason="Up-to-date",
-                )
+            needs_update = False
+            reason = "Up-to-date"
+
+        if missing_dlcs:
+            dlc_desc = ", ".join(
+                f"{d.appid} ({d.name})" if d.name and d.name != f"DLC {d.appid}" else d.appid
+                for d in missing_dlcs
             )
+            if needs_update:
+                reason = f"{reason} + install DLC {dlc_desc}"
+            else:
+                needs_update = True
+                reason = f"install DLC {dlc_desc}"
+        elif req_dlcs and not needs_update:
+            dlc_ids_str = ", ".join(d.appid for d in req_dlcs)
+            reason = f"{reason} (DLC {dlc_ids_str} already installed)"
+
+        results.append(
+            CheckResult(
+                app=app,
+                remote_buildid=remote_bid,
+                source=source,
+                needs_update=needs_update,
+                reason=reason,
+                requested_dlcs=req_dlcs,
+            )
+        )
 
     return results
 
@@ -1109,6 +1608,303 @@ def strip_injected_platform_override(acf_path: Path) -> None:
             raise
 
 
+def _find_vdf_section_braces(
+    text: str,
+    section_name: str,
+    expected_depth: int,
+) -> tuple[int, int] | None:
+    """
+    Locate (open_brace_idx, close_brace_idx) for a VDF section block named `section_name`
+    at `expected_depth` (0 for `"AppState"`, 1 for `"UserConfig"`). Quote- and comment-aware.
+    """
+    target = section_name.lower()
+    n = len(text)
+    i = 0
+    depth = 0
+    pending_key: str | None = None
+    pending_depth = -1
+
+    while i < n:
+        ch = text[i]
+        if ch in " \t\r\n":
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            nl = text.find("\n", i + 2)
+            if nl == -1:
+                break
+            i = nl + 1
+            continue
+        if ch == '"':
+            i += 1
+            buf: list[str] = []
+            while i < n:
+                c = text[i]
+                if c == "\\" and i + 1 < n:
+                    buf.append(text[i + 1])
+                    i += 2
+                    continue
+                if c == '"':
+                    i += 1
+                    break
+                buf.append(c)
+                i += 1
+            tok = "".join(buf)
+            if pending_key is None:
+                pending_key = tok
+                pending_depth = depth
+            else:
+                pending_key = None
+            continue
+        if ch == "{":
+            if (
+                pending_key is not None
+                and pending_depth == expected_depth
+                and pending_key.lower() == target
+            ):
+                open_idx = i
+                sub_depth = 0
+                in_q = False
+                j = open_idx
+                while j < n:
+                    cj = text[j]
+                    if in_q:
+                        if cj == "\\" and j + 1 < n:
+                            j += 2
+                            continue
+                        if cj == '"':
+                            in_q = False
+                    else:
+                        if cj == "/" and j + 1 < n and text[j + 1] == "/":
+                            nl = text.find("\n", j + 2)
+                            if nl == -1:
+                                j = n
+                                break
+                            j = nl + 1
+                            continue
+                        if cj == '"':
+                            in_q = True
+                        elif cj == "{":
+                            sub_depth += 1
+                        elif cj == "}":
+                            sub_depth -= 1
+                            if sub_depth == 0:
+                                return open_idx, j
+                    j += 1
+                return None
+            pending_key = None
+            depth += 1
+            i += 1
+            continue
+        if ch == "}":
+            pending_key = None
+            depth = max(0, depth - 1)
+            i += 1
+            continue
+
+        start = i
+        while i < n and text[i] not in ' \t\r\n{}"':
+            if text[i] == "/" and i + 1 < n and text[i + 1] == "/":
+                break
+            i += 1
+        tok = text[start:i]
+        if pending_key is None:
+            pending_key = tok
+            pending_depth = depth
+        else:
+            pending_key = None
+
+    return None
+
+
+def patch_manifest_user_config(acf_path: Path, updates: dict[str, str | None]) -> bool:
+    """
+    Surgically update key-value entries inside `AppState -> UserConfig` of an
+    `appmanifest_<appid>.acf` file while preserving CRLF/LF, indentation, and all other
+    sections (`MountedConfig`, `InstalledDepots`, etc.). Values of `None` or `""` delete
+    the key from `UserConfig`. Writes atomically after VDF round-trip verification.
+    """
+    if not acf_path.is_file() or not updates:
+        return False
+
+    for key, val in updates.items():
+        if any(ch in key for ch in ('"', "\\", "\n", "\r", "\x00")):
+            raise ValueError(f"Invalid UserConfig key: {key!r}")
+        if val is not None and any(ch in val for ch in ('"', "\\", "\n", "\r", "\x00")):
+            raise ValueError(f"Invalid UserConfig value for {key}: {val!r}")
+
+    raw_text = acf_path.read_bytes().decode("utf-8", errors="replace")
+    eol = "\r\n" if "\r\n" in raw_text else "\n"
+
+    user_cfg_bounds = _find_vdf_section_braces(raw_text, "UserConfig", expected_depth=1)
+    if user_cfg_bounds is not None:
+        open_b, close_b = user_cfg_bounds
+        inner = raw_text[open_b + 1 : close_b]
+        indent_match = re.search(r'^([ \t]+)"[^"]+"[ \t]+"', inner, re.MULTILINE)
+        entry_indent = indent_match.group(1) if indent_match else "\t\t"
+
+        new_inner = inner
+        for key, val in updates.items():
+            key_re = re.compile(
+                rf'^([ \t]*)"({re.escape(key)})"([ \t]+)"[^"]*"([ \t]*(?:\r?\n)?)',
+                re.IGNORECASE | re.MULTILINE,
+            )
+            if key_re.search(new_inner):
+                if val:
+                    new_inner = key_re.sub(
+                        lambda m, v=val: f'{m.group(1)}"{m.group(2)}"{m.group(3)}"{v}"{m.group(4)}',
+                        new_inner,
+                    )
+                else:
+                    new_inner = key_re.sub("", new_inner)
+            elif val:
+                last_nl = new_inner.rfind("\n")
+                if last_nl != -1 and new_inner[last_nl + 1 :].strip() == "":
+                    prefix = new_inner[: last_nl + 1]
+                    closing_indent = new_inner[last_nl + 1 :]
+                    new_inner = f'{prefix}{entry_indent}"{key}"\t\t"{val}"{eol}{closing_indent}'
+                else:
+                    trimmed = new_inner.rstrip(" \t\r\n")
+                    if trimmed:
+                        new_inner = f'{eol}{trimmed}{eol}{entry_indent}"{key}"\t\t"{val}"{eol}\t'
+                    else:
+                        new_inner = f'{eol}{entry_indent}"{key}"\t\t"{val}"{eol}\t'
+
+        new_text = raw_text[: open_b + 1] + new_inner + raw_text[close_b:]
+    else:
+        non_empty = [(k, v) for k, v in updates.items() if v]
+        if not non_empty:
+            return False
+        app_bounds = _find_vdf_section_braces(raw_text, "AppState", expected_depth=0)
+        if app_bounds is None:
+            raise ValueError(f"Malformed manifest (missing AppState block): {acf_path}")
+        _app_open, app_close = app_bounds
+        before_close = raw_text[:app_close]
+        sep = "" if (not before_close or before_close.endswith("\n")) else eol
+        body_lines = "".join(f'\t\t"{k}"\t\t"{v}"{eol}' for k, v in non_empty)
+        block = f'{sep}\t"UserConfig"{eol}\t{{{eol}{body_lines}\t}}{eol}'
+        new_text = before_close + block + raw_text[app_close:]
+
+    if new_text == raw_text:
+        return False
+
+    # Sanity-check modified VDF before replacing manifest on disk
+    parsed = parse_vdf(new_text)
+    app_state = get_ci(parsed, "AppState")
+    if not isinstance(app_state, dict):
+        raise ValueError(f"Refusing to write invalid manifest VDF for {acf_path}")
+    parsed_uc = get_ci(app_state, "UserConfig") or {}
+    for key, val in updates.items():
+        actual = get_ci(parsed_uc, key)
+        if val:
+            if actual != val:
+                raise ValueError(f"Failed to verify patched UserConfig.{key} in {acf_path}")
+        elif actual:
+            raise ValueError(f"Failed to verify cleared UserConfig.{key} in {acf_path}")
+
+    tmp_path = acf_path.with_name(f".{acf_path.name}.tmp")
+    try:
+        tmp_path.write_bytes(new_text.encode("utf-8"))
+        os.replace(tmp_path, acf_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return True
+
+
+def _compute_dlc_user_config_updates(
+    app: InstalledApp,
+    requested_dlcs: tuple[DlcInstallRequest, ...],
+) -> dict[str, str | None]:
+    """Build UserConfig updates (optionaldlc merge / DisabledDLC removal) for requested DLCs."""
+    updates: dict[str, str | None] = {}
+    new_optional = [d.appid for d in requested_dlcs if d.is_optional_dlc]
+    if new_optional:
+        merged_optional = _merge_ordered_ids(
+            app.user_optional_dlcs or app.mounted_optional_dlcs,
+            new_optional,
+        )
+        updates["optionaldlc"] = ",".join(merged_optional)
+
+    requested_set = {d.appid for d in requested_dlcs}
+    if app.disabled_dlcs and (requested_set & set(app.disabled_dlcs)):
+        remaining_disabled = [aid for aid in app.disabled_dlcs if aid not in requested_set]
+        updates["DisabledDLC"] = ",".join(remaining_disabled) if remaining_disabled else None
+
+    return updates
+
+
+def _build_item_runscript_lines(
+    item: CheckResult,
+    steam_user: str,
+    validate: bool,
+) -> list[str]:
+    """Generate SteamCMD runscript commands for one game (including any requested DLCs)."""
+    lines: list[str] = []
+    # Claim free/F2P licenses onto the updater account (DLCs first, then parent/base app)
+    if steam_user.lower() != "anonymous":
+        for dlc in item.requested_dlcs:
+            lines.append(f"app_license_request {dlc.appid}")
+        lines.append(f"app_license_request {item.app.appid}")
+
+    if item.requested_dlcs:
+        cfg_updates = _compute_dlc_user_config_updates(item.app, item.requested_dlcs)
+        if cfg_updates.get("optionaldlc"):
+            lines.append(f"app_set_config {item.app.appid} optionaldlc {cfg_updates['optionaldlc']}")
+        if "DisabledDLC" in cfg_updates:
+            disabled_val = cfg_updates["DisabledDLC"] or '""'
+            lines.append(f"app_set_config {item.app.appid} DisabledDLC {disabled_val}")
+
+    cmd_parts = ["app_update", item.app.appid]
+    if item.app.branch and item.app.branch.lower() != "public":
+        _validate_runscript_arg(item.app.branch, f"branch for AppID {item.app.appid}")
+        cmd_parts.extend(["-beta", item.app.branch])
+    if validate:
+        cmd_parts.append("validate")
+    lines.append(" ".join(cmd_parts))
+
+    for dlc in item.requested_dlcs:
+        lines.append(f"app_status {dlc.appid}")
+    lines.append(f"app_status {item.app.appid}")
+    return lines
+
+
+def _revert_failed_dlc_user_config(
+    manifest_path: Path,
+    original_app: InstalledApp,
+    failed_dlcs: list[DlcInstallRequest],
+) -> None:
+    """Revert only the UserConfig changes added for DLCs that failed to install."""
+    if not manifest_path.is_file() or not failed_dlcs:
+        return
+    refreshed = parse_manifest_file(manifest_path)
+    if refreshed is None:
+        return
+
+    updates: dict[str, str | None] = {}
+    orig_opt_set = set(original_app.user_optional_dlcs)
+    failed_opt_to_remove = {
+        d.appid for d in failed_dlcs if d.is_optional_dlc and d.appid not in orig_opt_set
+    }
+    if failed_opt_to_remove and (set(refreshed.user_optional_dlcs) & failed_opt_to_remove):
+        kept_opt = [aid for aid in refreshed.user_optional_dlcs if aid not in failed_opt_to_remove]
+        updates["optionaldlc"] = ",".join(kept_opt) if kept_opt else None
+
+    orig_disabled_set = set(original_app.disabled_dlcs)
+    failed_disabled_to_restore = [
+        d.appid for d in failed_dlcs if d.appid in orig_disabled_set and d.appid not in refreshed.disabled_dlcs
+    ]
+    if failed_disabled_to_restore:
+        restored = _merge_ordered_ids(refreshed.disabled_dlcs, failed_disabled_to_restore)
+        updates["DisabledDLC"] = ",".join(restored)
+
+    if updates:
+        try:
+            patch_manifest_user_config(manifest_path, updates)
+        except (OSError, ValueError):
+            pass
+
+
 def _resolve_post_update_manifest(steamapps_dir: Path, item: CheckResult) -> Path:
     """Prefer the canonical lowercase manifest path if SteamCMD created/updated it."""
     if item.app.manifest_path.is_file():
@@ -1164,7 +1960,7 @@ def update_outdated_apps(
     platform: str,
     validate: bool,
 ) -> tuple[list[CheckResult], list[tuple[CheckResult, str]]]:
-    """Update all outdated apps in a single SteamCMD session and verify manifests on disk."""
+    """Update all outdated apps (and any requested DLCs) via SteamCMD and verify manifests."""
     if not outdated:
         return [], []
 
@@ -1187,39 +1983,106 @@ def update_outdated_apps(
 
     backup_steamapps = link_steamcmd_steamapps(steamcmd_root, steamapps_dir)
 
-    lines = [
-        "@ShutdownOnFailedCommand 0",
-        "@NoPromptForPassword 1",
-        f"@sSteamCmdForcePlatformType {platform}",
-        "@sSteamCmdForcePlatformBitness 64",
-        f"login {steam_user}",
-        "app_info_update 1",
-    ]
+    def _build_session_script(items: list[CheckResult], use_validate: bool) -> list[str]:
+        script = [
+            "@ShutdownOnFailedCommand 0",
+            "@NoPromptForPassword 1",
+            f"@sSteamCmdForcePlatformType {platform}",
+            "@sSteamCmdForcePlatformBitness 64",
+            f"login {steam_user}",
+            "app_info_update 1",
+        ]
+        for entry in items:
+            script.extend(_build_item_runscript_lines(entry, steam_user, validate=use_validate))
+        script.append("quit")
+        return script
 
-    for item in outdated:
-        # Claim free/F2P licenses onto the updater account when a shared NAS game was
-        # originally installed by a different PC's Steam account (LastOwner mismatch).
-        if steam_user.lower() != "anonymous":
-            lines.append(f"app_license_request {item.app.appid}")
-        cmd_parts = ["app_update", item.app.appid]
-        if item.app.branch and item.app.branch.lower() != "public":
-            _validate_runscript_arg(item.app.branch, f"branch for AppID {item.app.appid}")
-            cmd_parts.extend(["-beta", item.app.branch])
-        if validate:
-            cmd_parts.append("validate")
-        lines.append(" ".join(cmd_parts))
-        lines.append(f"app_status {item.app.appid}")
+    pre_patched_appids: set[str] = set()
+    cleaned_out = ""
+    output_lines: list[str] = []
+    login_err: str | None = None
+    license_states: dict[str, str] = {}
 
-    lines.append("quit")
-
-    print(f"\n[INFO] Updating {len(outdated)} game(s) via SteamCMD (target platform: {platform})...\n")
     try:
+        # For existing parent manifests, pre-apply UserConfig DLC changes before SteamCMD starts
+        # so Steam immediately detects UserConfig != MountedConfig on startup.
+        for item in outdated:
+            if item.requested_dlcs and item.app.manifest_path.is_file():
+                cfg_updates = _compute_dlc_user_config_updates(item.app, item.requested_dlcs)
+                if cfg_updates and patch_manifest_user_config(item.app.manifest_path, cfg_updates):
+                    pre_patched_appids.add(item.app.appid)
+
+        lines = _build_session_script(outdated, use_validate=validate)
+        print(f"\n[INFO] Updating {len(outdated)} game(s) via SteamCMD (target platform: {platform})...\n")
         _, raw_output = run_steamcmd_pty(
             steamcmd_bin=steamcmd_bin,
             runscript_lines=lines,
             stream_output=True,
             timeout_sec=None,
         )
+
+        cleaned_out = strip_ansi(raw_output)
+        output_lines = cleaned_out.splitlines()
+        login_err = _detect_login_error(cleaned_out)
+        license_states = _extract_app_license_states(cleaned_out)
+
+        # SteamCMD sometimes reports "already up to date" without downloading newly enabled
+        # optionaldlc/DLC depots unless 'validate' is passed. Detect and retry automatically.
+        if not validate and not login_err:
+            retry_with_validate: list[CheckResult] = []
+            for item in outdated:
+                if not item.requested_dlcs:
+                    continue
+                manifest_path = _resolve_post_update_manifest(steamapps_dir, item)
+                if not manifest_path.is_file():
+                    continue
+                refreshed = parse_manifest_file(manifest_path)
+                if refreshed is None:
+                    continue
+                if not (
+                    is_clean_installed_state(refreshed.state_flags)
+                    and _is_post_update_build_ok(item, refreshed.local_buildid)
+                ):
+                    continue
+                missing_dlcs = _missing_requested_dlcs(refreshed, item.requested_dlcs)
+                retryable_dlcs = [
+                    d
+                    for d in missing_dlcs
+                    if license_states.get(d.appid, "").lower() != "no license"
+                    and not any(
+                        f"App '{d.appid}'" in ln and "No subscription" in ln
+                        for ln in output_lines
+                    )
+                ]
+                if retryable_dlcs:
+                    cfg_updates = _compute_dlc_user_config_updates(item.app, item.requested_dlcs)
+                    if cfg_updates:
+                        patch_manifest_user_config(manifest_path, cfg_updates)
+                        pre_patched_appids.add(item.app.appid)
+                    retry_with_validate.append(item)
+
+            if retry_with_validate:
+                retry_desc = ", ".join(
+                    f"{it.app.appid} (DLC {','.join(d.appid for d in it.requested_dlcs)})"
+                    for it in retry_with_validate
+                )
+                print(
+                    f"\n[INFO] SteamCMD skipped requested DLC download without 'validate' for "
+                    f"{retry_desc}; retrying with 'validate'...\n"
+                )
+                retry_lines = _build_session_script(retry_with_validate, use_validate=True)
+                _, retry_raw = run_steamcmd_pty(
+                    steamcmd_bin=steamcmd_bin,
+                    runscript_lines=retry_lines,
+                    stream_output=True,
+                    timeout_sec=None,
+                )
+                retry_cleaned = strip_ansi(retry_raw)
+                output_lines.extend(retry_cleaned.splitlines())
+                retry_login_err = _detect_login_error(retry_cleaned)
+                if retry_login_err:
+                    login_err = retry_login_err
+                license_states.update(_extract_app_license_states(retry_cleaned))
     finally:
         # Preserve Windows libraryfolder(s).vdf so Linux paths never leak onto NTFS LUN
         restore_optional_file(libfolder_vdf, orig_libfolder)
@@ -1235,12 +2098,9 @@ def update_outdated_apps(
         if hasattr(os, "sync"):
             os.sync()
 
-    cleaned_out = strip_ansi(raw_output)
-    output_lines = cleaned_out.splitlines()
-    login_err = _detect_login_error(cleaned_out)
-    license_states = _extract_app_license_states(cleaned_out)
     succeeded: list[CheckResult] = []
     failed: list[tuple[CheckResult, str]] = []
+    reverted_any = False
 
     for item in outdated:
         manifest_path = _resolve_post_update_manifest(steamapps_dir, item)
@@ -1253,9 +2113,55 @@ def update_outdated_apps(
             continue
 
         build_matches = _is_post_update_build_ok(item, refreshed.local_buildid)
-        if is_clean_installed_state(refreshed.state_flags) and build_matches:
+        base_ok = is_clean_installed_state(refreshed.state_flags) and build_matches
+        missing_dlcs = (
+            _missing_requested_dlcs(refreshed, item.requested_dlcs)
+            if item.requested_dlcs
+            else []
+        )
+
+        if base_ok and not missing_dlcs:
+            if item.requested_dlcs:
+                dlc_summary = ", ".join(
+                    f"{d.appid} ({d.name})" if d.name else d.appid for d in item.requested_dlcs
+                )
+                print(
+                    f"[INFO] Verified DLC(s) installed for {refreshed.name} "
+                    f"(AppID {refreshed.appid}): {dlc_summary}"
+                )
             succeeded.append(item)
+        elif base_ok and missing_dlcs:
+            if item.app.appid in pre_patched_appids:
+                _revert_failed_dlc_user_config(manifest_path, item.app, missing_dlcs)
+                reverted_any = True
+            dlc_errors: list[str] = []
+            for dlc in missing_dlcs:
+                dlc_label = f"{dlc.appid} ({dlc.name})" if dlc.name else dlc.appid
+                dlc_lic = license_states.get(dlc.appid, "")
+                if login_err:
+                    dlc_errors.append(f"DLC {dlc_label} not installed [Login failed: {login_err}]")
+                elif dlc_lic.lower() == "no license":
+                    dlc_errors.append(
+                        f"DLC {dlc_label} not installed [No license on '{steam_user}' — "
+                        "paid/restricted DLC not owned by this Steam account]"
+                    )
+                elif any(
+                    f"App '{dlc.appid}'" in line and "No subscription" in line
+                    for line in output_lines
+                ):
+                    dlc_errors.append(
+                        f"DLC {dlc_label} not installed [No subscription on '{steam_user}']"
+                    )
+                else:
+                    dlc_errors.append(
+                        f"DLC {dlc_label} not installed in appmanifest_{item.app.appid}.acf "
+                        "(InstalledDepots/MountedConfig did not include DLC)"
+                    )
+            failed.append((item, "; ".join(dlc_errors)))
         else:
+            if item.app.appid in pre_patched_appids and missing_dlcs:
+                _revert_failed_dlc_user_config(manifest_path, item.app, missing_dlcs)
+                reverted_any = True
             detail = (
                 f"Post-update StateFlags={refreshed.state_flags}, "
                 f"buildid={refreshed.local_buildid} (expected {item.remote_buildid or 'StateFlags=4'})"
@@ -1274,6 +2180,9 @@ def update_outdated_apps(
             ):
                 detail += " [No subscription — check --steam-user account ownership]"
             failed.append((item, detail))
+
+    if reverted_any and hasattr(os, "sync"):
+        os.sync()
 
     return succeeded, failed
 
@@ -1388,7 +2297,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--install",
         dest="install_appids",
-        help="Comma-separated AppIDs to install (or update in-place) into this SteamLibrary.",
+        help=(
+            "Comma-separated game or DLC AppIDs to install (or update in-place) into this "
+            "SteamLibrary. DLC AppIDs (including optional DLCs like 476580) are automatically "
+            "installed through their parent app."
+        ),
     )
     parser.add_argument(
         "--branch",
@@ -1443,33 +2356,20 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"[INFO] Scanning SteamLibrary manifests in: {steamapps_dir}")
 
-        include_ids = install_ids if install_ids is not None else parse_id_csv(args.appids)
-        apps = scan_installed_apps(
-            steamapps_dir=steamapps_dir,
-            include_appids=include_ids,
-            exclude_appids=parse_id_csv(args.exclude_appids),
-        )
-        if install_ids is not None:
-            existing_ids = {app.appid for app in apps}
-            for aid in sorted(install_ids, key=int):
-                if aid not in existing_ids:
-                    apps.append(
-                        InstalledApp(
-                            appid=aid,
-                            name=f"App {aid}",
-                            installdir="",
-                            local_buildid="0",
-                            state_flags="0",
-                            branch=args.branch,
-                            manifest_path=steamapps_dir / f"appmanifest_{aid}.acf",
-                            had_platform_override=False,
-                        )
-                    )
-            apps.sort(key=lambda a: int(a.appid))
+        exclude_ids = parse_id_csv(args.exclude_appids)
+        apps: list[InstalledApp] = []
+        dlcs_by_parent: dict[str, tuple[DlcInstallRequest, ...]] = {}
+        prefetched_info: dict[str, RemoteAppInfo] = {}
 
-        if not apps:
-            print("[INFO] No appmanifest_*.acf files matched in SteamLibrary.")
-            return EXIT_OK_NO_UPDATES
+        if install_ids is None:
+            apps = scan_installed_apps(
+                steamapps_dir=steamapps_dir,
+                include_appids=parse_id_csv(args.appids),
+                exclude_appids=exclude_ids,
+            )
+            if not apps:
+                print("[INFO] No appmanifest_*.acf files matched in SteamLibrary.")
+                return EXIT_OK_NO_UPDATES
 
         steamcmd_bin: Path | None = None
         if args.steamcmd:
@@ -1504,12 +2404,29 @@ def main(argv: list[str] | None = None) -> int:
                     "(run 'steamcmd +login <user> +quit' once for owned games)."
                 )
 
+        if install_ids is not None:
+            apps, dlcs_by_parent, prefetched_info = resolve_install_targets(
+                steamapps_dir=steamapps_dir,
+                install_ids=install_ids,
+                default_branch=args.branch,
+                check_method=args.check_method,
+                steamcmd_bin=steamcmd_bin,
+                steam_user=steam_user,
+                platform=args.platform,
+                exclude_appids=exclude_ids,
+            )
+            if not apps:
+                print("[INFO] No AppIDs left to install after filtering.")
+                return EXIT_OK_NO_UPDATES
+
         results = evaluate_updates(
             apps=apps,
             check_method=args.check_method,
             steamcmd_bin=steamcmd_bin,
             steam_user=steam_user,
             platform=args.platform,
+            prefetched_info=prefetched_info,
+            requested_dlcs_by_parent=dlcs_by_parent,
         )
         print_status_table(results)
 

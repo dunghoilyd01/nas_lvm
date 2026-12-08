@@ -186,16 +186,25 @@ def prompt_yes_no(label: str, default: bool = False) -> bool:
     return ans in ("y", "yes")
 
 
+def _normalize_numeric_appid_list(raw: str) -> str | None:
+    """Return normalized comma-separated numeric AppIDs if valid, else None."""
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if not parts or not all(p.isdigit() for p in parts):
+        return None
+    return ",".join(parts)
+
+
 def resolve_steam_appid_interactive() -> str | None:
-    """Prompt for a numeric Steam AppID or search Steam Store by game name."""
+    """Prompt for numeric Steam AppID(s) (game or DLC) or search Steam Store by name."""
     while True:
         query = prompt_input(
-            "\nEnter Steam AppID or game name to search (blank to cancel): "
+            "\nEnter Steam AppID (game or DLC) or name to search (blank to cancel): "
         )
         if not query:
             return None
-        if query.isdigit():
-            return query
+        normalized_ids = _normalize_numeric_appid_list(query)
+        if normalized_ids is not None:
+            return normalized_ids
 
         print(f"Searching Steam Store for '{query}'...")
         matches = search_steam_store(query)
@@ -239,8 +248,16 @@ def print_installed_steam_games(steam_dir: Path) -> list[usl.InstalledApp]:
     is_clean = getattr(usl, "is_clean_installed_state", lambda s: s == "4")
     for app in apps:
         flag_note = "" if is_clean(app.state_flags) else f" [StateFlags={app.state_flags}]"
+        dlcs = sorted(
+            set(getattr(app, "mounted_optional_dlcs", ()))
+            | set(getattr(app, "user_optional_dlcs", ()))
+            | set(getattr(app, "installed_dlc_appids", ())),
+            key=int,
+        )
+        dlc_note = f", dlcs={','.join(dlcs)}" if dlcs else ""
         print(
-            f"  - {app.appid:<8} {app.name} (branch={app.branch}, build={app.local_buildid}){flag_note}"
+            f"  - {app.appid:<8} {app.name} "
+            f"(branch={app.branch}, build={app.local_buildid}{dlc_note}){flag_note}"
         )
     return apps
 
@@ -280,7 +297,7 @@ def steam_menu(cfg: uag.OrchestratorConfig, mnt: Path) -> bool:
         print("\n--- SteamLibrary Manager ---")
         installed = print_installed_steam_games(steam_dir)
         print(
-            "\n  1) Install a Steam game (by AppID or name search)\n"
+            "\n  1) Install a Steam game or DLC (by AppID or name search)\n"
             "  2) Update all outdated Steam games\n"
             "  3) Check for Steam updates (read-only)\n"
             "  4) Validate / repair an installed Steam game\n"
@@ -556,7 +573,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     mode_group.add_argument(
         "--install-steam",
         metavar="APPID",
-        help="Non-interactively install Steam AppID into SteamLibrary, then safely unmount",
+        help="Non-interactively install Steam game or DLC AppID(s) into SteamLibrary, then safely unmount",
     )
     mode_group.add_argument(
         "--install-hoyo",
@@ -623,9 +640,14 @@ def run_manager(
         logger.log(f"[ABORT] {exc}")
         return 1
 
-    if args.install_steam and not str(args.install_steam).strip().isdigit():
-        logger.log(f"[ERROR] --install-steam AppID must be numeric, got '{args.install_steam}'.")
-        return 1
+    normalized_install_steam: str | None = None
+    if args.install_steam:
+        normalized_install_steam = _normalize_numeric_appid_list(str(args.install_steam))
+        if normalized_install_steam is None:
+            logger.log(
+                f"[ERROR] --install-steam AppID(s) must be numeric, got '{args.install_steam}'."
+            )
+            return 1
 
     prev_sigterm = signal.getsignal(signal.SIGTERM)
     has_sighup = hasattr(signal, "SIGHUP")
@@ -645,12 +667,12 @@ def run_manager(
         with uag.MasterIscsiQuiesce(cfg, logger) as master_iscsi:
             try:
                 with uag.MasterVolumeMount(cfg, logger) as mnt:
-                    if args.install_steam:
+                    if normalized_install_steam:
                         steam_dir = uag.resolve_case_insensitive_subdir(mnt, cfg.steam_subdir)
                         rc = run_steam_install_cli(
                             cfg,
                             steam_dir,
-                            str(args.install_steam).strip(),
+                            normalized_install_steam,
                             branch=args.branch,
                             validate=args.validate,
                         )
