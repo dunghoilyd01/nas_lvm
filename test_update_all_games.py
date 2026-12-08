@@ -3,6 +3,9 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stderr
+import io
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -615,6 +618,8 @@ Target 2: iqn.2026-01.lan.nas-host:game-pc2
             text=True,
             check=True,
         )
+        self.assertIn("AUTO_REFRESH_CLONES=true", res_sd.stdout)
+        self.assertIn("EnvironmentFile=-/etc/default/nas-game-updater", res_sd.stdout)
         self.assertIn("OnCalendar=*-*-* 04,06,08:00:00", res_sd.stdout)
         self.assertIn("Persistent=false", res_sd.stdout)
         self.assertIn("update_all_games.py --run-as nasuser", res_sd.stdout)
@@ -626,7 +631,275 @@ Target 2: iqn.2026-01.lan.nas-host:game-pc2
             check=True,
         )
         self.assertIn("0 4,6,8 * * *", res_cron.stdout)
+        self.assertIn("AUTO_REFRESH_CLONES=true", res_cron.stdout)
         self.assertIn("update_all_games.py", res_cron.stdout)
+
+    def test_parse_bool_flag_and_resolve_run_clones(self) -> None:
+        for val in ("1", "true", "TRUE", " yes ", "on", "enable", "ENABLED"):
+            self.assertTrue(uag.parse_bool_flag(val), f"expected True for {val!r}")
+        for val in ("0", "false", "FALSE", " no ", "off", "disable", "Disabled"):
+            self.assertFalse(uag.parse_bool_flag(val), f"expected False for {val!r}")
+        self.assertTrue(uag.parse_bool_flag(None, default=True))
+        self.assertFalse(uag.parse_bool_flag("   ", default=False))
+        with self.assertRaises(ValueError):
+            uag.parse_bool_flag("maybe")
+
+        # Precedence matrix:
+        # 1) Default env (unset) -> True
+        self.assertTrue(uag.resolve_run_clones(None, None, {}))
+        # 2) AUTO_REFRESH_CLONES=false disables Phase 3 by default
+        self.assertFalse(uag.resolve_run_clones(None, None, {"AUTO_REFRESH_CLONES": "false"}))
+        # 3) --refresh-clones overrides AUTO_REFRESH_CLONES=false
+        self.assertTrue(uag.resolve_run_clones(None, True, {"AUTO_REFRESH_CLONES": "false"}))
+        # 4) --skip-clones / --no-refresh-clones overrides AUTO_REFRESH_CLONES=true and --only clones
+        self.assertFalse(uag.resolve_run_clones(None, False, {"AUTO_REFRESH_CLONES": "true"}))
+        self.assertFalse(uag.resolve_run_clones({"clones"}, False, {}))
+        # 5) --only clones / --refresh-only ignores AUTO_REFRESH_CLONES=false (keeps watch_clones working)
+        self.assertTrue(uag.resolve_run_clones({"clones"}, None, {"AUTO_REFRESH_CLONES": "false"}))
+        # 6) --only hoyo excludes clones even if AUTO_REFRESH_CLONES=true
+        self.assertFalse(uag.resolve_run_clones({"hoyo"}, None, {"AUTO_REFRESH_CLONES": "true"}))
+        # 7) --only hoyo + --refresh-clones enables clones explicitly
+        self.assertTrue(uag.resolve_run_clones({"hoyo"}, True, {}))
+        # 8) Invalid env raises ValueError unless overridden by explicit CLI flag or --only
+        with self.assertRaises(ValueError):
+            uag.resolve_run_clones(None, None, {"AUTO_REFRESH_CLONES": "invalid"})
+
+    def test_arg_parser_rejects_conflicting_clone_flags_and_main_honors_env(self) -> None:
+        parser = uag.build_arg_parser()
+        with redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx_conflict_1:
+                parser.parse_args(["--refresh-clones", "--skip-clones"])
+            self.assertEqual(ctx_conflict_1.exception.code, 2)
+
+            with self.assertRaises(SystemExit) as ctx_conflict_2:
+                parser.parse_args(["--refresh-clones", "--no-refresh-clones"])
+            self.assertEqual(ctx_conflict_2.exception.code, 2)
+
+        lock_path = self.tmp_path / "updater.lock"
+        log_dir = self.tmp_path / "logs"
+        seen_cfgs: list[uag.OrchestratorConfig] = []
+
+        def fake_orchestrate(cfg: uag.OrchestratorConfig, _logger: uag.RunLogger) -> int:
+            seen_cfgs.append(cfg)
+            return 0
+
+        with (
+            patch.dict(os.environ, {"AUTO_REFRESH_CLONES": "false"}, clear=False),
+            patch.object(uag, "orchestrate", side_effect=fake_orchestrate),
+        ):
+            rc = uag.main(["--lock-file", str(lock_path), "--log-dir", str(log_dir)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(seen_cfgs), 1)
+        self.assertFalse(seen_cfgs[0].run_clones)
+
+        with (
+            patch.dict(os.environ, {"AUTO_REFRESH_CLONES": "bogus"}, clear=False),
+            redirect_stderr(io.StringIO()),
+            self.assertRaises(SystemExit) as ctx_bad_env,
+        ):
+            uag.main(["--lock-file", str(lock_path), "--log-dir", str(log_dir)])
+        self.assertEqual(ctx_bad_env.exception.code, 2)
+
+    def test_orchestrate_skips_clones_when_disabled_and_skips_quiesce_when_all_disabled(self) -> None:
+        repo = self.tmp_path / "repo_skip_clones"
+        (repo / "hoyo_sophon").mkdir(parents=True)
+        (repo / "steamcmd").mkdir(parents=True)
+        (repo / "fco").mkdir(parents=True)
+        (repo / "hoyo_sophon" / "hoyo_nas_updater.py").write_text("", encoding="utf-8")
+        (repo / "steamcmd" / "update_steam_library.py").write_text("", encoding="utf-8")
+        (repo / "fco" / "update-fco.sh").write_text("", encoding="utf-8")
+
+        mnt = self.tmp_path / "mnt_skip_clones"
+        (mnt / "hoyo").mkdir(parents=True)
+        (mnt / "SteamLibrary").mkdir(parents=True)
+
+        cfg = uag.OrchestratorConfig(
+            repo_dir=repo,
+            mount_dir=mnt,
+            log_dir=self.tmp_path / "logs",
+            run_as_user="nasuser",
+            run_clones=False,
+        )
+
+        events: list[str] = []
+
+        class FakeMount:
+            def __init__(self, _cfg, _logger) -> None:
+                pass
+
+            def __enter__(self) -> Path:
+                events.append("mount")
+                return mnt
+
+            def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                events.append("unmount")
+
+        def fake_stream(cmd: list[str], _logger, prefix: str = "", env=None) -> int:
+            events.append(f"run:{prefix}:{cmd[-1]}")
+            return 0
+
+        healthy_pool = uag.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 48.0, 38.0)
+        closed_master = uag.LvInfo("vg_raid0", "lv_game_master", "Vwi-a-tz--", "", "thinpool_game", 50.6, None)
+
+        def fake_lv_info(_vg: str, lv: str):
+            return healthy_pool if lv == "thinpool_game" else closed_master
+
+        with (
+            patch.object(uag.os, "geteuid", return_value=0),
+            patch.object(uag, "get_lv_info", side_effect=fake_lv_info),
+            patch.object(uag, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(uag, "is_mountpoint", return_value=False),
+            patch.object(uag, "find_mounted_children", return_value=[]),
+            patch.object(uag, "MasterVolumeMount", FakeMount),
+            patch.object(uag, "build_user_command", side_effect=lambda cmd, run_as_user, extra_env=None: (cmd, {})),
+            patch.object(uag, "run_streaming", side_effect=fake_stream),
+            patch.object(uag, "refresh_all_clones") as mock_refresh,
+        ):
+            rc = uag.orchestrate(cfg, self.logger)
+
+        self.assertEqual(rc, 0)
+        mock_refresh.assert_not_called()
+        self.assertEqual(
+            events,
+            [
+                "mount",
+                f"run:[HoYo]:{mnt / 'hoyo'}",
+                "run:[Steam]:auto",
+                "unmount",
+                f"run:[FCO]:{repo / 'fco' / 'update-fco.sh'}",
+            ],
+        )
+        self.assertTrue(
+            any("Skipping LVM thin-clone refresh (disabled by config/CLI)" in line for line in self.logger.lines)
+        )
+
+        # When all phases are disabled, MasterIscsiQuiesce should be skipped entirely
+        all_off_cfg = uag.OrchestratorConfig(
+            log_dir=self.tmp_path / "logs",
+            run_hoyo=False,
+            run_steam=False,
+            run_fco=False,
+            run_clones=False,
+        )
+        logger_off = _SilentLogger(self.tmp_path / "logs")
+        with (
+            patch.object(uag.os, "geteuid", return_value=0),
+            patch.object(uag, "get_lv_info", return_value=healthy_pool),
+            patch.object(uag, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(uag, "MasterIscsiQuiesce") as mock_quiesce,
+        ):
+            rc_off = uag.orchestrate(all_off_cfg, logger_off)
+        self.assertEqual(rc_off, 0)
+        mock_quiesce.assert_not_called()
+        self.assertTrue(
+            any("All phases are disabled; skipping master quiesce and update work." in line for line in logger_off.lines)
+        )
+
+    def test_install_schedule_clone_refresh_flags_help_and_config_only(self) -> None:
+        installer = Path(__file__).resolve().parent / "install_schedule.sh"
+        base_env = {k: v for k, v in os.environ.items() if k not in {"AUTO_REFRESH_CLONES", "CONFIG_PATH"}}
+
+        # --help exits 0 and documents the new switches
+        res_help = subprocess.run(
+            ["bash", str(installer), "--help"],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("--disable-clone-refresh", res_help.stdout)
+        self.assertIn("AUTO_REFRESH_CLONES", res_help.stdout)
+
+        # Various flag/env permutations in --print mode
+        for args, extra_env, expected in [
+            (["--print", "--disable-clone-refresh"], {}, "AUTO_REFRESH_CLONES=false"),
+            (["--print", "--auto-refresh-clones=false"], {}, "AUTO_REFRESH_CLONES=false"),
+            (["--print", "--auto-refresh-clones", "true"], {}, "AUTO_REFRESH_CLONES=true"),
+            (["--print"], {"AUTO_REFRESH_CLONES": "false"}, "AUTO_REFRESH_CLONES=false"),
+            (["--cron", "--print", "--disable-clone-refresh"], {}, "AUTO_REFRESH_CLONES=false"),
+        ]:
+            res = subprocess.run(
+                ["bash", str(installer), *args],
+                env={**base_env, **extra_env},
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn(expected, res.stdout)
+
+        # Invalid boolean is rejected
+        res_bad = subprocess.run(
+            ["bash", str(installer), "--print", "--auto-refresh-clones=invalid"],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res_bad.returncode, 0)
+        self.assertIn("Invalid boolean", res_bad.stderr)
+
+        # --config-only lifecycle against temporary CONFIG_PATH
+        cfg_path = self.tmp_path / "default" / "nas-game-updater"
+        cfg_env = {**base_env, "CONFIG_PATH": str(cfg_path)}
+
+        # 1) Create default config (AUTO_REFRESH_CLONES=true)
+        res_create = subprocess.run(
+            ["bash", str(installer), "--config-only"],
+            env=cfg_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertTrue(cfg_path.is_file())
+        self.assertIn("AUTO_REFRESH_CLONES=true", cfg_path.read_text(encoding="utf-8"))
+        self.assertIn("Created", res_create.stdout)
+
+        # 2) Add custom var and duplicate/disabled AUTO_REFRESH_CLONES, then re-run --config-only without explicit flag
+        #    -> existing file must remain untouched!
+        custom_text = (
+            "# Custom header\n"
+            "STEAM_USER=alice\n"
+            "AUTO_REFRESH_CLONES=false\n"
+            "export AUTO_REFRESH_CLONES=true\n"
+        )
+        cfg_path.write_text(custom_text, encoding="utf-8")
+        res_keep = subprocess.run(
+            ["bash", str(installer), "--config-only"],
+            env=cfg_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(cfg_path.read_text(encoding="utf-8"), custom_text)
+        self.assertIn("Kept existing", res_keep.stdout)
+
+        # 3) Explicit --disable-clone-refresh updates in-place, preserves STEAM_USER, deduplicates extra entries
+        subprocess.run(
+            ["bash", str(installer), "--config-only", "--disable-clone-refresh"],
+            env=cfg_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        updated_lines = cfg_path.read_text(encoding="utf-8").splitlines()
+        self.assertIn("# Custom header", updated_lines)
+        self.assertIn("STEAM_USER=alice", updated_lines)
+        auto_lines = [line for line in updated_lines if "AUTO_REFRESH_CLONES=" in line]
+        self.assertEqual(auto_lines, ["AUTO_REFRESH_CLONES=false"])
+
+        # 4) Existing config lacking AUTO_REFRESH_CLONES gets it appended when explicit flag is passed
+        cfg_path.write_text("STEAM_USER=bob\n", encoding="utf-8")
+        subprocess.run(
+            ["bash", str(installer), "--config-only", "--enable-clone-refresh"],
+            env=cfg_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(
+            cfg_path.read_text(encoding="utf-8"),
+            "STEAM_USER=bob\nAUTO_REFRESH_CLONES=true\n",
+        )
 
     def test_lio_restore_prunes_auto_added_mapped_luns_and_normalizes_dm_path(self) -> None:
         cfg = uag.OrchestratorConfig(clones=("lv_game_pc1",))

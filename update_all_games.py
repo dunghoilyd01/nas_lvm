@@ -36,6 +36,7 @@ automatically when LIO / targetcli-fb is installed on the NAS).
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 import errno
 import fcntl
@@ -74,6 +75,7 @@ DEFAULT_LOCK_FILE = "/run/lock/nas-game-updater.lock"
 DEFAULT_MAX_POOL_DATA_PCT = 95.0
 DEFAULT_MAX_POOL_META_PCT = 95.0
 DEFAULT_LOG_RETENTION = 30
+ENV_AUTO_REFRESH_CLONES = "AUTO_REFRESH_CLONES"
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 
@@ -2337,11 +2339,61 @@ def parse_only_phases(raw: str | None) -> set[str] | None:
     return chosen
 
 
+def parse_bool_flag(
+    raw: str | None,
+    *,
+    default: bool = True,
+    name: str = ENV_AUTO_REFRESH_CLONES,
+) -> bool:
+    """Parse an environment boolean switch such as true/false, yes/no, on/off, or 1/0."""
+    if raw is None or not raw.strip():
+        return default
+    normalized = raw.strip().lower()
+    if normalized in {"1", "true", "yes", "on", "enable", "enabled"}:
+        return True
+    if normalized in {"0", "false", "no", "off", "disable", "disabled"}:
+        return False
+    raise ValueError(
+        f"Invalid boolean value for {name}: {raw!r} "
+        "(expected true/false, yes/no, on/off, or 1/0)."
+    )
+
+
+def resolve_run_clones(
+    only_set: set[str] | None,
+    cli_refresh_clones: bool | None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """
+    Determine whether Phase 3 (LVM thin-clone refresh) should run.
+
+    Precedence:
+      1. Explicit CLI flag (`--skip-clones` / `--no-refresh-clones` -> False,
+         `--refresh-clones` -> True).
+      2. Explicit `--only` / `--refresh-only` phase selection.
+      3. `AUTO_REFRESH_CLONES` environment variable (default True).
+    """
+    if cli_refresh_clones is False:
+        return False
+    if cli_refresh_clones is True:
+        return True
+    if only_set is not None:
+        return "clones" in only_set
+    source_env = os.environ if env is None else env
+    return parse_bool_flag(
+        source_env.get(ENV_AUTO_REFRESH_CLONES),
+        default=True,
+        name=ENV_AUTO_REFRESH_CLONES,
+    )
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
             "Unified NAS game updater (HoYoPlay + SteamLibrary + FC Online via tiny10) "
-            "and iSCSI-safe LVM thin-clone refresher."
+            "and iSCSI-safe LVM thin-clone refresher. Automatic clone refresh defaults to "
+            f"enabled and can be toggled via {ENV_AUTO_REFRESH_CLONES}=true|false "
+            "(e.g. in /etc/default/nas-game-updater) or CLI flags."
         )
     )
     parser.add_argument("--vg", default=DEFAULT_VG, help=f"LVM volume group (default: {DEFAULT_VG})")
@@ -2397,7 +2449,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--skip-hoyo", action="store_true", help="Skip HoYoPlay updates")
     parser.add_argument("--skip-steam", action="store_true", help="Skip SteamLibrary updates")
     parser.add_argument("--skip-fco", action="store_true", help="Skip FC Online VM update")
-    parser.add_argument("--skip-clones", action="store_true", help="Skip refreshing LVM thin clones")
+    clone_group = parser.add_mutually_exclusive_group()
+    clone_group.add_argument(
+        "--refresh-clones",
+        dest="refresh_clones",
+        action="store_const",
+        const=True,
+        default=None,
+        help=(
+            "Refresh LVM thin clones even if AUTO_REFRESH_CLONES=false is configured "
+            "(default follows AUTO_REFRESH_CLONES, which defaults to true)"
+        ),
+    )
+    clone_group.add_argument(
+        "--skip-clones",
+        "--no-refresh-clones",
+        dest="refresh_clones",
+        action="store_const",
+        const=False,
+        help=(
+            "Skip refreshing LVM thin clones (overrides AUTO_REFRESH_CLONES=true)"
+        ),
+    )
     parser.add_argument(
         "--refresh-only",
         action="store_true",
@@ -2449,7 +2522,8 @@ def orchestrate(cfg: OrchestratorConfig, logger: RunLogger) -> int:
     logger.log(
         f"Starting NAS game update orchestration "
         f"(vg={cfg.vg}, master={cfg.master_lv}, vm={cfg.vm_name}, "
-        f"run_as={cfg.run_as_user}, dry_run={cfg.dry_run})"
+        f"run_as={cfg.run_as_user}, auto_refresh_clones={cfg.run_clones}, "
+        f"dry_run={cfg.dry_run})"
     )
 
     if not cfg.dry_run and os.geteuid() != 0:
@@ -2477,88 +2551,94 @@ def orchestrate(cfg: OrchestratorConfig, logger: RunLogger) -> int:
     clone_results: list[StepResult] = []
     had_fatal_error = False
 
-    try:
-        with MasterIscsiQuiesce(cfg, logger) as master_iscsi:
-            # Phase 1: Host-mounted updates (HoYo + Steam in one single mount/unmount cycle)
-            need_host_mount = cfg.run_hoyo or cfg.run_steam
-            if need_host_mount:
-                if cfg.dry_run:
-                    if cfg.run_hoyo:
-                        logger.log(
-                            f"[DRY-RUN] Would mount {cfg.master_dev_path} -> {cfg.mount_dir} and update "
-                            f"HoYo games in {cfg.mount_dir / cfg.hoyo_subdir}"
-                        )
-                        update_results.append(StepResult("HoYo", "DRY_RUN", cfg.hoyo_subdir))
-                    if cfg.run_steam:
-                        logger.log(
-                            f"[DRY-RUN] Would update Steam games in {cfg.mount_dir / cfg.steam_subdir} "
-                            f"(steam-user={cfg.steam_user})"
-                        )
-                        update_results.append(StepResult("Steam", "DRY_RUN", cfg.steam_subdir))
-                else:
-                    try:
-                        with MasterVolumeMount(cfg, logger) as mnt:
-                            if cfg.run_hoyo:
-                                update_results.append(run_hoyo_update(cfg, mnt, logger))
-                            if cfg.run_steam:
-                                update_results.append(run_steam_update(cfg, mnt, logger))
-                    except Exception as exc:
-                        had_fatal_error = True
-                        logger.log(f"[ERROR] Phase 1 host mount/update failed: {exc}")
-                        update_results.append(StepResult("Phase1-Mount", "FAILED", str(exc)))
-
-            # Phase 2: Windows VM update (FC Online via tiny10)
-            if cfg.run_fco:
-                if had_fatal_error:
-                    logger.log("[WARN] Skipping Phase 2 (FCO) because Phase 1 mount/teardown failed.")
-                    update_results.append(StepResult("FCO", "SKIPPED", "Skipped after Phase 1 mount error"))
-                elif cfg.dry_run:
-                    logger.log(
-                        f"[DRY-RUN] Would run {cfg.repo_dir / 'fco' / 'update-fco.sh'} for VM '{cfg.vm_name}'"
-                    )
-                    update_results.append(StepResult("FCO", "DRY_RUN", f"VM {cfg.vm_name}"))
-                else:
-                    try:
-                        update_results.append(run_fco_update(cfg, logger))
-                    except Exception as exc:
-                        had_fatal_error = True
-                        logger.log(f"[ERROR] Phase 2 (FCO) aborted: {exc}")
-                        update_results.append(StepResult("FCO", "FAILED", str(exc)))
-
-            any_update_failed = had_fatal_error or any(r.status == "FAILED" for r in update_results)
-
-            # Phase 3: Refresh the 3 LVM thin clones (only if master is quiescent!)
-            if cfg.run_clones:
-                if any_update_failed and not cfg.refresh_on_partial_error:
-                    logger.log(
-                        "[WARN] Skipping clone refresh because --no-refresh-on-error is set and an update failed."
-                    )
-                    for c in cfg.clones:
-                        clone_results.append(StepResult(c, "SKIPPED", "Skipped due to updater error"))
-                else:
-                    try:
-                        if master_iscsi.has_detached or master_iscsi.dry_run_would_detach:
-                            clone_results = refresh_all_clones(
-                                cfg,
-                                logger,
-                                defer_lio_save=master_iscsi.has_detached,
-                                allow_dry_run_lio_open=master_iscsi.dry_run_would_detach,
+    any_phase = cfg.run_hoyo or cfg.run_steam or cfg.run_fco or cfg.run_clones
+    if not any_phase:
+        logger.log("[INFO] All phases are disabled; skipping master quiesce and update work.")
+    else:
+        try:
+            with MasterIscsiQuiesce(cfg, logger) as master_iscsi:
+                # Phase 1: Host-mounted updates (HoYo + Steam in one single mount/unmount cycle)
+                need_host_mount = cfg.run_hoyo or cfg.run_steam
+                if need_host_mount:
+                    if cfg.dry_run:
+                        if cfg.run_hoyo:
+                            logger.log(
+                                f"[DRY-RUN] Would mount {cfg.master_dev_path} -> {cfg.mount_dir} and update "
+                                f"HoYo games in {cfg.mount_dir / cfg.hoyo_subdir}"
                             )
-                        else:
-                            clone_results = refresh_all_clones(cfg, logger)
-                        if any(r.status == "OK" for r in clone_results):
-                            master_iscsi.mark_lio_save_needed()
-                    except Exception as exc:
-                        had_fatal_error = True
-                        logger.log(f"[ERROR] Phase 3 clone refresh aborted: {exc}")
+                            update_results.append(StepResult("HoYo", "DRY_RUN", cfg.hoyo_subdir))
+                        if cfg.run_steam:
+                            logger.log(
+                                f"[DRY-RUN] Would update Steam games in {cfg.mount_dir / cfg.steam_subdir} "
+                                f"(steam-user={cfg.steam_user})"
+                            )
+                            update_results.append(StepResult("Steam", "DRY_RUN", cfg.steam_subdir))
+                    else:
+                        try:
+                            with MasterVolumeMount(cfg, logger) as mnt:
+                                if cfg.run_hoyo:
+                                    update_results.append(run_hoyo_update(cfg, mnt, logger))
+                                if cfg.run_steam:
+                                    update_results.append(run_steam_update(cfg, mnt, logger))
+                        except Exception as exc:
+                            had_fatal_error = True
+                            logger.log(f"[ERROR] Phase 1 host mount/update failed: {exc}")
+                            update_results.append(StepResult("Phase1-Mount", "FAILED", str(exc)))
+
+                # Phase 2: Windows VM update (FC Online via tiny10)
+                if cfg.run_fco:
+                    if had_fatal_error:
+                        logger.log("[WARN] Skipping Phase 2 (FCO) because Phase 1 mount/teardown failed.")
+                        update_results.append(StepResult("FCO", "SKIPPED", "Skipped after Phase 1 mount error"))
+                    elif cfg.dry_run:
+                        logger.log(
+                            f"[DRY-RUN] Would run {cfg.repo_dir / 'fco' / 'update-fco.sh'} for VM '{cfg.vm_name}'"
+                        )
+                        update_results.append(StepResult("FCO", "DRY_RUN", f"VM {cfg.vm_name}"))
+                    else:
+                        try:
+                            update_results.append(run_fco_update(cfg, logger))
+                        except Exception as exc:
+                            had_fatal_error = True
+                            logger.log(f"[ERROR] Phase 2 (FCO) aborted: {exc}")
+                            update_results.append(StepResult("FCO", "FAILED", str(exc)))
+
+                any_update_failed = had_fatal_error or any(r.status == "FAILED" for r in update_results)
+
+                # Phase 3: Refresh the 3 LVM thin clones (only if master is quiescent!)
+                if cfg.run_clones:
+                    if any_update_failed and not cfg.refresh_on_partial_error:
+                        logger.log(
+                            "[WARN] Skipping clone refresh because --no-refresh-on-error is set and an update failed."
+                        )
                         for c in cfg.clones:
-                            clone_results.append(StepResult(c, "FAILED", str(exc)))
-    except SafetyAbortError as exc:
-        logger.log(f"[ABORT] {exc}")
-        return 1
-    except Exception as exc:
-        had_fatal_error = True
-        logger.log(f"[ERROR] Master LIO iSCSI quiesce/restore error: {exc}")
+                            clone_results.append(StepResult(c, "SKIPPED", "Skipped due to updater error"))
+                    else:
+                        try:
+                            if master_iscsi.has_detached or master_iscsi.dry_run_would_detach:
+                                clone_results = refresh_all_clones(
+                                    cfg,
+                                    logger,
+                                    defer_lio_save=master_iscsi.has_detached,
+                                    allow_dry_run_lio_open=master_iscsi.dry_run_would_detach,
+                                )
+                            else:
+                                clone_results = refresh_all_clones(cfg, logger)
+                            if any(r.status == "OK" for r in clone_results):
+                                master_iscsi.mark_lio_save_needed()
+                        except Exception as exc:
+                            had_fatal_error = True
+                            logger.log(f"[ERROR] Phase 3 clone refresh aborted: {exc}")
+                            for c in cfg.clones:
+                                clone_results.append(StepResult(c, "FAILED", str(exc)))
+                else:
+                    logger.log("=== [Phase 3] Skipping LVM thin-clone refresh (disabled by config/CLI) ===")
+        except SafetyAbortError as exc:
+            logger.log(f"[ABORT] {exc}")
+            return 1
+        except Exception as exc:
+            had_fatal_error = True
+            logger.log(f"[ERROR] Master LIO iSCSI quiesce/restore error: {exc}")
 
     # Post-run thin pool status
     try:
@@ -2586,6 +2666,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         only_set = parse_only_phases("clones" if args.refresh_only else args.only)
+        run_clones = resolve_run_clones(only_set, args.refresh_clones)
     except ValueError as exc:
         parser.error(str(exc))
 
@@ -2616,7 +2697,7 @@ def main(argv: list[str] | None = None) -> int:
         run_hoyo=phase_enabled("hoyo", args.skip_hoyo),
         run_steam=phase_enabled("steam", args.skip_steam),
         run_fco=phase_enabled("fco", args.skip_fco),
-        run_clones=phase_enabled("clones", args.skip_clones),
+        run_clones=run_clones,
         run_fstrim=not args.no_fstrim,
         refresh_on_partial_error=not args.no_refresh_on_error,
         dry_run=args.dry_run,
