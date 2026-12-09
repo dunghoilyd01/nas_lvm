@@ -8,8 +8,8 @@ interactive menu to install or manage **Steam** and **HoYoPlay** games as
 `nasuser`, and ALWAYS cleanly flushes, unmounts `/mnt/game_master`, and
 detaches `kpartx`/`losetup` partition mappings on exit (or Ctrl+C / SIGTERM / SIGHUP).
 
-Optionally offers to refresh idle iSCSI thin clones (`lv_game_pc1..3`) after
-the master volume has been safely unmounted.
+Optionally offers to refresh idle iSCSI thin clones (`lv_game_pc1..3`) via
+`refresh_clones.py` after the master volume has been safely unmounted.
 """
 
 from __future__ import annotations
@@ -39,6 +39,9 @@ if str(SCRIPT_DIR / "steamcmd") not in sys.path:
 if str(SCRIPT_DIR / "hoyo_sophon") not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR / "hoyo_sophon"))
 
+import clone_serving as cs
+import nas_common as nc
+import refresh_clones as rc_mod
 import update_all_games as uag
 import update_steam_library as usl
 
@@ -61,7 +64,7 @@ def run_user_interactive(
     Run `cmd` as `run_as_user` inheriting the live TTY (stdin/stdout/stderr)
     so curses TUIs and progress bars render properly.
     """
-    wrapped_cmd, env = uag.build_user_command(cmd, run_as_user=run_as_user, extra_env=extra_env)
+    wrapped_cmd, env = nc.build_user_command(cmd, run_as_user=run_as_user, extra_env=extra_env)
     proc = subprocess.run(wrapped_cmd, env=env, check=False)
     return proc.returncode
 
@@ -440,7 +443,7 @@ def hoyo_menu(cfg: uag.OrchestratorConfig, mnt: Path) -> bool:
 def interactive_main_menu(
     cfg: uag.OrchestratorConfig,
     mnt: Path,
-    logger: uag.RunLogger,
+    logger: nc.RunLogger,
     initial_area: str | None = None,
 ) -> bool:
     """Top-level interactive menu while lv_game_master is safely mounted."""
@@ -452,7 +455,7 @@ def interactive_main_menu(
         changed |= hoyo_menu(cfg, mnt)
 
     while True:
-        pool_info = uag.get_lv_info(cfg.vg, cfg.thinpool_lv)
+        pool_info = nc.get_lv_info(cfg.vg, cfg.thinpool_lv)
         pool_line = ""
         if pool_info and pool_info.data_percent is not None:
             meta_s = (
@@ -507,45 +510,45 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "games, and guarantee clean unmount + partition teardown on exit."
         )
     )
-    parser.add_argument("--vg", default=uag.DEFAULT_VG, help=f"LVM VG (default: {uag.DEFAULT_VG})")
+    parser.add_argument("--vg", default=nc.DEFAULT_VG, help=f"LVM VG (default: {nc.DEFAULT_VG})")
     parser.add_argument(
         "--master-lv",
-        default=uag.DEFAULT_MASTER_LV,
-        help=f"Master LV (default: {uag.DEFAULT_MASTER_LV})",
+        default=nc.DEFAULT_MASTER_LV,
+        help=f"Master LV (default: {nc.DEFAULT_MASTER_LV})",
     )
     parser.add_argument(
         "--thinpool",
-        default=uag.DEFAULT_THINPOOL_LV,
-        help=f"Thin pool LV (default: {uag.DEFAULT_THINPOOL_LV})",
+        default=nc.DEFAULT_THINPOOL_LV,
+        help=f"Thin pool LV (default: {nc.DEFAULT_THINPOOL_LV})",
     )
     parser.add_argument(
         "--clones",
-        default=",".join(uag.DEFAULT_CLONES),
-        help=f"Comma-separated thin clones (default: {','.join(uag.DEFAULT_CLONES)})",
+        default=",".join(nc.DEFAULT_CLONES),
+        help=f"Comma-separated thin clones (default: {','.join(nc.DEFAULT_CLONES)})",
     )
     parser.add_argument(
         "--mount-dir",
-        default=uag.DEFAULT_MOUNT_DIR,
-        help=f"Mountpoint (default: {uag.DEFAULT_MOUNT_DIR})",
+        default=nc.DEFAULT_MOUNT_DIR,
+        help=f"Mountpoint (default: {nc.DEFAULT_MOUNT_DIR})",
     )
     parser.add_argument(
         "--hoyo-subdir",
-        default=uag.DEFAULT_HOYO_SUBDIR,
-        help=f"HoYo folder inside master LV (default: {uag.DEFAULT_HOYO_SUBDIR})",
+        default=nc.DEFAULT_HOYO_SUBDIR,
+        help=f"HoYo folder inside master LV (default: {nc.DEFAULT_HOYO_SUBDIR})",
     )
     parser.add_argument(
         "--steam-subdir",
-        default=uag.DEFAULT_STEAM_SUBDIR,
-        help=f"SteamLibrary folder inside master LV (default: {uag.DEFAULT_STEAM_SUBDIR})",
+        default=nc.DEFAULT_STEAM_SUBDIR,
+        help=f"SteamLibrary folder inside master LV (default: {nc.DEFAULT_STEAM_SUBDIR})",
     )
     parser.add_argument(
         "--vm-name",
-        default=uag.DEFAULT_VM_NAME,
-        help=f"Incus VM name that shares master LV (default: {uag.DEFAULT_VM_NAME})",
+        default=nc.DEFAULT_VM_NAME,
+        help=f"Incus VM name that shares master LV (default: {nc.DEFAULT_VM_NAME})",
     )
     parser.add_argument(
         "--run-as",
-        default=uag.resolve_default_run_as(),
+        default=nc.resolve_default_run_as(),
         help="Non-root user running SteamCMD & HoYoPlay (default: nasuser)",
     )
     parser.add_argument(
@@ -555,8 +558,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--lock-file",
-        default=uag.DEFAULT_LOCK_FILE,
-        help=f"Shared lock file (default: {uag.DEFAULT_LOCK_FILE})",
+        default=nc.DEFAULT_LOCK_FILE,
+        help=f"Shared lock file (default: {nc.DEFAULT_LOCK_FILE})",
     )
 
     mode_group = parser.add_mutually_exclusive_group()
@@ -618,7 +621,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def run_manager(
     cfg: uag.OrchestratorConfig,
     args: argparse.Namespace,
-    logger: uag.RunLogger,
+    logger: nc.RunLogger,
 ) -> int:
     if os.geteuid() != 0:
         logger.log(
@@ -628,15 +631,15 @@ def run_manager(
         return 1
 
     try:
-        uag.check_thinpool_headroom(cfg, logger)
-        vm_state = uag.get_incus_vm_state(cfg.vm_name, cfg.run_as_user)
+        nc.check_thinpool_headroom(cfg, logger)
+        vm_state = nc.get_incus_vm_state(cfg.vm_name, cfg.run_as_user)
         logger.log(f"[PREFLIGHT] Incus VM '{cfg.vm_name}' state: {vm_state}")
         if vm_state != "STOPPED":
-            raise uag.SafetyAbortError(
+            raise nc.SafetyAbortError(
                 f"VM '{cfg.vm_name}' is '{vm_state}' (expected 'STOPPED'). "
                 "Stop tiny10 before mounting the game drive."
             )
-    except uag.SafetyAbortError as exc:
+    except nc.SafetyAbortError as exc:
         logger.log(f"[ABORT] {exc}")
         return 1
 
@@ -664,7 +667,7 @@ def run_manager(
     rc = 0
     changed = False
     try:
-        with uag.MasterIscsiQuiesce(cfg, logger) as master_iscsi:
+        with cs.MasterIscsiQuiesce(cfg, logger) as master_iscsi:
             try:
                 with uag.MasterVolumeMount(cfg, logger) as mnt:
                     if normalized_install_steam:
@@ -695,9 +698,9 @@ def run_manager(
 
             # Confirm master LV is completely unmounted and closed after exiting MasterVolumeMount
             try:
-                uag.verify_master_quiescent(cfg)
+                cs.verify_master_quiescent(cfg)
                 logger.log(f"[SAFE] Verified {cfg.master_dev_path} is unmounted and closed.")
-            except uag.SafetyAbortError as exc:
+            except nc.SafetyAbortError as exc:
                 raise RuntimeError(f"Master volume did not quiesce cleanly: {exc}") from exc
 
             # Optionally refresh idle PC clones now that lv_game_master is closed
@@ -719,16 +722,16 @@ def run_manager(
 
             if should_refresh:
                 if master_iscsi.has_detached:
-                    results = uag.refresh_all_clones(cfg, logger, defer_lio_save=True)
+                    results = rc_mod.refresh_all_clones(cfg, logger, defer_lio_save=True)
                 else:
-                    results = uag.refresh_all_clones(cfg, logger)
+                    results = rc_mod.refresh_all_clones(cfg, logger)
                 for r in results:
                     logger.log(f"  Clone | {r.name:<14} | {r.status:<8} | {r.detail}")
                 if any(r.status == "OK" for r in results):
                     master_iscsi.mark_lio_save_needed()
                 if any(r.status == "FAILED" for r in results):
                     rc = 1
-    except uag.SafetyAbortError as exc:
+    except nc.SafetyAbortError as exc:
         logger.log(f"[ABORT] {exc}")
         return 1
     except RuntimeError as exc:
@@ -764,7 +767,7 @@ def main(argv: list[str] | None = None) -> int:
         run_fstrim=not args.no_fstrim,
     )
 
-    lock = uag.ExclusiveLock(cfg.lock_file)
+    lock = nc.ExclusiveLock(cfg.lock_file)
     if not lock.acquire():
         print(
             f"[ERROR] Another updater or manager session holds {lock.active_path}. Exiting.",
@@ -772,7 +775,12 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
-    logger = uag.RunLogger(cfg.log_dir, retention=cfg.log_retention, owner_user=cfg.run_as_user)
+    logger = nc.RunLogger(
+        cfg.log_dir,
+        retention=cfg.log_retention,
+        owner_user=cfg.run_as_user,
+        file_prefix="manage",
+    )
     try:
         logger.open()
         return run_manager(cfg, args, logger)
