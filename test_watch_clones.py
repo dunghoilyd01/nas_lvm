@@ -3,14 +3,17 @@
 
 from __future__ import annotations
 
-import subprocess
-import tempfile
-import unittest
+import os
 from pathlib import Path
+import subprocess
+import sys
+import tempfile
 from types import SimpleNamespace
+import unittest
 from unittest import mock
 
-import update_all_games as uag
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import nas_common as nc
 import watch_clones as wc
 
 
@@ -48,6 +51,8 @@ class WatcherStateMachineTests(unittest.TestCase):
         )
 
         watcher.step()
+        self.assertEqual(watcher.states["lv_game_pc1"].state, "IDLE")
+        self.assertEqual(watcher.states["lv_game_pc2"].state, "IDLE")
         clock.advance(60.0)
         watcher.step()
         self.assertEqual(refreshes, [])
@@ -237,7 +242,7 @@ class SessionQueryAndLockTests(unittest.TestCase):
     def test_trigger_clone_refresh_respects_busy_lock(self):
         with tempfile.TemporaryDirectory() as tmp:
             lock_path = Path(tmp) / "updater.lock"
-            holder = uag.ExclusiveLock(lock_path)
+            holder = nc.ExclusiveLock(lock_path)
             self.assertTrue(holder.acquire())
             try:
                 cfg = wc.WatcherConfig(lock_file=lock_path, clones=("lv_game_pc1",))
@@ -248,7 +253,7 @@ class SessionQueryAndLockTests(unittest.TestCase):
             finally:
                 holder.release()
 
-    def test_trigger_clone_refresh_invokes_orchestrator_with_single_clone(self):
+    def test_trigger_clone_refresh_invokes_refresh_clones_with_single_clone(self):
         with tempfile.TemporaryDirectory() as tmp:
             lock_path = Path(tmp) / "updater.lock"
             cfg = wc.WatcherConfig(
@@ -261,16 +266,79 @@ class SessionQueryAndLockTests(unittest.TestCase):
                 outcome = wc.trigger_clone_refresh(cfg, "lv_game_pc1")
             self.assertEqual(outcome, "OK")
             called_cmd = mock_run.call_args.args[0]
-            self.assertIn("--refresh-only", called_cmd)
+            self.assertTrue(called_cmd[1].endswith("refresh_clones.py"))
+            self.assertFalse(any("update_all_games.py" in part for part in called_cmd))
+            self.assertNotIn("--refresh-only", called_cmd)
             self.assertIn("--clones", called_cmd)
             clones_idx = called_cmd.index("--clones")
             self.assertEqual(called_cmd[clones_idx + 1], "lv_game_pc1")
             self.assertIn("--dry-run", called_cmd)
 
-    def test_install_watcher_print_mode(self):
+    def test_resolve_watcher_config_env_and_cli_precedence(self):
+        parser = wc.build_arg_parser()
+
+        # Default values
+        args_default = parser.parse_args([])
+        cfg_default = wc.resolve_watcher_config(args_default, env={})
+        self.assertEqual(cfg_default.debounce_sec, 5.0)
+        self.assertEqual(cfg_default.poll_interval, 2.0)
+        self.assertEqual(cfg_default.lock_retry_sec, 15.0)
+        self.assertEqual(cfg_default.clones, ("lv_game_pc1", "lv_game_pc2", "lv_game_pc3"))
+
+        # Env overrides
+        env = {
+            "DISCONNECT_DELAY_SEC": "9.5",
+            "POLL_INTERVAL_SEC": "1.5",
+            "LOCK_RETRY_SEC": "20",
+            "WATCH_CLONES": "lv_game_pc1, lv_game_pc3",
+        }
+        cfg_env = wc.resolve_watcher_config(args_default, env=env)
+        self.assertEqual(cfg_env.debounce_sec, 9.5)
+        self.assertEqual(cfg_env.poll_interval, 1.5)
+        self.assertEqual(cfg_env.lock_retry_sec, 20.0)
+        self.assertEqual(cfg_env.clones, ("lv_game_pc1", "lv_game_pc3"))
+
+        # CLI --disconnect-delay & --debounce override env
+        args_cli = parser.parse_args(["--disconnect-delay", "12", "--clones", "lv_game_pc2"])
+        cfg_cli = wc.resolve_watcher_config(args_cli, env=env)
+        self.assertEqual(cfg_cli.debounce_sec, 12.0)
+        self.assertEqual(cfg_cli.clones, ("lv_game_pc2",))
+
+        args_debounce = parser.parse_args(["--debounce", "3"])
+        cfg_debounce = wc.resolve_watcher_config(args_debounce, env=env)
+        self.assertEqual(cfg_debounce.debounce_sec, 3.0)
+
+    def test_install_watcher_print_flags_and_config_only_lifecycle(self):
         script = Path(__file__).resolve().parent / "install_watcher.sh"
+        base_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k
+            not in {
+                "DISCONNECT_DELAY_SEC",
+                "DEBOUNCE_SEC",
+                "POLL_INTERVAL_SEC",
+                "POLL_INTERVAL",
+                "LOCK_RETRY_SEC",
+                "WATCH_CLONES",
+                "CONFIG_PATH",
+                "SERVICE_PATH",
+            }
+        }
+
+        res_help = subprocess.run(
+            ["bash", str(script), "--help"],
+            env=base_env,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        self.assertIn("--disconnect-delay", res_help.stdout)
+        self.assertIn("DISCONNECT_DELAY_SEC", res_help.stdout)
+
         res = subprocess.run(
-            [str(script), "--print"],
+            ["bash", str(script), "--print"],
+            env=base_env,
             text=True,
             capture_output=True,
             check=False,
@@ -278,7 +346,100 @@ class SessionQueryAndLockTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, msg=res.stderr)
         self.assertIn("[Unit]", res.stdout)
         self.assertIn("watch_clones.py", res.stdout)
+        self.assertIn("DISCONNECT_DELAY_SEC=5", res.stdout)
+        self.assertIn("EnvironmentFile=-/etc/default/nas-clone-watcher", res.stdout)
         self.assertIn("WantedBy=multi-user.target", res.stdout)
+
+        res_custom = subprocess.run(
+            [
+                "bash",
+                str(script),
+                "--print",
+                "--disconnect-delay",
+                "12",
+                "--clones",
+                "lv_game_pc1,lv_game_pc2",
+            ],
+            env=base_env,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        self.assertIn("DISCONNECT_DELAY_SEC=12", res_custom.stdout)
+        self.assertIn("WATCH_CLONES=lv_game_pc1,lv_game_pc2", res_custom.stdout)
+
+        res_bad = subprocess.run(
+            ["bash", str(script), "--print", "--disconnect-delay", "-1"],
+            env=base_env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertNotEqual(res_bad.returncode, 0)
+        self.assertIn("must be >= 0", res_bad.stderr)
+
+        # --config-only create/preserve/update lifecycle with mocked active systemctl restart
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg_path = tmp_path / "default" / "nas-clone-watcher"
+            svc_path = tmp_path / "systemd" / "nas-clone-watcher.service"
+            svc_path.parent.mkdir(parents=True)
+            svc_path.write_text("EnvironmentFile=-\n", encoding="utf-8")
+
+            bin_dir = tmp_path / "bin"
+            bin_dir.mkdir()
+            sys_log = tmp_path / "systemctl.log"
+            fake_systemctl = bin_dir / "systemctl"
+            fake_systemctl.write_text(
+                f"#!/usr/bin/env bash\n"
+                f"printf '%s\\n' \"$*\" >> {str(sys_log)!r}\n"
+                f"if [[ \"$1\" == \"is-active\" ]]; then exit 0; fi\n"
+                f"exit 0\n",
+                encoding="utf-8",
+            )
+            fake_systemctl.chmod(0o755)
+
+            env = {
+                **base_env,
+                "CONFIG_PATH": str(cfg_path),
+                "SERVICE_PATH": str(svc_path),
+                "PATH": f"{bin_dir}:{base_env.get('PATH', '')}",
+            }
+
+            subprocess.run(
+                ["bash", str(script), "--config-only"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertIn("DISCONNECT_DELAY_SEC=5", cfg_path.read_text(encoding="utf-8"))
+
+            cfg_path.write_text("# Keep me\nCUSTOM_FLAG=hello\nDISCONNECT_DELAY_SEC=5\n", encoding="utf-8")
+            subprocess.run(
+                ["bash", str(script), "--config-only"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(
+                cfg_path.read_text(encoding="utf-8"),
+                "# Keep me\nCUSTOM_FLAG=hello\nDISCONNECT_DELAY_SEC=5\n",
+            )
+
+            res_upd = subprocess.run(
+                ["bash", str(script), "--config-only", "--disconnect-delay", "14"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            updated = cfg_path.read_text(encoding="utf-8")
+            self.assertIn("CUSTOM_FLAG=hello", updated)
+            self.assertIn("DISCONNECT_DELAY_SEC=14", updated)
+            self.assertIn("Restarted nas-clone-watcher.service", res_upd.stdout)
+            self.assertIn("restart nas-clone-watcher.service", sys_log.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

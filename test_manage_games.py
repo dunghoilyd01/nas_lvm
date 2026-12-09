@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stdout
+import io
 from pathlib import Path
 import sys
 import tempfile
@@ -10,13 +12,16 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import clone_serving as cs
 import manage_games as mg
+import nas_common as nc
+import refresh_clones as rc_mod
 import update_all_games as uag
 
 
-class _SilentLogger(uag.RunLogger):
+class _SilentLogger(nc.RunLogger):
     def __init__(self, tmp_dir: Path) -> None:
-        super().__init__(tmp_dir)
+        super().__init__(tmp_dir, file_prefix="manage")
         self.lines: list[str] = []
 
     def log(self, message: str) -> None:
@@ -58,20 +63,16 @@ class TestManageGames(unittest.TestCase):
             events.append(f"run:{Path(cmd[1]).name}")
             return 0
 
-        # Sequence:
-        # 1 (Steam menu) -> 1 (Install Steam) -> 730 (AppID) -> "" (default branch public) -> n (no validate) -> 0 (Back)
-        # -> 2 (HoYo menu) -> 1 (Launch TUI) -> 0 (Back)
-        # -> 0 (Exit & unmount)
         inputs = iter(["1", "1", "730", "", "n", "0", "2", "1", "0", "0"])
         args = mg.build_arg_parser().parse_args(["--no-refresh-clones"])
-        healthy_pool = uag.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 47.5, 38.2)
+        healthy_pool = nc.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 47.5, 38.2)
 
         with (
             patch.object(mg.os, "geteuid", return_value=0),
-            patch.object(uag, "get_lv_info", return_value=healthy_pool),
-            patch.object(uag, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(nc, "get_lv_info", return_value=healthy_pool),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
             patch.object(uag, "MasterVolumeMount", FakeMount),
-            patch.object(uag, "verify_master_quiescent", side_effect=lambda _c: events.append("quiescent")),
+            patch.object(cs, "verify_master_quiescent", side_effect=lambda _c: events.append("quiescent")),
             patch.object(mg, "run_user_interactive", side_effect=fake_interactive),
             patch("builtins.input", side_effect=lambda _p="": next(inputs)),
         ):
@@ -110,14 +111,14 @@ class TestManageGames(unittest.TestCase):
                 events.append(f"unmount:{exc_type.__name__ if exc_type else 'clean'}")
 
         args = mg.build_arg_parser().parse_args(["--install-steam", "730"])
-        healthy_pool = uag.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 47.5, 38.2)
+        healthy_pool = nc.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 47.5, 38.2)
 
         with (
             patch.object(mg.os, "geteuid", return_value=0),
-            patch.object(uag, "get_lv_info", return_value=healthy_pool),
-            patch.object(uag, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(nc, "get_lv_info", return_value=healthy_pool),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
             patch.object(uag, "MasterVolumeMount", FakeMount),
-            patch.object(uag, "verify_master_quiescent", side_effect=lambda _c: events.append("quiescent")),
+            patch.object(cs, "verify_master_quiescent", side_effect=lambda _c: events.append("quiescent")),
             patch.object(mg, "run_user_interactive", side_effect=KeyboardInterrupt),
         ):
             rc = mg.run_manager(cfg, args, self.logger)
@@ -128,12 +129,12 @@ class TestManageGames(unittest.TestCase):
     def test_aborts_before_mount_when_tiny10_running(self) -> None:
         cfg = uag.OrchestratorConfig(log_dir=self.tmp_path / "logs")
         args = mg.build_arg_parser().parse_args([])
-        healthy_pool = uag.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 47.5, 38.2)
+        healthy_pool = nc.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 47.5, 38.2)
 
         with (
             patch.object(mg.os, "geteuid", return_value=0),
-            patch.object(uag, "get_lv_info", return_value=healthy_pool),
-            patch.object(uag, "get_incus_vm_state", return_value="RUNNING"),
+            patch.object(nc, "get_lv_info", return_value=healthy_pool),
+            patch.object(nc, "get_incus_vm_state", return_value="RUNNING"),
             patch.object(uag, "MasterVolumeMount") as mock_mount,
         ):
             rc = mg.run_manager(cfg, args, self.logger)
@@ -161,7 +162,7 @@ class TestManageGames(unittest.TestCase):
         args = mg.build_arg_parser().parse_args(
             ["--install-hoyo", "nap_global", "--audio", "en-us,ja-jp", "--refresh-clones"]
         )
-        healthy_pool = uag.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 47.5, 38.2)
+        healthy_pool = nc.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 47.5, 38.2)
         captured_cmds: list[list[str]] = []
 
         def fake_interactive(cmd: list[str], run_as_user: str, extra_env=None) -> int:
@@ -171,14 +172,14 @@ class TestManageGames(unittest.TestCase):
 
         with (
             patch.object(mg.os, "geteuid", return_value=0),
-            patch.object(uag, "get_lv_info", return_value=healthy_pool),
-            patch.object(uag, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(nc, "get_lv_info", return_value=healthy_pool),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
             patch.object(uag, "MasterVolumeMount", FakeMount),
-            patch.object(uag, "verify_master_quiescent", side_effect=lambda _c: events.append("quiescent")),
+            patch.object(cs, "verify_master_quiescent", side_effect=lambda _c: events.append("quiescent")),
             patch.object(
-                uag,
+                rc_mod,
                 "refresh_all_clones",
-                side_effect=lambda _c, _l: (events.append("refresh_clones"), [uag.StepResult("lv_game_pc1", "OK", "ok")])[1],
+                side_effect=lambda _c, _l: (events.append("refresh_clones"), [nc.StepResult("lv_game_pc1", "OK", "ok")])[1],
             ),
             patch.object(mg, "run_user_interactive", side_effect=fake_interactive),
         ):
@@ -260,14 +261,14 @@ class TestManageGames(unittest.TestCase):
     def test_aborts_cleanly_without_traceback_when_master_lv_open(self) -> None:
         cfg = uag.OrchestratorConfig(log_dir=self.tmp_path / "logs")
         args = mg.build_arg_parser().parse_args([])
-        healthy_pool = uag.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 48.94, 26.12)
+        healthy_pool = nc.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 48.94, 26.12)
 
         class FailingOpenMount:
             def __init__(self, _cfg, _logger) -> None:
                 pass
 
             def __enter__(self) -> Path:
-                raise uag.SafetyAbortError(
+                raise nc.SafetyAbortError(
                     "Master LV vg_raid0/lv_game_master is currently open (attr=Vwi-aotz--). "
                     "Detected holder(s): dm-holder: vg_raid0-lv_game_masterp1 (/dev/dm-10)."
                 )
@@ -277,10 +278,10 @@ class TestManageGames(unittest.TestCase):
 
         with (
             patch.object(mg.os, "geteuid", return_value=0),
-            patch.object(uag, "get_lv_info", return_value=healthy_pool),
-            patch.object(uag, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(nc, "get_lv_info", return_value=healthy_pool),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
             patch.object(uag, "MasterVolumeMount", FailingOpenMount),
-            patch.object(uag, "verify_master_quiescent") as mock_quiescent,
+            patch.object(cs, "verify_master_quiescent") as mock_quiescent,
         ):
             rc = mg.run_manager(cfg, args, self.logger)
 
@@ -325,20 +326,20 @@ class TestManageGames(unittest.TestCase):
         args = mg.build_arg_parser().parse_args(
             ["--install-hoyo", "nap_global", "--refresh-clones"]
         )
-        healthy_pool = uag.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 48.94, 26.12)
+        healthy_pool = nc.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 48.94, 26.12)
 
         def fake_refresh(_c, _l, defer_lio_save: bool = False):
             events.append(f"refresh_clones:defer={defer_lio_save}")
-            return [uag.StepResult("lv_game_pc1", "OK", "ok")]
+            return [nc.StepResult("lv_game_pc1", "OK", "ok")]
 
         with (
             patch.object(mg.os, "geteuid", return_value=0),
-            patch.object(uag, "get_lv_info", return_value=healthy_pool),
-            patch.object(uag, "get_incus_vm_state", return_value="STOPPED"),
-            patch.object(uag, "MasterIscsiQuiesce", FakeMasterIscsi),
+            patch.object(nc, "get_lv_info", return_value=healthy_pool),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(cs, "MasterIscsiQuiesce", FakeMasterIscsi),
             patch.object(uag, "MasterVolumeMount", FakeMount),
-            patch.object(uag, "verify_master_quiescent", side_effect=lambda _c: events.append("quiescent")),
-            patch.object(uag, "refresh_all_clones", side_effect=fake_refresh),
+            patch.object(cs, "verify_master_quiescent", side_effect=lambda _c: events.append("quiescent")),
+            patch.object(rc_mod, "refresh_all_clones", side_effect=fake_refresh),
             patch.object(mg, "run_user_interactive", side_effect=lambda *a, **kw: (events.append("install_hoyo"), 0)[1]),
         ):
             rc = mg.run_manager(cfg, args, self.logger)
@@ -359,9 +360,6 @@ class TestManageGames(unittest.TestCase):
         )
 
     def test_print_installed_steam_games_displays_dlcs_and_accepts_csv_install_steam(self) -> None:
-        import io
-        from contextlib import redirect_stdout
-
         mnt = self.tmp_path / "mnt_dlc"
         steamapps = mnt / "SteamLibrary" / "steamapps"
         steamapps.mkdir(parents=True)
@@ -384,7 +382,7 @@ class TestManageGames(unittest.TestCase):
         args = mg.build_arg_parser().parse_args(
             ["--install-steam", "570, 476580", "--no-refresh-clones"]
         )
-        healthy_pool = uag.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 48.0, 25.0)
+        healthy_pool = nc.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 48.0, 25.0)
         captured: list[list[str]] = []
 
         class FakeMount:
@@ -399,10 +397,10 @@ class TestManageGames(unittest.TestCase):
 
         with (
             patch.object(mg.os, "geteuid", return_value=0),
-            patch.object(uag, "get_lv_info", return_value=healthy_pool),
-            patch.object(uag, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(nc, "get_lv_info", return_value=healthy_pool),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
             patch.object(uag, "MasterVolumeMount", FakeMount),
-            patch.object(uag, "verify_master_quiescent"),
+            patch.object(cs, "verify_master_quiescent"),
             patch.object(
                 mg,
                 "run_user_interactive",

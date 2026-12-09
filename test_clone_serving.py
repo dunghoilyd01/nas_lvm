@@ -1,0 +1,617 @@
+#!/usr/bin/env python3
+"""Unit tests for clone_serving.py."""
+
+from __future__ import annotations
+
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import clone_serving as cs
+import nas_common as nc
+
+
+def _cp(rc: int = 0, stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(args=[], returncode=rc, stdout=stdout, stderr=stderr)
+
+
+class _SilentLogger(nc.RunLogger):
+    def __init__(self, tmp_dir: Path) -> None:
+        super().__init__(tmp_dir)
+        self.lines: list[str] = []
+
+    def log(self, message: str) -> None:
+        self.lines.append(str(message))
+
+
+class FakeMappedLUN:
+    def __init__(self, node_acl, mapped_lun: int, tpg_lun, write_protect: bool = False) -> None:
+        self.node_acl = node_acl
+        self.mapped_lun = int(mapped_lun)
+        self.tpg_lun = tpg_lun
+        self.write_protect = bool(write_protect)
+        node_acl.mapped_luns.append(self)
+
+    def delete(self) -> None:
+        if self in self.node_acl.mapped_luns:
+            self.node_acl.mapped_luns.remove(self)
+
+
+class FakeNodeACL:
+    def __init__(self, node_wwn: str, session=None) -> None:
+        self.node_wwn = node_wwn
+        self.session = session
+        self.mapped_luns: list[FakeMappedLUN] = []
+
+
+class FakeLUN:
+    def __init__(self, tpg, storage_object, lun: int) -> None:
+        self.parent_tpg = tpg
+        self.storage_object = storage_object
+        self.lun = int(lun)
+        self.deleted = False
+        tpg.luns.append(self)
+
+    def delete(self) -> None:
+        self.deleted = True
+        if self in self.parent_tpg.luns:
+            self.parent_tpg.luns.remove(self)
+
+
+class FakeTPG:
+    def __init__(self, target, tag: int = 1) -> None:
+        self.parent_target = target
+        self.tag = tag
+        self.luns: list[FakeLUN] = []
+        self.node_acls: list[FakeNodeACL] = []
+        target.tpgs.append(self)
+
+
+class FakeFabric:
+    def __init__(self, name: str = "iscsi") -> None:
+        self.name = name
+
+
+class FakeTarget:
+    def __init__(self, wwn: str, fabric: str = "iscsi") -> None:
+        self.wwn = wwn
+        self.fabric_module = FakeFabric(fabric)
+        self.tpgs: list[FakeTPG] = []
+
+
+class FakeBlockSO:
+    def __init__(
+        self,
+        name: str,
+        dev: str,
+        wwn: str | None = None,
+        readonly: bool = False,
+        attributes: dict | None = None,
+        registry: list | None = None,
+    ) -> None:
+        self.plugin = "block"
+        self.name = name
+        self.udev_path = dev
+        self.wwn = wwn or f"auto-wwn-{name}"
+        self.readonly = readonly
+        self.attributes = dict(attributes or {})
+        self.deleted = False
+        self._registry = registry
+        if registry is not None:
+            registry.append(self)
+
+    def dump(self) -> dict:
+        return {
+            "plugin": self.plugin,
+            "name": self.name,
+            "dev": self.udev_path,
+            "wwn": self.wwn,
+            "readonly": self.readonly,
+            "attributes": dict(self.attributes),
+        }
+
+    def set_attribute(self, key: str, val: str) -> None:
+        self.attributes[key] = val
+
+    def delete(self) -> None:
+        self.deleted = True
+        if self._registry is not None and self in self._registry:
+            self._registry.remove(self)
+
+
+def make_fake_rtslib(storage_objects: list[FakeBlockSO], targets: list[FakeTarget]):
+    mod = types.SimpleNamespace()
+    mod.saved_count = 0
+
+    class FakeRTSRoot:
+        @property
+        def storage_objects(self):
+            return list(storage_objects)
+
+        @property
+        def targets(self):
+            return list(targets)
+
+        @property
+        def tpgs(self):
+            out = []
+            for t in targets:
+                out.extend(t.tpgs)
+            return out
+
+        def save_to_file(self) -> None:
+            mod.saved_count += 1
+
+    def create_block_so(name: str, dev: str, wwn: str | None = None, readonly: bool = False):
+        return FakeBlockSO(
+            name=name,
+            dev=dev,
+            wwn=wwn,
+            readonly=readonly,
+            registry=storage_objects,
+        )
+
+    mod.RTSRoot = FakeRTSRoot
+    mod.BlockStorageObject = create_block_so
+    mod.LUN = FakeLUN
+    mod.MappedLUN = FakeMappedLUN
+    return mod
+
+
+class TestCloneServing(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self.tmp.name)
+        self.logger = _SilentLogger(self.tmp_path / "logs")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_lio_session_detection_all_mechanisms(self) -> None:
+        cfgfs = self.tmp_path / "configfs"
+        iqn = "iqn.2026-01.lan.nas-host:game-pc1"
+        tpg = cfgfs / "iscsi" / iqn / "tpgt_1"
+        tpg.mkdir(parents=True)
+
+        self.assertEqual(cs.check_lio_tpg_active_sessions(iqn, 1, configfs_root=cfgfs), [])
+
+        # Dynamic (demo-mode) session active
+        (tpg / "dynamic_sessions").write_text("iqn.1991-05.com.microsoft:gaming-pc1\n", encoding="utf-8")
+        dyn = cs.check_lio_tpg_active_sessions(iqn, 1, configfs_root=cfgfs)
+        self.assertTrue(any(s.startswith("dynamic:") for s in dyn))
+        (tpg / "dynamic_sessions").write_text("", encoding="utf-8")
+
+        # Static ACL session active
+        acl_dir = tpg / "acls" / "iqn.1991-05.com.microsoft:gaming-pc1"
+        acl_dir.mkdir(parents=True)
+        (acl_dir / "info").write_text(
+            "InitiatorName: iqn.1991-05.com.microsoft:gaming-pc1\n"
+            "Session State: TARG_SESS_STATE_LOGGED_IN\n",
+            encoding="utf-8",
+        )
+        acl_sess = cs.check_lio_tpg_active_sessions(iqn, 1, configfs_root=cfgfs)
+        self.assertTrue(any(s.startswith("acl:") for s in acl_sess))
+
+        # Static ACL idle
+        (acl_dir / "info").write_text("No active iSCSI Session for Initiator Endpoint\n", encoding="utf-8")
+        self.assertEqual(cs.check_lio_tpg_active_sessions(iqn, 1, configfs_root=cfgfs), [])
+
+        # Fabric statistics fallback
+        stats_dir = cfgfs / "iscsi" / iqn / "fabric_statistics" / "iscsi_instance"
+        stats_dir.mkdir(parents=True)
+        (stats_dir / "sessions").write_text("1\n", encoding="utf-8")
+        self.assertEqual(
+            cs.check_lio_tpg_active_sessions(iqn, 1, configfs_root=cfgfs),
+            ["fabric_sessions:1"],
+        )
+
+        # rtslib NodeACL.session fallback
+        (stats_dir / "sessions").write_text("0\n", encoding="utf-8")
+        acl_obj = FakeNodeACL("iqn.pc1", session=object())
+        self.assertEqual(
+            cs.check_lio_tpg_active_sessions(iqn, 1, configfs_root=cfgfs, node_acls=[acl_obj]),
+            ["rtslib:iqn.pc1"],
+        )
+
+    def test_get_clone_serving_statuses_defaults_idle_and_detects_active(self) -> None:
+        cfgfs = self.tmp_path / "cfgfs_status"
+        storage_objects: list[FakeBlockSO] = []
+        targets: list[FakeTarget] = []
+
+        so1 = FakeBlockSO("game_pc1", "/dev/vg_raid0/lv_game_pc1", registry=storage_objects)
+        so2 = FakeBlockSO("game_pc2", "/dev/vg_raid0/lv_game_pc2", registry=storage_objects)
+        t1 = FakeTarget("iqn.2026-01.lan.nas-host:game-pc1")
+        t2 = FakeTarget("iqn.2026-01.lan.nas-host:game-pc2")
+        tpg1 = FakeTPG(t1, tag=1)
+        tpg2 = FakeTPG(t2, tag=1)
+        FakeLUN(tpg1, so1, lun=0)
+        FakeLUN(tpg2, so2, lun=0)
+        targets.extend([t1, t2])
+
+        (cfgfs / "iscsi" / t1.wwn / "tpgt_1").mkdir(parents=True)
+        (cfgfs / "iscsi" / t2.wwn / "tpgt_1").mkdir(parents=True)
+        (cfgfs / "iscsi" / t2.wwn / "tpgt_1" / "dynamic_sessions").write_text(
+            "iqn.1991-05.com.microsoft:pc2\n", encoding="utf-8"
+        )
+
+        fake_rtslib = make_fake_rtslib(storage_objects, targets)
+        idle_lv = nc.LvInfo("vg_raid0", "lv_game_pc1", "Vwi-a-tz--", "lv_game_master", "thinpool_game")
+
+        with (
+            patch.object(nc, "get_lv_info", return_value=idle_lv),
+            patch.object(cs.shutil, "which", return_value=None),
+        ):
+            statuses = cs.get_clone_serving_statuses(
+                "vg_raid0",
+                ("lv_game_pc1", "lv_game_pc2", "lv_game_pc3"),
+                rtslib_mod=fake_rtslib,
+                configfs_root=cfgfs,
+            )
+
+        self.assertEqual(statuses["lv_game_pc1"].state, cs.CLONE_STATE_IDLE)
+        self.assertTrue(statuses["lv_game_pc1"].is_idle)
+        self.assertEqual(statuses["lv_game_pc1"].backend, "lio")
+        self.assertEqual(statuses["lv_game_pc2"].state, cs.CLONE_STATE_ACTIVE)
+        self.assertTrue(statuses["lv_game_pc2"].is_connected)
+        self.assertEqual(statuses["lv_game_pc3"].state, cs.CLONE_STATE_IDLE)
+        self.assertEqual(statuses["lv_game_pc3"].backend, "standalone")
+
+        # query_all_clone_sessions helper matches LIO primary
+        sessions = cs.query_all_clone_sessions(
+            "vg_raid0",
+            ("lv_game_pc1", "lv_game_pc2"),
+            rtslib_mod=fake_rtslib,
+            configfs_root=cfgfs,
+        )
+        self.assertEqual(sessions["lv_game_pc1"], [])
+        self.assertEqual(len(sessions["lv_game_pc2"]), 1)
+
+    def test_clone_serving_quiesce_lio_prunes_mapped_luns_and_normalizes_dm(self) -> None:
+        cfgfs = self.tmp_path / "configfs_multi_acl"
+        storage_objects: list[FakeBlockSO] = []
+        targets: list[FakeTarget] = []
+
+        so1 = FakeBlockSO(
+            name="game_pc1",
+            dev="/dev/dm-14",
+            wwn="11111111-2222-3333-4444-555555555555",
+            attributes={"emulate_tpu": "1"},
+            registry=storage_objects,
+        )
+        so2 = FakeBlockSO(
+            name="game_pc2",
+            dev="/dev/vg_raid0/lv_game_pc2",
+            wwn="22222222-3333-4444-5555-666666666666",
+            registry=storage_objects,
+        )
+        shared_target = FakeTarget("iqn.2026-01.lan.nas-host:shared-games")
+        shared_tpg = FakeTPG(shared_target, tag=1)
+        lun0 = FakeLUN(shared_tpg, so1, lun=0)
+        lun1 = FakeLUN(shared_tpg, so2, lun=1)
+
+        acl_pc1 = FakeNodeACL("iqn.1991-05.com.microsoft:pc1")
+        acl_pc2 = FakeNodeACL("iqn.1991-05.com.microsoft:pc2")
+        FakeMappedLUN(acl_pc1, mapped_lun=0, tpg_lun=lun0, write_protect=False)
+        FakeMappedLUN(acl_pc2, mapped_lun=0, tpg_lun=lun1, write_protect=False)
+        shared_tpg.node_acls.extend([acl_pc1, acl_pc2])
+        targets.append(shared_target)
+        (cfgfs / "iscsi" / shared_target.wwn / "tpgt_1").mkdir(parents=True)
+
+        fake_rtslib = make_fake_rtslib(storage_objects, targets)
+
+        class AutoMapLUN(FakeLUN):
+            def __init__(self, tpg, storage_object, lun: int) -> None:
+                super().__init__(tpg, storage_object, lun)
+                for acl in tpg.node_acls:
+                    used = {ml.mapped_lun for ml in acl.mapped_luns}
+                    slot = lun if lun not in used else max(used, default=-1) + 1
+                    FakeMappedLUN(acl, mapped_lun=slot, tpg_lun=self, write_protect=False)
+
+        orig_delete = lun0.delete
+
+        def delete_lun_and_mapped() -> None:
+            orig_delete()
+            for acl in shared_tpg.node_acls:
+                for ml in list(acl.mapped_luns):
+                    if ml.tpg_lun is lun0:
+                        ml.delete()
+
+        lun0.delete = delete_lun_and_mapped  # type: ignore[method-assign]
+        fake_rtslib.LUN = AutoMapLUN
+
+        closed_clone = nc.LvInfo("vg_raid0", "lv_game_pc1", "Vwi-a-tz--", "lv_game_master", "thinpool_game")
+        with (
+            patch.object(
+                nc,
+                "clone_dev_identities",
+                return_value={"/dev/vg_raid0/lv_game_pc1", "/dev/dm-14"},
+            ),
+            patch.object(nc, "get_lv_info", return_value=closed_clone),
+            patch.object(nc, "udev_settle"),
+        ):
+            with cs.CloneServingQuiesce(
+                "vg_raid0",
+                "lv_game_pc1",
+                self.logger,
+                rtslib_mod=fake_rtslib,
+                configfs_root=cfgfs,
+                defer_lio_save=True,
+            ) as lease:
+                self.assertTrue(lease.can_proceed)
+                self.assertEqual(lease.backend, "lio")
+                self.assertEqual([so.name for so in storage_objects], ["game_pc2"])
+
+        recreated_so1 = next(so for so in storage_objects if so.name == "game_pc1")
+        self.assertEqual(recreated_so1.udev_path, "/dev/vg_raid0/lv_game_pc1")
+        self.assertEqual(recreated_so1.wwn, "11111111-2222-3333-4444-555555555555")
+        self.assertEqual(recreated_so1.attributes.get("emulate_tpu"), "1")
+        self.assertEqual(fake_rtslib.saved_count, 0)
+        self.assertEqual(
+            [(ml.mapped_lun, cs._extract_mapped_tpg_lun_index(ml)) for ml in acl_pc1.mapped_luns],
+            [(0, 0)],
+        )
+        self.assertEqual(
+            [(ml.mapped_lun, cs._extract_mapped_tpg_lun_index(ml)) for ml in acl_pc2.mapped_luns],
+            [(0, 1)],
+        )
+
+    def test_clone_serving_quiesce_tgt_detach_restore_and_skip_active(self) -> None:
+        tgt_output = """
+Target 1: iqn.2026-01.lan.nas-host:game-pc1
+    System information:
+        Driver: iscsi
+        State: ready
+    I_T nexus information:
+    LUN information:
+        LUN: 0
+            Type: controller
+            Backing store path: None
+        LUN: 1
+            Type: disk
+            SCSI ID: IET 00010001
+            SCSI SN: beaf11
+            Backing store path: /dev/vg_raid0/lv_game_pc1
+Target 2: iqn.2026-01.lan.nas-host:game-pc2
+    I_T nexus information:
+        I_T nexus: 4
+            Initiator: iqn.1991-05.com.microsoft:pc2
+    LUN information:
+        LUN: 1
+            Type: disk
+            SCSI ID: IET 00020001
+            SCSI SN: beaf21
+            Backing store path: /dev/vg_raid0/lv_game_pc2
+"""
+        cmds: list[list[str]] = []
+
+        def fake_run_capture(cmd: list[str], env=None, timeout=None):
+            cmds.append(list(cmd))
+            if cmd[0] == "tgtadm" and "show" in cmd:
+                return _cp(0, tgt_output)
+            return _cp(0)
+
+        idle_lv = nc.LvInfo("vg_raid0", "lv_game_pc1", "Vwi-a-tz--", "lv_game_master", "thinpool_game")
+        with (
+            patch.object(cs.shutil, "which", return_value="/usr/sbin/tgtadm"),
+            patch.object(nc, "run_capture", side_effect=fake_run_capture),
+            patch.object(nc, "get_lv_info", return_value=idle_lv),
+            patch.object(nc, "udev_settle"),
+        ):
+            with cs.CloneServingQuiesce(
+                "vg_raid0", "lv_game_pc1", self.logger, rtslib_mod=None
+            ) as l1:
+                self.assertTrue(l1.can_proceed)
+                self.assertEqual(l1.backend, "tgt")
+
+            with cs.CloneServingQuiesce(
+                "vg_raid0", "lv_game_pc2", self.logger, rtslib_mod=None
+            ) as l2:
+                self.assertFalse(l2.can_proceed)
+                self.assertIn("Active tgt session", l2.skipped_reason or "")
+
+        self.assertTrue(any(c[0] == "tgtadm" and "delete" in c for c in cmds))
+        self.assertTrue(any(c[0] == "tgtadm" and "new" in c for c in cmds))
+        self.assertTrue(
+            any(
+                c[0] == "tgtadm"
+                and "update" in c
+                and "scsi_id=IET 00010001,scsi_sn=beaf11" in c
+                for c in cmds
+            )
+        )
+
+    def test_master_iscsi_quiesce_lifecycle_abort_and_dry_run(self) -> None:
+        cfg = cs.ServingConfig(mount_dir=self.tmp_path / "mnt_master_iscsi")
+        cfgfs = self.tmp_path / "configfs_master"
+        storage_objects: list[FakeBlockSO] = []
+        targets: list[FakeTarget] = []
+
+        so_master = FakeBlockSO(
+            name="game-master",
+            dev="/dev/vg_raid0/lv_game_master",
+            wwn="99999999-aaaa-bbbb-cccc-dddddddddddd",
+            attributes={"emulate_tpu": "1"},
+            registry=storage_objects,
+        )
+        t_master = FakeTarget("iqn.2026-01.lan.nas-host:game-master")
+        tpg_master = FakeTPG(t_master, tag=1)
+        lun_master = FakeLUN(tpg_master, so_master, lun=0)
+        acl_admin = FakeNodeACL("iqn.1991-05.com.microsoft:admin-pc")
+        FakeMappedLUN(acl_admin, mapped_lun=0, tpg_lun=lun_master, write_protect=False)
+        tpg_master.node_acls.append(acl_admin)
+        targets.append(t_master)
+
+        acl_dir = cfgfs / "iscsi" / t_master.wwn / "tpgt_1" / "acls" / acl_admin.node_wwn
+        acl_dir.mkdir(parents=True)
+        (acl_dir / "info").write_text("No active iSCSI Session for Initiator Endpoint\n", encoding="utf-8")
+
+        fake_rtslib = make_fake_rtslib(storage_objects, targets)
+        closed_master = nc.LvInfo("vg_raid0", "lv_game_master", "Vwi-a-tz--", "", "thinpool_game")
+
+        with (
+            patch.object(nc, "get_lv_info", return_value=closed_master),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(nc, "is_mountpoint", return_value=False),
+            patch.object(nc, "find_mounted_children", return_value=[]),
+            patch.object(nc, "udev_settle"),
+        ):
+            with cs.MasterIscsiQuiesce(cfg, self.logger, rtslib_mod=fake_rtslib, configfs_root=cfgfs) as q:
+                self.assertTrue(q.has_detached)
+                q.mark_lio_save_needed()
+
+        self.assertEqual(fake_rtslib.saved_count, 1)
+        self.assertEqual(storage_objects[0].wwn, "99999999-aaaa-bbbb-cccc-dddddddddddd")
+
+        # Active admin-pc aborts cleanly
+        (acl_dir / "info").write_text(
+            "InitiatorName: iqn.1991-05.com.microsoft:admin-pc\n"
+            "Session State: TARG_SESS_STATE_LOGGED_IN\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(nc.SafetyAbortError):
+            with cs.MasterIscsiQuiesce(cfg, self.logger, rtslib_mod=fake_rtslib, configfs_root=cfgfs):
+                pass
+
+        # Dry-run + verify_master_quiescent allow_dry_run_lio_open
+        (acl_dir / "info").write_text("No active iSCSI Session for Initiator Endpoint\n", encoding="utf-8")
+        dry_cfg = cs.ServingConfig(mount_dir=self.tmp_path / "mnt_dry", dry_run=True)
+        open_master = nc.LvInfo("vg_raid0", "lv_game_master", "Vwi-aotz--", "", "thinpool_game")
+        only_lio = nc.OpenLvHolders(
+            lio_backstores=[("iblock_0/game-master", "/dev/vg_raid0/lv_game_master")]
+        )
+        with (
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(nc, "is_mountpoint", return_value=False),
+            patch.object(nc, "find_mounted_children", return_value=[]),
+            patch.object(nc, "get_lv_info", return_value=open_master),
+            patch.object(cs, "inspect_lv_holders", return_value=only_lio),
+        ):
+            with cs.MasterIscsiQuiesce(dry_cfg, self.logger, rtslib_mod=fake_rtslib, configfs_root=cfgfs) as q:
+                self.assertTrue(q.dry_run_would_detach)
+                cs.verify_master_quiescent(dry_cfg, allow_dry_run_lio_open=True)
+
+    def test_inspect_and_format_open_lv_holders(self) -> None:
+        sys_block = self.tmp_path / "sys_block"
+        cfgfs = self.tmp_path / "configfs"
+        proc_root = self.tmp_path / "proc"
+
+        (sys_block / "dm-5" / "holders" / "dm-10").mkdir(parents=True)
+        (sys_block / "dm-10" / "dm").mkdir(parents=True)
+        (sys_block / "dm-10" / "dm" / "name").write_text("vg_raid0-lv_game_masterp1\n", encoding="utf-8")
+        (sys_block / "loop3" / "loop").mkdir(parents=True)
+        (sys_block / "loop3" / "loop" / "backing_file").write_text(
+            "/dev/vg_raid0/lv_game_master\n", encoding="utf-8"
+        )
+        (cfgfs / "core" / "iblock_0" / "game_master").mkdir(parents=True)
+        (cfgfs / "core" / "iblock_0" / "game_master" / "udev_path").write_text(
+            "/dev/vg_raid0/lv_game_master\n", encoding="utf-8"
+        )
+        fd_dir = proc_root / "4321" / "fd"
+        fd_dir.mkdir(parents=True)
+        (proc_root / "4321" / "comm").write_text("qemu-system-x86\n", encoding="utf-8")
+        (fd_dir / "7").symlink_to("/dev/dm-5")
+
+        def fake_realpath(path: str) -> str:
+            if path in ("/dev/vg_raid0/lv_game_master", "/dev/mapper/vg_raid0-lv_game_master"):
+                return "/dev/dm-5"
+            return path
+
+        with (
+            patch.object(nc.os.path, "realpath", side_effect=fake_realpath),
+            patch.object(nc, "find_mounted_children", return_value=[]),
+            patch.object(cs, "find_tgt_holders", return_value=[]),
+        ):
+            holders = cs.inspect_lv_holders(
+                "vg_raid0",
+                "lv_game_master",
+                sys_block_root=sys_block,
+                configfs_root=cfgfs,
+                proc_root=proc_root,
+            )
+
+        msg = cs.format_open_lv_error("vg_raid0", "lv_game_master", "Vwi-aotz--", holders=holders)
+        self.assertIn("vg_raid0-lv_game_masterp1", msg)
+        self.assertIn("sudo kpartx -dvs /dev/vg_raid0/lv_game_master", msg)
+        self.assertIn("sudo losetup -d /dev/loop3", msg)
+        self.assertIn("iblock_0/game_master", msg)
+        self.assertIn("qemu-system-x86 (pid 4321)", msg)
+
+    def test_cli_status_json_check_clone_and_check_master(self) -> None:
+        statuses = {
+            "lv_game_pc1": cs.CloneServingStatus(
+                clone_lv="lv_game_pc1",
+                backend="lio",
+                state=cs.CLONE_STATE_IDLE,
+                targets=("iqn.pc1/tpg1",),
+                lv_exists=True,
+                lv_active=True,
+                lv_attr="Vwi-a-tz--",
+            ),
+            "lv_game_pc2": cs.CloneServingStatus(
+                clone_lv="lv_game_pc2",
+                backend="lio",
+                state=cs.CLONE_STATE_ACTIVE,
+                active_sessions=("iqn.pc2/tpg1 (dynamic:win2)",),
+                targets=("iqn.pc2/tpg1",),
+                lv_exists=True,
+                lv_active=True,
+                lv_open=True,
+                lv_attr="Vwi-aotz--",
+            ),
+        }
+
+        with patch.object(cs, "get_clone_serving_statuses", return_value=statuses):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = cs.main(["--clones", "lv_game_pc1,lv_game_pc2", "status", "--json"])
+            self.assertEqual(rc, 0)
+            payload = json.loads(out.getvalue())
+            self.assertEqual(payload["clones"][0]["state"], "IDLE")
+            self.assertEqual(payload["clones"][1]["state"], "ACTIVE")
+
+            out_text = io.StringIO()
+            with redirect_stdout(out_text):
+                rc_text = cs.main(["--clones", "lv_game_pc1,lv_game_pc2"])
+            self.assertEqual(rc_text, 0)
+            self.assertIn("IDLE", out_text.getvalue())
+            self.assertIn("ACTIVE", out_text.getvalue())
+
+        with patch.object(
+            cs,
+            "get_clone_serving_statuses",
+            return_value={"lv_game_pc1": statuses["lv_game_pc1"]},
+        ):
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(cs.main(["check-clone", "lv_game_pc1"]), 0)
+
+        with patch.object(
+            cs,
+            "get_clone_serving_statuses",
+            return_value={"lv_game_pc2": statuses["lv_game_pc2"]},
+        ):
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(cs.main(["check-clone", "lv_game_pc2"]), 1)
+
+        with patch.object(cs, "verify_master_quiescent"):
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(cs.main(["check-master"]), 0)
+
+        with patch.object(
+            cs,
+            "verify_master_quiescent",
+            side_effect=nc.SafetyAbortError("VM 'tiny10' is in state 'RUNNING'"),
+        ):
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(cs.main(["check-master"]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""Unit tests for nas_common.py."""
+
+from __future__ import annotations
+
+from contextlib import redirect_stderr, redirect_stdout
+import io
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import nas_common as nc
+
+
+class _SilentLogger(nc.RunLogger):
+    def __init__(self, tmp_dir: Path, file_prefix: str = "update") -> None:
+        super().__init__(tmp_dir, file_prefix=file_prefix)
+        self.lines: list[str] = []
+
+    def log(self, message: str) -> None:
+        self.lines.append(str(message))
+
+
+class TestNasCommon(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self.tmp.name)
+        self.logger = _SilentLogger(self.tmp_path / "logs")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_exclusive_lock_readonly_inode_and_is_lock_busy(self) -> None:
+        ro_dir = self.tmp_path / "ro_lock_dir"
+        ro_dir.mkdir()
+        lock_file = ro_dir / "nas-game-updater.lock"
+        lock_file.write_text("1234\n", encoding="utf-8")
+        lock_file.chmod(0o444)
+        ro_dir.chmod(0o555)
+
+        lock1 = nc.ExclusiveLock(lock_file)
+        lock2 = nc.ExclusiveLock(lock_file)
+        try:
+            self.assertFalse(nc.is_lock_busy(lock_file))
+            self.assertTrue(lock1.acquire())
+            self.assertEqual(lock1.active_path, lock_file)
+            self.assertTrue(nc.is_lock_busy(lock_file))
+
+            # Second contender must detect contention on the SAME inode
+            self.assertFalse(lock2.acquire())
+            self.assertEqual(lock2.active_path, lock_file)
+        finally:
+            lock2.release()
+            lock1.release()
+            ro_dir.chmod(0o755)
+            lock_file.chmod(0o644)
+
+    def test_run_logger_prefix_isolation(self) -> None:
+        log_dir = self.tmp_path / "logs"
+        log_dir.mkdir()
+        (log_dir / "update-2026-01-01-000001.log").write_text("u1\n", encoding="utf-8")
+        (log_dir / "update-2026-01-01-000002.log").write_text("u2\n", encoding="utf-8")
+        (log_dir / "refresh-2026-01-01-000001.log").write_text("r1\n", encoding="utf-8")
+        (log_dir / "refresh-2026-01-01-000002.log").write_text("r2\n", encoding="utf-8")
+
+        refresh_logger = nc.RunLogger(log_dir, retention=2, file_prefix="refresh")
+        refresh_logger.open()
+        refresh_logger.close()
+
+        update_logs = sorted(p.name for p in log_dir.glob("update-*.log"))
+        refresh_logs = sorted(p.name for p in log_dir.glob("refresh-*.log"))
+        self.assertEqual(
+            update_logs,
+            ["update-2026-01-01-000001.log", "update-2026-01-01-000002.log"],
+        )
+        self.assertEqual(len(refresh_logs), 2)
+
+    def test_thinpool_headroom_guard(self) -> None:
+        class Cfg:
+            vg = "vg_raid0"
+            thinpool_lv = "thinpool_game"
+            max_pool_data_pct = 95.0
+            max_pool_meta_pct = 95.0
+
+        cfg = Cfg()
+        healthy = nc.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 47.99, 38.36)
+        with patch.object(nc, "get_lv_info", return_value=healthy):
+            self.assertIsNotNone(nc.check_thinpool_headroom(cfg, self.logger))
+
+        full_data = nc.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 96.5, 40.0)
+        with patch.object(nc, "get_lv_info", return_value=full_data):
+            with self.assertRaises(nc.SafetyAbortError):
+                nc.check_thinpool_headroom(cfg, self.logger)
+
+        full_meta = nc.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 50.0, 95.1)
+        with patch.object(nc, "get_lv_info", return_value=full_meta):
+            with self.assertRaises(nc.SafetyAbortError):
+                nc.check_thinpool_headroom(cfg, self.logger)
+
+    def test_parse_bool_flag_and_parse_env_float(self) -> None:
+        for val in ("1", "true", "TRUE", " yes ", "on", "enable", "ENABLED"):
+            self.assertTrue(nc.parse_bool_flag(val), f"expected True for {val!r}")
+        for val in ("0", "false", "FALSE", " no ", "off", "disable", "Disabled"):
+            self.assertFalse(nc.parse_bool_flag(val), f"expected False for {val!r}")
+        self.assertTrue(nc.parse_bool_flag(None, default=True))
+        self.assertFalse(nc.parse_bool_flag("   ", default=False))
+        with self.assertRaises(ValueError):
+            nc.parse_bool_flag("maybe")
+
+        self.assertEqual(nc.parse_env_float(("A", "B"), 5.0, {}), 5.0)
+        self.assertEqual(nc.parse_env_float(("A", "B"), 5.0, {"A": " ", "B": "7.5"}), 7.5)
+        self.assertEqual(nc.parse_env_float(("A", "B"), 5.0, {"A": "3", "B": "9"}), 3.0)
+        with self.assertRaises(ValueError):
+            nc.parse_env_float(("A",), 5.0, {"A": "nan"})
+        with self.assertRaises(ValueError):
+            nc.parse_env_float(("A",), 5.0, {"A": "not-a-number"})
+
+    def test_parse_schedule_times_and_renderers(self) -> None:
+        self.assertEqual(nc.parse_schedule_times("04:00,06:00,08:00"), ("04:00", "06:00", "08:00"))
+        self.assertEqual(nc.parse_schedule_times("8, 4, 6, 4"), ("04:00", "06:00", "08:00"))
+        self.assertEqual(
+            nc.parse_schedule_times("12am, 4AM, 12pm, 6:30pm, 11:05 PM"),
+            ("00:00", "04:00", "12:00", "18:30", "23:05"),
+        )
+        self.assertEqual(nc.parse_schedule_times("04:00,"), ("04:00",))
+
+        for bad in ("", "   ", ",", "04:00,,06:00", "25:00", "04:60", "0AM", "13PM", "abc", "4:5"):
+            with self.assertRaises(ValueError, msg=f"expected ValueError for {bad!r}"):
+                nc.parse_schedule_times(bad)
+
+        self.assertEqual(
+            nc.format_systemd_on_calendar(("04:00", "06:00", "08:00")),
+            ["*-*-* 04,06,08:00:00"],
+        )
+        self.assertEqual(
+            nc.format_systemd_on_calendar(("04:00", "06:30", "08:00")),
+            ["*-*-* 04,08:00:00", "*-*-* 06:30:00"],
+        )
+        self.assertEqual(
+            nc.format_cron_schedules(("04:00", "06:00", "08:00")),
+            ["0 4,6,8 * * *"],
+        )
+        self.assertEqual(
+            nc.format_cron_schedules(("04:00", "06:30", "08:00")),
+            ["0 4,8 * * *", "30 6 * * *"],
+        )
+
+    def test_cli_schedule_flags(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = nc.main(["--normalize-times", "8AM, 4, 6:30AM"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(buf.getvalue().strip(), "04:00,06:30,08:00")
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = nc.main(["--systemd-calendar", "4AM,6:30AM,8AM"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            buf.getvalue().strip().splitlines(),
+            ["*-*-* 04,08:00:00", "*-*-* 06:30:00"],
+        )
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = nc.main(["--cron-schedules", "4AM,6:30AM,8AM"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            buf.getvalue().strip().splitlines(),
+            ["0 4,8 * * *", "30 6 * * *"],
+        )
+
+        err = io.StringIO()
+        with redirect_stderr(err):
+            rc_bad = nc.main(["--normalize-times", "13PM"])
+        self.assertEqual(rc_bad, 2)
+        self.assertIn("Invalid", err.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()
