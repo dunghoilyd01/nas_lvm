@@ -1,0 +1,552 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NAS Game Updater</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="page-header">
+      <div class="header-title-group">
+        <div class="title-row">
+          <h1>NAS Game Updater</h1>
+          <span id="hdr-lock-badge" class="pill pill-neutral">
+            <span class="status-dot"></span>
+            <span id="hdr-lock-text">Idle</span>
+          </span>
+        </div>
+        <p class="subtitle">HoYoPlay &middot; SteamLibrary &middot; FC Online (tiny10) &middot; LVM/iSCSI Thin Clones</p>
+        <div class="header-meta">
+          <span class="meta-item">Timezone: <strong id="hdr-timezone">-</strong></span>
+          <span class="meta-item">Last updated: <strong id="hdr-last-updated">-</strong></span>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <button id="btn-hdr-force-update" type="button" class="btn btn-primary">
+          Force Update Now
+        </button>
+        <button id="btn-hdr-force-refresh" type="button" class="btn btn-secondary">
+          Force Refresh Now
+        </button>
+        <button id="btn-hdr-reload" type="button" class="btn btn-ghost" title="Refresh status">
+          Reload
+        </button>
+      </div>
+    </header>
+
+    <section class="banners" aria-live="polite">
+      <div id="banner-admin" class="alert alert-info" hidden>
+        <strong>Read-only mode:</strong> Enable <em>Administrative Access</em> in Cockpit to force updates, refresh thin clones, or modify schedules and watcher timing.
+      </div>
+      <div id="banner-warnings" class="alert alert-warning" hidden>
+        <strong>Configuration warning:</strong>
+        <span id="banner-warnings-text"></span>
+      </div>
+      <div id="banner-active-job" class="alert alert-active" hidden>
+        <div class="alert-row">
+          <div>
+            <strong>Job in progress:</strong>
+            <span id="banner-active-job-text"></span>
+          </div>
+          <button id="btn-jump-logs" type="button" class="btn btn-sm btn-secondary">
+            View Live Logs
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <nav class="tabs-bar" role="tablist" aria-label="NAS Game Updater Sections">
+      <button
+        id="tab-clones"
+        class="tab-btn is-active"
+        type="button"
+        role="tab"
+        aria-selected="true"
+        aria-controls="panel-clones"
+        data-tab="clones"
+      >
+        Clones &amp; Serving
+      </button>
+      <button
+        id="tab-updates"
+        class="tab-btn"
+        type="button"
+        role="tab"
+        aria-selected="false"
+        aria-controls="panel-updates"
+        data-tab="updates"
+      >
+        Updates &amp; Logs
+      </button>
+      <button
+        id="tab-settings"
+        class="tab-btn"
+        type="button"
+        role="tab"
+        aria-selected="false"
+        aria-controls="panel-settings"
+        data-tab="settings"
+      >
+        Schedule &amp; Timing
+      </button>
+    </nav>
+
+    <main class="tab-panels">
+      <!-- TAB 1: Clones & Serving -->
+      <section id="panel-clones" class="tab-panel" role="tabpanel" aria-labelledby="tab-clones">
+        <div class="cards-grid cards-grid-3">
+          <article class="card">
+            <div class="card-header">
+              <h2>Master Volume &amp; VM</h2>
+              <span id="master-quiescent-badge" class="pill pill-neutral">-</span>
+            </div>
+            <div class="card-body">
+              <dl class="kv-list">
+                <div class="kv-row">
+                  <dt>Master LV</dt>
+                  <dd><code id="master-lv-name">-</code> <span id="master-lv-attr" class="muted"></span></dd>
+                </div>
+                <div class="kv-row">
+                  <dt>Updater VM</dt>
+                  <dd><span id="master-vm-badge" class="pill pill-neutral">-</span></dd>
+                </div>
+                <div class="kv-row">
+                  <dt>Host Mount</dt>
+                  <dd id="master-mount-status">-</dd>
+                </div>
+              </dl>
+              <p id="master-detail" class="helper-text">-</p>
+            </div>
+          </article>
+
+          <article class="card">
+            <div class="card-header">
+              <h2>Thin Pool Capacity</h2>
+              <code id="pool-name" class="muted">-</code>
+            </div>
+            <div class="card-body">
+              <div class="meter-block">
+                <div class="meter-label">
+                  <span>Data Usage</span>
+                  <strong id="pool-data-text">-</strong>
+                </div>
+                <progress id="pool-data-progress" class="meter-progress meter-ok" max="100" value="0"></progress>
+              </div>
+              <div class="meter-block">
+                <div class="meter-label">
+                  <span>Metadata Usage</span>
+                  <strong id="pool-meta-text">-</strong>
+                </div>
+                <progress id="pool-meta-progress" class="meter-progress meter-ok" max="100" value="0"></progress>
+              </div>
+              <p id="pool-limit-note" class="helper-text">Safety abort limit: &ge; 95%</p>
+            </div>
+          </article>
+
+          <article class="card">
+            <div class="card-header">
+              <h2>Disconnect Watcher</h2>
+              <div class="pill-group">
+                <span id="watcher-card-active-badge" class="pill pill-neutral">-</span>
+                <span id="watcher-card-enabled-badge" class="pill pill-neutral">-</span>
+              </div>
+            </div>
+            <div class="card-body">
+              <dl class="kv-list">
+                <div class="kv-row">
+                  <dt>Disconnect Delay</dt>
+                  <dd id="watcher-card-delay">-</dd>
+                </div>
+                <div class="kv-row">
+                  <dt>Poll Interval</dt>
+                  <dd id="watcher-card-poll">-</dd>
+                </div>
+                <div class="kv-row">
+                  <dt>Lock Retry</dt>
+                  <dd id="watcher-card-retry">-</dd>
+                </div>
+              </dl>
+              <div class="btn-row">
+                <button id="btn-watcher-card-primary" type="button" class="btn btn-sm btn-secondary">
+                  Start
+                </button>
+                <button id="btn-watcher-card-restart" type="button" class="btn btn-sm btn-ghost">
+                  Restart
+                </button>
+                <button id="btn-watcher-card-settings" type="button" class="btn btn-sm btn-ghost">
+                  Edit Timing
+                </button>
+              </div>
+            </div>
+          </article>
+        </div>
+
+        <article class="card card-full">
+          <div class="card-header">
+            <div>
+              <h2>iSCSI Thin Clones</h2>
+              <p class="helper-text">Idle clones refresh safely; connected (<code>ACTIVE</code>) clones are never disrupted.</p>
+            </div>
+            <div class="btn-row">
+              <button id="btn-clones-force-refresh" type="button" class="btn btn-primary">
+                Force Refresh All Idle Clones
+              </button>
+              <button id="btn-clones-dry-refresh" type="button" class="btn btn-secondary">
+                Dry Run Refresh
+              </button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Clone LV</th>
+                  <th>Serving State</th>
+                  <th>Backend</th>
+                  <th>LV Status</th>
+                  <th>iSCSI Targets</th>
+                  <th>Connected Sessions</th>
+                  <th class="col-actions">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="clones-tbody">
+                <tr>
+                  <td colspan="7" class="empty-cell">Loading clone status...</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </article>
+      </section>
+
+      <!-- TAB 2: Updates & Logs -->
+      <section id="panel-updates" class="tab-panel" role="tabpanel" aria-labelledby="tab-updates" hidden>
+        <div class="cards-grid cards-grid-2">
+          <article class="card">
+            <div class="card-header">
+              <h2>Force Update Now</h2>
+              <span class="muted">Async systemd execution</span>
+            </div>
+            <div class="card-body">
+              <fieldset class="form-fieldset">
+                <legend>Update Phases</legend>
+                <div class="checkbox-row">
+                  <label class="check-label">
+                    <input id="phase-hoyo" type="checkbox" checked>
+                    <span>HoYoPlay (<code>hoyo</code>)</span>
+                  </label>
+                  <label class="check-label">
+                    <input id="phase-steam" type="checkbox" checked>
+                    <span>SteamLibrary (<code>steam</code>)</span>
+                  </label>
+                  <label class="check-label">
+                    <input id="phase-fco" type="checkbox" checked>
+                    <span>FC Online VM (<code>tiny10</code>)</span>
+                  </label>
+                </div>
+              </fieldset>
+
+              <div class="form-row">
+                <label for="opt-clone-refresh-mode" class="form-label">Post-Update Idle-Clone Refresh</label>
+                <select id="opt-clone-refresh-mode" class="form-control">
+                  <option value="follow">Follow schedule config (AUTO_REFRESH_CLONES)</option>
+                  <option value="refresh">Refresh idle clones after update</option>
+                  <option value="skip">Skip post-update clone refresh</option>
+                </select>
+              </div>
+
+              <div class="checkbox-row">
+                <label class="check-label">
+                  <input id="opt-dry-run" type="checkbox">
+                  <span>Dry run (preflight check only)</span>
+                </label>
+                <label class="check-label">
+                  <input id="opt-no-fstrim" type="checkbox">
+                  <span>Skip <code>fstrim</code> before unmount</span>
+                </label>
+              </div>
+
+              <div class="btn-row">
+                <button id="btn-force-update-now" type="button" class="btn btn-primary">
+                  Force Update Now
+                </button>
+                <button id="btn-dry-run-update" type="button" class="btn btn-secondary">
+                  Dry Run Update
+                </button>
+              </div>
+            </div>
+          </article>
+
+          <article class="card">
+            <div class="card-header">
+              <h2>Scheduled Updates Summary</h2>
+              <div class="pill-group">
+                <span id="sched-sum-active-badge" class="pill pill-neutral">-</span>
+                <span id="sched-sum-enabled-badge" class="pill pill-neutral">-</span>
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="kv-row">
+                <dt>Update Times</dt>
+                <dd id="sched-sum-times" class="chips-inline"></dd>
+              </div>
+              <dl class="kv-list">
+                <div class="kv-row">
+                  <dt>Next Scheduled Run</dt>
+                  <dd id="sched-sum-next">-</dd>
+                </div>
+                <div class="kv-row">
+                  <dt>Last Trigger</dt>
+                  <dd id="sched-sum-last">-</dd>
+                </div>
+                <div class="kv-row">
+                  <dt>Last Service Result</dt>
+                  <dd id="sched-sum-service-result">-</dd>
+                </div>
+                <div class="kv-row">
+                  <dt>Auto-Refresh Clones</dt>
+                  <dd><span id="sched-sum-autorefresh-badge" class="pill pill-neutral">-</span></dd>
+                </div>
+              </dl>
+              <div class="btn-row">
+                <button id="btn-sched-sum-toggle" type="button" class="btn btn-sm btn-secondary">
+                  Enable Timer
+                </button>
+                <button id="btn-sched-sum-edit" type="button" class="btn btn-sm btn-ghost">
+                  Edit Schedule &amp; Timing
+                </button>
+              </div>
+            </div>
+          </article>
+        </div>
+
+        <article class="card card-full">
+          <div class="card-header log-header">
+            <div class="log-controls-left">
+              <h2>Live Output &amp; Run Logs</h2>
+              <select id="log-source-select" class="form-control form-control-sm" aria-label="Log source">
+                <option value="active">Active / Live Job</option>
+                <option value="journal:nas-game-updater.service">Updater Service (nas-game-updater.service)</option>
+                <option value="journal:nas-game-updater-manual.service">Manual Update (nas-game-updater-manual.service)</option>
+                <option value="journal:nas-clone-refresh-manual.service">Manual Refresh (nas-clone-refresh-manual.service)</option>
+                <option value="journal:nas-clone-watcher.service">Clone Watcher (nas-clone-watcher.service)</option>
+                <option value="file">Log Files</option>
+              </select>
+              <div id="log-file-wrap" class="inline-control" hidden>
+                <select id="log-file-select" class="form-control form-control-sm" aria-label="Log file"></select>
+              </div>
+            </div>
+
+            <div class="log-controls-right">
+              <label class="check-label check-label-sm">
+                <input id="log-follow-toggle" type="checkbox">
+                <span>Follow Live</span>
+              </label>
+              <label class="check-label check-label-sm">
+                <input id="log-autoscroll-toggle" type="checkbox" checked>
+                <span>Auto-scroll</span>
+              </label>
+              <button id="btn-log-reload" type="button" class="btn btn-sm btn-secondary">
+                Reload
+              </button>
+              <button id="btn-log-clear" type="button" class="btn btn-sm btn-ghost">
+                Clear
+              </button>
+            </div>
+          </div>
+
+          <div class="log-status-bar">
+            <span id="log-meta-text" class="muted">Select a log source to view output.</span>
+            <span id="log-live-badge" class="pill pill-info" hidden>Streaming live</span>
+          </div>
+
+          <pre id="log-output" class="log-console" tabindex="0"></pre>
+        </article>
+      </section>
+
+      <!-- TAB 3: Schedule & Timing -->
+      <section id="panel-settings" class="tab-panel" role="tabpanel" aria-labelledby="tab-settings" hidden>
+        <div class="cards-grid cards-grid-2">
+          <article class="card">
+            <div class="card-header">
+              <div>
+                <h2>Game Update Schedule</h2>
+                <p class="helper-text">Configures <code>/etc/default/nas-game-updater</code> and <code>nas-game-updater.timer</code>.</p>
+              </div>
+              <span id="sched-dirty-badge" class="pill pill-warn" hidden>Unsaved changes</span>
+            </div>
+            <div class="card-body">
+              <div class="form-row">
+                <span class="form-label">Configured Update Times (<span id="sched-tz-note">-</span>)</span>
+                <div id="sched-chips" class="chips-editor" aria-live="polite"></div>
+              </div>
+
+              <div class="form-row">
+                <label for="sched-time-picker" class="form-label">Add Single Time</label>
+                <div class="inline-input-row">
+                  <input id="sched-time-picker" type="time" class="form-control" value="04:00">
+                  <button id="btn-sched-add-time" type="button" class="btn btn-secondary">
+                    Add Time
+                  </button>
+                </div>
+              </div>
+
+              <div class="form-row">
+                <label for="sched-times-input" class="form-label">Comma-Separated Times (24h or AM/PM)</label>
+                <div class="inline-input-row">
+                  <input
+                    id="sched-times-input"
+                    type="text"
+                    class="form-control"
+                    placeholder="04:00,06:00,08:00 or 4AM,6:30AM,8AM"
+                  >
+                  <button id="btn-sched-apply-input" type="button" class="btn btn-secondary">
+                    Apply Input
+                  </button>
+                  <button id="btn-sched-default-times" type="button" class="btn btn-ghost">
+                    Defaults
+                  </button>
+                </div>
+                <p id="sched-validation-msg" class="validation-msg"></p>
+              </div>
+
+              <div class="form-row">
+                <span class="form-label">Systemd <code>OnCalendar=</code> Preview</span>
+                <pre id="sched-oncalendar-preview" class="code-preview">-</pre>
+              </div>
+
+              <div class="form-row">
+                <label class="switch-row">
+                  <input id="sched-auto-refresh" type="checkbox" checked>
+                  <span>Auto-refresh idle thin clones after updates (<code>AUTO_REFRESH_CLONES</code>)</span>
+                </label>
+              </div>
+
+              <div class="btn-row">
+                <button id="btn-sched-save" type="button" class="btn btn-primary">
+                  Save Schedule
+                </button>
+                <button id="btn-sched-install" type="button" class="btn btn-secondary">
+                  Install &amp; Enable Timer
+                </button>
+                <button id="btn-sched-toggle-enable" type="button" class="btn btn-secondary">
+                  Disable Timer
+                </button>
+                <button id="btn-sched-reset" type="button" class="btn btn-ghost">
+                  Reset
+                </button>
+              </div>
+            </div>
+          </article>
+
+          <article class="card">
+            <div class="card-header">
+              <div>
+                <h2>Clone Refresh Timing &amp; Watcher</h2>
+                <p class="helper-text">Configures <code>/etc/default/nas-clone-watcher</code> and <code>nas-clone-watcher.service</code>.</p>
+              </div>
+              <span id="watcher-dirty-badge" class="pill pill-warn" hidden>Unsaved changes</span>
+            </div>
+            <div class="card-body">
+              <div class="form-row">
+                <label for="watch-disconnect-delay" class="form-label">
+                  Disconnect Delay (<code>DISCONNECT_DELAY_SEC</code>, seconds &ge; 0)
+                </label>
+                <input id="watch-disconnect-delay" type="number" min="0" step="0.5" class="form-control" value="5">
+                <p class="helper-text">Wait duration after an iSCSI client logs out before refreshing its clone.</p>
+              </div>
+
+              <div class="form-row">
+                <label for="watch-poll-interval" class="form-label">
+                  Poll Interval (<code>POLL_INTERVAL_SEC</code>, seconds &gt; 0)
+                </label>
+                <input id="watch-poll-interval" type="number" min="0.5" step="0.5" class="form-control" value="2">
+                <p class="helper-text">How frequently iSCSI session states are polled.</p>
+              </div>
+
+              <div class="form-row">
+                <label for="watch-lock-retry" class="form-label">
+                  Lock Retry Interval (<code>LOCK_RETRY_SEC</code>, seconds &gt; 0)
+                </label>
+                <input id="watch-lock-retry" type="number" min="1" step="1" class="form-control" value="15">
+                <p class="helper-text">Retry delay when a game update holds the shared lock.</p>
+              </div>
+
+              <div class="form-row">
+                <label for="watch-clones-input" class="form-label">
+                  Watched Clones (<code>WATCH_CLONES</code>, comma-separated LVs)
+                </label>
+                <input id="watch-clones-input" type="text" class="form-control" value="lv_game_pc1,lv_game_pc2,lv_game_pc3">
+              </div>
+
+              <p id="watch-validation-msg" class="validation-msg"></p>
+
+              <div class="btn-row">
+                <button id="btn-watch-save" type="button" class="btn btn-primary">
+                  Save Timing
+                </button>
+                <button id="btn-watch-install" type="button" class="btn btn-secondary">
+                  Install &amp; Enable Watcher
+                </button>
+                <button id="btn-watch-start" type="button" class="btn btn-secondary">
+                  Start
+                </button>
+                <button id="btn-watch-stop" type="button" class="btn btn-secondary">
+                  Stop
+                </button>
+                <button id="btn-watch-restart" type="button" class="btn btn-secondary">
+                  Restart
+                </button>
+                <button id="btn-watch-toggle-enable" type="button" class="btn btn-secondary">
+                  Disable
+                </button>
+                <button id="btn-watch-defaults" type="button" class="btn btn-ghost">
+                  Defaults
+                </button>
+                <button id="btn-watch-reset" type="button" class="btn btn-ghost">
+                  Reset
+                </button>
+              </div>
+            </div>
+          </article>
+        </div>
+
+        <article class="card card-full">
+          <div class="card-header">
+            <h2>System Paths &amp; Defaults</h2>
+          </div>
+          <div class="card-body">
+            <dl id="sys-paths-grid" class="paths-grid"></dl>
+          </div>
+        </article>
+      </section>
+    </main>
+  </div>
+
+  <!-- Confirmation Modal -->
+  <div id="confirm-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="confirm-title" hidden>
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="confirm-title">Confirm Action</h3>
+      </div>
+      <div class="modal-body">
+        <p id="confirm-body"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-confirm-cancel" type="button" class="btn btn-ghost">Cancel</button>
+        <button id="btn-confirm-ok" type="button" class="btn btn-primary">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notifications -->
+  <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
+
+  <script src="../base1/cockpit.js"></script>
+  <script src="helpers.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

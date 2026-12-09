@@ -1,0 +1,684 @@
+#!/usr/bin/env python3
+"""Unit tests for cockpit/nas_cockpit_api.py, install_cockpit.sh, and Cockpit assets."""
+
+from __future__ import annotations
+
+from contextlib import redirect_stdout
+from html.parser import HTMLParser
+import io
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+REPO_DIR = Path(__file__).resolve().parent
+COCKPIT_DIR = REPO_DIR / "cockpit"
+sys.path.insert(0, str(REPO_DIR))
+sys.path.insert(0, str(COCKPIT_DIR))
+
+import clone_serving as cs
+import nas_cockpit_api as api
+import nas_common as nc
+
+
+def _cp(rc: int = 0, stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(args=[], returncode=rc, stdout=stdout, stderr=stderr)
+
+
+class _StrictCspHtmlChecker(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.violations: list[str] = []
+        self._in_script = False
+        self._script_has_src = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if tag.lower() == "style":
+            self.violations.append("Inline <style> tag is forbidden under strict Cockpit CSP.")
+        if tag.lower() == "script":
+            self._in_script = True
+            self._script_has_src = "src" in attr_map
+            if not self._script_has_src:
+                self.violations.append("Inline <script> tag without src is forbidden.")
+        for k in attr_map:
+            if k == "style":
+                self.violations.append(f"Inline style attribute on <{tag}> is forbidden.")
+            if k.startswith("on"):
+                self.violations.append(f"Inline event handler '{k}' on <{tag}> is forbidden.")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() == "script":
+            self._in_script = False
+            self._script_has_src = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_script and data.strip():
+            self.violations.append("Non-empty inline <script> body is forbidden.")
+
+
+class TestCockpitApi(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self.tmp.name)
+        self.sched_cfg = self.tmp_path / "nas-game-updater"
+        self.watch_cfg = self.tmp_path / "nas-clone-watcher"
+        self.systemd_dir = self.tmp_path / "systemd"
+        self.systemd_dir.mkdir(parents=True)
+        self.lock_file = self.tmp_path / "nas-game-updater.lock"
+        self.log_dir = self.tmp_path / "logs"
+        self.log_dir.mkdir(parents=True)
+
+        self.paths = api.ApiPaths(
+            repo_dir=REPO_DIR,
+            schedule_config=self.sched_cfg,
+            watcher_config=self.watch_cfg,
+            systemd_dir=self.systemd_dir,
+            lock_file=self.lock_file,
+            log_dir=self.log_dir,
+            vg="vg_raid0",
+            master_lv="lv_game_master",
+            thinpool_lv="thinpool_game",
+            vm_name="tiny10",
+            mount_dir=self.tmp_path / "mnt",
+            run_as_user="nasuser",
+            python_bin=sys.executable,
+        )
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _run_cli(self, argv: list[str], allow_nonroot: bool = True) -> tuple[int, dict]:
+        env_patch = {
+            "NAS_SCHEDULE_CONFIG": str(self.sched_cfg),
+            "NAS_WATCHER_CONFIG": str(self.watch_cfg),
+            "NAS_SYSTEMD_DIR": str(self.systemd_dir),
+            "NAS_LOCK_FILE": str(self.lock_file),
+            "NAS_LOG_DIR": str(self.log_dir),
+            "NAS_MOUNT_DIR": str(self.paths.mount_dir),
+            "NAS_RUN_AS_USER": "nasuser",
+            "NAS_ENV_FILE": "",
+        }
+        if allow_nonroot:
+            env_patch["NAS_ALLOW_NONROOT_TEST"] = "1"
+        buf = io.StringIO()
+        with patch.dict(os.environ, env_patch, clear=False):
+            if not allow_nonroot:
+                os.environ.pop("NAS_ALLOW_NONROOT_TEST", None)
+            with redirect_stdout(buf):
+                rc = api.main(argv)
+        return rc, json.loads(buf.getvalue())
+
+    def test_status_healthy_and_unix_timestamps(self) -> None:
+        self.sched_cfg.write_text(
+            "UPDATE_TIMES=03:00,07:30\nAUTO_REFRESH_CLONES=false\n", encoding="utf-8"
+        )
+        self.watch_cfg.write_text(
+            "DISCONNECT_DELAY_SEC=8\nPOLL_INTERVAL_SEC=1.5\nLOCK_RETRY_SEC=20\n"
+            "WATCH_CLONES=lv_game_pc1,lv_game_pc2,lv_game_pc3\n",
+            encoding="utf-8",
+        )
+        (self.systemd_dir / "nas-game-updater.timer").write_text("[Timer]\n", encoding="utf-8")
+        (self.systemd_dir / "nas-game-updater.service").write_text("[Service]\n", encoding="utf-8")
+        (self.systemd_dir / "nas-clone-watcher.service").write_text("[Service]\n", encoding="utf-8")
+
+        show_output = "\n".join(
+            [
+                "Id=nas-game-updater.timer",
+                "LoadState=loaded",
+                "ActiveState=active",
+                "SubState=waiting",
+                "UnitFileState=enabled",
+                "Result=success",
+                "ExecMainStatus=0",
+                "MainPID=0",
+                "NextElapseUSecRealtime=@1796839200.000000",
+                "LastTriggerUSec=@1796796000.000000",
+                "",
+                "Id=nas-game-updater.service",
+                "LoadState=loaded",
+                "ActiveState=inactive",
+                "SubState=dead",
+                "UnitFileState=static",
+                "Result=success",
+                "ExecMainStatus=0",
+                "MainPID=0",
+                "StateChangeTimestampUSec=@1796796300.000000",
+                "",
+                "Id=nas-clone-watcher.service",
+                "LoadState=loaded",
+                "ActiveState=active",
+                "SubState=running",
+                "UnitFileState=enabled",
+                "Result=success",
+                "ExecMainStatus=0",
+                "MainPID=4321",
+                "ActiveEnterTimestampUSec=@1796790000.000000",
+            ]
+        )
+
+        clone_map = {
+            "lv_game_pc1": cs.CloneServingStatus(
+                clone_lv="lv_game_pc1",
+                backend="lio",
+                state="IDLE",
+                targets=("iqn.2026-01.lan.nas-host:game-pc1/tpg1",),
+                lv_exists=True,
+                lv_active=True,
+                lv_attr="Vwi-a-tz--",
+            ),
+            "lv_game_pc2": cs.CloneServingStatus(
+                clone_lv="lv_game_pc2",
+                backend="lio",
+                state="ACTIVE",
+                active_sessions=("iqn.2026-01.lan.nas-host:game-pc2/tpg1 (dynamic:pc2)",),
+                targets=("iqn.2026-01.lan.nas-host:game-pc2/tpg1",),
+                lv_exists=True,
+                lv_active=True,
+                lv_open=True,
+                lv_attr="Vwi-aotz--",
+            ),
+            "lv_game_pc3": cs.CloneServingStatus(
+                clone_lv="lv_game_pc3",
+                backend="lio",
+                state="IDLE",
+                targets=("iqn.2026-01.lan.nas-host:game-pc3/tpg1",),
+                lv_exists=True,
+                lv_active=True,
+                lv_attr="Vwi-a-tz--",
+            ),
+        }
+
+        def fake_get_lv(vg: str, lv: str):
+            if lv == "thinpool_game":
+                return nc.LvInfo(vg, lv, "twi-aotz--", "", "", 47.5, 38.2)
+            if lv == "lv_game_master":
+                return nc.LvInfo(vg, lv, "Vwi-a-tz--", "", "thinpool_game")
+            return None
+
+        def fake_run_capture(cmd: list[str], env=None, timeout=None):
+            if cmd[:2] == ["systemctl", "show"]:
+                return _cp(0, stdout=show_output)
+            if cmd[:2] == ["timedatectl", "show"]:
+                return _cp(0, stdout="Asia/Ho_Chi_Minh\n")
+            return _cp(0)
+
+        with (
+            patch.object(api.shutil, "which", return_value="/usr/bin/systemctl"),
+            patch.object(nc, "run_capture", side_effect=fake_run_capture),
+            patch.object(nc, "get_lv_info", side_effect=fake_get_lv),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(nc, "is_mountpoint", return_value=False),
+            patch.object(nc, "find_mounted_children", return_value=[]),
+            patch.object(cs, "verify_master_quiescent"),
+            patch.object(cs, "get_clone_serving_statuses", return_value=clone_map),
+        ):
+            rc, payload = self._run_cli(["--cockpit", "status"])
+
+        self.assertEqual(rc, 0)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["system"]["timezone"], "Asia/Ho_Chi_Minh")
+        self.assertEqual(payload["thinpool"]["data_percent"], 47.5)
+        self.assertEqual(payload["thinpool"]["metadata_percent"], 38.2)
+        self.assertTrue(payload["master"]["quiescent"])
+        self.assertEqual(payload["schedule"]["update_times"], ["03:00", "07:30"])
+        self.assertFalse(payload["schedule"]["auto_refresh_clones"])
+        self.assertTrue(payload["schedule"]["timer_installed"])
+        self.assertEqual(payload["watcher"]["disconnect_delay_sec"], 8.0)
+        self.assertEqual(payload["watcher"]["poll_interval_sec"], 1.5)
+        self.assertEqual(payload["watcher"]["lock_retry_sec"], 20.0)
+        self.assertEqual(payload["clones"][1]["state"], "ACTIVE")
+        self.assertEqual(payload["units"]["nas-game-updater.timer"]["next_elapse_epoch_ms"], 1796839200000)
+        self.assertEqual(payload["units"]["nas-clone-watcher.service"]["main_pid"], 4321)
+        self.assertFalse(payload["active_job"]["running"])
+
+    def test_systemd_timestamp_fallback_and_external_lock_detection(self) -> None:
+        # Simulate older systemd failing --timestamp=unix, succeeding without it,
+        # and an active external lock held with PID written to lock_file.
+        fallback_show = "\n".join(
+            [
+                "Id=nas-game-updater.timer",
+                "LoadState=loaded",
+                "ActiveState=active",
+                "SubState=waiting",
+                "UnitFileState=enabled",
+                "NextElapseUSecRealtime=Wed 2026-12-09 04:00:00 UTC",
+                "LastTriggerUSec=n/a",
+            ]
+        )
+
+        def fake_run_capture(cmd: list[str], env=None, timeout=None):
+            if cmd[:2] == ["systemctl", "show"]:
+                if "--timestamp=unix" in cmd:
+                    return _cp(1, stderr="unrecognized option '--timestamp=unix'")
+                return _cp(0, stdout=fallback_show)
+            if cmd[:2] == ["timedatectl", "show"]:
+                return _cp(1, stderr="unavailable")
+            return _cp(0)
+
+        lock = nc.ExclusiveLock(self.lock_file)
+        self.assertTrue(lock.acquire())
+        try:
+            with (
+                patch.object(api.shutil, "which", return_value="/usr/bin/systemctl"),
+                patch.object(nc, "run_capture", side_effect=fake_run_capture),
+                patch.object(nc, "get_lv_info", return_value=None),
+                patch.object(nc, "get_incus_vm_state", return_value="RUNNING"),
+                patch.object(nc, "is_mountpoint", return_value=False),
+                patch.object(nc, "find_mounted_children", return_value=[]),
+                patch.object(
+                    cs,
+                    "verify_master_quiescent",
+                    side_effect=nc.SafetyAbortError("VM 'tiny10' is RUNNING"),
+                ),
+                patch.object(cs, "get_clone_serving_statuses", return_value={}),
+            ):
+                rc, payload = self._run_cli(["--cockpit", "status"])
+        finally:
+            lock.release()
+
+        self.assertEqual(rc, 0)
+        self.assertFalse(payload["master"]["quiescent"])
+        self.assertIn("tiny10", payload["master"]["detail"])
+        self.assertTrue(payload["lock"]["busy"])
+        self.assertEqual(payload["lock"]["pid"], os.getpid())
+        self.assertTrue(payload["active_job"]["running"])
+        self.assertEqual(payload["active_job"]["kind"], "external")
+        timer_info = payload["units"]["nas-game-updater.timer"]
+        self.assertIsNotNone(timer_info["next_elapse_iso"])
+        self.assertIsNotNone(timer_info["next_elapse_epoch_ms"])
+        self.assertIsNone(timer_info["last_trigger_iso"])
+
+    def test_validate_times_valid_and_invalid(self) -> None:
+        rc, ok_payload = self._run_cli(["validate-times", "--times", "4AM, 6:30am, 8"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(ok_payload["times"], ["04:00", "06:30", "08:00"])
+        self.assertEqual(ok_payload["on_calendar"], ["*-*-* 04,08:00:00", "*-*-* 06:30:00"])
+
+        rc_cockpit, err_cockpit = self._run_cli(
+            ["--cockpit", "validate-times", "--times", "13PM"]
+        )
+        self.assertEqual(rc_cockpit, 0)
+        self.assertFalse(err_cockpit["ok"])
+        self.assertEqual(err_cockpit["code"], "VALIDATION_ERROR")
+
+        rc_cli, err_cli = self._run_cli(["validate-times", "--times", "13PM"])
+        self.assertEqual(rc_cli, 2)
+        self.assertFalse(err_cli["ok"])
+
+    def test_save_schedule_delegates_to_install_schedule_and_systemctl(self) -> None:
+        recorded: list[tuple[list[str], dict[str, str] | None]] = []
+
+        def fake_run(cmd: list[str], env=None, timeout=None):
+            recorded.append((list(cmd), dict(env) if env else None))
+            return _cp(0, stdout="ok")
+
+        # Without timer file -> --config-only
+        with patch.object(nc, "run_capture", side_effect=fake_run):
+            rc, payload = self._run_cli(
+                [
+                    "--cockpit",
+                    "save-schedule",
+                    "--times",
+                    "3AM,6AM",
+                    "--auto-refresh-clones",
+                    "false",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(
+            recorded[-1][0],
+            [
+                "bash",
+                str(REPO_DIR / "install_schedule.sh"),
+                "--config-only",
+                "--times",
+                "03:00,06:00",
+                "--auto-refresh-clones",
+                "false",
+            ],
+        )
+
+        # With timer file present -> --set-times
+        timer_path = self.systemd_dir / "nas-game-updater.timer"
+        timer_path.write_text("[Timer]\n", encoding="utf-8")
+        recorded.clear()
+        with patch.object(nc, "run_capture", side_effect=fake_run):
+            self._run_cli(
+                [
+                    "save-schedule",
+                    "--times",
+                    "04:00,08:00",
+                    "--auto-refresh-clones",
+                    "true",
+                ]
+            )
+            self._run_cli(["save-schedule", "--action", "disable"])
+            self._run_cli(["save-schedule", "--action", "enable"])
+            self._run_cli(["save-schedule", "--action", "remove"])
+
+        self.assertEqual(
+            recorded[0][0],
+            [
+                "bash",
+                str(REPO_DIR / "install_schedule.sh"),
+                "--set-times",
+                "04:00,08:00",
+                "--auto-refresh-clones",
+                "true",
+            ],
+        )
+        self.assertEqual(recorded[1][0], ["systemctl", "disable", "--now", "nas-game-updater.timer"])
+        self.assertEqual(recorded[2][0], ["systemctl", "enable", "--now", "nas-game-updater.timer"])
+        self.assertEqual(recorded[3][0], ["bash", str(REPO_DIR / "install_schedule.sh"), "--remove"])
+
+        # Permission denied check without root or NAS_ALLOW_NONROOT_TEST
+        if os.geteuid() != 0:
+            rc_perm, perm_payload = self._run_cli(
+                ["--cockpit", "save-schedule", "--times", "04:00"],
+                allow_nonroot=False,
+            )
+            self.assertEqual(rc_perm, 0)
+            self.assertFalse(perm_payload["ok"])
+            self.assertEqual(perm_payload["code"], "PERMISSION_DENIED")
+
+    def test_save_watcher_validation_and_actions(self) -> None:
+        recorded: list[list[str]] = []
+
+        def fake_run(cmd: list[str], env=None, timeout=None):
+            recorded.append(list(cmd))
+            return _cp(0, stdout="ok")
+
+        with patch.object(nc, "run_capture", side_effect=fake_run):
+            rc, payload = self._run_cli(
+                [
+                    "save-watcher",
+                    "--disconnect-delay",
+                    "8",
+                    "--poll-interval",
+                    "1.5",
+                    "--lock-retry-interval",
+                    "20",
+                    "--clones",
+                    "lv_game_pc1, lv_game_pc2",
+                ]
+            )
+            self._run_cli(["save-watcher", "--action", "install", "--disconnect-delay", "5"])
+            self._run_cli(["save-watcher", "--action", "restart"])
+            self._run_cli(["save-watcher", "--action", "disable"])
+
+        self.assertEqual(rc, 0)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(
+            recorded[0],
+            [
+                "bash",
+                str(REPO_DIR / "install_watcher.sh"),
+                "--config-only",
+                "--disconnect-delay",
+                "8",
+                "--poll-interval",
+                "1.5",
+                "--lock-retry-interval",
+                "20",
+                "--clones",
+                "lv_game_pc1,lv_game_pc2",
+            ],
+        )
+        self.assertEqual(
+            recorded[1],
+            ["bash", str(REPO_DIR / "install_watcher.sh"), "--disconnect-delay", "5"],
+        )
+        self.assertEqual(recorded[2], ["systemctl", "restart", "nas-clone-watcher.service"])
+        self.assertEqual(recorded[3], ["systemctl", "disable", "--now", "nas-clone-watcher.service"])
+
+        # Invalid numbers / LV names
+        for bad_args in (
+            ["--cockpit", "save-watcher", "--disconnect-delay", "-1"],
+            ["--cockpit", "save-watcher", "--poll-interval", "0"],
+            ["--cockpit", "save-watcher", "--lock-retry-interval", "nan"],
+            ["--cockpit", "save-watcher", "--clones", "-badname"],
+            ["--cockpit", "save-watcher", "--clones", "vg/lv"],
+        ):
+            rc_bad, bad_payload = self._run_cli(bad_args)
+            self.assertEqual(rc_bad, 0)
+            self.assertFalse(bad_payload["ok"])
+            self.assertEqual(bad_payload["code"], "VALIDATION_ERROR")
+
+    def test_force_update_and_force_refresh_behaviors(self) -> None:
+        recorded: list[list[str]] = []
+
+        def fake_run(cmd: list[str], env=None, timeout=None):
+            recorded.append(list(cmd))
+            if cmd[:2] == ["systemctl", "show"]:
+                return _cp(0, stdout="")
+            return _cp(0, stdout="")
+
+        # 1. Default force-update when service unit exists -> systemctl start --no-block
+        (self.systemd_dir / "nas-game-updater.service").write_text("[Service]\n", encoding="utf-8")
+        with (
+            patch.object(api.shutil, "which", return_value="/usr/bin/systemd-run"),
+            patch.object(nc, "run_capture", side_effect=fake_run),
+        ):
+            rc, payload = self._run_cli(["force-update"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(payload["unit"], "nas-game-updater.service")
+        self.assertEqual(payload["mode"], "service")
+        self.assertIn(["systemctl", "start", "--no-block", "nas-game-updater.service"], recorded)
+
+        # 2. Custom force-update -> systemd-run transient unit
+        recorded.clear()
+        self.sched_cfg.write_text("AUTO_REFRESH_CLONES=false\n", encoding="utf-8")
+        with (
+            patch.object(api.shutil, "which", return_value="/usr/bin/systemd-run"),
+            patch.object(nc, "run_capture", side_effect=fake_run),
+        ):
+            rc, payload = self._run_cli(
+                [
+                    "force-update",
+                    "--only",
+                    "hoyo,steam",
+                    "--refresh-clones",
+                    "--dry-run",
+                    "--no-fstrim",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(payload["unit"], "nas-game-updater-manual.service")
+        self.assertEqual(payload["mode"], "transient")
+        self.assertIn(["systemctl", "reset-failed", "nas-game-updater-manual.service"], recorded)
+        run_cmd = next(c for c in recorded if c[0] == "systemd-run")
+        self.assertIn("--unit=nas-game-updater-manual", run_cmd)
+        self.assertIn("--setenv=AUTO_REFRESH_CLONES=false", run_cmd)
+        self.assertIn("--only", run_cmd)
+        self.assertIn("hoyo,steam", run_cmd)
+        self.assertIn("--refresh-clones", run_cmd)
+        self.assertIn("--dry-run", run_cmd)
+        self.assertIn("--no-fstrim", run_cmd)
+
+        # 3. Force-refresh single clone with --dry-run
+        recorded.clear()
+        with (
+            patch.object(api.shutil, "which", return_value="/usr/bin/systemd-run"),
+            patch.object(nc, "run_capture", side_effect=fake_run),
+        ):
+            rc, payload = self._run_cli(
+                ["force-refresh", "--clones", "lv_game_pc2", "--dry-run"]
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(payload["unit"], "nas-clone-refresh-manual.service")
+        self.assertEqual(payload["clones"], ["lv_game_pc2"])
+        run_cmd = next(c for c in recorded if c[0] == "systemd-run")
+        self.assertIn("--unit=nas-clone-refresh-manual", run_cmd)
+        self.assertIn("lv_game_pc2", run_cmd)
+        self.assertIn("--dry-run", run_cmd)
+
+        # 4. LOCK_BUSY rejection on both force-update and force-refresh
+        lock = nc.ExclusiveLock(self.lock_file)
+        self.assertTrue(lock.acquire())
+        try:
+            with patch.object(nc, "run_capture", side_effect=fake_run):
+                rc_u, p_u = self._run_cli(["--cockpit", "force-update"])
+                rc_r, p_r = self._run_cli(["--cockpit", "force-refresh"])
+        finally:
+            lock.release()
+        self.assertEqual(rc_u, 0)
+        self.assertFalse(p_u["ok"])
+        self.assertEqual(p_u["code"], "LOCK_BUSY")
+        self.assertEqual(rc_r, 0)
+        self.assertFalse(p_r["ok"])
+        self.assertEqual(p_r["code"], "LOCK_BUSY")
+
+    def test_logs_and_journal_security_and_behavior(self) -> None:
+        log1 = self.log_dir / "update-2026-12-09-040000.log"
+        log2 = self.log_dir / "refresh-2026-12-09-050000.log"
+        other_file = self.tmp_path / "secret.log"
+        other_file.write_text("secret\n", encoding="utf-8")
+        symlink_log = self.log_dir / "escape.log"
+        symlink_log.symlink_to(other_file)
+        (self.log_dir / "ignored.txt").write_text("not a log\n", encoding="utf-8")
+
+        log1.write_text("line1\nline2\nline3\n", encoding="utf-8")
+        log2.write_text("r1\nr2\n", encoding="utf-8")
+        os.utime(log1, (1000, 1000))
+        os.utime(log2, (2000, 2000))
+
+        rc, list_payload = self._run_cli(["list-logs"])
+        self.assertEqual(rc, 0)
+        names = [f["name"] for f in list_payload["files"]]
+        self.assertEqual(names, ["refresh-2026-12-09-050000.log", "update-2026-12-09-040000.log"])
+        self.assertEqual(list_payload["files"][0]["kind"], "refresh")
+        self.assertEqual(list_payload["files"][1]["kind"], "update")
+
+        rc_read, read_payload = self._run_cli(
+            ["read-log", "--name", "update-2026-12-09-040000.log", "--tail", "2"]
+        )
+        self.assertEqual(rc_read, 0)
+        self.assertTrue(read_payload["truncated"])
+        self.assertEqual(read_payload["lines"], 2)
+        self.assertEqual(read_payload["content"], "line2\nline3")
+
+        # Reject traversal & symlink escape
+        for bad_name in ("../secret.log", "sub/a.log", "escape.log", "nope.txt"):
+            rc_bad, bad_payload = self._run_cli(
+                ["--cockpit", "read-log", "--name", bad_name]
+            )
+            self.assertEqual(rc_bad, 0)
+            self.assertFalse(bad_payload["ok"])
+            self.assertEqual(bad_payload["code"], "VALIDATION_ERROR")
+
+        # Journal allowlist enforcement
+        with (
+            patch.object(api.shutil, "which", return_value="/usr/bin/journalctl"),
+            patch.object(nc, "run_capture", return_value=_cp(0, stdout="Dec 09 log line\n")),
+        ):
+            rc_j, j_payload = self._run_cli(
+                ["journal", "--unit", "nas-game-updater.service", "--lines", "50"]
+            )
+        self.assertEqual(rc_j, 0)
+        self.assertEqual(j_payload["content"], "Dec 09 log line")
+
+        rc_bad_j, bad_j_payload = self._run_cli(
+            ["--cockpit", "journal", "--unit", "sshd.service"]
+        )
+        self.assertEqual(rc_bad_j, 0)
+        self.assertFalse(bad_j_payload["ok"])
+        self.assertEqual(bad_j_payload["code"], "VALIDATION_ERROR")
+
+    def test_install_cockpit_script_modes(self) -> None:
+        installer = COCKPIT_DIR / "install_cockpit.sh"
+        dest_copy = self.tmp_path / "cockpit_copy"
+        dest_link = self.tmp_path / "cockpit_link"
+
+        p_print = subprocess.run(
+            [str(installer), "--print"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(p_print.returncode, 0, p_print.stderr)
+        self.assertIn("plugin-config.json", p_print.stdout)
+
+        env = os.environ.copy()
+        env["DEST_DIR"] = str(dest_copy)
+        p_install = subprocess.run(
+            [str(installer)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(p_install.returncode, 0, p_install.stderr)
+        for fname in (
+            "manifest.json",
+            "index.html",
+            "styles.css",
+            "helpers.js",
+            "app.js",
+            "plugin-config.json",
+        ):
+            f = dest_copy / fname
+            self.assertTrue(f.is_file(), f"Missing installed file: {fname}")
+            self.assertEqual(stat.S_IMODE(f.stat().st_mode), 0o644)
+
+        cfg = json.loads((dest_copy / "plugin-config.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["repoDir"], str(REPO_DIR))
+        self.assertEqual(cfg["apiScript"], str(COCKPIT_DIR / "nas_cockpit_api.py"))
+
+        # Remove copy dir
+        p_rm = subprocess.run(
+            [str(installer), "--remove"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(p_rm.returncode, 0, p_rm.stderr)
+        self.assertFalse(dest_copy.exists())
+
+        # Symlink install leaves cockpit/ clean
+        env["DEST_DIR"] = str(dest_link)
+        p_sym = subprocess.run(
+            [str(installer), "--symlink"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(p_sym.returncode, 0, p_sym.stderr)
+        self.assertTrue(dest_link.is_symlink())
+        self.assertEqual(dest_link.resolve(), COCKPIT_DIR.resolve())
+        self.assertFalse((COCKPIT_DIR / "plugin-config.json").exists())
+
+        p_rm_sym = subprocess.run(
+            [str(installer), "--remove"],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(p_rm_sym.returncode, 0, p_rm_sym.stderr)
+        self.assertFalse(dest_link.exists())
+
+    def test_cockpit_manifest_and_strict_csp_html(self) -> None:
+        manifest = json.loads((COCKPIT_DIR / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["version"], 0)
+        self.assertIn("cockpit", manifest["requires"])
+        self.assertEqual(manifest["menu"]["index"]["path"], "index.html")
+        self.assertEqual(manifest["menu"]["index"]["label"], "NAS Game Updater")
+
+        html_src = (COCKPIT_DIR / "index.html").read_text(encoding="utf-8")
+        checker = _StrictCspHtmlChecker()
+        checker.feed(html_src)
+        checker.close()
+        self.assertEqual(checker.violations, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

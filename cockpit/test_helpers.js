@@ -1,0 +1,92 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+
+const H = require("./helpers.js");
+
+test("parseScheduleTimes matches nas_common.py semantics", () => {
+    assert.deepEqual(H.parseScheduleTimes("04:00,06:00,08:00"), ["04:00", "06:00", "08:00"]);
+    assert.deepEqual(H.parseScheduleTimes("8, 4, 6, 4"), ["04:00", "06:00", "08:00"]);
+    assert.deepEqual(
+        H.parseScheduleTimes("12am, 4AM, 12pm, 6:30pm, 11:05 PM"),
+        ["00:00", "04:00", "12:00", "18:30", "23:05"]
+    );
+    assert.deepEqual(H.parseScheduleTimes("04:00,"), ["04:00"]);
+
+    for (const bad of ["", "   ", ",", "04:00,,06:00", "25:00", "04:60", "0AM", "13PM", "abc", "4:5"]) {
+        assert.throws(() => H.parseScheduleTimes(bad), /Invalid|empty/i);
+    }
+});
+
+test("formatSystemdOnCalendar groups hours by minute", () => {
+    assert.deepEqual(
+        H.formatSystemdOnCalendar(["04:00", "06:00", "08:00"]),
+        ["*-*-* 04,06,08:00:00"]
+    );
+    assert.deepEqual(
+        H.formatSystemdOnCalendar(["04:00", "06:30", "08:00"]),
+        ["*-*-* 04,08:00:00", "*-*-* 06:30:00"]
+    );
+    assert.throws(() => H.formatSystemdOnCalendar([]), /required/i);
+});
+
+test("validateWatcherTiming enforces bounds and clone LV names", () => {
+    const ok = H.validateWatcherTiming({
+        disconnectDelay: "0",
+        pollInterval: "2.5",
+        lockRetry: "15",
+        watchClones: "lv_game_pc1, lv_game_pc2, lv_game_pc1",
+    });
+    assert.equal(ok.ok, true);
+    assert.deepEqual(ok.errors, []);
+    assert.equal(ok.normalized.disconnectDelay, 0);
+    assert.equal(ok.normalized.pollInterval, 2.5);
+    assert.equal(ok.normalized.lockRetry, 15);
+    assert.deepEqual(ok.normalized.watchClones, ["lv_game_pc1", "lv_game_pc2"]);
+
+    const bad = H.validateWatcherTiming({
+        disconnectDelay: "-1",
+        pollInterval: "0",
+        lockRetry: "abc",
+        watchClones: "-bad, vg/lv",
+    });
+    assert.equal(bad.ok, false);
+    assert.equal(bad.errors.length, 5);
+});
+
+test("classifyThinpoolPercent thresholds", () => {
+    assert.equal(H.classifyThinpoolPercent(null, 95), "unknown");
+    assert.equal(H.classifyThinpoolPercent(47.5, 95), "ok");
+    assert.equal(H.classifyThinpoolPercent(80, 95), "warn");
+    assert.equal(H.classifyThinpoolPercent(94.9, 95), "warn");
+    assert.equal(H.classifyThinpoolPercent(95.0, 95), "danger");
+    assert.equal(H.classifyThinpoolPercent(88.0, 85), "danger");
+});
+
+test("formatRelativeTime and formatBytes", () => {
+    const base = 1_700_000_000_000;
+    assert.equal(H.formatRelativeTime(null, base), "-");
+    assert.equal(H.formatRelativeTime(base + 25_000, base), "in < 1m");
+    assert.equal(H.formatRelativeTime(base - 25_000, base), "< 1m ago");
+    assert.equal(H.formatRelativeTime(base + 195 * 60_000, base), "in 3h 15m");
+    assert.equal(H.formatRelativeTime(base - 12 * 60_000, base), "12m ago");
+    assert.equal(H.formatRelativeTime(base + 26 * 3_600_000, base), "in 1d 2h");
+
+    assert.equal(H.formatBytes(null), "-");
+    assert.equal(H.formatBytes(512), "512 B");
+    assert.equal(H.formatBytes(1536), "1.5 KiB");
+    assert.equal(H.formatBytes(2 * 1024 * 1024), "2.0 MiB");
+});
+
+test("resolveTabFromLocation and formatCockpitError", () => {
+    assert.equal(H.resolveTabFromLocation([]), "clones");
+    assert.equal(H.resolveTabFromLocation(["updates"]), "updates");
+    assert.equal(H.resolveTabFromLocation(["settings"]), "settings");
+    assert.equal(H.resolveTabFromLocation(["unknown"]), "clones");
+    assert.equal(H.resolveTabFromLocation("#/settings"), "settings");
+
+    assert.match(H.formatCockpitError({ problem: "access-denied" }), /Administrative privileges/);
+    assert.match(H.formatCockpitError({ problem: "not-found" }), /not found/);
+    assert.equal(H.formatCockpitError({ error: "Busy", detail: "Locked" }), "Busy (Locked)");
+});

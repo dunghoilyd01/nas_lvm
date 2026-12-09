@@ -1,0 +1,1594 @@
+/* global cockpit, NasUpdaterHelpers */
+(function () {
+    "use strict";
+
+    const H = window.NasUpdaterHelpers;
+
+    const DEFAULT_CONFIG = {
+        apiScript: "/usr/share/cockpit/nas-game-updater/nas_cockpit_api.py",
+        pythonBin: "/usr/bin/python3",
+    };
+
+    const JOURNAL_UNITS = [
+        "nas-game-updater.service",
+        "nas-game-updater-manual.service",
+        "nas-clone-refresh-manual.service",
+        "nas-clone-watcher.service",
+    ];
+
+    const MAX_CONSOLE_CHARS = 400000;
+
+    const state = {
+        config: Object.assign({}, DEFAULT_CONFIG),
+        activeTab: "clones",
+        adminAllowed: false,
+        status: null,
+        statusInFlight: null,
+        pollTimer: null,
+        busyAction: false,
+
+        scheduleDirty: false,
+        scheduleFormTimes: ["04:00", "06:00", "08:00"],
+        scheduleFormAutoRefresh: true,
+
+        watcherDirty: false,
+
+        logFiles: [],
+        journalStream: null,
+        streamUnit: null,
+        confirmCallback: null,
+    };
+
+    const dom = {};
+
+    function $(id) {
+        return document.getElementById(id);
+    }
+
+    function cacheDom() {
+        const ids = [
+            "hdr-timezone", "hdr-last-updated", "hdr-lock-badge", "hdr-lock-text",
+            "btn-hdr-force-update", "btn-hdr-force-refresh", "btn-hdr-reload",
+            "banner-admin", "banner-warnings", "banner-warnings-text",
+            "banner-active-job", "banner-active-job-text", "btn-jump-logs",
+            "tab-clones", "tab-updates", "tab-settings",
+            "panel-clones", "panel-updates", "panel-settings",
+            "master-quiescent-badge", "master-lv-name", "master-lv-attr",
+            "master-vm-badge", "master-mount-status", "master-detail",
+            "pool-name", "pool-data-text", "pool-data-progress",
+            "pool-meta-text", "pool-meta-progress", "pool-limit-note",
+            "watcher-card-active-badge", "watcher-card-enabled-badge",
+            "watcher-card-delay", "watcher-card-poll", "watcher-card-retry",
+            "btn-watcher-card-primary", "btn-watcher-card-restart", "btn-watcher-card-settings",
+            "btn-clones-force-refresh", "btn-clones-dry-refresh", "clones-tbody",
+            "phase-hoyo", "phase-steam", "phase-fco", "opt-clone-refresh-mode",
+            "opt-dry-run", "opt-no-fstrim", "btn-force-update-now", "btn-dry-run-update",
+            "sched-sum-active-badge", "sched-sum-enabled-badge", "sched-sum-times",
+            "sched-sum-next", "sched-sum-last", "sched-sum-service-result",
+            "sched-sum-autorefresh-badge", "btn-sched-sum-toggle", "btn-sched-sum-edit",
+            "log-source-select", "log-file-wrap", "log-file-select",
+            "log-follow-toggle", "log-autoscroll-toggle", "btn-log-reload",
+            "btn-log-clear", "log-meta-text", "log-live-badge", "log-output",
+            "sched-dirty-badge", "sched-chips", "sched-time-picker",
+            "btn-sched-add-time", "sched-times-input", "btn-sched-apply-input",
+            "btn-sched-default-times", "sched-validation-msg", "sched-oncalendar-preview",
+            "sched-tz-note", "sched-auto-refresh", "btn-sched-save",
+            "btn-sched-install", "btn-sched-toggle-enable", "btn-sched-reset",
+            "watcher-dirty-badge", "watch-disconnect-delay", "watch-poll-interval",
+            "watch-lock-retry", "watch-clones-input", "watch-validation-msg",
+            "btn-watch-save", "btn-watch-install", "btn-watch-start", "btn-watch-stop",
+            "btn-watch-restart", "btn-watch-toggle-enable", "btn-watch-defaults", "btn-watch-reset",
+            "sys-paths-grid",
+            "confirm-modal", "confirm-title", "confirm-body",
+            "btn-confirm-cancel", "btn-confirm-ok", "toast-container",
+        ];
+        for (const id of ids) {
+            dom[id] = $(id);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Theme Synchronization
+    // -----------------------------------------------------------------------
+
+    function applyCockpitTheme() {
+        let stylePref = "auto";
+        try {
+            stylePref = localStorage.getItem("shell:style") || "auto";
+        } catch (_err) {
+            stylePref = "auto";
+        }
+        const prefersDark =
+            typeof window.matchMedia === "function" &&
+            window.matchMedia("(prefers-color-scheme: dark)").matches;
+        const isDark = stylePref === "dark" || (stylePref === "auto" && prefersDark);
+        document.documentElement.classList.toggle("theme-dark", isDark);
+    }
+
+    function setupThemeSync() {
+        applyCockpitTheme();
+        window.addEventListener("storage", (ev) => {
+            if (ev.key === "shell:style") {
+                applyCockpitTheme();
+            }
+        });
+        if (typeof window.matchMedia === "function") {
+            const mq = window.matchMedia("(prefers-color-scheme: dark)");
+            if (typeof mq.addEventListener === "function") {
+                mq.addEventListener("change", applyCockpitTheme);
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // UI Helpers (Modals, Toasts, Pills)
+    // -----------------------------------------------------------------------
+
+    function showToast(message, variant) {
+        const toast = document.createElement("div");
+        const level = variant || "ok";
+        toast.className = `toast toast-${level}`;
+        toast.textContent = message;
+        dom["toast-container"].appendChild(toast);
+        window.setTimeout(() => {
+            toast.remove();
+        }, 5500);
+    }
+
+    function openConfirmModal(title, body, confirmLabel, onConfirm, isDanger) {
+        dom["confirm-title"].textContent = title;
+        dom["confirm-body"].textContent = body;
+        dom["btn-confirm-ok"].textContent = confirmLabel || "Confirm";
+        dom["btn-confirm-ok"].className = isDanger ? "btn btn-danger" : "btn btn-primary";
+        state.confirmCallback = onConfirm;
+        dom["confirm-modal"].hidden = false;
+        dom["btn-confirm-ok"].focus();
+    }
+
+    function closeConfirmModal() {
+        dom["confirm-modal"].hidden = true;
+        state.confirmCallback = null;
+    }
+
+    function setPill(el, text, variant) {
+        el.className = `pill pill-${variant || "neutral"}`;
+        el.textContent = text;
+    }
+
+    function createPill(text, variant) {
+        const span = document.createElement("span");
+        span.className = `pill pill-${variant || "neutral"}`;
+        span.textContent = text;
+        return span;
+    }
+
+    function formatUnitStateVariant(unit) {
+        if (!unit || !unit.installed) {
+            return "neutral";
+        }
+        const active = unit.active_state;
+        if (active === "active" || active === "activating" || active === "reloading") {
+            return "ok";
+        }
+        if (active === "failed") {
+            return "danger";
+        }
+        return "neutral";
+    }
+
+    function hasAdminAccess() {
+        return Boolean(
+            state.adminAllowed ||
+                (state.status && state.status.system && state.status.system.is_root)
+        );
+    }
+
+    function isJobRunning() {
+        return Boolean(
+            state.status &&
+                ((state.status.active_job && state.status.active_job.running) ||
+                    (state.status.lock && state.status.lock.busy))
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Backend API & Cockpit Spawn Calls
+    // -----------------------------------------------------------------------
+
+    async function loadPluginConfig() {
+        try {
+            const resp = await fetch("./plugin-config.json", { cache: "no-store" });
+            if (resp.ok) {
+                const parsed = await resp.json();
+                if (parsed && typeof parsed.apiScript === "string" && parsed.apiScript) {
+                    state.config.apiScript = parsed.apiScript;
+                }
+                if (parsed && typeof parsed.pythonBin === "string" && parsed.pythonBin) {
+                    state.config.pythonBin = parsed.pythonBin;
+                }
+            }
+        } catch (_err) {
+            // Keep safe defaults
+        }
+    }
+
+    async function runApi(args, options) {
+        const opts = options || {};
+        const cmd = [
+            state.config.pythonBin,
+            state.config.apiScript,
+            "--cockpit",
+            ...args,
+        ];
+        const spawnOpts = {
+            superuser: opts.requireAdmin ? "require" : "try",
+            err: "message",
+            environ: ["PYTHONDONTWRITEBYTECODE=1"],
+        };
+        const stdout = await cockpit.spawn(cmd, spawnOpts);
+        let payload;
+        try {
+            payload = JSON.parse(stdout);
+        } catch (err) {
+            throw new Error(`Invalid JSON from backend API: ${err.message}`);
+        }
+        if (!payload || payload.ok === false) {
+            throw payload || new Error("Backend API returned an error.");
+        }
+        return payload;
+    }
+
+    // -----------------------------------------------------------------------
+    // Tab Navigation & Location Routing
+    // -----------------------------------------------------------------------
+
+    function switchTab(tabName, updateLocation) {
+        const resolved = H.resolveTabFromLocation([tabName]);
+        state.activeTab = resolved;
+
+        const tabs = [
+            ["clones", dom["tab-clones"], dom["panel-clones"]],
+            ["updates", dom["tab-updates"], dom["panel-updates"]],
+            ["settings", dom["tab-settings"], dom["panel-settings"]],
+        ];
+        for (const [name, btn, panel] of tabs) {
+            const active = name === resolved;
+            btn.classList.toggle("is-active", active);
+            btn.setAttribute("aria-selected", active ? "true" : "false");
+            panel.hidden = !active;
+        }
+
+        if (updateLocation && typeof cockpit !== "undefined" && cockpit.location) {
+            cockpit.location.go([resolved]);
+        }
+
+        if (resolved === "updates") {
+            refreshLogViewIfNeeded();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Status Polling & Rendering
+    // -----------------------------------------------------------------------
+
+    function scheduleNextPoll() {
+        if (state.pollTimer !== null) {
+            window.clearTimeout(state.pollTimer);
+            state.pollTimer = null;
+        }
+        if (document.hidden) {
+            return;
+        }
+        const delayMs = isJobRunning() ? 3000 : 10000;
+        state.pollTimer = window.setTimeout(() => {
+            refreshStatus({ quiet: true });
+        }, delayMs);
+    }
+
+    async function refreshStatus(options) {
+        const opts = options || {};
+        if (state.statusInFlight) {
+            return state.statusInFlight;
+        }
+        state.statusInFlight = (async () => {
+            try {
+                const data = await runApi(["status"], { requireAdmin: false });
+                state.status = data;
+                if (!state.scheduleDirty) {
+                    syncScheduleFormFromStatus();
+                }
+                if (!state.watcherDirty) {
+                    syncWatcherFormFromStatus();
+                }
+                renderAll();
+                if (state.activeTab === "updates" && dom["log-source-select"].value === "active") {
+                    syncActiveLogFollowState();
+                }
+            } catch (err) {
+                if (!opts.quiet) {
+                    showToast(`Failed to refresh status: ${H.formatCockpitError(err)}`, "error");
+                }
+            } finally {
+                state.statusInFlight = null;
+                scheduleNextPoll();
+            }
+        })();
+        return state.statusInFlight;
+    }
+
+    function renderAll() {
+        const st = state.status;
+        if (!st) {
+            return;
+        }
+        renderHeaderAndBanners(st);
+        renderTabClones(st);
+        renderTabUpdates(st);
+        renderTabSettings(st);
+    }
+
+    function renderHeaderAndBanners(st) {
+        dom["hdr-timezone"].textContent = st.system.timezone || "-";
+        dom["hdr-last-updated"].textContent = st.generated_at_iso || "-";
+
+        const job = st.active_job || {};
+        const lock = st.lock || {};
+        if (job.running) {
+            const label = job.unit
+                ? `Running: ${job.unit}`
+                : job.pid
+                    ? `Locked (PID ${job.pid})`
+                    : "Lock Busy";
+            dom["hdr-lock-badge"].className = "pill pill-info";
+            dom["hdr-lock-text"].textContent = label;
+        } else {
+            dom["hdr-lock-badge"].className = "pill pill-ok";
+            dom["hdr-lock-text"].textContent = "Idle";
+        }
+
+        const canEdit = hasAdminAccess();
+        const busy = state.busyAction || job.running || lock.busy;
+        dom["btn-hdr-force-update"].disabled = !canEdit || busy;
+        dom["btn-hdr-force-refresh"].disabled = !canEdit || busy;
+
+        dom["banner-admin"].hidden = canEdit;
+
+        const warnings = Array.isArray(st.warnings) ? st.warnings : [];
+        dom["banner-warnings"].hidden = warnings.length === 0;
+        dom["banner-warnings-text"].textContent = warnings.join(" | ");
+
+        if (job.running) {
+            const parts = [];
+            if (job.unit) {
+                parts.push(job.unit);
+            } else {
+                parts.push("External updater/manager lock");
+            }
+            if (job.pid) {
+                parts.push(`PID ${job.pid}`);
+            }
+            if (job.started_iso) {
+                parts.push(`started ${job.started_iso}`);
+            }
+            dom["banner-active-job-text"].textContent = parts.join(" · ");
+            dom["banner-active-job"].hidden = false;
+        } else {
+            dom["banner-active-job"].hidden = true;
+        }
+    }
+
+    function renderTabClones(st) {
+        const m = st.master;
+        const canEdit = hasAdminAccess();
+        const busy = state.busyAction || isJobRunning();
+
+        setPill(
+            dom["master-quiescent-badge"],
+            m.quiescent ? "QUIESCENT" : "BUSY",
+            m.quiescent ? "ok" : "warn"
+        );
+        dom["master-lv-name"].textContent = `${m.vg}/${m.lv}`;
+        dom["master-lv-attr"].textContent = m.exists ? `(${m.attr})` : "(missing)";
+
+        const vmVariant =
+            m.vm_state === "STOPPED" ? "ok" : m.vm_state === "RUNNING" ? "warn" : "neutral";
+        setPill(dom["master-vm-badge"], `${m.vm_name}: ${m.vm_state}`, vmVariant);
+
+        if (m.host_mounted) {
+            dom["master-mount-status"].textContent = `Mounted (${m.mount_dir})`;
+        } else if (Array.isArray(m.mounted_children) && m.mounted_children.length > 0) {
+            dom["master-mount-status"].textContent = m.mounted_children
+                .map((x) => `${x.device} -> ${x.mountpoint}`)
+                .join(", ");
+        } else {
+            dom["master-mount-status"].textContent = "Unmounted";
+        }
+        dom["master-detail"].textContent = m.detail || "";
+
+        // Thinpool card
+        const tp = st.thinpool;
+        dom["pool-name"].textContent = `${tp.vg}/${tp.lv}`;
+        updateProgressMeter(
+            dom["pool-data-progress"],
+            dom["pool-data-text"],
+            tp.data_percent,
+            tp.max_data_pct
+        );
+        updateProgressMeter(
+            dom["pool-meta-progress"],
+            dom["pool-meta-text"],
+            tp.metadata_percent,
+            tp.max_meta_pct
+        );
+        dom["pool-limit-note"].textContent =
+            `Safety abort limit: Data >= ${tp.max_data_pct}% or Meta >= ${tp.max_meta_pct}%`;
+
+        // Watcher summary card
+        const watcherUnit = st.units["nas-clone-watcher.service"];
+        const w = st.watcher;
+        if (watcherUnit.installed) {
+            setPill(
+                dom["watcher-card-active-badge"],
+                watcherUnit.active_state,
+                formatUnitStateVariant(watcherUnit)
+            );
+            setPill(
+                dom["watcher-card-enabled-badge"],
+                watcherUnit.enabled ? "enabled" : watcherUnit.unit_file_state,
+                watcherUnit.enabled ? "info" : "neutral"
+            );
+        } else {
+            setPill(dom["watcher-card-active-badge"], "not installed", "neutral");
+            setPill(dom["watcher-card-enabled-badge"], "disabled", "neutral");
+        }
+        dom["watcher-card-delay"].textContent = `${w.disconnect_delay_sec}s`;
+        dom["watcher-card-poll"].textContent = `${w.poll_interval_sec}s`;
+        dom["watcher-card-retry"].textContent = `${w.lock_retry_sec}s`;
+
+        const primaryBtn = dom["btn-watcher-card-primary"];
+        if (!watcherUnit.installed) {
+            primaryBtn.textContent = "Install & Enable";
+            primaryBtn.dataset.action = "install";
+        } else if (watcherUnit.running) {
+            primaryBtn.textContent = "Stop";
+            primaryBtn.dataset.action = "stop";
+        } else {
+            primaryBtn.textContent = "Start";
+            primaryBtn.dataset.action = "start";
+        }
+        primaryBtn.disabled = !canEdit || state.busyAction;
+        dom["btn-watcher-card-restart"].disabled =
+            !canEdit || state.busyAction || !watcherUnit.installed;
+
+        // Clones table
+        dom["btn-clones-force-refresh"].disabled = !canEdit || busy;
+        dom["btn-clones-dry-refresh"].disabled = !canEdit || busy;
+        renderClonesTable(st.clones || [], canEdit, busy);
+    }
+
+    function updateProgressMeter(progressEl, textEl, pct, limitPct) {
+        const cls = H.classifyThinpoolPercent(pct, limitPct);
+        progressEl.className = `meter-progress meter-${cls === "unknown" ? "ok" : cls}`;
+        if (pct === null || pct === undefined || !Number.isFinite(Number(pct))) {
+            progressEl.value = 0;
+            textEl.textContent = "N/A";
+            return;
+        }
+        const val = Math.max(0, Math.min(100, Number(pct)));
+        progressEl.value = val;
+        textEl.textContent = `${val.toFixed(2)}%`;
+    }
+
+    function renderClonesTable(clones, canEdit, busy) {
+        const tbody = dom["clones-tbody"];
+        if (!clones.length) {
+            const tr = document.createElement("tr");
+            const td = document.createElement("td");
+            td.colSpan = 7;
+            td.className = "empty-cell";
+            td.textContent = "No clones configured.";
+            tr.replaceChildren(td);
+            tbody.replaceChildren(tr);
+            return;
+        }
+
+        const rows = clones.map((clone) => {
+            const tr = document.createElement("tr");
+
+            const tdName = document.createElement("td");
+            const codeName = document.createElement("code");
+            codeName.textContent = clone.clone_lv;
+            tdName.appendChild(codeName);
+            tr.appendChild(tdName);
+
+            const tdState = document.createElement("td");
+            if (!clone.lv_exists) {
+                tdState.appendChild(createPill("MISSING", "warn"));
+            } else if (clone.state === "ACTIVE") {
+                tdState.appendChild(createPill("ACTIVE", "warn"));
+            } else {
+                tdState.appendChild(createPill("IDLE", "ok"));
+            }
+            tr.appendChild(tdState);
+
+            const tdBackend = document.createElement("td");
+            tdBackend.textContent = clone.backend || "standalone";
+            tr.appendChild(tdBackend);
+
+            const tdLv = document.createElement("td");
+            if (clone.lv_exists) {
+                const attrCode = document.createElement("code");
+                attrCode.textContent = clone.lv_attr || "-";
+                tdLv.appendChild(attrCode);
+                if (clone.lv_open) {
+                    const openSpan = document.createElement("span");
+                    openSpan.className = "muted";
+                    openSpan.textContent = " (open)";
+                    tdLv.appendChild(openSpan);
+                }
+            } else {
+                tdLv.textContent = "not found";
+                tdLv.className = "muted";
+            }
+            tr.appendChild(tdLv);
+
+            const tdTargets = document.createElement("td");
+            if (Array.isArray(clone.targets) && clone.targets.length > 0) {
+                tdTargets.textContent = clone.targets.join(", ");
+            } else {
+                tdTargets.textContent = "-";
+                tdTargets.className = "muted";
+            }
+            tr.appendChild(tdTargets);
+
+            const tdSessions = document.createElement("td");
+            if (Array.isArray(clone.active_sessions) && clone.active_sessions.length > 0) {
+                tdSessions.textContent = clone.active_sessions.join("; ");
+            } else {
+                tdSessions.textContent = "-";
+                tdSessions.className = "muted";
+            }
+            tr.appendChild(tdSessions);
+
+            const tdAct = document.createElement("td");
+            tdAct.className = "col-actions";
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "btn btn-sm btn-secondary";
+            btn.textContent = "Force Refresh";
+
+            const isActive =
+                clone.state === "ACTIVE" ||
+                (Array.isArray(clone.active_sessions) && clone.active_sessions.length > 0);
+            btn.disabled = !canEdit || busy || isActive;
+            if (!canEdit) {
+                btn.title = "Enable Administrative Access in Cockpit to refresh clones";
+            } else if (busy) {
+                btn.title = "Another update or refresh job is currently active";
+            } else if (isActive) {
+                btn.title = "Cannot refresh while an iSCSI client session is connected";
+            } else {
+                btn.title = `Recreate thin snapshot ${clone.vg}/${clone.clone_lv} from master`;
+            }
+            btn.addEventListener("click", () => {
+                confirmForceRefresh([clone.clone_lv], false);
+            });
+            tdAct.appendChild(btn);
+            tr.appendChild(tdAct);
+
+            return tr;
+        });
+
+        tbody.replaceChildren(...rows);
+    }
+
+    function renderTabUpdates(st) {
+        const canEdit = hasAdminAccess();
+        const busy = state.busyAction || isJobRunning();
+
+        dom["btn-force-update-now"].disabled = !canEdit || busy;
+        dom["btn-dry-run-update"].disabled = !canEdit || busy;
+
+        const timerUnit = st.units["nas-game-updater.timer"];
+        const svcUnit = st.units["nas-game-updater.service"];
+        const manualUnit = st.units["nas-game-updater-manual.service"];
+        const sched = st.schedule;
+
+        if (timerUnit.installed) {
+            setPill(
+                dom["sched-sum-active-badge"],
+                timerUnit.active_state,
+                formatUnitStateVariant(timerUnit)
+            );
+            setPill(
+                dom["sched-sum-enabled-badge"],
+                timerUnit.enabled ? "enabled" : timerUnit.unit_file_state,
+                timerUnit.enabled ? "info" : "neutral"
+            );
+        } else {
+            setPill(dom["sched-sum-active-badge"], "not installed", "neutral");
+            setPill(dom["sched-sum-enabled-badge"], "disabled", "neutral");
+        }
+
+        const timePills = (sched.update_times || []).map((t) => createPill(t, "info"));
+        dom["sched-sum-times"].replaceChildren(...timePills);
+
+        const nowMs = st.generated_at_epoch_ms || Date.now();
+        dom["sched-sum-next"].textContent = timerUnit.next_elapse_iso
+            ? `${timerUnit.next_elapse_iso} (${H.formatRelativeTime(timerUnit.next_elapse_epoch_ms, nowMs)})`
+            : "-";
+        dom["sched-sum-last"].textContent = timerUnit.last_trigger_iso
+            ? `${timerUnit.last_trigger_iso} (${H.formatRelativeTime(timerUnit.last_trigger_epoch_ms, nowMs)})`
+            : "-";
+
+        const latestSvc =
+            (manualUnit.state_change_epoch_ms || 0) > (svcUnit.state_change_epoch_ms || 0)
+                ? manualUnit
+                : svcUnit;
+        if (latestSvc && latestSvc.installed && latestSvc.result) {
+            const exitTxt =
+                latestSvc.exec_main_status !== null && latestSvc.exec_main_status !== undefined
+                    ? ` (exit ${latestSvc.exec_main_status})`
+                    : "";
+            dom["sched-sum-service-result"].textContent =
+                `${latestSvc.id}: ${latestSvc.result}${exitTxt}`;
+        } else if (svcUnit.installed) {
+            dom["sched-sum-service-result"].textContent =
+                `${svcUnit.active_state}${svcUnit.result ? " / " + svcUnit.result : ""}`;
+        } else {
+            dom["sched-sum-service-result"].textContent = "-";
+        }
+
+        setPill(
+            dom["sched-sum-autorefresh-badge"],
+            sched.auto_refresh_clones ? "Enabled" : "Disabled",
+            sched.auto_refresh_clones ? "ok" : "neutral"
+        );
+
+        const toggleBtn = dom["btn-sched-sum-toggle"];
+        if (!timerUnit.installed) {
+            toggleBtn.textContent = "Install & Enable Timer";
+            toggleBtn.dataset.action = "install";
+        } else if (timerUnit.enabled) {
+            toggleBtn.textContent = "Disable Timer";
+            toggleBtn.dataset.action = "disable";
+        } else {
+            toggleBtn.textContent = "Enable Timer";
+            toggleBtn.dataset.action = "enable";
+        }
+        toggleBtn.disabled = !canEdit || state.busyAction;
+    }
+
+    function renderTabSettings(st) {
+        const canEdit = hasAdminAccess();
+        const timerUnit = st.units["nas-game-updater.timer"];
+        const watcherUnit = st.units["nas-clone-watcher.service"];
+
+        dom["sched-tz-note"].textContent = `Local TZ: ${st.system.timezone}`;
+        dom["sched-dirty-badge"].hidden = !state.scheduleDirty;
+        dom["btn-sched-reset"].disabled = !state.scheduleDirty || state.busyAction;
+
+        const schedValid = validateScheduleEditor();
+        dom["btn-sched-save"].disabled = !canEdit || state.busyAction || !schedValid;
+        dom["btn-sched-install"].hidden = timerUnit.installed;
+        dom["btn-sched-install"].disabled = !canEdit || state.busyAction || !schedValid;
+        dom["btn-sched-toggle-enable"].hidden = !timerUnit.installed;
+        dom["btn-sched-toggle-enable"].textContent = timerUnit.enabled
+            ? "Disable Timer"
+            : "Enable Timer";
+        dom["btn-sched-toggle-enable"].dataset.action = timerUnit.enabled ? "disable" : "enable";
+        dom["btn-sched-toggle-enable"].disabled = !canEdit || state.busyAction;
+
+        dom["watcher-dirty-badge"].hidden = !state.watcherDirty;
+        dom["btn-watch-reset"].disabled = !state.watcherDirty || state.busyAction;
+        const watchValid = validateWatcherEditor();
+        dom["btn-watch-save"].disabled = !canEdit || state.busyAction || !watchValid;
+        dom["btn-watch-install"].hidden = watcherUnit.installed;
+        dom["btn-watch-install"].disabled = !canEdit || state.busyAction || !watchValid;
+
+        dom["btn-watch-start"].hidden = !watcherUnit.installed;
+        dom["btn-watch-stop"].hidden = !watcherUnit.installed;
+        dom["btn-watch-restart"].hidden = !watcherUnit.installed;
+        dom["btn-watch-toggle-enable"].hidden = !watcherUnit.installed;
+
+        dom["btn-watch-start"].disabled =
+            !canEdit || state.busyAction || !watcherUnit.installed || watcherUnit.running;
+        dom["btn-watch-stop"].disabled =
+            !canEdit || state.busyAction || !watcherUnit.installed || !watcherUnit.running;
+        dom["btn-watch-restart"].disabled =
+            !canEdit || state.busyAction || !watcherUnit.installed;
+        dom["btn-watch-toggle-enable"].textContent = watcherUnit.enabled ? "Disable" : "Enable";
+        dom["btn-watch-toggle-enable"].dataset.action = watcherUnit.enabled ? "disable" : "enable";
+        dom["btn-watch-toggle-enable"].disabled =
+            !canEdit || state.busyAction || !watcherUnit.installed;
+
+        // System paths summary
+        const pathEntries = [
+            ["Repository", st.system.repo_dir],
+            ["Log Directory", st.system.log_dir],
+            ["Schedule Config", st.schedule.config_path],
+            ["Watcher Config", st.watcher.config_path],
+            ["Shared Lock File", st.lock.path],
+            ["Systemd Directory", st.systemd_dir || st.system.systemd_dir],
+            ["Run-As User", st.system.run_as_user],
+            ["Master Volume", `${st.master.vg}/${st.master.lv}`],
+            ["Thin Pool", `${st.thinpool.vg}/${st.thinpool.lv}`],
+            ["Updater VM", st.master.vm_name],
+            ["Master Mountpoint", st.master.mount_dir],
+            ["Host Timezone", st.system.timezone],
+        ];
+        const nodes = pathEntries.map(([label, val]) => {
+            const div = document.createElement("div");
+            div.className = "path-item";
+            const dt = document.createElement("dt");
+            dt.textContent = label;
+            const dd = document.createElement("dd");
+            const code = document.createElement("code");
+            code.textContent = val || "-";
+            dd.appendChild(code);
+            div.appendChild(dt);
+            div.appendChild(dd);
+            return div;
+        });
+        dom["sys-paths-grid"].replaceChildren(...nodes);
+    }
+
+    // -----------------------------------------------------------------------
+    // Tab 3 Editors (Schedule & Watcher Timing)
+    // -----------------------------------------------------------------------
+
+    function syncScheduleFormFromStatus() {
+        if (!state.status || !state.status.schedule) {
+            return;
+        }
+        const sched = state.status.schedule;
+        state.scheduleFormTimes = Array.isArray(sched.update_times)
+            ? sched.update_times.slice()
+            : ["04:00", "06:00", "08:00"];
+        state.scheduleFormAutoRefresh = Boolean(sched.auto_refresh_clones);
+        dom["sched-times-input"].value = state.scheduleFormTimes.join(",");
+        dom["sched-auto-refresh"].checked = state.scheduleFormAutoRefresh;
+        renderScheduleChips();
+        validateScheduleEditor();
+    }
+
+    function renderScheduleChips() {
+        const container = dom["sched-chips"];
+        if (!state.scheduleFormTimes.length) {
+            const span = document.createElement("span");
+            span.className = "muted";
+            span.textContent = "No times selected.";
+            container.replaceChildren(span);
+            return;
+        }
+        const chips = state.scheduleFormTimes.map((timeStr) => {
+            const chip = document.createElement("span");
+            chip.className = "time-chip";
+            const label = document.createElement("span");
+            label.textContent = timeStr;
+            const removeBtn = document.createElement("button");
+            removeBtn.type = "button";
+            removeBtn.className = "chip-remove";
+            removeBtn.title = `Remove ${timeStr}`;
+            removeBtn.setAttribute("aria-label", `Remove ${timeStr}`);
+            removeBtn.textContent = "×";
+            removeBtn.addEventListener("click", () => {
+                removeScheduleTime(timeStr);
+            });
+            chip.appendChild(label);
+            chip.appendChild(removeBtn);
+            return chip;
+        });
+        container.replaceChildren(...chips);
+    }
+
+    function removeScheduleTime(timeStr) {
+        if (state.scheduleFormTimes.length <= 1) {
+            showToast("At least one update time is required.", "warn");
+            return;
+        }
+        state.scheduleFormTimes = state.scheduleFormTimes.filter((t) => t !== timeStr);
+        dom["sched-times-input"].value = state.scheduleFormTimes.join(",");
+        state.scheduleDirty = true;
+        renderScheduleChips();
+        if (state.status) {
+            renderTabSettings(state.status);
+        }
+    }
+
+    function validateScheduleEditor() {
+        const raw = dom["sched-times-input"].value.trim();
+        const msgEl = dom["sched-validation-msg"];
+        const previewEl = dom["sched-oncalendar-preview"];
+        try {
+            const parsed = H.parseScheduleTimes(raw);
+            const onCal = H.formatSystemdOnCalendar(parsed);
+            msgEl.textContent = `Normalized: ${parsed.join(", ")}`;
+            msgEl.className = "validation-msg is-ok";
+            previewEl.textContent = onCal.map((x) => `OnCalendar=${x}`).join("\n");
+            return true;
+        } catch (err) {
+            msgEl.textContent = err.message;
+            msgEl.className = "validation-msg is-error";
+            previewEl.textContent = "-";
+            return false;
+        }
+    }
+
+    function applyScheduleInputText(showErrors) {
+        try {
+            const parsed = H.parseScheduleTimes(dom["sched-times-input"].value);
+            state.scheduleFormTimes = parsed;
+            dom["sched-times-input"].value = parsed.join(",");
+            state.scheduleDirty = true;
+            renderScheduleChips();
+            validateScheduleEditor();
+            if (state.status) {
+                renderTabSettings(state.status);
+            }
+            return true;
+        } catch (err) {
+            validateScheduleEditor();
+            if (showErrors) {
+                showToast(err.message, "error");
+            }
+            return false;
+        }
+    }
+
+    function syncWatcherFormFromStatus() {
+        if (!state.status || !state.status.watcher) {
+            return;
+        }
+        const w = state.status.watcher;
+        dom["watch-disconnect-delay"].value = String(w.disconnect_delay_sec);
+        dom["watch-poll-interval"].value = String(w.poll_interval_sec);
+        dom["watch-lock-retry"].value = String(w.lock_retry_sec);
+        dom["watch-clones-input"].value = w.watch_clones_csv || "lv_game_pc1,lv_game_pc2,lv_game_pc3";
+        validateWatcherEditor();
+    }
+
+    function getWatcherFormValues() {
+        return {
+            disconnectDelay: dom["watch-disconnect-delay"].value,
+            pollInterval: dom["watch-poll-interval"].value,
+            lockRetry: dom["watch-lock-retry"].value,
+            watchClones: dom["watch-clones-input"].value,
+        };
+    }
+
+    function validateWatcherEditor() {
+        const res = H.validateWatcherTiming(getWatcherFormValues());
+        const msgEl = dom["watch-validation-msg"];
+        if (res.ok) {
+            msgEl.textContent = `Valid (${res.normalized.watchClones.length} clone(s) watched)`;
+            msgEl.className = "validation-msg is-ok";
+        } else {
+            msgEl.textContent = res.errors.join(" ");
+            msgEl.className = "validation-msg is-error";
+        }
+        return res.ok;
+    }
+
+    // -----------------------------------------------------------------------
+    // Mutating Operations
+    // -----------------------------------------------------------------------
+
+    async function runMutatingAction(label, args, onSuccess) {
+        state.busyAction = true;
+        renderAll();
+        try {
+            const payload = await runApi(args, { requireAdmin: true });
+            if (typeof onSuccess === "function") {
+                onSuccess(payload);
+            }
+            await refreshStatus({ quiet: true });
+            return payload;
+        } catch (err) {
+            showToast(`${label} failed: ${H.formatCockpitError(err)}`, "error");
+            return null;
+        } finally {
+            state.busyAction = false;
+            renderAll();
+        }
+    }
+
+    function getSelectedUpdateOptions(forceDryRun) {
+        const phases = [];
+        if (dom["phase-hoyo"].checked) {
+            phases.push("hoyo");
+        }
+        if (dom["phase-steam"].checked) {
+            phases.push("steam");
+        }
+        if (dom["phase-fco"].checked) {
+            phases.push("fco");
+        }
+        const dryRun = Boolean(forceDryRun || dom["opt-dry-run"].checked);
+        const noFstrim = Boolean(dom["opt-no-fstrim"].checked);
+        const cloneMode = dom["opt-clone-refresh-mode"].value;
+        return { phases, dryRun, noFstrim, cloneMode };
+    }
+
+    function buildForceUpdateArgs(opts) {
+        const args = ["force-update"];
+        const allThree =
+            opts.phases.length === 3 &&
+            opts.phases.includes("hoyo") &&
+            opts.phases.includes("steam") &&
+            opts.phases.includes("fco");
+
+        if (!allThree) {
+            args.push("--only", opts.phases.join(","));
+        }
+        if (opts.cloneMode === "refresh") {
+            args.push("--refresh-clones");
+        } else if (opts.cloneMode === "skip") {
+            args.push("--no-refresh-clones");
+        }
+        if (opts.dryRun) {
+            args.push("--dry-run");
+        }
+        if (opts.noFstrim) {
+            args.push("--no-fstrim");
+        }
+        return args;
+    }
+
+    function triggerForceUpdate(opts) {
+        if (!opts.phases.length) {
+            showToast("Select at least one update phase (HoYoPlay, SteamLibrary, or FC Online).", "warn");
+            return;
+        }
+        const args = buildForceUpdateArgs(opts);
+        const runNow = () => {
+            runMutatingAction("Force Update", args, (payload) => {
+                showToast(
+                    payload.message || `Started ${payload.unit || "update"} asynchronously.`,
+                    "ok"
+                );
+                if (state.activeTab === "updates") {
+                    dom["log-source-select"].value = "active";
+                    dom["log-follow-toggle"].checked = true;
+                }
+            }).then((res) => {
+                if (res && state.activeTab === "updates") {
+                    loadSelectedLogSource();
+                }
+            });
+        };
+
+        if (opts.dryRun) {
+            runNow();
+            return;
+        }
+        const refreshText =
+            opts.cloneMode === "refresh"
+                ? "refresh idle clones afterward"
+                : opts.cloneMode === "skip"
+                    ? "skip clone refresh afterward"
+                    : "follow AUTO_REFRESH_CLONES setting";
+        openConfirmModal(
+            "Force Update Now",
+            `Start game update asynchronously?\n\nPhases: ${opts.phases.join(", ")}\nPost-update clones: ${refreshText}\n\nNote: Active iSCSI clients will remain untouched; idle clones refresh safely once updates finish.`,
+            "Start Update",
+            runNow,
+            false
+        );
+    }
+
+    function confirmForceRefresh(clonesList, dryRun) {
+        const args = ["force-refresh"];
+        if (Array.isArray(clonesList) && clonesList.length > 0) {
+            args.push("--clones", clonesList.join(","));
+        }
+        if (dryRun) {
+            args.push("--dry-run");
+        }
+
+        const runNow = () => {
+            runMutatingAction("Force Refresh", args, (payload) => {
+                showToast(
+                    payload.message || `Started ${payload.unit || "clone refresh"} asynchronously.`,
+                    "ok"
+                );
+            }).then((res) => {
+                if (res && state.activeTab === "updates") {
+                    loadSelectedLogSource();
+                }
+            });
+        };
+
+        if (dryRun) {
+            runNow();
+            return;
+        }
+
+        const targetDesc =
+            Array.isArray(clonesList) && clonesList.length > 0
+                ? clonesList.join(", ")
+                : "all idle configured clones";
+        openConfirmModal(
+            "Force Refresh Clones",
+            `Recreate thin snapshot(s) for ${targetDesc} from master volume?\n\nConnected (ACTIVE) clones are always skipped safely.`,
+            "Start Refresh",
+            runNow,
+            false
+        );
+    }
+
+    async function handleSaveSchedule(action) {
+        if (action === "save" || action === "install") {
+            if (!applyScheduleInputText(true)) {
+                return;
+            }
+        }
+        const args = ["save-schedule", "--action", action];
+        if (action === "save" || action === "install" || action === "enable") {
+            if (validateScheduleEditor()) {
+                args.push("--times", H.parseScheduleTimes(dom["sched-times-input"].value).join(","));
+            }
+            args.push(
+                "--auto-refresh-clones",
+                dom["sched-auto-refresh"].checked ? "true" : "false"
+            );
+        }
+
+        const execute = () =>
+            runMutatingAction(`Schedule (${action})`, args, () => {
+                if (action === "save" || action === "install") {
+                    state.scheduleDirty = false;
+                }
+                showToast(`Schedule action '${action}' completed.`, "ok");
+            });
+
+        if (action === "disable" || action === "remove") {
+            openConfirmModal(
+                "Disable Scheduled Updates",
+                "Disable automatic scheduled game updates? You can still run updates manually at any time.",
+                "Disable Timer",
+                execute,
+                true
+            );
+            return;
+        }
+        await execute();
+    }
+
+    async function handleSaveWatcher(action) {
+        const vals = getWatcherFormValues();
+        if (action === "save" || action === "install") {
+            const check = H.validateWatcherTiming(vals);
+            if (!check.ok) {
+                validateWatcherEditor();
+                showToast(check.errors.join(" "), "error");
+                return;
+            }
+        }
+        const args = ["save-watcher", "--action", action];
+        if (action === "save" || action === "install") {
+            const check = H.validateWatcherTiming(vals);
+            args.push(
+                "--disconnect-delay",
+                String(check.normalized.disconnectDelay),
+                "--poll-interval",
+                String(check.normalized.pollInterval),
+                "--lock-retry-interval",
+                String(check.normalized.lockRetry),
+                "--clones",
+                check.normalized.watchClones.join(",")
+            );
+        }
+
+        const execute = () =>
+            runMutatingAction(`Watcher (${action})`, args, () => {
+                if (action === "save" || action === "install") {
+                    state.watcherDirty = false;
+                }
+                showToast(`Clone watcher action '${action}' completed.`, "ok");
+            });
+
+        if (action === "stop" || action === "disable" || action === "remove") {
+            openConfirmModal(
+                "Stop / Disable Clone Watcher",
+                `Run '${action}' on nas-clone-watcher.service? Automatic clone refresh on client disconnect will pause until re-started.`,
+                "Confirm",
+                execute,
+                true
+            );
+            return;
+        }
+        await execute();
+    }
+
+    // -----------------------------------------------------------------------
+    // Logs & Journal Streaming (Tab 2)
+    // -----------------------------------------------------------------------
+
+    function stopJournalStream() {
+        if (state.journalStream) {
+            try {
+                state.journalStream.close("terminated");
+            } catch (_err) {
+                // ignore
+            }
+            state.journalStream = null;
+        }
+        state.streamUnit = null;
+        dom["log-live-badge"].hidden = true;
+    }
+
+    function resolveActiveLogUnit() {
+        const st = state.status;
+        if (!st) {
+            return "nas-game-updater.service";
+        }
+        if (st.active_job && st.active_job.running && st.active_job.unit) {
+            return st.active_job.unit;
+        }
+        const candidates = [
+            "nas-game-updater-manual.service",
+            "nas-clone-refresh-manual.service",
+            "nas-game-updater.service",
+        ];
+        let bestUnit = "nas-game-updater.service";
+        let bestTs = -1;
+        for (const u of candidates) {
+            const info = st.units && st.units[u];
+            if (!info || !info.installed) {
+                continue;
+            }
+            const ts = info.state_change_epoch_ms || info.active_enter_epoch_ms || 0;
+            if (ts > bestTs) {
+                bestTs = ts;
+                bestUnit = u;
+            }
+        }
+        return bestUnit;
+    }
+
+    function appendConsoleText(chunk) {
+        const pre = dom["log-output"];
+        let nextText = pre.textContent + chunk;
+        if (nextText.length > MAX_CONSOLE_CHARS) {
+            nextText = nextText.slice(nextText.length - MAX_CONSOLE_CHARS);
+        }
+        pre.textContent = nextText;
+        if (dom["log-autoscroll-toggle"].checked) {
+            pre.scrollTop = pre.scrollHeight;
+        }
+    }
+
+    function startJournalStream(unit) {
+        if (!JOURNAL_UNITS.includes(unit)) {
+            return;
+        }
+        if (state.journalStream && state.streamUnit === unit) {
+            return;
+        }
+        stopJournalStream();
+        dom["log-output"].textContent = "";
+        dom["log-meta-text"].textContent = `Streaming live journal for ${unit}`;
+        dom["log-live-badge"].hidden = false;
+        state.streamUnit = unit;
+
+        const proc = cockpit.spawn(
+            ["journalctl", "-u", unit, "-n", "150", "-f", "--no-pager", "-o", "short-iso"],
+            { superuser: "try", err: "out", environ: ["LC_ALL=C"] }
+        );
+        state.journalStream = proc;
+        proc.stream((data) => {
+            if (state.journalStream !== proc) {
+                return;
+            }
+            appendConsoleText(data);
+        });
+        proc.catch((err) => {
+            if (state.journalStream !== proc) {
+                return;
+            }
+            state.journalStream = null;
+            state.streamUnit = null;
+            dom["log-live-badge"].hidden = true;
+            if (!err || err.problem !== "terminated") {
+                appendConsoleText(`\n[stream stopped: ${H.formatCockpitError(err)}]\n`);
+            }
+        });
+    }
+
+    function syncActiveLogFollowState() {
+        const src = dom["log-source-select"].value;
+        const follow = dom["log-follow-toggle"].checked;
+        if (!follow || src === "file") {
+            return;
+        }
+        const unit = src === "active" ? resolveActiveLogUnit() : src.replace(/^journal:/, "");
+        if (unit && state.streamUnit !== unit) {
+            startJournalStream(unit);
+        }
+    }
+
+    async function loadLogFilesList() {
+        const res = await runApi(["list-logs"], { requireAdmin: false });
+        state.logFiles = Array.isArray(res.files) ? res.files : [];
+        const sel = dom["log-file-select"];
+        const prev = sel.value;
+        if (!state.logFiles.length) {
+            const opt = document.createElement("option");
+            opt.value = "";
+            opt.textContent = "No log files found";
+            sel.replaceChildren(opt);
+            return null;
+        }
+        const opts = state.logFiles.map((f) => {
+            const opt = document.createElement("option");
+            opt.value = f.name;
+            opt.textContent = `${f.name} (${H.formatBytes(f.size_bytes)})`;
+            return opt;
+        });
+        sel.replaceChildren(...opts);
+        if (prev && state.logFiles.some((f) => f.name === prev)) {
+            sel.value = prev;
+        } else {
+            sel.value = state.logFiles[0].name;
+        }
+        return sel.value;
+    }
+
+    async function loadSelectedLogSource() {
+        const src = dom["log-source-select"].value;
+        const isFile = src === "file";
+        dom["log-file-wrap"].hidden = !isFile;
+        dom["log-follow-toggle"].disabled = isFile;
+
+        if (isFile) {
+            stopJournalStream();
+            dom["log-meta-text"].textContent = "Loading log file...";
+            try {
+                const selectedName = await loadLogFilesList();
+                if (!selectedName) {
+                    dom["log-output"].textContent = "(No log files found in log directory)";
+                    dom["log-meta-text"].textContent = "Log Files";
+                    return;
+                }
+                const data = await runApi(["read-log", "--name", selectedName, "--tail", "400"], {
+                    requireAdmin: false,
+                });
+                dom["log-output"].textContent = data.content || "(empty log file)";
+                dom["log-meta-text"].textContent =
+                    `${data.name} · ${data.lines} line(s)${data.truncated ? " (showing tail)" : ""}`;
+                if (dom["log-autoscroll-toggle"].checked) {
+                    dom["log-output"].scrollTop = dom["log-output"].scrollHeight;
+                }
+            } catch (err) {
+                dom["log-output"].textContent = `Error reading log: ${H.formatCockpitError(err)}`;
+            }
+            return;
+        }
+
+        const unit = src === "active" ? resolveActiveLogUnit() : src.replace(/^journal:/, "");
+        if (dom["log-follow-toggle"].checked) {
+            startJournalStream(unit);
+            return;
+        }
+
+        stopJournalStream();
+        dom["log-meta-text"].textContent = `Loading journal for ${unit}...`;
+        try {
+            const data = await runApi(["journal", "--unit", unit, "--lines", "200"], {
+                requireAdmin: false,
+            });
+            dom["log-output"].textContent = data.content || `(No journal entries for ${unit})`;
+            dom["log-meta-text"].textContent = `Journal: ${unit} (last ${data.lines} lines)`;
+            if (dom["log-autoscroll-toggle"].checked) {
+                dom["log-output"].scrollTop = dom["log-output"].scrollHeight;
+            }
+        } catch (err) {
+            dom["log-output"].textContent =
+                `Could not read journal for ${unit}: ${H.formatCockpitError(err)}`;
+            dom["log-meta-text"].textContent = `Journal: ${unit}`;
+        }
+    }
+
+    function refreshLogViewIfNeeded() {
+        if (!dom["log-output"].textContent && !state.journalStream) {
+            loadSelectedLogSource();
+        } else {
+            syncActiveLogFollowState();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Event Wiring
+    // -----------------------------------------------------------------------
+
+    function bindEvents() {
+        // Tabs
+        for (const tabBtn of [dom["tab-clones"], dom["tab-updates"], dom["tab-settings"]]) {
+            tabBtn.addEventListener("click", () => {
+                switchTab(tabBtn.dataset.tab, true);
+            });
+        }
+
+        // Header actions
+        dom["btn-hdr-reload"].addEventListener("click", () => {
+            refreshStatus({ quiet: false });
+        });
+        dom["btn-hdr-force-update"].addEventListener("click", () => {
+            triggerForceUpdate({
+                phases: ["hoyo", "steam", "fco"],
+                dryRun: false,
+                noFstrim: false,
+                cloneMode: "follow",
+            });
+        });
+        dom["btn-hdr-force-refresh"].addEventListener("click", () => {
+            confirmForceRefresh(null, false);
+        });
+        dom["btn-jump-logs"].addEventListener("click", () => {
+            switchTab("updates", true);
+            dom["log-source-select"].value = "active";
+            dom["log-follow-toggle"].checked = true;
+            loadSelectedLogSource();
+        });
+
+        // Tab 1 actions
+        dom["btn-clones-force-refresh"].addEventListener("click", () => {
+            confirmForceRefresh(null, false);
+        });
+        dom["btn-clones-dry-refresh"].addEventListener("click", () => {
+            confirmForceRefresh(null, true);
+        });
+        dom["btn-watcher-card-primary"].addEventListener("click", () => {
+            const action = dom["btn-watcher-card-primary"].dataset.action || "start";
+            handleSaveWatcher(action);
+        });
+        dom["btn-watcher-card-restart"].addEventListener("click", () => {
+            handleSaveWatcher("restart");
+        });
+        dom["btn-watcher-card-settings"].addEventListener("click", () => {
+            switchTab("settings", true);
+        });
+
+        // Tab 2 actions
+        dom["btn-force-update-now"].addEventListener("click", () => {
+            triggerForceUpdate(getSelectedUpdateOptions(false));
+        });
+        dom["btn-dry-run-update"].addEventListener("click", () => {
+            triggerForceUpdate(getSelectedUpdateOptions(true));
+        });
+        dom["btn-sched-sum-toggle"].addEventListener("click", () => {
+            const action = dom["btn-sched-sum-toggle"].dataset.action || "enable";
+            handleSaveSchedule(action);
+        });
+        dom["btn-sched-sum-edit"].addEventListener("click", () => {
+            switchTab("settings", true);
+        });
+
+        // Log controls
+        dom["log-source-select"].addEventListener("change", () => {
+            loadSelectedLogSource();
+        });
+        dom["log-file-select"].addEventListener("change", async () => {
+            if (dom["log-source-select"].value === "file") {
+                const name = dom["log-file-select"].value;
+                if (!name) {
+                    return;
+                }
+                try {
+                    const data = await runApi(["read-log", "--name", name, "--tail", "400"], {
+                        requireAdmin: false,
+                    });
+                    dom["log-output"].textContent = data.content || "(empty log file)";
+                    dom["log-meta-text"].textContent =
+                        `${data.name} · ${data.lines} line(s)${data.truncated ? " (showing tail)" : ""}`;
+                } catch (err) {
+                    showToast(`Failed to read log: ${H.formatCockpitError(err)}`, "error");
+                }
+            }
+        });
+        dom["log-follow-toggle"].addEventListener("change", () => {
+            loadSelectedLogSource();
+        });
+        dom["btn-log-reload"].addEventListener("click", () => {
+            loadSelectedLogSource();
+        });
+        dom["btn-log-clear"].addEventListener("click", () => {
+            dom["log-output"].textContent = "";
+        });
+
+        // Tab 3 schedule controls
+        dom["btn-sched-add-time"].addEventListener("click", () => {
+            const val = dom["sched-time-picker"].value;
+            if (!val) {
+                showToast("Pick a time to add.", "warn");
+                return;
+            }
+            try {
+                const [norm] = H.parseScheduleTimes(val);
+                const merged = Array.from(new Set([...state.scheduleFormTimes, norm])).sort();
+                state.scheduleFormTimes = merged;
+                dom["sched-times-input"].value = merged.join(",");
+                state.scheduleDirty = true;
+                renderScheduleChips();
+                validateScheduleEditor();
+                if (state.status) {
+                    renderTabSettings(state.status);
+                }
+            } catch (err) {
+                showToast(err.message, "error");
+            }
+        });
+        dom["btn-sched-apply-input"].addEventListener("click", () => {
+            applyScheduleInputText(true);
+        });
+        dom["btn-sched-default-times"].addEventListener("click", () => {
+            dom["sched-times-input"].value = "04:00,06:00,08:00";
+            applyScheduleInputText(true);
+        });
+        dom["sched-times-input"].addEventListener("input", () => {
+            state.scheduleDirty = true;
+            try {
+                const parsed = H.parseScheduleTimes(dom["sched-times-input"].value);
+                state.scheduleFormTimes = parsed;
+                renderScheduleChips();
+            } catch (_err) {
+                // wait until user finishes typing valid input
+            }
+            if (state.status) {
+                renderTabSettings(state.status);
+            } else {
+                validateScheduleEditor();
+            }
+        });
+        dom["sched-auto-refresh"].addEventListener("change", () => {
+            state.scheduleFormAutoRefresh = dom["sched-auto-refresh"].checked;
+            state.scheduleDirty = true;
+            if (state.status) {
+                renderTabSettings(state.status);
+            }
+        });
+        dom["btn-sched-save"].addEventListener("click", () => {
+            handleSaveSchedule("save");
+        });
+        dom["btn-sched-install"].addEventListener("click", () => {
+            handleSaveSchedule("install");
+        });
+        dom["btn-sched-toggle-enable"].addEventListener("click", () => {
+            handleSaveSchedule(dom["btn-sched-toggle-enable"].dataset.action || "enable");
+        });
+        dom["btn-sched-reset"].addEventListener("click", () => {
+            state.scheduleDirty = false;
+            syncScheduleFormFromStatus();
+            if (state.status) {
+                renderTabSettings(state.status);
+            }
+        });
+
+        // Tab 3 watcher controls
+        for (const inputId of [
+            "watch-disconnect-delay",
+            "watch-poll-interval",
+            "watch-lock-retry",
+            "watch-clones-input",
+        ]) {
+            dom[inputId].addEventListener("input", () => {
+                state.watcherDirty = true;
+                if (state.status) {
+                    renderTabSettings(state.status);
+                } else {
+                    validateWatcherEditor();
+                }
+            });
+        }
+        dom["btn-watch-save"].addEventListener("click", () => {
+            handleSaveWatcher("save");
+        });
+        dom["btn-watch-install"].addEventListener("click", () => {
+            handleSaveWatcher("install");
+        });
+        dom["btn-watch-start"].addEventListener("click", () => {
+            handleSaveWatcher("start");
+        });
+        dom["btn-watch-stop"].addEventListener("click", () => {
+            handleSaveWatcher("stop");
+        });
+        dom["btn-watch-restart"].addEventListener("click", () => {
+            handleSaveWatcher("restart");
+        });
+        dom["btn-watch-toggle-enable"].addEventListener("click", () => {
+            handleSaveWatcher(dom["btn-watch-toggle-enable"].dataset.action || "enable");
+        });
+        dom["btn-watch-defaults"].addEventListener("click", () => {
+            dom["watch-disconnect-delay"].value = "5";
+            dom["watch-poll-interval"].value = "2";
+            dom["watch-lock-retry"].value = "15";
+            dom["watch-clones-input"].value = "lv_game_pc1,lv_game_pc2,lv_game_pc3";
+            state.watcherDirty = true;
+            if (state.status) {
+                renderTabSettings(state.status);
+            } else {
+                validateWatcherEditor();
+            }
+        });
+        dom["btn-watch-reset"].addEventListener("click", () => {
+            state.watcherDirty = false;
+            syncWatcherFormFromStatus();
+            if (state.status) {
+                renderTabSettings(state.status);
+            }
+        });
+
+        // Confirmation modal
+        dom["btn-confirm-cancel"].addEventListener("click", closeConfirmModal);
+        dom["btn-confirm-ok"].addEventListener("click", () => {
+            const cb = state.confirmCallback;
+            closeConfirmModal();
+            if (typeof cb === "function") {
+                cb();
+            }
+        });
+        dom["confirm-modal"].addEventListener("click", (ev) => {
+            if (ev.target === dom["confirm-modal"]) {
+                closeConfirmModal();
+            }
+        });
+        document.addEventListener("keydown", (ev) => {
+            if (ev.key === "Escape" && !dom["confirm-modal"].hidden) {
+                closeConfirmModal();
+            }
+        });
+
+        // Visibility & unload
+        document.addEventListener("visibilitychange", () => {
+            if (document.hidden) {
+                if (state.pollTimer !== null) {
+                    window.clearTimeout(state.pollTimer);
+                    state.pollTimer = null;
+                }
+            } else {
+                refreshStatus({ quiet: true });
+            }
+        });
+        window.addEventListener("beforeunload", stopJournalStream);
+    }
+
+    // -----------------------------------------------------------------------
+    // Bootstrap
+    // -----------------------------------------------------------------------
+
+    function init() {
+        cacheDom();
+        setupThemeSync();
+        bindEvents();
+
+        if (typeof cockpit === "undefined") {
+            showToast("Cockpit bridge library (cockpit.js) not available.", "error");
+            return;
+        }
+
+        cockpit.transport.wait(async () => {
+            await loadPluginConfig();
+
+            const permission = cockpit.permission({ admin: true });
+            state.adminAllowed = Boolean(permission.allowed);
+            permission.addEventListener("changed", () => {
+                state.adminAllowed = Boolean(permission.allowed);
+                renderAll();
+                refreshStatus({ quiet: true });
+            });
+
+            switchTab(H.resolveTabFromLocation(cockpit.location.path), false);
+            cockpit.addEventListener("locationchanged", () => {
+                const nextTab = H.resolveTabFromLocation(cockpit.location.path);
+                if (nextTab !== state.activeTab) {
+                    switchTab(nextTab, false);
+                }
+            });
+
+            await refreshStatus({ quiet: false });
+        });
+    }
+
+    document.addEventListener("DOMContentLoaded", init);
+}());

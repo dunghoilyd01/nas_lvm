@@ -1,0 +1,1503 @@
+#!/usr/bin/env python3
+"""
+Cockpit WebUI Backend JSON API (`cockpit/nas_cockpit_api.py`)
+=============================================================
+Exposes a narrow, structured JSON CLI consumed by the Cockpit frontend via
+`cockpit.spawn([...])`, delegating configuration, scheduling, clone serving,
+game updates, and log inspection to the existing `nas_updater` scripts.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import time
+from typing import Any
+
+# Avoid writing root-owned __pycache__/*.pyc inside the user's repo when invoked via sudo/Cockpit
+if os.geteuid() == 0:
+    sys.dont_write_bytecode = True
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_DIR = SCRIPT_DIR.parent
+if str(REPO_DIR) not in sys.path:
+    sys.path.insert(0, str(REPO_DIR))
+
+import clone_serving as cs
+import nas_common as nc
+
+UPDATER_TIMER_UNIT = "nas-game-updater.timer"
+UPDATER_SERVICE_UNIT = "nas-game-updater.service"
+UPDATER_MANUAL_UNIT = "nas-game-updater-manual.service"
+REFRESH_MANUAL_UNIT = "nas-clone-refresh-manual.service"
+WATCHER_SERVICE_UNIT = "nas-clone-watcher.service"
+
+ALLOWED_JOURNAL_UNITS = (
+    UPDATER_SERVICE_UNIT,
+    UPDATER_MANUAL_UNIT,
+    REFRESH_MANUAL_UNIT,
+    WATCHER_SERVICE_UNIT,
+)
+
+ALL_STATUS_UNITS = (
+    UPDATER_TIMER_UNIT,
+    UPDATER_SERVICE_UNIT,
+    UPDATER_MANUAL_UNIT,
+    REFRESH_MANUAL_UNIT,
+    WATCHER_SERVICE_UNIT,
+)
+
+SYSTEMD_PROPERTIES = (
+    "Id",
+    "LoadState",
+    "ActiveState",
+    "SubState",
+    "UnitFileState",
+    "Result",
+    "ExecMainStatus",
+    "MainPID",
+    "ActiveEnterTimestampUSec",
+    "StateChangeTimestampUSec",
+    "NextElapseUSecRealtime",
+    "LastTriggerUSec",
+)
+
+DEFAULT_DISCONNECT_DELAY_SEC = 5.0
+DEFAULT_POLL_INTERVAL_SEC = 2.0
+DEFAULT_LOCK_RETRY_SEC = 15.0
+DEFAULT_LOG_MAX_BYTES = 256 * 1024
+DEFAULT_LOG_LIST_LIMIT = 50
+
+_CLONE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+_ENV_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
+
+
+class ApiError(Exception):
+    """Structured application error serialized cleanly to JSON."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        detail: str = "",
+        exit_code: int = 1,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.detail = detail
+        self.exit_code = exit_code
+
+    def to_payload(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "ok": False,
+            "code": self.code,
+            "error": self.message,
+        }
+        if self.detail:
+            payload["detail"] = self.detail
+        return payload
+
+
+@dataclass(frozen=True)
+class ApiPaths:
+    repo_dir: Path
+    schedule_config: Path
+    watcher_config: Path
+    systemd_dir: Path
+    lock_file: Path
+    log_dir: Path
+    vg: str
+    master_lv: str
+    thinpool_lv: str
+    vm_name: str
+    mount_dir: Path
+    run_as_user: str
+    python_bin: str
+
+    @classmethod
+    def from_env(cls) -> ApiPaths:
+        return cls(
+            repo_dir=REPO_DIR,
+            schedule_config=Path(
+                nc.resolve_env_value("NAS_SCHEDULE_CONFIG", "/etc/default/nas-game-updater")
+            ),
+            watcher_config=Path(
+                nc.resolve_env_value("NAS_WATCHER_CONFIG", "/etc/default/nas-clone-watcher")
+            ),
+            systemd_dir=Path(
+                nc.resolve_env_value("NAS_SYSTEMD_DIR", "/etc/systemd/system")
+            ),
+            lock_file=Path(nc.resolve_env_value("NAS_LOCK_FILE", nc.DEFAULT_LOCK_FILE)),
+            log_dir=Path(
+                nc.resolve_env_value("NAS_LOG_DIR", str(REPO_DIR / "logs"))
+            ),
+            vg=nc.resolve_env_value("NAS_VG", nc.DEFAULT_VG),
+            master_lv=nc.resolve_env_value("NAS_MASTER_LV", nc.DEFAULT_MASTER_LV),
+            thinpool_lv=nc.resolve_env_value("NAS_THINPOOL_LV", nc.DEFAULT_THINPOOL_LV),
+            vm_name=nc.resolve_env_value("NAS_VM_NAME", nc.DEFAULT_VM_NAME),
+            mount_dir=Path(
+                nc.resolve_env_value("NAS_MOUNT_DIR", nc.DEFAULT_MOUNT_DIR)
+            ),
+            run_as_user=nc.resolve_default_run_as(),
+            python_bin=sys.executable or "/usr/bin/python3",
+        )
+
+
+# ---------------------------------------------------------------------------
+# Environment & Input Validation Helpers
+# ---------------------------------------------------------------------------
+
+
+def read_env_file(path: Path) -> dict[str, str]:
+    """Parse KEY=VALUE pairs from a systemd EnvironmentFile safely."""
+    if not path.is_file():
+        return {}
+    try:
+        content = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+
+    values: dict[str, str] = {}
+    for line in content.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        match = _ENV_LINE_RE.match(line.rstrip("\r"))
+        if not match:
+            continue
+        key, raw = match.group(1), match.group(2).strip()
+        if len(raw) >= 2 and (
+            (raw[0] == '"' and raw[-1] == '"') or (raw[0] == "'" and raw[-1] == "'")
+        ):
+            raw = raw[1:-1]
+        values[key] = raw
+    return values
+
+
+def validate_clone_names(raw: str) -> tuple[str, ...]:
+    """Validate comma-separated LVM thin-clone LV names."""
+    if not isinstance(raw, str):
+        raise ApiError("VALIDATION_ERROR", "Clone list must be a string.", exit_code=2)
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if not parts:
+        raise ApiError(
+            "VALIDATION_ERROR",
+            "At least one clone LV name must be specified.",
+            exit_code=2,
+        )
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for name in parts:
+        if not _CLONE_NAME_RE.match(name):
+            raise ApiError(
+                "VALIDATION_ERROR",
+                f"Invalid clone LV name: {name!r}.",
+                "Use alphanumeric characters, '.', '_', '+', or '-' (not starting with '-').",
+                exit_code=2,
+            )
+        if name not in seen:
+            seen.add(name)
+            deduped.append(name)
+    return tuple(deduped)
+
+
+def validate_float_setting(
+    raw: float | str,
+    label: str,
+    *,
+    allow_zero: bool,
+) -> float:
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ApiError(
+            "VALIDATION_ERROR",
+            f"Invalid numeric value for {label}: {raw!r}.",
+            exit_code=2,
+        ) from exc
+    if not math.isfinite(val):
+        raise ApiError(
+            "VALIDATION_ERROR",
+            f"Invalid numeric value for {label}: {raw!r}.",
+            exit_code=2,
+        )
+    if allow_zero and val < 0:
+        raise ApiError(
+            "VALIDATION_ERROR",
+            f"{label} must be >= 0 (got {raw!r}).",
+            exit_code=2,
+        )
+    if not allow_zero and val <= 0:
+        raise ApiError(
+            "VALIDATION_ERROR",
+            f"{label} must be > 0 (got {raw!r}).",
+            exit_code=2,
+        )
+    return val
+
+
+def format_float_clean(val: float) -> str:
+    if float(val).is_integer():
+        return str(int(val))
+    return f"{val:g}"
+
+
+def is_privileged() -> bool:
+    if os.geteuid() == 0:
+        return True
+    return os.environ.get("NAS_ALLOW_NONROOT_TEST") == "1"
+
+
+def require_privileged(action_label: str) -> None:
+    if not is_privileged():
+        raise ApiError(
+            "PERMISSION_DENIED",
+            f"Administrative privileges are required to {action_label}.",
+            "Enable Administrative Access in Cockpit or run with sudo.",
+            exit_code=1,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Systemd, Timezone, and Lock Inspection Helpers
+# ---------------------------------------------------------------------------
+
+
+def parse_systemd_timestamp(raw: str) -> tuple[str | None, int | None]:
+    """
+    Parse a systemd timestamp property value into `(iso_or_display, epoch_ms)`.
+    Supports `@epoch[.usec]`, raw integer epoch/microseconds, and human strings.
+    """
+    cleaned = (raw or "").strip()
+    if not cleaned or cleaned.lower() in {"0", "n/a", "none", "-", "infinity"}:
+        return None, None
+
+    if cleaned.startswith("@"):
+        num_part = cleaned[1:].strip()
+        try:
+            sec = float(num_part)
+        except ValueError:
+            return cleaned, None
+        if sec <= 0 or not math.isfinite(sec):
+            return None, None
+        epoch_ms = int(round(sec * 1000.0))
+        dt = datetime.fromtimestamp(sec, tz=timezone.utc).astimezone()
+        return dt.isoformat(timespec="seconds"), epoch_ms
+
+    if cleaned.isdigit():
+        num = int(cleaned)
+        if num <= 0:
+            return None, None
+        sec = num / 1_000_000.0 if num >= 10**12 else float(num)
+        epoch_ms = int(round(sec * 1000.0))
+        dt = datetime.fromtimestamp(sec, tz=timezone.utc).astimezone()
+        return dt.isoformat(timespec="seconds"), epoch_ms
+
+    for fmt in (
+        "%a %Y-%m-%d %H:%M:%S %Z",
+        "%a %Y-%m-%d %H:%M:%S %z",
+        "%Y-%m-%d %H:%M:%S %Z",
+        "%Y-%m-%d %H:%M:%S %z",
+        "%Y-%m-%d %H:%M:%S",
+    ):
+        try:
+            dt = datetime.strptime(cleaned, fmt)
+            if dt.tzinfo is None:
+                dt = dt.astimezone()
+            return dt.isoformat(timespec="seconds"), int(round(dt.timestamp() * 1000.0))
+        except ValueError:
+            continue
+
+    return cleaned, None
+
+
+def _default_unit_dict(unit_name: str, unit_file_exists: bool = False) -> dict[str, Any]:
+    return {
+        "id": unit_name,
+        "installed": unit_file_exists,
+        "load_state": "unknown",
+        "active_state": "unknown",
+        "sub_state": "unknown",
+        "unit_file_state": "unknown",
+        "enabled": False,
+        "running": False,
+        "result": "",
+        "exec_main_status": None,
+        "main_pid": None,
+        "active_enter_iso": None,
+        "active_enter_epoch_ms": None,
+        "state_change_iso": None,
+        "state_change_epoch_ms": None,
+        "next_elapse_iso": None,
+        "next_elapse_epoch_ms": None,
+        "last_trigger_iso": None,
+        "last_trigger_epoch_ms": None,
+    }
+
+
+def _parse_optional_int(raw: str | None) -> int | None:
+    if raw is None:
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    try:
+        return int(cleaned)
+    except ValueError:
+        return None
+
+
+def _normalize_unit_props(
+    unit_name: str,
+    props: dict[str, str],
+    systemd_dir: Path,
+) -> dict[str, Any]:
+    unit_file_exists = (systemd_dir / unit_name).is_file()
+    load_state = props.get("LoadState", "unknown") or "unknown"
+    active_state = props.get("ActiveState", "unknown") or "unknown"
+    sub_state = props.get("SubState", "unknown") or "unknown"
+    unit_file_state = props.get("UnitFileState", "unknown") or "unknown"
+    enabled = unit_file_state in {"enabled", "enabled-runtime", "static", "alias"}
+    installed = unit_file_exists or (load_state not in {"unknown", "not-found"})
+
+    active_enter_iso, active_enter_ms = parse_systemd_timestamp(
+        props.get("ActiveEnterTimestampUSec", "")
+    )
+    state_change_iso, state_change_ms = parse_systemd_timestamp(
+        props.get("StateChangeTimestampUSec", "")
+    )
+    next_elapse_iso, next_elapse_ms = parse_systemd_timestamp(
+        props.get("NextElapseUSecRealtime", "")
+    )
+    last_trigger_iso, last_trigger_ms = parse_systemd_timestamp(
+        props.get("LastTriggerUSec", "")
+    )
+
+    main_pid = _parse_optional_int(props.get("MainPID"))
+    if main_pid == 0:
+        main_pid = None
+
+    return {
+        "id": props.get("Id") or unit_name,
+        "installed": installed,
+        "load_state": load_state,
+        "active_state": active_state,
+        "sub_state": sub_state,
+        "unit_file_state": unit_file_state,
+        "enabled": enabled,
+        "running": active_state in {"active", "activating", "deactivating", "reloading"},
+        "result": props.get("Result", ""),
+        "exec_main_status": _parse_optional_int(props.get("ExecMainStatus")),
+        "main_pid": main_pid,
+        "active_enter_iso": active_enter_iso,
+        "active_enter_epoch_ms": active_enter_ms,
+        "state_change_iso": state_change_iso,
+        "state_change_epoch_ms": state_change_ms,
+        "next_elapse_iso": next_elapse_iso,
+        "next_elapse_epoch_ms": next_elapse_ms,
+        "last_trigger_iso": last_trigger_iso,
+        "last_trigger_epoch_ms": last_trigger_ms,
+    }
+
+
+def query_systemd_units(
+    unit_names: Sequence[str],
+    systemd_dir: Path,
+) -> dict[str, dict[str, Any]]:
+    """Query unit properties via `systemctl show`, falling back on older systemd."""
+    results: dict[str, dict[str, Any]] = {
+        name: _default_unit_dict(name, (systemd_dir / name).is_file())
+        for name in unit_names
+    }
+    if not unit_names or not shutil.which("systemctl"):
+        return results
+
+    prop_arg = ",".join(SYSTEMD_PROPERTIES)
+    base_args = ["systemctl", "show", "-p", prop_arg]
+    res = nc.run_capture([*base_args, "--timestamp=unix", *unit_names], timeout=15)
+    if res.returncode != 0:
+        res = nc.run_capture([*base_args, *unit_names], timeout=15)
+    if res.returncode != 0 or not res.stdout.strip():
+        return results
+
+    blocks: list[dict[str, str]] = []
+    current: dict[str, str] = {}
+    for line in res.stdout.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            if current:
+                blocks.append(current)
+                current = {}
+            continue
+        if "=" in line:
+            key, val = line.split("=", 1)
+            current[key.strip()] = val.strip()
+    if current:
+        blocks.append(current)
+
+    for idx, props in enumerate(blocks):
+        unit_id = props.get("Id", "").strip()
+        if not unit_id and idx < len(unit_names):
+            unit_id = unit_names[idx]
+        if unit_id in results:
+            results[unit_id] = _normalize_unit_props(unit_id, props, systemd_dir)
+
+    return results
+
+
+def get_host_timezone() -> str:
+    if shutil.which("timedatectl"):
+        res = nc.run_capture(["timedatectl", "show", "-p", "Timezone", "--value"], timeout=10)
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    tz_file = Path("/etc/timezone")
+    if tz_file.is_file():
+        txt = nc.read_text_safe(tz_file)
+        if txt:
+            return txt.splitlines()[0].strip()
+    return time.tzname[0] or "UTC"
+
+
+def read_lock_pid(lock_file: Path) -> int | None:
+    for candidate in (lock_file, Path("/tmp") / lock_file.name):
+        if not candidate.is_file():
+            continue
+        txt = nc.read_text_safe(candidate)
+        if txt.isdigit():
+            return int(txt)
+    return None
+
+
+def detect_active_job(
+    units: dict[str, dict[str, Any]],
+    lock_busy: bool,
+    lock_pid: int | None,
+) -> dict[str, Any]:
+    """Identify any currently running update/refresh unit or external lock holder."""
+    candidates = (
+        (UPDATER_SERVICE_UNIT, "update"),
+        (UPDATER_MANUAL_UNIT, "update"),
+        (REFRESH_MANUAL_UNIT, "refresh"),
+    )
+    for unit_name, kind in candidates:
+        info = units.get(unit_name, {})
+        if info.get("active_state") in {"active", "activating", "deactivating"}:
+            return {
+                "running": True,
+                "unit": unit_name,
+                "kind": kind,
+                "active_state": info.get("active_state"),
+                "sub_state": info.get("sub_state"),
+                "pid": info.get("main_pid") or lock_pid,
+                "started_iso": info.get("active_enter_iso"),
+                "started_epoch_ms": info.get("active_enter_epoch_ms"),
+            }
+    if lock_busy:
+        return {
+            "running": True,
+            "unit": None,
+            "kind": "external",
+            "active_state": "locked",
+            "sub_state": "busy",
+            "pid": lock_pid,
+            "started_iso": None,
+            "started_epoch_ms": None,
+        }
+    return {
+        "running": False,
+        "unit": None,
+        "kind": None,
+        "active_state": "idle",
+        "sub_state": "idle",
+        "pid": None,
+        "started_iso": None,
+        "started_epoch_ms": None,
+    }
+
+
+def _check_busy_or_raise(paths: ApiPaths, units: dict[str, dict[str, Any]]) -> None:
+    lock_busy = nc.is_lock_busy(paths.lock_file)
+    lock_pid = read_lock_pid(paths.lock_file) if lock_busy else None
+    job = detect_active_job(units, lock_busy, lock_pid)
+    if job["running"]:
+        if job["unit"]:
+            msg = f"Another task is already running ({job['unit']})."
+        elif lock_pid:
+            msg = f"Updater lock {paths.lock_file} is held by PID {lock_pid}."
+        else:
+            msg = f"Updater lock {paths.lock_file} is currently busy."
+        raise ApiError("LOCK_BUSY", msg, "Wait for the current operation to finish.")
+
+
+# ---------------------------------------------------------------------------
+# Subcommand Handlers
+# ---------------------------------------------------------------------------
+
+
+def _safe_get_lv_info(vg: str, lv: str, warnings: list[str]) -> nc.LvInfo | None:
+    try:
+        return nc.get_lv_info(vg, lv)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        warnings.append(f"Unable to query LVM LV {vg}/{lv}: {exc}")
+        return None
+
+
+def _safe_is_mountpoint(path: Path, warnings: list[str]) -> bool:
+    try:
+        return nc.is_mountpoint(path)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        warnings.append(f"Unable to check mountpoint {path}: {exc}")
+        return False
+
+
+def _safe_find_mounted_children(dev_path: str, warnings: list[str]) -> list[tuple[str, str]]:
+    try:
+        return nc.find_mounted_children(dev_path)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        warnings.append(f"Unable to inspect mounted children for {dev_path}: {exc}")
+        return []
+
+
+def cmd_status(paths: ApiPaths) -> dict[str, Any]:
+    sched_env = read_env_file(paths.schedule_config)
+    watch_env = read_env_file(paths.watcher_config)
+
+    config_warnings: list[str] = []
+
+    raw_times = sched_env.get("UPDATE_TIMES", "")
+    if raw_times:
+        try:
+            update_times = nc.parse_schedule_times(raw_times)
+        except ValueError as exc:
+            config_warnings.append(f"Invalid UPDATE_TIMES in {paths.schedule_config}: {exc}")
+            update_times = nc.DEFAULT_UPDATE_TIMES
+    else:
+        update_times = nc.DEFAULT_UPDATE_TIMES
+
+    raw_auto_refresh = sched_env.get("AUTO_REFRESH_CLONES")
+    try:
+        auto_refresh_clones = nc.parse_bool_flag(
+            raw_auto_refresh, default=True, name="AUTO_REFRESH_CLONES"
+        )
+    except ValueError as exc:
+        config_warnings.append(f"Invalid AUTO_REFRESH_CLONES in {paths.schedule_config}: {exc}")
+        auto_refresh_clones = True
+
+    raw_clones = watch_env.get("WATCH_CLONES") or watch_env.get("CLONES") or ""
+    if raw_clones:
+        try:
+            clones = validate_clone_names(raw_clones)
+        except ApiError as exc:
+            config_warnings.append(f"Invalid WATCH_CLONES in {paths.watcher_config}: {exc.message}")
+            clones = nc.DEFAULT_CLONES
+    else:
+        clones = nc.DEFAULT_CLONES
+
+    try:
+        disconnect_delay_sec = nc.parse_env_float(
+            ("DISCONNECT_DELAY_SEC", "DEBOUNCE_SEC"),
+            DEFAULT_DISCONNECT_DELAY_SEC,
+            env=watch_env,
+        )
+        if disconnect_delay_sec < 0:
+            raise ValueError("must be >= 0")
+    except ValueError as exc:
+        config_warnings.append(f"Invalid DISCONNECT_DELAY_SEC in {paths.watcher_config}: {exc}")
+        disconnect_delay_sec = DEFAULT_DISCONNECT_DELAY_SEC
+
+    try:
+        poll_interval_sec = nc.parse_env_float(
+            ("POLL_INTERVAL_SEC", "POLL_INTERVAL"),
+            DEFAULT_POLL_INTERVAL_SEC,
+            env=watch_env,
+        )
+        if poll_interval_sec <= 0:
+            raise ValueError("must be > 0")
+    except ValueError as exc:
+        config_warnings.append(f"Invalid POLL_INTERVAL_SEC in {paths.watcher_config}: {exc}")
+        poll_interval_sec = DEFAULT_POLL_INTERVAL_SEC
+
+    try:
+        lock_retry_sec = nc.parse_env_float(
+            ("LOCK_RETRY_SEC",),
+            DEFAULT_LOCK_RETRY_SEC,
+            env=watch_env,
+        )
+        if lock_retry_sec <= 0:
+            raise ValueError("must be > 0")
+    except ValueError as exc:
+        config_warnings.append(f"Invalid LOCK_RETRY_SEC in {paths.watcher_config}: {exc}")
+        lock_retry_sec = DEFAULT_LOCK_RETRY_SEC
+
+    units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+    lock_busy = nc.is_lock_busy(paths.lock_file)
+    lock_pid = read_lock_pid(paths.lock_file) if lock_busy else None
+    active_job = detect_active_job(units, lock_busy, lock_pid)
+
+    thinpool_info = _safe_get_lv_info(paths.vg, paths.thinpool_lv, config_warnings)
+    master_info = _safe_get_lv_info(paths.vg, paths.master_lv, config_warnings)
+    vm_state = nc.get_incus_vm_state(paths.vm_name, paths.run_as_user)
+    host_mounted = _safe_is_mountpoint(paths.mount_dir, config_warnings)
+    mounted_children = _safe_find_mounted_children(
+        f"/dev/{paths.vg}/{paths.master_lv}", config_warnings
+    )
+
+    serving_cfg = cs.ServingConfig(
+        vg=paths.vg,
+        master_lv=paths.master_lv,
+        clones=clones,
+        mount_dir=paths.mount_dir,
+        vm_name=paths.vm_name,
+        run_as_user=paths.run_as_user,
+    )
+    try:
+        cs.verify_master_quiescent(serving_cfg)
+        master_quiescent = True
+        master_detail = f"VM '{paths.vm_name}' is STOPPED and {paths.vg}/{paths.master_lv} is closed."
+    except nc.SafetyAbortError as exc:
+        master_quiescent = False
+        master_detail = str(exc)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        master_quiescent = False
+        master_detail = f"Unable to verify master quiescence: {exc}"
+
+    try:
+        clone_statuses = cs.get_clone_serving_statuses(paths.vg, clones)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        config_warnings.append(f"Unable to query clone serving status: {exc}")
+        clone_statuses = {
+            c: cs.CloneServingStatus(clone_lv=c, vg=paths.vg) for c in clones
+        }
+
+    timer_unit = units[UPDATER_TIMER_UNIT]
+    service_unit = units[UPDATER_SERVICE_UNIT]
+    watcher_unit = units[WATCHER_SERVICE_UNIT]
+
+    return {
+        "ok": True,
+        "generated_at_iso": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "generated_at_epoch_ms": int(round(time.time() * 1000.0)),
+        "warnings": config_warnings,
+        "system": {
+            "timezone": get_host_timezone(),
+            "is_root": is_privileged(),
+            "run_as_user": paths.run_as_user,
+            "repo_dir": str(paths.repo_dir),
+            "log_dir": str(paths.log_dir),
+            "systemd_dir": str(paths.systemd_dir),
+            "python_bin": paths.python_bin,
+        },
+        "lock": {
+            "path": str(paths.lock_file),
+            "busy": lock_busy,
+            "pid": lock_pid,
+        },
+        "active_job": active_job,
+        "thinpool": {
+            "vg": paths.vg,
+            "lv": paths.thinpool_lv,
+            "exists": thinpool_info is not None,
+            "attr": thinpool_info.attr if thinpool_info else "",
+            "data_percent": thinpool_info.data_percent if thinpool_info else None,
+            "metadata_percent": thinpool_info.metadata_percent if thinpool_info else None,
+            "max_data_pct": nc.DEFAULT_MAX_POOL_DATA_PCT,
+            "max_meta_pct": nc.DEFAULT_MAX_POOL_META_PCT,
+        },
+        "master": {
+            "vg": paths.vg,
+            "lv": paths.master_lv,
+            "exists": master_info is not None,
+            "attr": master_info.attr if master_info else "",
+            "active": bool(master_info and master_info.is_active),
+            "open": bool(master_info and master_info.is_open),
+            "vm_name": paths.vm_name,
+            "vm_state": vm_state,
+            "mount_dir": str(paths.mount_dir),
+            "host_mounted": host_mounted,
+            "mounted_children": [
+                {"device": dev, "mountpoint": mnt} for dev, mnt in mounted_children
+            ],
+            "quiescent": master_quiescent,
+            "detail": master_detail,
+        },
+        "clones": [
+            (
+                clone_statuses[c]
+                if c in clone_statuses
+                else cs.CloneServingStatus(clone_lv=c, vg=paths.vg)
+            ).to_dict()
+            for c in clones
+        ],
+        "schedule": {
+            "config_path": str(paths.schedule_config),
+            "config_exists": paths.schedule_config.is_file(),
+            "update_times": list(update_times),
+            "update_times_csv": ",".join(update_times),
+            "on_calendar": nc.format_systemd_on_calendar(update_times),
+            "cron": nc.format_cron_schedules(update_times),
+            "auto_refresh_clones": auto_refresh_clones,
+            "timer_installed": bool(timer_unit["installed"]),
+            "service_installed": bool(service_unit["installed"]),
+        },
+        "watcher": {
+            "config_path": str(paths.watcher_config),
+            "config_exists": paths.watcher_config.is_file(),
+            "disconnect_delay_sec": disconnect_delay_sec,
+            "poll_interval_sec": poll_interval_sec,
+            "lock_retry_sec": lock_retry_sec,
+            "watch_clones": list(clones),
+            "watch_clones_csv": ",".join(clones),
+            "service_installed": bool(watcher_unit["installed"]),
+        },
+        "units": units,
+    }
+
+
+def cmd_validate_times(raw_times: str) -> dict[str, Any]:
+    try:
+        times = nc.parse_schedule_times(raw_times)
+    except ValueError as exc:
+        raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+    return {
+        "ok": True,
+        "times": list(times),
+        "csv": ",".join(times),
+        "on_calendar": nc.format_systemd_on_calendar(times),
+        "cron": nc.format_cron_schedules(times),
+    }
+
+
+def _run_helper_command(
+    cmd: list[str],
+    *,
+    env: dict[str, str] | None = None,
+    timeout: int = 60,
+    error_code: str = "COMMAND_FAILED",
+) -> str:
+    try:
+        res = nc.run_capture(cmd, env=env, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ApiError(error_code, f"Command failed: {' '.join(cmd)}", str(exc)) from exc
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or f"exit code {res.returncode}").strip()
+        raise ApiError(error_code, detail, f"Command exited with status {res.returncode}")
+    return (res.stdout or "").strip()
+
+
+def cmd_save_schedule(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    action = args.action
+    norm_times: str | None = None
+    if args.times is not None:
+        try:
+            norm_times = ",".join(nc.parse_schedule_times(args.times))
+        except ValueError as exc:
+            raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+
+    auto_refresh_str: str | None = None
+    if args.auto_refresh_clones is not None:
+        try:
+            flag = nc.parse_bool_flag(
+                args.auto_refresh_clones, name="AUTO_REFRESH_CLONES"
+            )
+        except ValueError as exc:
+            raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+        auto_refresh_str = "true" if flag else "false"
+
+    if action == "save" and norm_times is None and auto_refresh_str is None:
+        raise ApiError(
+            "VALIDATION_ERROR",
+            "Specify --times and/or --auto-refresh-clones when saving schedule.",
+            exit_code=2,
+        )
+
+    require_privileged(f"{action} update schedule")
+
+    script = paths.repo_dir / "install_schedule.sh"
+    if not script.is_file():
+        raise ApiError("SCRIPT_MISSING", f"Required script not found: {script}")
+
+    timer_unit_path = paths.systemd_dir / UPDATER_TIMER_UNIT
+    service_unit_path = paths.systemd_dir / UPDATER_SERVICE_UNIT
+    timer_exists = timer_unit_path.is_file()
+
+    env = nc.build_base_env(
+        {
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHON_BIN": paths.python_bin,
+            "CONFIG_PATH": str(paths.schedule_config),
+            "SERVICE_PATH": str(service_unit_path),
+            "TIMER_PATH": str(timer_unit_path),
+            "RUN_AS_USER": paths.run_as_user,
+        }
+    )
+
+    output = ""
+    if action == "save":
+        cmd = ["bash", str(script)]
+        if timer_exists and norm_times is not None:
+            cmd.extend(["--set-times", norm_times])
+            if auto_refresh_str is not None:
+                cmd.extend(["--auto-refresh-clones", auto_refresh_str])
+        else:
+            cmd.append("--config-only")
+            if norm_times is not None:
+                cmd.extend(["--times", norm_times])
+            if auto_refresh_str is not None:
+                cmd.extend(["--auto-refresh-clones", auto_refresh_str])
+        output = _run_helper_command(cmd, env=env)
+    elif action == "install":
+        cmd = ["bash", str(script)]
+        if norm_times is not None:
+            cmd.extend(["--times", norm_times])
+        if auto_refresh_str is not None:
+            cmd.extend(["--auto-refresh-clones", auto_refresh_str])
+        output = _run_helper_command(cmd, env=env)
+    elif action == "enable":
+        if timer_exists:
+            output = _run_helper_command(
+                ["systemctl", "enable", "--now", UPDATER_TIMER_UNIT],
+                env=env,
+            )
+        else:
+            cmd = ["bash", str(script)]
+            if norm_times is not None:
+                cmd.extend(["--times", norm_times])
+            if auto_refresh_str is not None:
+                cmd.extend(["--auto-refresh-clones", auto_refresh_str])
+            output = _run_helper_command(cmd, env=env)
+    elif action == "disable":
+        output = _run_helper_command(
+            ["systemctl", "disable", "--now", UPDATER_TIMER_UNIT],
+            env=env,
+        )
+    elif action == "remove":
+        output = _run_helper_command(["bash", str(script), "--remove"], env=env)
+
+    return {
+        "ok": True,
+        "action": action,
+        "times": norm_times.split(",") if norm_times else None,
+        "auto_refresh_clones": (
+            auto_refresh_str == "true" if auto_refresh_str is not None else None
+        ),
+        "output": output,
+    }
+
+
+def cmd_save_watcher(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    action = args.action
+    delay_str: str | None = None
+    poll_str: str | None = None
+    retry_str: str | None = None
+    clones_tuple: tuple[str, ...] | None = None
+
+    if args.disconnect_delay is not None:
+        delay = validate_float_setting(
+            args.disconnect_delay, "DISCONNECT_DELAY_SEC", allow_zero=True
+        )
+        delay_str = format_float_clean(delay)
+
+    if args.poll_interval is not None:
+        poll = validate_float_setting(
+            args.poll_interval, "POLL_INTERVAL_SEC", allow_zero=False
+        )
+        poll_str = format_float_clean(poll)
+
+    if args.lock_retry_interval is not None:
+        retry = validate_float_setting(
+            args.lock_retry_interval, "LOCK_RETRY_SEC", allow_zero=False
+        )
+        retry_str = format_float_clean(retry)
+
+    if args.clones is not None:
+        clones_tuple = validate_clone_names(args.clones)
+
+    if action == "save" and not any(
+        x is not None for x in (delay_str, poll_str, retry_str, clones_tuple)
+    ):
+        raise ApiError(
+            "VALIDATION_ERROR",
+            "Specify at least one watcher timing or clone setting to save.",
+            exit_code=2,
+        )
+
+    require_privileged(f"{action} clone watcher")
+
+    script = paths.repo_dir / "install_watcher.sh"
+    if not script.is_file():
+        raise ApiError("SCRIPT_MISSING", f"Required script not found: {script}")
+
+    service_unit_path = paths.systemd_dir / WATCHER_SERVICE_UNIT
+    service_exists = service_unit_path.is_file()
+
+    env = nc.build_base_env(
+        {
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "PYTHON_BIN": paths.python_bin,
+            "CONFIG_PATH": str(paths.watcher_config),
+            "SERVICE_PATH": str(service_unit_path),
+            "RUN_AS_USER": paths.run_as_user,
+        }
+    )
+
+    def _watcher_flag_args() -> list[str]:
+        flags: list[str] = []
+        if delay_str is not None:
+            flags.extend(["--disconnect-delay", delay_str])
+        if poll_str is not None:
+            flags.extend(["--poll-interval", poll_str])
+        if retry_str is not None:
+            flags.extend(["--lock-retry-interval", retry_str])
+        if clones_tuple is not None:
+            flags.extend(["--clones", ",".join(clones_tuple)])
+        return flags
+
+    output = ""
+    if action == "save":
+        output = _run_helper_command(
+            ["bash", str(script), "--config-only", *_watcher_flag_args()],
+            env=env,
+        )
+    elif action == "install":
+        output = _run_helper_command(
+            ["bash", str(script), *_watcher_flag_args()],
+            env=env,
+        )
+    elif action == "remove":
+        output = _run_helper_command(["bash", str(script), "--remove"], env=env)
+    elif action in {"start", "stop", "restart"}:
+        output = _run_helper_command(
+            ["systemctl", action, WATCHER_SERVICE_UNIT],
+            env=env,
+        )
+    elif action == "disable":
+        output = _run_helper_command(
+            ["systemctl", "disable", "--now", WATCHER_SERVICE_UNIT],
+            env=env,
+        )
+    elif action == "enable":
+        if service_exists:
+            output = _run_helper_command(
+                ["systemctl", "enable", "--now", WATCHER_SERVICE_UNIT],
+                env=env,
+            )
+        else:
+            output = _run_helper_command(
+                ["bash", str(script), *_watcher_flag_args()],
+                env=env,
+            )
+
+    return {
+        "ok": True,
+        "action": action,
+        "output": output,
+    }
+
+
+def _parse_only_phases_safe(raw: str | None) -> list[str] | None:
+    if raw is None:
+        return None
+    valid = ("hoyo", "steam", "fco", "clones")
+    chosen = [p.strip().lower() for p in raw.split(",") if p.strip()]
+    if not chosen:
+        raise ApiError(
+            "VALIDATION_ERROR",
+            "--only requires at least one phase (hoyo, steam, fco, clones).",
+            exit_code=2,
+        )
+    unknown = sorted(set(chosen) - set(valid))
+    if unknown:
+        raise ApiError(
+            "VALIDATION_ERROR",
+            f"Unknown update phase(s): {', '.join(unknown)}. Valid: {', '.join(valid)}.",
+            exit_code=2,
+        )
+    deduped = [p for p in valid if p in chosen]
+    return deduped
+
+
+def cmd_force_update(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    only_phases = _parse_only_phases_safe(args.only)
+    require_privileged("start a game update run")
+
+    units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+    _check_busy_or_raise(paths, units)
+
+    has_custom_flags = (
+        only_phases is not None
+        or args.refresh_clones is not None
+        or args.dry_run
+        or args.no_fstrim
+        or args.no_refresh_on_error
+    )
+
+    service_unit_path = paths.systemd_dir / UPDATER_SERVICE_UNIT
+    if not has_custom_flags and service_unit_path.is_file():
+        _run_helper_command(
+            ["systemctl", "start", "--no-block", UPDATER_SERVICE_UNIT],
+            env=nc.build_base_env({"PYTHONDONTWRITEBYTECODE": "1"}),
+        )
+        return {
+            "ok": True,
+            "unit": UPDATER_SERVICE_UNIT,
+            "mode": "service",
+            "dry_run": False,
+            "message": f"Started {UPDATER_SERVICE_UNIT} asynchronously.",
+        }
+
+    if not shutil.which("systemd-run"):
+        raise ApiError(
+            "SYSTEMD_RUN_MISSING",
+            "'systemd-run' command is not available on this host.",
+        )
+
+    orchestrator = paths.repo_dir / "update_all_games.py"
+    if not orchestrator.is_file():
+        raise ApiError("SCRIPT_MISSING", f"Required script not found: {orchestrator}")
+
+    sched_env = read_env_file(paths.schedule_config)
+    try:
+        auto_refresh = nc.parse_bool_flag(
+            sched_env.get("AUTO_REFRESH_CLONES"), default=True, name="AUTO_REFRESH_CLONES"
+        )
+    except ValueError:
+        auto_refresh = True
+    auto_refresh_str = "true" if auto_refresh else "false"
+
+    # Clear any prior failed transient unit state before launching a fresh run
+    nc.run_capture(["systemctl", "reset-failed", UPDATER_MANUAL_UNIT], timeout=10)
+
+    unit_base = UPDATER_MANUAL_UNIT[:-8]  # strip .service
+    cmd = [
+        "systemd-run",
+        f"--unit={unit_base}",
+        "--description=NAS Game Auto-Updater (Manual Cockpit Run)",
+        "--service-type=oneshot",
+        "--no-block",
+        f"--working-directory={paths.repo_dir}",
+        "--setenv=PYTHONDONTWRITEBYTECODE=1",
+        f"--setenv=PATH={nc.ENRICHED_PATH}",
+        f"--setenv=AUTO_REFRESH_CLONES={auto_refresh_str}",
+        "--property=TimeoutStartSec=0",
+        "--property=StandardOutput=journal",
+        "--property=StandardError=journal",
+        paths.python_bin,
+        str(orchestrator),
+        "--run-as",
+        paths.run_as_user,
+        "--lock-file",
+        str(paths.lock_file),
+        "--log-dir",
+        str(paths.log_dir),
+        "--vg",
+        paths.vg,
+        "--master-lv",
+        paths.master_lv,
+        "--thinpool",
+        paths.thinpool_lv,
+        "--vm-name",
+        paths.vm_name,
+        "--mount-dir",
+        str(paths.mount_dir),
+    ]
+    if only_phases is not None:
+        cmd.extend(["--only", ",".join(only_phases)])
+    if args.refresh_clones is True:
+        cmd.append("--refresh-clones")
+    elif args.refresh_clones is False:
+        cmd.append("--no-refresh-clones")
+    if args.dry_run:
+        cmd.append("--dry-run")
+    if args.no_fstrim:
+        cmd.append("--no-fstrim")
+    if args.no_refresh_on_error:
+        cmd.append("--no-refresh-on-error")
+
+    _run_helper_command(cmd, env=nc.build_base_env({"PYTHONDONTWRITEBYTECODE": "1"}))
+    return {
+        "ok": True,
+        "unit": UPDATER_MANUAL_UNIT,
+        "mode": "transient",
+        "only": only_phases,
+        "dry_run": bool(args.dry_run),
+        "message": f"Started {UPDATER_MANUAL_UNIT} asynchronously.",
+    }
+
+
+def cmd_force_refresh(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    clones_tuple: tuple[str, ...] | None = None
+    if args.clones is not None:
+        clones_tuple = validate_clone_names(args.clones)
+    else:
+        watch_env = read_env_file(paths.watcher_config)
+        raw_clones = watch_env.get("WATCH_CLONES") or watch_env.get("CLONES") or ""
+        if raw_clones:
+            try:
+                clones_tuple = validate_clone_names(raw_clones)
+            except ApiError:
+                clones_tuple = nc.DEFAULT_CLONES
+        else:
+            clones_tuple = nc.DEFAULT_CLONES
+
+    require_privileged("force-refresh thin clones")
+
+    units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+    _check_busy_or_raise(paths, units)
+
+    if not shutil.which("systemd-run"):
+        raise ApiError(
+            "SYSTEMD_RUN_MISSING",
+            "'systemd-run' command is not available on this host.",
+        )
+
+    refresher = paths.repo_dir / "refresh_clones.py"
+    if not refresher.is_file():
+        raise ApiError("SCRIPT_MISSING", f"Required script not found: {refresher}")
+
+    nc.run_capture(["systemctl", "reset-failed", REFRESH_MANUAL_UNIT], timeout=10)
+
+    unit_base = REFRESH_MANUAL_UNIT[:-8]
+    cmd = [
+        "systemd-run",
+        f"--unit={unit_base}",
+        "--description=NAS Thin-Clone Refresh (Manual Cockpit Run)",
+        "--service-type=oneshot",
+        "--no-block",
+        f"--working-directory={paths.repo_dir}",
+        "--setenv=PYTHONDONTWRITEBYTECODE=1",
+        f"--setenv=PATH={nc.ENRICHED_PATH}",
+        "--property=TimeoutStartSec=0",
+        "--property=StandardOutput=journal",
+        "--property=StandardError=journal",
+        paths.python_bin,
+        str(refresher),
+        "--run-as",
+        paths.run_as_user,
+        "--lock-file",
+        str(paths.lock_file),
+        "--log-dir",
+        str(paths.log_dir),
+        "--vg",
+        paths.vg,
+        "--master-lv",
+        paths.master_lv,
+        "--thinpool",
+        paths.thinpool_lv,
+        "--vm-name",
+        paths.vm_name,
+        "--mount-dir",
+        str(paths.mount_dir),
+        "--clones",
+        ",".join(clones_tuple),
+    ]
+    if args.dry_run:
+        cmd.append("--dry-run")
+
+    _run_helper_command(cmd, env=nc.build_base_env({"PYTHONDONTWRITEBYTECODE": "1"}))
+    return {
+        "ok": True,
+        "unit": REFRESH_MANUAL_UNIT,
+        "clones": list(clones_tuple),
+        "dry_run": bool(args.dry_run),
+        "message": f"Started {REFRESH_MANUAL_UNIT} asynchronously.",
+    }
+
+
+def _classify_log_kind(filename: str) -> str:
+    if filename.startswith("update-"):
+        return "update"
+    if filename.startswith("refresh-"):
+        return "refresh"
+    if filename.startswith("manage-"):
+        return "manage"
+    return "other"
+
+
+def _resolve_safe_log_file(log_dir: Path, name: str) -> Path:
+    if not name or "/" in name or "\\" in name or ".." in name or not name.endswith(".log"):
+        raise ApiError(
+            "VALIDATION_ERROR",
+            f"Invalid log filename: {name!r}.",
+            exit_code=2,
+        )
+    if not log_dir.is_dir():
+        raise ApiError("NOT_FOUND", f"Log directory does not exist: {log_dir}")
+    resolved_dir = log_dir.resolve()
+    candidate = log_dir / name
+    try:
+        resolved_candidate = candidate.resolve(strict=True)
+    except OSError as exc:
+        raise ApiError("NOT_FOUND", f"Log file not found: {name}") from exc
+    if resolved_candidate.parent != resolved_dir or not resolved_candidate.is_file():
+        raise ApiError(
+            "VALIDATION_ERROR",
+            f"Log path resolves outside {log_dir}: {name!r}.",
+            exit_code=2,
+        )
+    return resolved_candidate
+
+
+def cmd_list_logs(paths: ApiPaths) -> dict[str, Any]:
+    if not paths.log_dir.is_dir():
+        return {"ok": True, "log_dir": str(paths.log_dir), "files": []}
+
+    resolved_dir = paths.log_dir.resolve()
+    rows: list[tuple[float, str, dict[str, Any]]] = []
+    try:
+        entries = list(paths.log_dir.iterdir())
+    except OSError as exc:
+        raise ApiError("IO_ERROR", f"Cannot list log directory {paths.log_dir}: {exc}") from exc
+
+    for entry in entries:
+        if entry.suffix != ".log":
+            continue
+        try:
+            resolved = entry.resolve(strict=True)
+            if resolved.parent != resolved_dir or not resolved.is_file():
+                continue
+            st = resolved.stat()
+        except OSError:
+            continue
+        mtime_iso = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).astimezone().isoformat(
+            timespec="seconds"
+        )
+        rows.append(
+            (
+                st.st_mtime,
+                entry.name,
+                {
+                    "name": entry.name,
+                    "kind": _classify_log_kind(entry.name),
+                    "size_bytes": st.st_size,
+                    "mtime_iso": mtime_iso,
+                    "mtime_epoch_ms": int(round(st.st_mtime * 1000.0)),
+                },
+            )
+        )
+
+    rows.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    files = [item[2] for item in rows[:DEFAULT_LOG_LIST_LIMIT]]
+    return {
+        "ok": True,
+        "log_dir": str(paths.log_dir),
+        "files": files,
+    }
+
+
+def cmd_read_log(paths: ApiPaths, name: str, tail: int) -> dict[str, Any]:
+    tail_clamped = max(1, min(5000, int(tail)))
+    log_path = _resolve_safe_log_file(paths.log_dir, name)
+    truncated = False
+
+    try:
+        size = log_path.stat().st_size
+        with log_path.open("rb") as fp:
+            if size > DEFAULT_LOG_MAX_BYTES:
+                fp.seek(-DEFAULT_LOG_MAX_BYTES, os.SEEK_END)
+                raw_bytes = fp.read()
+                truncated = True
+                nl = raw_bytes.find(b"\n")
+                if nl != -1:
+                    raw_bytes = raw_bytes[nl + 1 :]
+            else:
+                raw_bytes = fp.read()
+    except OSError as exc:
+        raise ApiError("IO_ERROR", f"Cannot read log file {name}: {exc}") from exc
+
+    text = raw_bytes.decode("utf-8", errors="replace")
+    all_lines = text.splitlines()
+    if len(all_lines) > tail_clamped:
+        all_lines = all_lines[-tail_clamped:]
+        truncated = True
+
+    return {
+        "ok": True,
+        "name": name,
+        "lines": len(all_lines),
+        "truncated": truncated,
+        "content": "\n".join(all_lines),
+    }
+
+
+def cmd_journal(unit: str, lines: int) -> dict[str, Any]:
+    if unit not in ALLOWED_JOURNAL_UNITS:
+        raise ApiError(
+            "VALIDATION_ERROR",
+            f"Unsupported unit {unit!r}. Allowed: {', '.join(ALLOWED_JOURNAL_UNITS)}.",
+            exit_code=2,
+        )
+    lines_clamped = max(1, min(2000, int(lines)))
+    if not shutil.which("journalctl"):
+        raise ApiError("NOT_FOUND", "'journalctl' command not found on this host.")
+
+    res = nc.run_capture(
+        ["journalctl", "-u", unit, "-n", str(lines_clamped), "--no-pager", "-o", "short-iso"],
+        timeout=20,
+    )
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or f"exit code {res.returncode}").strip()
+        raise ApiError("JOURNAL_FAILED", f"Failed to read journal for {unit}: {detail}")
+
+    return {
+        "ok": True,
+        "unit": unit,
+        "lines": lines_clamped,
+        "content": res.stdout.rstrip("\r\n"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# CLI Argument Parsing & Dispatch
+# ---------------------------------------------------------------------------
+
+
+class _CockpitArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser raising ApiError so `--cockpit` returns JSON even on parse errors."""
+
+    def error(self, message: str) -> None:
+        raise ApiError("VALIDATION_ERROR", message, exit_code=2)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = _CockpitArgumentParser(
+        description="Structured JSON backend CLI for the NAS Game Updater Cockpit plugin."
+    )
+    parser.add_argument(
+        "--cockpit",
+        action="store_true",
+        help="Always exit 0 after printing JSON for handled errors so Cockpit parses stdout cleanly",
+    )
+
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    subparsers.add_parser("status", help="Return full system, clone, schedule, and watcher JSON status")
+
+    p_val = subparsers.add_parser("validate-times", help="Validate and render schedule update times")
+    p_val.add_argument("--times", required=True, help="Comma-separated update times (24h or AM/PM)")
+
+    p_sched = subparsers.add_parser("save-schedule", help="Update schedule config or manage timer unit")
+    p_sched.add_argument("--times", default=None, help="Comma-separated local update times")
+    p_sched.add_argument(
+        "--auto-refresh-clones",
+        default=None,
+        help="Whether to refresh idle clones after updates (true/false)",
+    )
+    p_sched.add_argument(
+        "--action",
+        choices=("save", "install", "enable", "disable", "remove"),
+        default="save",
+        help="Schedule action (default: save)",
+    )
+
+    p_watch = subparsers.add_parser("save-watcher", help="Update watcher config or manage watcher service")
+    p_watch.add_argument("--disconnect-delay", default=None, help="Seconds disconnected before refresh (>= 0)")
+    p_watch.add_argument("--poll-interval", default=None, help="Seconds between iSCSI polls (> 0)")
+    p_watch.add_argument("--lock-retry-interval", default=None, help="Seconds between lock retries (> 0)")
+    p_watch.add_argument("--clones", default=None, help="Comma-separated LV clone names")
+    p_watch.add_argument(
+        "--action",
+        choices=("save", "install", "start", "stop", "restart", "enable", "disable", "remove"),
+        default="save",
+        help="Watcher action (default: save)",
+    )
+
+    p_update = subparsers.add_parser("force-update", help="Launch an immediate asynchronous game update run")
+    p_update.add_argument("--only", default=None, help="Comma-separated phases: hoyo,steam,fco,clones")
+    refresh_grp = p_update.add_mutually_exclusive_group()
+    refresh_grp.add_argument(
+        "--refresh-clones",
+        dest="refresh_clones",
+        action="store_const",
+        const=True,
+        default=None,
+        help="Force post-update idle-clone refresh",
+    )
+    refresh_grp.add_argument(
+        "--no-refresh-clones",
+        dest="refresh_clones",
+        action="store_const",
+        const=False,
+        help="Skip post-update idle-clone refresh",
+    )
+    p_update.add_argument("--dry-run", action="store_true", help="Run update orchestrator in --dry-run mode")
+    p_update.add_argument("--no-fstrim", action="store_true", help="Skip fstrim before unmounting")
+    p_update.add_argument(
+        "--no-refresh-on-error",
+        action="store_true",
+        help="Skip clone refresh if an updater reports an error",
+    )
+
+    p_refresh = subparsers.add_parser("force-refresh", help="Launch an immediate asynchronous idle-clone refresh")
+    p_refresh.add_argument("--clones", default=None, help="Comma-separated clone LV names (default: configured)")
+    p_refresh.add_argument("--dry-run", action="store_true", help="Run refresh_clones.py in --dry-run mode")
+
+    subparsers.add_parser("list-logs", help="List available timestamped run logs")
+
+    p_read = subparsers.add_parser("read-log", help="Read tail of a specific log file")
+    p_read.add_argument("--name", required=True, help="Log filename inside log directory")
+    p_read.add_argument("--tail", type=int, default=400, help="Number of trailing lines (default: 400)")
+
+    p_journal = subparsers.add_parser("journal", help="Read systemd journal entries for an allowlisted unit")
+    p_journal.add_argument("--unit", required=True, help="Systemd unit name")
+    p_journal.add_argument("--lines", type=int, default=200, help="Number of trailing journal lines (default: 200)")
+
+    return parser
+
+
+def dispatch(args: argparse.Namespace, paths: ApiPaths) -> dict[str, Any]:
+    cmd = args.command
+    if cmd == "status":
+        return cmd_status(paths)
+    if cmd == "validate-times":
+        return cmd_validate_times(args.times)
+    if cmd == "save-schedule":
+        return cmd_save_schedule(paths, args)
+    if cmd == "save-watcher":
+        return cmd_save_watcher(paths, args)
+    if cmd == "force-update":
+        return cmd_force_update(paths, args)
+    if cmd == "force-refresh":
+        return cmd_force_refresh(paths, args)
+    if cmd == "list-logs":
+        return cmd_list_logs(paths)
+    if cmd == "read-log":
+        return cmd_read_log(paths, args.name, args.tail)
+    if cmd == "journal":
+        return cmd_journal(args.unit, args.lines)
+    raise ApiError("UNKNOWN_COMMAND", f"Unsupported command: {cmd}", exit_code=2)
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    cockpit_mode = "--cockpit" in raw_argv
+    parser = build_arg_parser()
+
+    try:
+        args = parser.parse_args(raw_argv)
+        cockpit_mode = bool(args.cockpit)
+        paths = ApiPaths.from_env()
+        payload = dispatch(args, paths)
+        print(json.dumps(payload, indent=2))
+        return 0
+    except ApiError as exc:
+        print(json.dumps(exc.to_payload(), indent=2))
+        return 0 if cockpit_mode else exc.exit_code
+    except Exception as exc:  # pragma: no cover - defensive fallback
+        payload = ApiError("INTERNAL_ERROR", str(exc)).to_payload()
+        print(json.dumps(payload, indent=2))
+        return 0 if cockpit_mode else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

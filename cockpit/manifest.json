@@ -1,0 +1,29 @@
+{
+  "version": 0,
+  "requires": {
+    "cockpit": "215"
+  },
+  "menu": {
+    "index": {
+      "label": "NAS Game Updater",
+      "path": "index.html",
+      "order": 65,
+      "keywords": [
+        {
+          "matches": [
+            "nas",
+            "game",
+            "games",
+            "updater",
+            "steam",
+            "hoyo",
+            "fco",
+            "iscsi",
+            "clone",
+            "clones"
+          ]
+        }
+      ]
+    }
+  }
+}
