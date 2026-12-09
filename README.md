@@ -1,0 +1,100 @@
+# NAS Game Updater
+
+Automates **HoYoPlay**, **Steam**, and **FC Online** updates on a master LVM volume (`vg_raid0/lv_game_master`), then refreshes idle iSCSI thin clones (`lv_game_pc1..3`) without interrupting connected PCs.
+
+## How It Works
+
+1. **Linux Updates (`update_all_games.py`)**: Acquires `/run/lock/nas-game-updater.lock`, checks `tiny10` is `STOPPED` and thin pool `< 95%`, mounts `lv_game_master` (`ntfs3`), updates `hoyo/` and `SteamLibrary/` as `NAS_RUN_AS_USER`, then runs `fstrim`, `sync`, and unmounts.
+2. **FCO VM (`fco/update-fco.sh`)**: Confirms master LV is closed, boots Incus VM `tiny10` (`fco/fco_update.py`), and waits for clean shutdown.
+3. **Clone Refresh (`refresh_clones.py` + `clone_serving.py`)**: Recreates **idle** thin snapshots (preserving LIO/`tgt` WWNs and ACLs); skips connected (`ACTIVE`) clones.
+4. **Disconnect Watcher (`watch_clones.py`)**: Systemd daemon that refreshes a clone `5s` (default) after its client disconnects.
+
+## Prerequisites
+
+- **Linux NAS**: Python 3.10+ (stdlib only), `lvm2`, `kpartx`, `ntfs3` (or `ntfs-3g`), `targetcli-fb` (or `tgt`), `steamcmd`, `incus`, and `cockpit` (optional WebUI).
+  ```bash
+  sudo apt update && sudo apt install -y python3 lvm2 kpartx targetcli-fb steamcmd
+  ```
+  Ensure `NAS_RUN_AS_USER` can run `incus` (e.g., `incus-admin` group).
+- **LVM & iSCSI**: Thin pool `vg_raid0/thinpool_game` with `lv_game_master` (NTFS containing `hoyo/` and `SteamLibrary/`) and thin clones `lv_game_pc1..3`. Expose each clone in `targetcli` (repeat for `pc2`, `pc3`):
+  ```bash
+  sudo targetcli <<'EOF'
+  /backstores/block create name=game_pc1 dev=/dev/vg_raid0/lv_game_pc1
+  /iscsi create iqn.2026-01.lan.nas-host:game-pc1
+  /iscsi/iqn.2026-01.lan.nas-host:game-pc1/tpg1/luns create /backstores/block/game_pc1
+  /iscsi/iqn.2026-01.lan.nas-host:game-pc1/tpg1 set attribute authentication=0 generate_node_acls=1 demo_mode_write_protect=0 cache_dynamic_acls=0
+  saveconfig
+  EOF
+  sudo systemctl enable --now rtslib-fb-targetctl.service
+  ```
+  *(For multi-PC safety, set `generate_node_acls=0` and bind each PC's initiator IQN via `.../tpg1/acls create <iqn>`.)*
+- **Windows (`tiny10` VM & PC clients)**:
+  - Run `powercfg /h off` on Windows so shutdown leaves NTFS clean and logs out iSCSI.
+  - On `tiny10`: attach `lv_game_master`, map COM1 to `/tmp/fco_vm_status.log`, install Python + `pip install pyautogui opencv-python pillow`, and auto-run `fco/fco_update.py` at boot with `no_update.png`, `btn_update.png`, `msg_congrats.png` alongside it (adjust `GAME_PDATA_SYNC_DIR` if drive is not `E:`). Keep `tiny10` `STOPPED`.
+
+## Install
+
+1. **Configure `.env`**:
+   ```bash
+   cp .env.example .env && chmod 600 .env
+   # Edit .env: set NAS_RUN_AS_USER=<linux-user> and STEAM_USER=auto
+   ```
+2. **Build HoYo Sophon backend** (pick one; needs Rust/Cargo + `cmake`, `protobuf-compiler`, `libssl-dev` or .NET 8/9 SDK):
+   ```bash
+   ./hoyo_sophon/setup_backend.sh sophon-tools      # or: sophon-downloader
+   ```
+3. **Cache SteamCMD login** (once, as `NAS_RUN_AS_USER`):
+   ```bash
+   steamcmd +login <steam_username> +quit
+   ```
+4. **Install scheduled updates & disconnect watcher**:
+   ```bash
+   sudo ./install_schedule.sh          # Daily at 04:00, 06:00, 08:00 (--times / --cron supported)
+   sudo ./install_watcher.sh           # Refreshes clone 5s after disconnect (--disconnect-delay N)
+   ```
+   *(Do **not** install `hoyo_sophon/install_cron.sh` separately; `nas-game-updater.timer` coordinates all updaters safely.)*
+5. **Install Cockpit WebUI** *(optional)*:
+   ```bash
+   sudo ./cockpit/install_cockpit.sh   # Supports --user, --symlink, --remove
+   ```
+   Open **NAS Game Updater** in Cockpit and enable **Administrative Access** to run tasks or save settings.
+
+## Usage
+
+### Install / Manage Games (`manage_games.py`)
+Mounts `lv_game_master` safely, drops privileges to `NAS_RUN_AS_USER`, and unmounts cleanly on exit or `Ctrl+C`:
+```bash
+sudo ./manage_games.py                                    # Interactive menu (Steam + HoYo TUI)
+sudo ./manage_games.py --install-steam 730                # Install Steam AppID or DLC (comma-separated)
+sudo ./manage_games.py --install-hoyo nap_global --audio en-us,ja-jp
+```
+
+### Run Updates Manually (`update_all_games.py`)
+```bash
+sudo ./update_all_games.py --dry-run                      # Preflight checks only
+sudo ./update_all_games.py                                # Update HoYo + Steam + FCO + idle clones
+sudo ./update_all_games.py --only hoyo                    # Subset: hoyo, steam, fco, clones (--skip-clones)
+```
+
+### Clone Status & Refresh (`clone_serving.py`, `refresh_clones.py`)
+```bash
+sudo ./clone_serving.py status --include-master           # Show IDLE/ACTIVE state, targets, master status
+sudo ./refresh_clones.py                                  # Refresh idle clones (skips ACTIVE)
+sudo ./refresh_clones.py --clones lv_game_pc1             # Refresh one clone (--dry-run)
+```
+
+### Schedule, Watcher & Logs
+```bash
+./install_schedule.sh --show-schedule                     # Show schedule & timer status
+sudo ./install_schedule.sh --set-times 03:00,06:00,09:00  # Change times (24h or AM/PM)
+sudo ./install_schedule.sh --disable-clone-refresh --config-only
+sudo ./install_watcher.sh --config-only --disconnect-delay 10
+```
+- **Logs**: `journalctl -u nas-game-updater.service -n 200`, `journalctl -u nas-clone-watcher.service -f`, `./logs/`, and `fco/*.log`.
+- **Uninstall timers/services**: `sudo ./install_schedule.sh --remove` and `sudo ./install_watcher.sh --remove`.
+- **Standalone tools** *(only if `lv_game_master` is manually mounted)*: `./hoyo_sophon/hoyo_nas_updater.py --tui|--cli <dir>` and `./steamcmd/update_steam_library.py <SteamLibrary>`.
+
+## Defaults & Overrides
+
+Defaults: `vg_raid0`, `lv_game_master`, `thinpool_game`, `lv_game_pc1..3`, `tiny10`, `/mnt/game_master`, `hoyo/`, `SteamLibrary/`.  
+Override via CLI flags (`--vg`, `--master-lv`, `--thinpool`, `--clones`, `--vm-name`, `--mount-dir`, `--hoyo-subdir`, `--steam-subdir`, `--run-as`), `EXTRA_ARGS` in `install_*.sh`, `/etc/default/nas-*`, or `.env` (for `NAS_RUN_AS_USER`, `STEAM_USER`, `steamcmd/`, and Cockpit).
