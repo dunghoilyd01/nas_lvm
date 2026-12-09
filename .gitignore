@@ -4,3 +4,9 @@ __pycache__/
 *$py.class
 README.md
 GUIDE.md
+.env
+.env.*
+!.env.example
+logs/
+*.log
+hoyo_sophon/bin/

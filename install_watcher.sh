@@ -19,7 +19,7 @@
 #   journalctl -u nas-clone-watcher.service -f
 #
 # Optional environment overrides:
-#   RUN_AS_USER="nasuser"                                 # Non-root user passed to refresh_clones.py
+#   RUN_AS_USER=""                                          # Non-root user passed to refresh_clones.py (defaults to .env NAS_RUN_AS_USER / auto-detected)
 #   DISCONNECT_DELAY_SEC="5"                                # Seconds disconnected before refreshing clone (alias: DEBOUNCE_SEC)
 #   POLL_INTERVAL_SEC="2"                                   # Seconds between iSCSI session checks (alias: POLL_INTERVAL)
 #   LOCK_RETRY_SEC="15"                                     # Seconds between retries if shared lock is busy
@@ -39,7 +39,9 @@ UNIT_NAME="nas-clone-watcher"
 SERVICE_PATH="${SERVICE_PATH:-/etc/systemd/system/${UNIT_NAME}.service}"
 CONFIG_PATH="${CONFIG_PATH:-/etc/default/${UNIT_NAME}}"
 
-RUN_AS_USER="${RUN_AS_USER:-nasuser}"
+if [[ -z "${RUN_AS_USER:-}" ]]; then
+  RUN_AS_USER="$("$PYTHON_BIN" "$COMMON" --default-run-as)"
+fi
 EXTRA_ARGS="${EXTRA_ARGS:-}"
 
 validate_number() {
@@ -390,6 +392,7 @@ User=root
 WorkingDirectory=${SCRIPT_DIR}
 Environment="PYTHONDONTWRITEBYTECODE=1"
 Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/snap/bin"
+EnvironmentFile=-${SCRIPT_DIR}/.env
 EnvironmentFile=-${CONFIG_PATH}
 ExecStart=${PYTHON_BIN} ${WATCHER} --run-as ${RUN_AS_USER}${EXTRA_SUFFIX}
 Restart=on-failure

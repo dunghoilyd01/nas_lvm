@@ -55,6 +55,46 @@ SHARED_REDIST_APPIDS = frozenset({"228980"})
 APP_STATE_FULLY_INSTALLED = 4
 APP_STATE_SHARED_ONLY = 64
 
+_ENV_LINE_RE = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
+
+
+def _read_dotenv_var(key: str, default: str = "") -> str:
+    """Read a config value from `os.environ` first, then `.env` files, then `default`."""
+    env_val = os.environ.get(key, "").strip()
+    if env_val:
+        return env_val
+
+    if "NAS_ENV_FILE" in os.environ:
+        raw = os.environ.get("NAS_ENV_FILE", "").strip()
+        candidates = [Path(raw).expanduser()] if raw else []
+    else:
+        here = Path(__file__).resolve().parent
+        candidates = [here.parent / ".env", here / ".env"]
+
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            content = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in content.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            match = _ENV_LINE_RE.match(line.rstrip("\r"))
+            if not match or match.group(1) != key:
+                continue
+            val = match.group(2).strip()
+            if len(val) >= 2 and (
+                (val[0] == '"' and val[-1] == '"') or (val[0] == "'" and val[-1] == "'")
+            ):
+                val = val[1:-1]
+            val = val.strip()
+            if val:
+                return val
+    return default
+
 
 def is_clean_installed_state(state_flags: str) -> bool:
     """
@@ -2241,25 +2281,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "library_path",
         nargs="?",
-        default=os.environ.get("STEAM_LIBRARY_PATH"),
-        help="Path to the mounted SteamLibrary folder (or set STEAM_LIBRARY_PATH).",
+        default=_read_dotenv_var("STEAM_LIBRARY_PATH") or None,
+        help="Path to the mounted SteamLibrary folder (or set STEAM_LIBRARY_PATH in env/.env).",
     )
     parser.add_argument(
         "--steam-user",
-        default=os.environ.get("STEAM_USER") or "auto",
+        default=_read_dotenv_var("STEAM_USER", "auto"),
         help=(
             "Steam account username with cached credentials in SteamCMD, or 'auto' to "
-            "detect the cached login from SteamCMD config.vdf (or set STEAM_USER; default: auto)."
+            "detect the cached login from SteamCMD config.vdf (or set STEAM_USER in env/.env; default: auto)."
         ),
     )
     parser.add_argument(
         "--steamcmd",
-        default=os.environ.get("STEAMCMD_BIN"),
+        default=_read_dotenv_var("STEAMCMD_BIN") or None,
         help="Path to steamcmd.sh / steamcmd binary (auto-detected if omitted).",
     )
     parser.add_argument(
         "--steamcmd-root",
-        default=os.environ.get("STEAMCMD_ROOT"),
+        default=_read_dotenv_var("STEAMCMD_ROOT") or None,
         help="SteamCMD runtime root directory where its 'steamapps' symlink will be placed.",
     )
     parser.add_argument(

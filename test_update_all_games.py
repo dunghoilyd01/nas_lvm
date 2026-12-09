@@ -500,6 +500,9 @@ class TestUpdateAllGames(unittest.TestCase):
 
     def test_install_schedule_print_systemd_and_cron_and_times(self) -> None:
         installer = Path(__file__).resolve().parent / "install_schedule.sh"
+        repo_dir = Path(__file__).resolve().parent
+        dot_env = self.tmp_path / ".env"
+        dot_env.write_text("NAS_RUN_AS_USER=nasuser\n", encoding="utf-8")
         base_env = {
             k: v
             for k, v in os.environ.items()
@@ -512,8 +515,12 @@ class TestUpdateAllGames(unittest.TestCase):
                 "UPDATE_TIMES",
                 "ON_CALENDAR",
                 "CRON_SCHEDULE",
+                "RUN_AS_USER",
+                "NAS_RUN_AS_USER",
+                "NAS_ENV_FILE",
             }
         }
+        base_env["NAS_ENV_FILE"] = str(dot_env)
 
         res_sd = subprocess.run(
             ["bash", str(installer), "--print"],
@@ -524,10 +531,21 @@ class TestUpdateAllGames(unittest.TestCase):
         )
         self.assertIn("UPDATE_TIMES=04:00,06:00,08:00", res_sd.stdout)
         self.assertIn("AUTO_REFRESH_CLONES=true", res_sd.stdout)
+        self.assertIn(f"EnvironmentFile=-{repo_dir}/.env", res_sd.stdout)
         self.assertIn("EnvironmentFile=-/etc/default/nas-game-updater", res_sd.stdout)
         self.assertIn("OnCalendar=*-*-* 04,06,08:00:00", res_sd.stdout)
         self.assertIn("Persistent=false", res_sd.stdout)
         self.assertIn("update_all_games.py --run-as nasuser", res_sd.stdout)
+
+        # Explicit RUN_AS_USER env var overrides .env
+        res_override = subprocess.run(
+            ["bash", str(installer), "--print"],
+            env={**base_env, "RUN_AS_USER": "overrideuser"},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("update_all_games.py --run-as overrideuser", res_override.stdout)
 
         res_cron = subprocess.run(
             ["bash", str(installer), "--cron", "--print"],
@@ -575,6 +593,8 @@ class TestUpdateAllGames(unittest.TestCase):
 
     def test_install_schedule_config_only_and_post_install_updates(self) -> None:
         installer = Path(__file__).resolve().parent / "install_schedule.sh"
+        dot_env = self.tmp_path / "sched.env"
+        dot_env.write_text("NAS_RUN_AS_USER=nasuser\n", encoding="utf-8")
         base_env = {
             k: v
             for k, v in os.environ.items()
@@ -587,8 +607,12 @@ class TestUpdateAllGames(unittest.TestCase):
                 "UPDATE_TIMES",
                 "ON_CALENDAR",
                 "CRON_SCHEDULE",
+                "RUN_AS_USER",
+                "NAS_RUN_AS_USER",
+                "NAS_ENV_FILE",
             }
         }
+        base_env["NAS_ENV_FILE"] = str(dot_env)
 
         res_help = subprocess.run(
             ["bash", str(installer), "--help"],

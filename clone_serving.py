@@ -1446,7 +1446,7 @@ def _add_common_serving_flags(parser: argparse.ArgumentParser, *, is_subparser: 
     parser.add_argument(
         "--run-as",
         default=_default(nc.resolve_default_run_as()),
-        help="Non-root user used for Incus queries (default: nasuser)",
+        help="Non-root user used for Incus queries (default: from .env NAS_RUN_AS_USER / auto-detected)",
     )
 
 

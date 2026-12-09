@@ -5,7 +5,7 @@
 #   1. In Windows VM (tiny10): run `powercfg /h off` so shutdown leaves NTFS clean.
 #   2. In /etc/fstab (using NTFS partition UUID from `lsblk -f`):
 #        UUID=<NTFS_UUID>  /mnt/game_master  ntfs3  noauto,user,rw,uid=1000,gid=1000,dmask=002,fmask=113  0  0
-#   3. Make sure your normal user can run `incus list` (already confirmed working for nasuser).
+#   3. Make sure your normal user can run `incus list` (e.g., member of the `incus-admin` group).
 #
 # Usage:
 #   ./mount_and_sync.sh [/mnt/game_master] [HoYoPlay]

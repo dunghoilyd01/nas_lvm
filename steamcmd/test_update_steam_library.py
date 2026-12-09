@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end unit and PTY integration tests for update_steam_library.py."""
 
+import os
 from pathlib import Path
 import stat
 import sys
@@ -1070,6 +1071,29 @@ class TestSteamLibraryUpdater(unittest.TestCase):
             self.assertEqual(parsed.appid, "570")
             self.assertEqual(parsed.mounted_optional_dlcs, ("476580",))
             self.assertIn("476580", parsed.installed_dlc_appids)
+
+    def test_build_arg_parser_reads_dotenv_and_env_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            dot_env = Path(tmpdir) / ".env"
+            dot_env.write_text(
+                'STEAM_USER="dotenv_steam"\nSTEAM_LIBRARY_PATH=/mnt/test/SteamLibrary\n',
+                encoding="utf-8",
+            )
+            with patch.dict(os.environ, {"NAS_ENV_FILE": str(dot_env)}, clear=False):
+                os.environ.pop("STEAM_USER", None)
+                os.environ.pop("STEAM_LIBRARY_PATH", None)
+                args_dotenv = usl.build_arg_parser().parse_args([])
+                self.assertEqual(args_dotenv.steam_user, "dotenv_steam")
+                self.assertEqual(args_dotenv.library_path, "/mnt/test/SteamLibrary")
+
+                os.environ["STEAM_USER"] = "process_steam"
+                args_env = usl.build_arg_parser().parse_args([])
+                self.assertEqual(args_env.steam_user, "process_steam")
+
+            with patch.dict(os.environ, {"NAS_ENV_FILE": ""}, clear=False):
+                os.environ.pop("STEAM_USER", None)
+                args_none = usl.build_arg_parser().parse_args(["/tmp/lib"])
+                self.assertEqual(args_none.steam_user, "auto")
 
 
 if __name__ == "__main__":

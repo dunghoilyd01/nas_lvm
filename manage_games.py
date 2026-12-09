@@ -5,7 +5,7 @@ Interactive Game Drive Manager (`manage_games.py`)
 Safely mounts `vg_raid0/lv_game_master` on `/mnt/game_master` (after verifying
 `tiny10` is STOPPED and acquiring the shared updater lock), gives you an
 interactive menu to install or manage **Steam** and **HoYoPlay** games as
-`nasuser`, and ALWAYS cleanly flushes, unmounts `/mnt/game_master`, and
+the configured non-root user (`NAS_RUN_AS_USER`), and ALWAYS cleanly flushes, unmounts `/mnt/game_master`, and
 detaches `kpartx`/`losetup` partition mappings on exit (or Ctrl+C / SIGTERM / SIGHUP).
 
 Optionally offers to refresh idle iSCSI thin clones (`lv_game_pc1..3`) via
@@ -549,12 +549,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--run-as",
         default=nc.resolve_default_run_as(),
-        help="Non-root user running SteamCMD & HoYoPlay (default: nasuser)",
+        help="Non-root user running SteamCMD & HoYoPlay (default: from .env NAS_RUN_AS_USER / auto-detected)",
     )
     parser.add_argument(
         "--steam-user",
-        default=os.environ.get("STEAM_USER") or "auto",
-        help="Steam account username or 'auto' (default: auto)",
+        default=nc.resolve_env_value("STEAM_USER", "auto"),
+        help="Steam account username or 'auto' (default: from .env STEAM_USER or 'auto')",
     )
     parser.add_argument(
         "--lock-file",

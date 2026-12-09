@@ -77,8 +77,10 @@ class OrchestratorConfig:
     hoyo_subdir: str = DEFAULT_HOYO_SUBDIR
     steam_subdir: str = DEFAULT_STEAM_SUBDIR
     vm_name: str = DEFAULT_VM_NAME
-    run_as_user: str = DEFAULT_RUN_AS
-    steam_user: str = "auto"
+    run_as_user: str = field(default_factory=nc.resolve_default_run_as)
+    steam_user: str = field(
+        default_factory=lambda: nc.resolve_env_value("STEAM_USER", "auto")
+    )
     lock_file: Path = Path(DEFAULT_LOCK_FILE)
     log_dir: Path = SCRIPT_DIR / "logs"
     log_retention: int = DEFAULT_LOG_RETENTION
@@ -638,12 +640,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--run-as",
         default=nc.resolve_default_run_as(),
-        help="Non-root Linux user for HoYo, SteamCMD, and Incus (default: nasuser)",
+        help="Non-root Linux user for HoYo, SteamCMD, and Incus (default: from .env NAS_RUN_AS_USER / auto-detected)",
     )
     parser.add_argument(
         "--steam-user",
-        default=os.environ.get("STEAM_USER") or "auto",
-        help="SteamCMD account name or 'auto' to use cached SteamCMD login (default: auto)",
+        default=nc.resolve_env_value("STEAM_USER", "auto"),
+        help="SteamCMD account name or 'auto' to use cached login (default: from .env STEAM_USER or 'auto')",
     )
     parser.add_argument(
         "--only",

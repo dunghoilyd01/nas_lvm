@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
 import io
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -178,6 +179,71 @@ class TestNasCommon(unittest.TestCase):
             rc_bad = nc.main(["--normalize-times", "13PM"])
         self.assertEqual(rc_bad, 2)
         self.assertIn("Invalid", err.getvalue())
+
+    def test_dotenv_parsing_and_resolve_default_run_as(self) -> None:
+        dot_env = self.tmp_path / ".env"
+        dot_env.write_text(
+            "# comment line\n"
+            "\n"
+            'NAS_RUN_AS_USER="nasuser"\n'
+            "export STEAM_USER='steam_from_env'\n"
+            "EMPTY_VAR=\n",
+            encoding="utf-8",
+        )
+        parsed = nc.parse_env_file(dot_env)
+        self.assertEqual(
+            parsed,
+            {
+                "NAS_RUN_AS_USER": "nasuser",
+                "STEAM_USER": "steam_from_env",
+                "EMPTY_VAR": "",
+            },
+        )
+        self.assertEqual(nc.parse_env_file(self.tmp_path / "missing.env"), {})
+
+        # Precedence: os.environ > .env > default
+        with patch.dict(
+            os.environ,
+            {"NAS_ENV_FILE": str(dot_env), "STEAM_USER": ""},
+            clear=False,
+        ):
+            self.assertEqual(nc.resolve_env_value("STEAM_USER", "auto"), "steam_from_env")
+            self.assertEqual(nc.resolve_env_value("UNSET_KEY", "fallback"), "fallback")
+
+            os.environ["STEAM_USER"] = "process_user"
+            self.assertEqual(nc.resolve_env_value("STEAM_USER", "auto"), "process_user")
+            self.assertEqual(nc.resolve_default_run_as(preferred=""), "nasuser")
+
+            os.environ["NAS_RUN_AS_USER"] = "env_override_user"
+            self.assertEqual(nc.resolve_default_run_as(preferred=""), "env_override_user")
+
+            # CLI flags read .env and env overrides consistently
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = nc.main(["--default-run-as"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(buf.getvalue().strip(), "env_override_user")
+
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = nc.main(["--get-env", "STEAM_USER"])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(buf2.getvalue().strip(), "process_user")
+
+        # Disabling .env via NAS_ENV_FILE="" falls back to SUDO_USER / dir owner
+        with patch.dict(os.environ, {"NAS_ENV_FILE": ""}, clear=False):
+            os.environ.pop("NAS_RUN_AS_USER", None)
+            os.environ.pop("RUN_AS_USER", None)
+            os.environ["SUDO_USER"] = "root"
+            with patch("nas_common.pwd.getpwuid", return_value=type("PW", (), {"pw_name": "dir_owner"})()):
+                self.assertEqual(nc.resolve_default_run_as(preferred=""), "dir_owner")
+
+        # load_dotenv respects override flag
+        with patch.dict(os.environ, {"NAS_ENV_FILE": str(dot_env), "STEAM_USER": "keep_me"}, clear=False):
+            nc.load_dotenv(override=False)
+            self.assertEqual(os.environ["STEAM_USER"], "keep_me")
+            nc.load_dotenv(override=True)
+            self.assertEqual(os.environ["STEAM_USER"], "steam_from_env")
 
 
 if __name__ == "__main__":

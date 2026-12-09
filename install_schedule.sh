@@ -23,7 +23,7 @@
 #   sudo ./install_schedule.sh --cron --remove
 #
 # Optional environment overrides:
-#   RUN_AS_USER="nasuser"                # Non-root user for HoYo, SteamCMD, and Incus
+#   RUN_AS_USER=""                         # Non-root user (defaults to .env NAS_RUN_AS_USER / auto-detected)
 #   UPDATE_TIMES="04:00,06:00,08:00"       # Comma-separated local update times (24h or AM/PM, e.g. "4AM,6:30AM,8AM")
 #   ON_CALENDAR="*-*-* 04,06,08:00:00"     # Raw systemd OnCalendar override (used if UPDATE_TIMES/--times unset)
 #   CRON_SCHEDULE="0 4,6,8 * * *"          # Raw cron schedule override (used if UPDATE_TIMES/--times unset)
@@ -45,7 +45,9 @@ TIMER_PATH="${TIMER_PATH:-/etc/systemd/system/${UNIT_NAME}.timer}"
 CONFIG_PATH="${CONFIG_PATH:-/etc/default/${UNIT_NAME}}"
 
 DEFAULT_UPDATE_TIMES="04:00,06:00,08:00"
-RUN_AS_USER="${RUN_AS_USER:-nasuser}"
+if [[ -z "${RUN_AS_USER:-}" ]]; then
+  RUN_AS_USER="$("$PYTHON_BIN" "$COMMON" --default-run-as)"
+fi
 EXTRA_ARGS="${EXTRA_ARGS:-}"
 
 ENV_UPDATE_TIMES="${UPDATE_TIMES:-}"
@@ -431,6 +433,7 @@ User=root
 WorkingDirectory=${SCRIPT_DIR}
 Environment="PYTHONDONTWRITEBYTECODE=1"
 Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/snap/bin"
+EnvironmentFile=-${SCRIPT_DIR}/.env
 EnvironmentFile=-${CONFIG_PATH}
 ExecStart=${PYTHON_BIN} ${ORCHESTRATOR} --run-as ${RUN_AS_USER}${EXTRA_SUFFIX}
 TimeoutStartSec=0

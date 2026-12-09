@@ -46,15 +46,18 @@ DEFAULT_MOUNT_DIR = "/mnt/game_master"
 DEFAULT_HOYO_SUBDIR = "hoyo"
 DEFAULT_STEAM_SUBDIR = "SteamLibrary"
 DEFAULT_VM_NAME = "tiny10"
-DEFAULT_RUN_AS = "nasuser"
+DEFAULT_RUN_AS = ""
 DEFAULT_LOCK_FILE = "/run/lock/nas-game-updater.lock"
 DEFAULT_MAX_POOL_DATA_PCT = 95.0
 DEFAULT_MAX_POOL_META_PCT = 95.0
 DEFAULT_LOG_RETENTION = 30
 DEFAULT_UPDATE_TIMES = ("04:00", "06:00", "08:00")
 DEFAULT_DISCONNECT_DEBOUNCE_SEC = 5.0
+ENV_FILE_VAR = "NAS_ENV_FILE"
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_ENV_FILE = SCRIPT_DIR / ".env"
+_ENV_LINE_RE = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
 
 
 class SafetyAbortError(RuntimeError):
@@ -302,9 +305,89 @@ def lookup_user_info(username: str) -> tuple[int, int, str]:
     return pw.pw_uid, pw.pw_gid, pw.pw_dir
 
 
-def resolve_default_run_as(preferred: str = DEFAULT_RUN_AS) -> str:
-    """Resolve non-root user for HoYo/Steam/Incus (preferred -> sudo user -> dir owner)."""
-    env_user = os.environ.get("NAS_RUN_AS_USER", "").strip()
+def parse_env_file(path: Path) -> dict[str, str]:
+    """Parse KEY=VALUE pairs from a `.env` or EnvironmentFile without mutating os.environ."""
+    if not path.is_file():
+        return {}
+    try:
+        content = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return {}
+
+    values: dict[str, str] = {}
+    for line in content.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        match = _ENV_LINE_RE.match(line.rstrip("\r"))
+        if not match:
+            continue
+        key, raw = match.group(1), match.group(2).strip()
+        if len(raw) >= 2 and (
+            (raw[0] == '"' and raw[-1] == '"') or (raw[0] == "'" and raw[-1] == "'")
+        ):
+            raw = raw[1:-1]
+        values[key] = raw
+    return values
+
+
+def get_dotenv_path(env_file: Path | None = None) -> Path | None:
+    """Resolve the active `.env` path (`NAS_ENV_FILE=''` disables `.env` lookup)."""
+    if env_file is not None:
+        return env_file
+    if ENV_FILE_VAR in os.environ:
+        raw = os.environ.get(ENV_FILE_VAR, "").strip()
+        return Path(raw).expanduser() if raw else None
+    return DEFAULT_ENV_FILE
+
+
+def load_dotenv(path: Path | None = None, *, override: bool = False) -> dict[str, str]:
+    """Load variables from `.env` into `os.environ` on explicit request."""
+    target = get_dotenv_path(path)
+    if target is None:
+        return {}
+    parsed = parse_env_file(target)
+    for k, v in parsed.items():
+        if override or k not in os.environ:
+            os.environ[k] = v
+    return parsed
+
+
+def resolve_env_value(
+    key: str,
+    default: str = "",
+    *,
+    env_file: Path | None = None,
+    aliases: Sequence[str] = (),
+) -> str:
+    """Resolve a configuration value from process env first, then `.env`, then `default`."""
+    keys = (key, *aliases)
+    for k in keys:
+        val = os.environ.get(k, "").strip()
+        if val:
+            return val
+    target = get_dotenv_path(env_file)
+    if target is not None:
+        parsed = parse_env_file(target)
+        for k in keys:
+            val = parsed.get(k, "").strip()
+            if val:
+                return val
+    return default
+
+
+def resolve_default_run_as(
+    preferred: str = DEFAULT_RUN_AS,
+    *,
+    env_file: Path | None = None,
+) -> str:
+    """Resolve non-root user for HoYo/Steam/Incus (.env / NAS_RUN_AS_USER -> sudo user -> dir owner)."""
+    env_user = resolve_env_value(
+        "NAS_RUN_AS_USER",
+        "",
+        env_file=env_file,
+        aliases=("RUN_AS_USER",),
+    )
     if env_user:
         return env_user
     for candidate in (preferred, os.environ.get("SUDO_USER", "").strip()):
@@ -836,6 +919,16 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         metavar="TIMES",
         help="Print 5-field cron schedule expressions (one per line)",
     )
+    group.add_argument(
+        "--default-run-as",
+        action="store_true",
+        help="Print resolved non-root user (from NAS_RUN_AS_USER / .env / auto-detection)",
+    )
+    group.add_argument(
+        "--get-env",
+        metavar="KEY",
+        help="Print configuration value from environment or .env (empty if unset)",
+    )
     return parser
 
 
@@ -853,6 +946,10 @@ def main(argv: list[str] | None = None) -> int:
             times = parse_schedule_times(args.cron_schedules)
             for expr in format_cron_schedules(times):
                 print(expr)
+        elif args.default_run_as:
+            print(resolve_default_run_as())
+        elif args.get_env is not None:
+            print(resolve_env_value(args.get_env))
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2

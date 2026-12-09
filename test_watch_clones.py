@@ -310,136 +310,145 @@ class SessionQueryAndLockTests(unittest.TestCase):
 
     def test_install_watcher_print_flags_and_config_only_lifecycle(self):
         script = Path(__file__).resolve().parent / "install_watcher.sh"
-        base_env = {
-            k: v
-            for k, v in os.environ.items()
-            if k
-            not in {
-                "DISCONNECT_DELAY_SEC",
-                "DEBOUNCE_SEC",
-                "POLL_INTERVAL_SEC",
-                "POLL_INTERVAL",
-                "LOCK_RETRY_SEC",
-                "WATCH_CLONES",
-                "CONFIG_PATH",
-                "SERVICE_PATH",
+        repo_dir = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as env_tmp:
+            dot_env = Path(env_tmp) / ".env"
+            dot_env.write_text("NAS_RUN_AS_USER=nasuser\n", encoding="utf-8")
+            base_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k
+                not in {
+                    "DISCONNECT_DELAY_SEC",
+                    "DEBOUNCE_SEC",
+                    "POLL_INTERVAL_SEC",
+                    "POLL_INTERVAL",
+                    "LOCK_RETRY_SEC",
+                    "WATCH_CLONES",
+                    "CONFIG_PATH",
+                    "SERVICE_PATH",
+                    "RUN_AS_USER",
+                    "NAS_RUN_AS_USER",
+                    "NAS_ENV_FILE",
+                }
             }
-        }
+            base_env["NAS_ENV_FILE"] = str(dot_env)
 
-        res_help = subprocess.run(
-            ["bash", str(script), "--help"],
-            env=base_env,
-            text=True,
-            capture_output=True,
-            check=True,
-        )
-        self.assertIn("--disconnect-delay", res_help.stdout)
-        self.assertIn("DISCONNECT_DELAY_SEC", res_help.stdout)
-
-        res = subprocess.run(
-            ["bash", str(script), "--print"],
-            env=base_env,
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        self.assertEqual(res.returncode, 0, msg=res.stderr)
-        self.assertIn("[Unit]", res.stdout)
-        self.assertIn("watch_clones.py", res.stdout)
-        self.assertIn("DISCONNECT_DELAY_SEC=5", res.stdout)
-        self.assertIn("EnvironmentFile=-/etc/default/nas-clone-watcher", res.stdout)
-        self.assertIn("WantedBy=multi-user.target", res.stdout)
-
-        res_custom = subprocess.run(
-            [
-                "bash",
-                str(script),
-                "--print",
-                "--disconnect-delay",
-                "12",
-                "--clones",
-                "lv_game_pc1,lv_game_pc2",
-            ],
-            env=base_env,
-            text=True,
-            capture_output=True,
-            check=True,
-        )
-        self.assertIn("DISCONNECT_DELAY_SEC=12", res_custom.stdout)
-        self.assertIn("WATCH_CLONES=lv_game_pc1,lv_game_pc2", res_custom.stdout)
-
-        res_bad = subprocess.run(
-            ["bash", str(script), "--print", "--disconnect-delay", "-1"],
-            env=base_env,
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        self.assertNotEqual(res_bad.returncode, 0)
-        self.assertIn("must be >= 0", res_bad.stderr)
-
-        # --config-only create/preserve/update lifecycle with mocked active systemctl restart
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            cfg_path = tmp_path / "default" / "nas-clone-watcher"
-            svc_path = tmp_path / "systemd" / "nas-clone-watcher.service"
-            svc_path.parent.mkdir(parents=True)
-            svc_path.write_text("EnvironmentFile=-\n", encoding="utf-8")
-
-            bin_dir = tmp_path / "bin"
-            bin_dir.mkdir()
-            sys_log = tmp_path / "systemctl.log"
-            fake_systemctl = bin_dir / "systemctl"
-            fake_systemctl.write_text(
-                f"#!/usr/bin/env bash\n"
-                f"printf '%s\\n' \"$*\" >> {str(sys_log)!r}\n"
-                f"if [[ \"$1\" == \"is-active\" ]]; then exit 0; fi\n"
-                f"exit 0\n",
-                encoding="utf-8",
-            )
-            fake_systemctl.chmod(0o755)
-
-            env = {
-                **base_env,
-                "CONFIG_PATH": str(cfg_path),
-                "SERVICE_PATH": str(svc_path),
-                "PATH": f"{bin_dir}:{base_env.get('PATH', '')}",
-            }
-
-            subprocess.run(
-                ["bash", str(script), "--config-only"],
-                env=env,
-                capture_output=True,
+            res_help = subprocess.run(
+                ["bash", str(script), "--help"],
+                env=base_env,
                 text=True,
+                capture_output=True,
                 check=True,
             )
-            self.assertIn("DISCONNECT_DELAY_SEC=5", cfg_path.read_text(encoding="utf-8"))
+            self.assertIn("--disconnect-delay", res_help.stdout)
+            self.assertIn("DISCONNECT_DELAY_SEC", res_help.stdout)
 
-            cfg_path.write_text("# Keep me\nCUSTOM_FLAG=hello\nDISCONNECT_DELAY_SEC=5\n", encoding="utf-8")
-            subprocess.run(
-                ["bash", str(script), "--config-only"],
-                env=env,
-                capture_output=True,
+            res = subprocess.run(
+                ["bash", str(script), "--print"],
+                env=base_env,
                 text=True,
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertIn("[Unit]", res.stdout)
+            self.assertIn("watch_clones.py --run-as nasuser", res.stdout)
+            self.assertIn("DISCONNECT_DELAY_SEC=5", res.stdout)
+            self.assertIn(f"EnvironmentFile=-{repo_dir}/.env", res.stdout)
+            self.assertIn("EnvironmentFile=-/etc/default/nas-clone-watcher", res.stdout)
+            self.assertIn("WantedBy=multi-user.target", res.stdout)
+
+            res_custom = subprocess.run(
+                [
+                    "bash",
+                    str(script),
+                    "--print",
+                    "--disconnect-delay",
+                    "12",
+                    "--clones",
+                    "lv_game_pc1,lv_game_pc2",
+                ],
+                env=base_env,
+                text=True,
+                capture_output=True,
                 check=True,
             )
-            self.assertEqual(
-                cfg_path.read_text(encoding="utf-8"),
-                "# Keep me\nCUSTOM_FLAG=hello\nDISCONNECT_DELAY_SEC=5\n",
-            )
+            self.assertIn("DISCONNECT_DELAY_SEC=12", res_custom.stdout)
+            self.assertIn("WATCH_CLONES=lv_game_pc1,lv_game_pc2", res_custom.stdout)
 
-            res_upd = subprocess.run(
-                ["bash", str(script), "--config-only", "--disconnect-delay", "14"],
-                env=env,
-                capture_output=True,
+            res_bad = subprocess.run(
+                ["bash", str(script), "--print", "--disconnect-delay", "-1"],
+                env=base_env,
                 text=True,
-                check=True,
+                capture_output=True,
+                check=False,
             )
-            updated = cfg_path.read_text(encoding="utf-8")
-            self.assertIn("CUSTOM_FLAG=hello", updated)
-            self.assertIn("DISCONNECT_DELAY_SEC=14", updated)
-            self.assertIn("Restarted nas-clone-watcher.service", res_upd.stdout)
-            self.assertIn("restart nas-clone-watcher.service", sys_log.read_text(encoding="utf-8"))
+            self.assertNotEqual(res_bad.returncode, 0)
+            self.assertIn("must be >= 0", res_bad.stderr)
+
+            # --config-only create/preserve/update lifecycle with mocked active systemctl restart
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                cfg_path = tmp_path / "default" / "nas-clone-watcher"
+                svc_path = tmp_path / "systemd" / "nas-clone-watcher.service"
+                svc_path.parent.mkdir(parents=True)
+                svc_path.write_text("EnvironmentFile=-\n", encoding="utf-8")
+
+                bin_dir = tmp_path / "bin"
+                bin_dir.mkdir()
+                sys_log = tmp_path / "systemctl.log"
+                fake_systemctl = bin_dir / "systemctl"
+                fake_systemctl.write_text(
+                    f"#!/usr/bin/env bash\n"
+                    f"printf '%s\\n' \"$*\" >> {str(sys_log)!r}\n"
+                    f"if [[ \"$1\" == \"is-active\" ]]; then exit 0; fi\n"
+                    f"exit 0\n",
+                    encoding="utf-8",
+                )
+                fake_systemctl.chmod(0o755)
+
+                env = {
+                    **base_env,
+                    "CONFIG_PATH": str(cfg_path),
+                    "SERVICE_PATH": str(svc_path),
+                    "PATH": f"{bin_dir}:{base_env.get('PATH', '')}",
+                }
+
+                subprocess.run(
+                    ["bash", str(script), "--config-only"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertIn("DISCONNECT_DELAY_SEC=5", cfg_path.read_text(encoding="utf-8"))
+
+                cfg_path.write_text("# Keep me\nCUSTOM_FLAG=hello\nDISCONNECT_DELAY_SEC=5\n", encoding="utf-8")
+                subprocess.run(
+                    ["bash", str(script), "--config-only"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertEqual(
+                    cfg_path.read_text(encoding="utf-8"),
+                    "# Keep me\nCUSTOM_FLAG=hello\nDISCONNECT_DELAY_SEC=5\n",
+                )
+
+                res_upd = subprocess.run(
+                    ["bash", str(script), "--config-only", "--disconnect-delay", "14"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                updated = cfg_path.read_text(encoding="utf-8")
+                self.assertIn("CUSTOM_FLAG=hello", updated)
+                self.assertIn("DISCONNECT_DELAY_SEC=14", updated)
+                self.assertIn("Restarted nas-clone-watcher.service", res_upd.stdout)
+                self.assertIn("restart nas-clone-watcher.service", sys_log.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

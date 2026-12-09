@@ -3,7 +3,7 @@
 iSCSI Disconnect Watcher & Auto-Clone Refresher (`watch_clones.py`)
 ===================================================================
 Lightweight daemon designed to run under systemd (`nas-clone-watcher.service`)
-on `nas-host`.
+on the NAS host.
 
 Monitors active iSCSI sessions (via `clone_serving.py`) for each configured LVM
 thin clone (`lv_game_pc1`, `lv_game_pc2`, `lv_game_pc3`):
@@ -320,7 +320,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--run-as",
         default=nc.resolve_default_run_as(),
-        help="Non-root Linux user passed to refresh_clones.py (default: nasuser)",
+        help="Non-root Linux user passed to refresh_clones.py (default: from .env NAS_RUN_AS_USER / auto-detected)",
     )
     parser.add_argument(
         "--lock-file",

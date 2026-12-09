@@ -321,7 +321,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--run-as",
         default=nc.resolve_default_run_as(),
-        help="Non-root Linux user for Incus queries (default: nasuser)",
+        help="Non-root Linux user for Incus queries (default: from .env NAS_RUN_AS_USER / auto-detected)",
     )
     parser.add_argument(
         "--max-pool-data-pct",
