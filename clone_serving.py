@@ -1,0 +1,1614 @@
+#!/usr/bin/env python3
+"""
+LVM Clone Serving Logic & CLI (`clone_serving.py`)
+==================================================
+Manages iSCSI / block serving state for existing LVM thin clones
+(`lv_game_pc1`, `lv_game_pc2`, `lv_game_pc3`) and `lv_game_master`:
+
+  - Auto-discovers LIO (`targetcli-fb` / `rtslib_fb` / configfs) and `tgt`
+    (`tgtadm`) targets exposing configured LVM clones.
+  - Reports per-clone serving state (`IDLE` as default when no client session
+    is connected, `ACTIVE` when an initiator session is logged in).
+  - Detects block/DM/loop/iSCSI/process holders on LVM volumes and verifies
+    master quiescence before host mounts, VM runs, or clone refreshes.
+  - Safely detaches and re-attaches LIO / `tgt` LUNs and backstores around
+    maintenance or snapshot refreshes while preserving exact WWNs, storage
+    attributes, NodeACL MappedLUN isolation, and SCSI ID/SN metadata.
+
+Note: This module manages serving state, discovery, and quiescence for existing
+iSCSI targets; it does not modify LVM thin snapshots or update game files.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+import inspect
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+import time
+from typing import Any
+
+# Avoid writing root-owned __pycache__/*.pyc inside the user's repo when invoked via sudo/systemd
+if os.geteuid() == 0:
+    sys.dont_write_bytecode = True
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import nas_common as nc
+
+CLONE_STATE_IDLE = "IDLE"
+CLONE_STATE_ACTIVE = "ACTIVE"
+
+DEFAULT_CONFIGFS_ROOT = Path("/sys/kernel/config/target")
+
+
+@dataclass
+class LioMappedLunSpec:
+    initiator_wwn: str
+    mapped_lun: int
+    write_protect: bool
+
+
+@dataclass
+class LioLunSpec:
+    target_wwn: str
+    fabric: str
+    tpg_tag: int
+    lun_index: int
+    mapped_luns: list[LioMappedLunSpec] = field(default_factory=list)
+
+
+@dataclass
+class LioStorageBackup:
+    plugin: str  # "block" or "fileio"
+    name: str
+    dev: str
+    wwn: str | None
+    readonly: bool = False
+    write_back: bool = False
+    attributes: dict[str, Any] = field(default_factory=dict)
+    luns: list[LioLunSpec] = field(default_factory=list)
+
+
+@dataclass
+class TgtLunSpec:
+    tid: int
+    target_iqn: str
+    lun: int
+    backing_store: str
+    scsi_id: str | None = None
+    scsi_sn: str | None = None
+    active_sessions: list[str] = field(default_factory=list)
+
+
+@dataclass
+class CloneServingStatus:
+    """Serving status snapshot for a single LVM thin clone."""
+
+    clone_lv: str
+    vg: str = nc.DEFAULT_VG
+    backend: str = "standalone"  # "lio" | "tgt" | "standalone"
+    state: str = CLONE_STATE_IDLE
+    active_sessions: tuple[str, ...] = ()
+    targets: tuple[str, ...] = ()
+    lv_exists: bool = False
+    lv_active: bool = False
+    lv_open: bool = False
+    lv_attr: str = ""
+
+    @property
+    def is_idle(self) -> bool:
+        return self.state == CLONE_STATE_IDLE and not self.active_sessions
+
+    @property
+    def is_connected(self) -> bool:
+        return bool(self.active_sessions)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "clone_lv": self.clone_lv,
+            "vg": self.vg,
+            "backend": self.backend,
+            "state": self.state,
+            "active_sessions": list(self.active_sessions),
+            "targets": list(self.targets),
+            "lv_exists": self.lv_exists,
+            "lv_active": self.lv_active,
+            "lv_open": self.lv_open,
+            "lv_attr": self.lv_attr,
+        }
+
+
+@dataclass
+class ServingConfig:
+    vg: str = nc.DEFAULT_VG
+    master_lv: str = nc.DEFAULT_MASTER_LV
+    clones: tuple[str, ...] = nc.DEFAULT_CLONES
+    mount_dir: Path = Path(nc.DEFAULT_MOUNT_DIR)
+    vm_name: str = nc.DEFAULT_VM_NAME
+    run_as_user: str = field(default_factory=nc.resolve_default_run_as)
+    dry_run: bool = False
+
+    @property
+    def master_dev_path(self) -> str:
+        return f"/dev/{self.vg}/{self.master_lv}"
+
+
+# ---------------------------------------------------------------------------
+# LIO / tgt Discovery & Active Session Inspection
+# ---------------------------------------------------------------------------
+
+
+def _call_with_supported_kwargs(callable_obj: Any, *args: Any, **kwargs: Any) -> Any:
+    """Invoke callable passing only kwargs accepted by its signature (rtslib-fb version safe)."""
+    try:
+        sig = inspect.signature(callable_obj)
+        params = sig.parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if has_var_kw:
+            filtered = kwargs
+        else:
+            filtered = {k: v for k, v in kwargs.items() if k in params}
+    except (TypeError, ValueError):
+        filtered = kwargs
+    return callable_obj(*args, **filtered)
+
+
+def _import_rtslib() -> Any | None:
+    try:
+        import rtslib_fb  # type: ignore[import-not-found]
+
+        return rtslib_fb
+    except ImportError:
+        return None
+
+
+def normalize_clone_backing_dev(dev_path: str, vg: str, clone_lv: str) -> str:
+    """
+    Replace ephemeral `/dev/dm-<N>` device paths (whose kernel minor can change across
+    `lvremove` + `lvcreate`) with the stable `/dev/<vg>/<clone_lv>` symlink.
+    """
+    stable = f"/dev/{vg}/{clone_lv}"
+    if re.match(r"^/dev/dm-\d+$", dev_path.strip()):
+        return stable
+    return dev_path
+
+
+def _extract_mapped_tpg_lun_index(ml: Any) -> int | None:
+    try:
+        return int(ml.tpg_lun.lun)
+    except AttributeError:
+        try:
+            return int(ml.tpg_lun)
+        except (TypeError, ValueError):
+            return None
+
+
+def check_lio_tpg_active_sessions(
+    target_wwn: str,
+    tpg_tag: int,
+    configfs_root: Path = DEFAULT_CONFIGFS_ROOT,
+    node_acls: list[Any] | None = None,
+) -> list[str]:
+    """
+    Detect active LIO iSCSI sessions on a target/TPG across ALL mechanisms:
+      1. Configfs `tpgt_<tag>/dynamic_sessions` (catches demo-mode generate_node_acls=1!)
+      2. Configfs `tpgt_<tag>/acls/*/info` (catches static ACL sessions)
+      3. Configfs `fabric_statistics/iscsi_instance/sessions` (kernel numeric session counter)
+      4. `rtslib_fb` `node_acl.session` (when node_acls are supplied)
+    """
+    active: list[str] = []
+    target_dir = configfs_root / "iscsi" / target_wwn
+    tpg_dir = target_dir / f"tpgt_{tpg_tag}"
+
+    # 1. Dynamic (demo-mode) sessions
+    dyn_txt = nc.read_text_safe(tpg_dir / "dynamic_sessions")
+    if dyn_txt:
+        for line in dyn_txt.splitlines():
+            line = line.strip()
+            if line:
+                active.append(f"dynamic:{line}")
+
+    # 2. Static ACL session info
+    acls_dir = tpg_dir / "acls"
+    if acls_dir.is_dir():
+        try:
+            for acl_entry in sorted(acls_dir.iterdir()):
+                info_txt = nc.read_text_safe(acl_entry / "info")
+                if not info_txt:
+                    continue
+                if "No active iSCSI Session" in info_txt:
+                    continue
+                if "Session State:" in info_txt or "LOGGED_IN" in info_txt:
+                    active.append(f"acl:{acl_entry.name}")
+        except OSError:
+            pass
+
+    # 3. Kernel fabric statistics session counter
+    sess_count_txt = nc.read_text_safe(
+        target_dir / "fabric_statistics" / "iscsi_instance" / "sessions"
+    )
+    if sess_count_txt.isdigit() and int(sess_count_txt) > 0 and not active:
+        active.append(f"fabric_sessions:{sess_count_txt}")
+
+    # 4. rtslib_fb NodeACL.session fallback
+    if node_acls:
+        for acl in node_acls:
+            try:
+                if getattr(acl, "session", None):
+                    tag = f"rtslib:{getattr(acl, 'node_wwn', 'initiator')}"
+                    if tag not in active:
+                        active.append(tag)
+            except Exception:
+                pass
+
+    return active
+
+
+def parse_tgtadm_targets(output: str) -> list[TgtLunSpec]:
+    """Parse `tgtadm --lld iscsi --op show --mode target` output into LUN descriptors."""
+    luns: list[TgtLunSpec] = []
+    cur_tid: int | None = None
+    cur_iqn = ""
+    cur_sessions: list[str] = []
+    in_nexus = False
+    cur_lun: int | None = None
+    cur_backing = ""
+    cur_scsi_id: str | None = None
+    cur_scsi_sn: str | None = None
+
+    def flush_lun() -> None:
+        nonlocal cur_lun, cur_backing, cur_scsi_id, cur_scsi_sn
+        if cur_tid is not None and cur_lun is not None and cur_backing and cur_backing != "None":
+            luns.append(
+                TgtLunSpec(
+                    tid=cur_tid,
+                    target_iqn=cur_iqn,
+                    lun=cur_lun,
+                    backing_store=cur_backing,
+                    scsi_id=cur_scsi_id,
+                    scsi_sn=cur_scsi_sn,
+                    active_sessions=list(cur_sessions),
+                )
+            )
+        cur_lun = None
+        cur_backing = ""
+        cur_scsi_id = None
+        cur_scsi_sn = None
+
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        m_tgt = re.match(r"^Target\s+(\d+):\s+(\S+)", line)
+        if m_tgt:
+            flush_lun()
+            cur_tid = int(m_tgt.group(1))
+            cur_iqn = m_tgt.group(2)
+            cur_sessions = []
+            in_nexus = False
+            continue
+
+        if line.startswith("I_T nexus information:"):
+            flush_lun()
+            in_nexus = True
+            continue
+        if (
+            line.startswith("LUN information:")
+            or line.startswith("Account information:")
+            or line.startswith("ACL information:")
+        ):
+            flush_lun()
+            in_nexus = False
+            continue
+
+        if in_nexus and line.startswith("I_T nexus:"):
+            cur_sessions.append(line)
+            continue
+
+        m_lun = re.match(r"^LUN:\s+(\d+)", line)
+        if m_lun:
+            flush_lun()
+            cur_lun = int(m_lun.group(1))
+            continue
+
+        if cur_lun is not None:
+            if line.startswith("Backing store path:"):
+                cur_backing = line.split(":", 1)[1].strip()
+            elif line.startswith("SCSI ID:"):
+                cur_scsi_id = line.split(":", 1)[1].strip()
+            elif line.startswith("SCSI SN:"):
+                cur_scsi_sn = line.split(":", 1)[1].strip()
+
+    flush_lun()
+    return luns
+
+
+def _inspect_lio_clones(
+    vg: str,
+    clones: tuple[str, ...],
+    rtslib_mod: Any,
+    configfs_root: Path = DEFAULT_CONFIGFS_ROOT,
+) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """
+    Traverse LIO storage objects and targets in a single `RTSRoot` pass.
+    Returns `(sessions_by_clone, targets_by_clone)`.
+    """
+    sessions_by_clone: dict[str, list[str]] = {c: [] for c in clones}
+    targets_by_clone: dict[str, list[str]] = {c: [] for c in clones}
+    clone_id_sets = {c: nc.clone_dev_identities(vg, c) for c in clones}
+
+    root = rtslib_mod.RTSRoot()
+
+    # Map each LIO storage object (plugin, name) -> matching clone LV name(s)
+    so_to_clones: dict[tuple[str, str], list[str]] = {}
+    for so in list(root.storage_objects):
+        udev_path = getattr(so, "udev_path", None)
+        if not udev_path:
+            continue
+        so_ids = nc.canonical_dev_identities(str(udev_path))
+        matched = [c for c, c_ids in clone_id_sets.items() if c_ids & so_ids]
+        if matched:
+            plugin = str(getattr(so, "plugin", ""))
+            name = str(getattr(so, "name", ""))
+            key = (plugin, name)
+            so_to_clones[key] = matched
+            for c in matched:
+                if not targets_by_clone[c]:
+                    targets_by_clone[c].append(f"{plugin}/{name}")
+
+    if not so_to_clones:
+        return sessions_by_clone, targets_by_clone
+
+    # Reset target list for clones that have actual TPG LUN attachments so we display target/tpg
+    attached_clones: set[str] = set()
+    for target in list(root.targets):
+        for tpg in list(target.tpgs):
+            tpg_clones: set[str] = set()
+            for lun in list(tpg.luns):
+                lun_so = getattr(lun, "storage_object", None)
+                if lun_so is None:
+                    continue
+                key = (str(getattr(lun_so, "plugin", "")), str(getattr(lun_so, "name", "")))
+                for c in so_to_clones.get(key, ()):
+                    tpg_clones.add(c)
+
+            if not tpg_clones:
+                continue
+
+            tpg_label = f"{target.wwn}/tpg{int(tpg.tag)}"
+            for c in tpg_clones:
+                if c not in attached_clones:
+                    targets_by_clone[c] = []
+                    attached_clones.add(c)
+                if tpg_label not in targets_by_clone[c]:
+                    targets_by_clone[c].append(tpg_label)
+
+            node_acls = list(getattr(tpg, "node_acls", []))
+            sessions = check_lio_tpg_active_sessions(
+                target_wwn=str(target.wwn),
+                tpg_tag=int(tpg.tag),
+                configfs_root=configfs_root,
+                node_acls=node_acls,
+            )
+            if sessions:
+                label = f"{tpg_label} ({', '.join(sessions)})"
+                for c in tpg_clones:
+                    if label not in sessions_by_clone[c]:
+                        sessions_by_clone[c].append(label)
+
+    return sessions_by_clone, targets_by_clone
+
+
+def query_clone_sessions_lio(
+    vg: str,
+    clones: tuple[str, ...],
+    rtslib_mod: Any | None = None,
+    configfs_root: Path = DEFAULT_CONFIGFS_ROOT,
+) -> dict[str, list[str]] | None:
+    """
+    Query active LIO iSCSI sessions for each clone LV in a single RTSRoot pass.
+    Returns None if `rtslib_fb` is unavailable.
+    """
+    if rtslib_mod is None:
+        rtslib_mod = _import_rtslib()
+    if rtslib_mod is None:
+        return None
+    sessions_by_clone, _targets = _inspect_lio_clones(
+        vg, clones, rtslib_mod, configfs_root=configfs_root
+    )
+    return sessions_by_clone
+
+
+def _inspect_tgt_clones(
+    vg: str,
+    clones: tuple[str, ...],
+) -> tuple[dict[str, list[str]], dict[str, list[str]]] | None:
+    if not shutil.which("tgtadm"):
+        return None
+    res = nc.run_capture(
+        ["tgtadm", "--lld", "iscsi", "--op", "show", "--mode", "target"],
+        timeout=15,
+    )
+    if res.returncode != 0:
+        return None
+
+    luns = parse_tgtadm_targets(res.stdout)
+    sessions_by_clone: dict[str, list[str]] = {c: [] for c in clones}
+    targets_by_clone: dict[str, list[str]] = {c: [] for c in clones}
+    clone_id_sets = {c: nc.clone_dev_identities(vg, c) for c in clones}
+
+    for lun in luns:
+        lun_ids = nc.canonical_dev_identities(lun.backing_store)
+        for c, c_ids in clone_id_sets.items():
+            if c_ids & lun_ids:
+                tgt_label = f"tgt:{lun.target_iqn} (tid={lun.tid}/lun={lun.lun})"
+                if tgt_label not in targets_by_clone[c]:
+                    targets_by_clone[c].append(tgt_label)
+                if lun.active_sessions:
+                    sess_label = f"tgt:{lun.target_iqn} ({', '.join(lun.active_sessions)})"
+                    if sess_label not in sessions_by_clone[c]:
+                        sessions_by_clone[c].append(sess_label)
+    return sessions_by_clone, targets_by_clone
+
+
+def query_clone_sessions_tgt(
+    vg: str,
+    clones: tuple[str, ...],
+) -> dict[str, list[str]] | None:
+    """Fallback query for `tgtd` (`tgtadm`) active I_T nexus sessions."""
+    inspected = _inspect_tgt_clones(vg, clones)
+    if inspected is None:
+        return None
+    return inspected[0]
+
+
+def query_all_clone_sessions(
+    vg: str,
+    clones: tuple[str, ...],
+    rtslib_mod: Any | None = None,
+    configfs_root: Path = DEFAULT_CONFIGFS_ROOT,
+) -> dict[str, list[str]]:
+    """
+    Query active iSCSI sessions for all configured clones across LIO (primary)
+    and `tgtadm` (fallback).
+    """
+    lio = query_clone_sessions_lio(vg, clones, rtslib_mod=rtslib_mod, configfs_root=configfs_root)
+    if lio is not None:
+        return lio
+    tgt = query_clone_sessions_tgt(vg, clones)
+    if tgt is not None:
+        return tgt
+    return {c: [] for c in clones}
+
+
+def get_clone_serving_statuses(
+    vg: str,
+    clones: tuple[str, ...],
+    rtslib_mod: Any | None = None,
+    configfs_root: Path = DEFAULT_CONFIGFS_ROOT,
+) -> dict[str, CloneServingStatus]:
+    """
+    Discover serving backend, target attachment(s), LVM state, and session
+    state (`IDLE` by default, `ACTIVE` when a client session is connected)
+    for every configured clone.
+    """
+    statuses: dict[str, CloneServingStatus] = {}
+    for c in clones:
+        lv_info = nc.get_lv_info(vg, c)
+        statuses[c] = CloneServingStatus(
+            clone_lv=c,
+            vg=vg,
+            backend="standalone",
+            state=CLONE_STATE_IDLE,
+            lv_exists=lv_info is not None,
+            lv_active=bool(lv_info and lv_info.is_active),
+            lv_open=bool(lv_info and lv_info.is_open),
+            lv_attr=lv_info.attr if lv_info else "",
+        )
+
+    effective_rtslib = rtslib_mod if rtslib_mod is not None else _import_rtslib()
+    lio_targets: dict[str, list[str]] = {}
+    lio_sessions: dict[str, list[str]] = {}
+    if effective_rtslib is not None and (rtslib_mod is not None or configfs_root.is_dir()):
+        lio_sessions, lio_targets = _inspect_lio_clones(
+            vg, clones, effective_rtslib, configfs_root=configfs_root
+        )
+        for c in clones:
+            if lio_targets.get(c):
+                sessions = tuple(lio_sessions.get(c, ()))
+                statuses[c].backend = "lio"
+                statuses[c].targets = tuple(lio_targets[c])
+                statuses[c].active_sessions = sessions
+                statuses[c].state = CLONE_STATE_ACTIVE if sessions else CLONE_STATE_IDLE
+
+    unmatched = tuple(c for c in clones if statuses[c].backend == "standalone")
+    if unmatched:
+        tgt_inspected = _inspect_tgt_clones(vg, unmatched)
+        if tgt_inspected is not None:
+            tgt_sessions, tgt_targets = tgt_inspected
+            for c in unmatched:
+                if tgt_targets.get(c):
+                    sessions = tuple(tgt_sessions.get(c, ()))
+                    statuses[c].backend = "tgt"
+                    statuses[c].targets = tuple(tgt_targets[c])
+                    statuses[c].active_sessions = sessions
+                    statuses[c].state = CLONE_STATE_ACTIVE if sessions else CLONE_STATE_IDLE
+
+    return statuses
+
+
+# ---------------------------------------------------------------------------
+# Holder Inspection & Master Volume Quiescence
+# ---------------------------------------------------------------------------
+
+
+def find_lio_backstore_holders(
+    vg: str,
+    lv: str,
+    configfs_root: Path = DEFAULT_CONFIGFS_ROOT,
+) -> list[tuple[str, str]]:
+    """Return [(hba/name, udev_path)] for LIO configfs backstores referencing `<vg>/<lv>`."""
+    core_dir = configfs_root / "core"
+    if not core_dir.is_dir():
+        return []
+    target_ids = nc.clone_dev_identities(vg, lv)
+    found: list[tuple[str, str]] = []
+    try:
+        hba_dirs = sorted(core_dir.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+    for hba_dir in hba_dirs:
+        if not hba_dir.is_dir():
+            continue
+        try:
+            so_dirs = sorted(hba_dir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for so_dir in so_dirs:
+            if not so_dir.is_dir():
+                continue
+            udev_path = nc.read_text_safe(so_dir / "udev_path")
+            if udev_path and (target_ids & nc.canonical_dev_identities(udev_path)):
+                found.append((f"{hba_dir.name}/{so_dir.name}", udev_path))
+    return found
+
+
+def find_tgt_holders(vg: str, lv: str) -> list[str]:
+    """Return list of tgt LUN descriptions referencing `<vg>/<lv>`."""
+    if not shutil.which("tgtadm"):
+        return []
+    res = nc.run_capture(["tgtadm", "--lld", "iscsi", "--op", "show", "--mode", "target"], timeout=10)
+    if res.returncode != 0:
+        return []
+    target_ids = nc.clone_dev_identities(vg, lv)
+    return [
+        f"tid={spec.tid}/lun={spec.lun} ({spec.target_iqn})"
+        for spec in parse_tgtadm_targets(res.stdout)
+        if target_ids & nc.canonical_dev_identities(spec.backing_store)
+    ]
+
+
+def inspect_lv_holders(
+    vg: str,
+    lv: str,
+    sys_block_root: Path = Path("/sys/block"),
+    configfs_root: Path = DEFAULT_CONFIGFS_ROOT,
+    proc_root: Path = Path("/proc"),
+) -> nc.OpenLvHolders:
+    """Read-only inspection of mounts, DM/kpartx maps, loops, iSCSI backstores, and processes holding `<vg>/<lv>`."""
+    dev_path = f"/dev/{vg}/{lv}"
+    dm_holders = nc.find_sysfs_dm_holders(dev_path, sys_block_root=sys_block_root)
+    loop_devs = nc.find_loop_holders(vg, lv, sys_block_root=sys_block_root)
+
+    mounts = list(nc.find_mounted_children(dev_path))
+    seen_mounts = set(mounts)
+    for loop_dev, _backing in loop_devs:
+        for item in nc.find_mounted_children(loop_dev):
+            if item not in seen_mounts:
+                seen_mounts.add(item)
+                mounts.append(item)
+
+    lio_backstores = find_lio_backstore_holders(vg, lv, configfs_root=configfs_root)
+    tgt_luns = find_tgt_holders(vg, lv)
+
+    proc_targets = [dev_path, nc.lv_mapper_path(vg, lv)]
+    for dm_name, kernel_name in dm_holders:
+        proc_targets.append(f"/dev/{kernel_name}")
+        proc_targets.append(f"/dev/mapper/{dm_name}")
+    for loop_dev, _backing in loop_devs:
+        proc_targets.append(loop_dev)
+    processes = nc.find_process_holders(proc_targets, proc_root=proc_root)
+
+    return nc.OpenLvHolders(
+        mounts=mounts,
+        dm_holders=dm_holders,
+        loop_devs=loop_devs,
+        lio_backstores=lio_backstores,
+        tgt_luns=tgt_luns,
+        processes=processes,
+    )
+
+
+def format_open_lv_error(
+    vg: str,
+    lv: str,
+    attr: str,
+    vm_name: str = nc.DEFAULT_VM_NAME,
+    holders: nc.OpenLvHolders | None = None,
+) -> str:
+    """Build an actionable diagnostic message explaining why `<vg>/<lv>` is open."""
+    dev_path = f"/dev/{vg}/{lv}"
+    info = holders if holders is not None else inspect_lv_holders(vg, lv)
+    base = f"Master LV {vg}/{lv} is currently open (attr={attr})."
+
+    if not info.any_found:
+        return (
+            f"{base} No userspace/DM/loop/iSCSI holder was automatically identified. "
+            f"Ensure {vm_name} is stopped and inspect active holders with: "
+            f"`sudo lsblk {dev_path}`, `sudo dmsetup ls --tree`, `sudo losetup -a`, "
+            f"`sudo targetcli ls /backstores`, and `sudo lsof {dev_path}` "
+            f"(if stale kpartx maps remain, run `sudo kpartx -dvs {dev_path}`)."
+        )
+
+    details: list[str] = []
+    hints: list[str] = []
+
+    if info.mounts:
+        desc = ", ".join(f"{d}->{m}" for d, m in info.mounts)
+        details.append(f"mounted: {desc}")
+        mnt_args = " ".join(m for _, m in info.mounts)
+        hints.append(f"unmount first (`sudo umount {mnt_args}`)")
+
+    if info.dm_holders:
+        desc = ", ".join(f"{name} (/dev/{kern})" for name, kern in info.dm_holders)
+        details.append(f"dm-holder: {desc}")
+        escaped_prefix = f"{vg.replace('-', '--')}-{lv.replace('-', '--')}"
+        if any(name.startswith(escaped_prefix) for name, _ in info.dm_holders):
+            hints.append(f"detach partition maps (`sudo kpartx -dvs {dev_path}`)")
+        else:
+            dm_names = " ".join(name for name, _ in info.dm_holders)
+            hints.append(f"remove DM holder(s) (`sudo dmsetup remove {dm_names}`)")
+
+    if info.loop_devs:
+        desc = ", ".join(f"{loop} ({backing})" for loop, backing in info.loop_devs)
+        details.append(f"loop: {desc}")
+        loop_args = " ".join(loop for loop, _ in info.loop_devs)
+        hints.append(f"detach loop device(s) (`sudo losetup -d {loop_args}`)")
+
+    if info.lio_backstores:
+        desc = ", ".join(name for name, _ in info.lio_backstores)
+        details.append(f"lio-backstore: {desc}")
+        hints.append(
+            f"remove the LIO backstore pointing to {vg}/{lv} in `targetcli` "
+            "(only thin clones should be exposed via iSCSI)"
+        )
+
+    if info.tgt_luns:
+        details.append(f"tgt-lun: {', '.join(info.tgt_luns)}")
+        hints.append(f"remove the tgt LUN referencing {vg}/{lv} via `tgtadm`")
+
+    if info.processes:
+        desc = ", ".join(f"{comm} (pid {pid})" for pid, comm, _ in info.processes)
+        details.append(f"process: {desc}")
+        hints.append(f"stop the process(es) holding {dev_path} (e.g. VM '{vm_name}' or disk tool)")
+
+    return f"{base} Detected holder(s): {'; '.join(details)}. Remediation: {'; '.join(hints)}."
+
+
+def verify_master_quiescent(
+    cfg: Any,
+    allow_dry_run_lio_open: bool = False,
+) -> None:
+    """Ensure tiny10 is STOPPED and lv_game_master is completely unmounted & closed."""
+    vm_state = nc.get_incus_vm_state(cfg.vm_name, cfg.run_as_user)
+    if vm_state != "STOPPED":
+        raise nc.SafetyAbortError(
+            f"VM '{cfg.vm_name}' is in state '{vm_state}' (expected 'STOPPED')."
+        )
+    if nc.is_mountpoint(cfg.mount_dir):
+        raise nc.SafetyAbortError(f"Host mountpoint {cfg.mount_dir} is still mounted.")
+    mounted_kids = nc.find_mounted_children(cfg.master_dev_path)
+    if mounted_kids:
+        desc = ", ".join(f"{d}->{m}" for d, m in mounted_kids)
+        raise nc.SafetyAbortError(f"Master LV {cfg.master_dev_path} still has mounts: {desc}")
+    lv_info = nc.get_lv_info(cfg.vg, cfg.master_lv)
+    if lv_info is None:
+        raise nc.SafetyAbortError(f"Master LV {cfg.vg}/{cfg.master_lv} not found.")
+    if lv_info.is_open:
+        if getattr(cfg, "dry_run", False) and allow_dry_run_lio_open:
+            holders = inspect_lv_holders(cfg.vg, cfg.master_lv)
+            only_lio = (
+                bool(holders.lio_backstores)
+                and not holders.mounts
+                and not holders.dm_holders
+                and not holders.loop_devs
+                and not holders.tgt_luns
+                and not holders.processes
+            )
+            if only_lio:
+                return
+        raise nc.SafetyAbortError(
+            format_open_lv_error(
+                cfg.vg,
+                cfg.master_lv,
+                lv_info.attr,
+                vm_name=cfg.vm_name,
+            )
+        )
+
+
+# ---------------------------------------------------------------------------
+# LIO / tgt Detach & Re-Attach Serving Primitives
+# ---------------------------------------------------------------------------
+
+
+def collect_lio_backups_for_lv(
+    vg: str,
+    lv_name: str,
+    rtslib_mod: Any,
+    configfs_root: Path = DEFAULT_CONFIGFS_ROOT,
+) -> tuple[list[tuple[Any, list[Any], LioStorageBackup]], list[str]]:
+    """
+    Find all LIO storage objects referencing `<vg>/<lv_name>`, collect full backup
+    specs (including WWN, attributes, LUNs, and NodeACL MappedLUNs), and detect any
+    active iSCSI sessions across attached TPGs.
+    """
+    root = rtslib_mod.RTSRoot()
+    target_ids = nc.clone_dev_identities(vg, lv_name)
+
+    matched_sos: list[Any] = []
+    for so in list(root.storage_objects):
+        udev_path = getattr(so, "udev_path", None)
+        if not udev_path:
+            continue
+        if target_ids & nc.canonical_dev_identities(str(udev_path)):
+            matched_sos.append(so)
+
+    if not matched_sos:
+        return [], []
+
+    # Build a lookup of all LUNs attached to each storage object by traversing
+    # root.targets -> target.tpgs -> tpg.luns (works across all rtslib-fb versions).
+    luns_by_so: dict[tuple[str, str], list[tuple[Any, Any, Any]]] = {}
+    for target in list(root.targets):
+        for tpg in list(target.tpgs):
+            for lun in list(tpg.luns):
+                lun_so = getattr(lun, "storage_object", None)
+                if lun_so is None:
+                    continue
+                key = (str(getattr(lun_so, "plugin", "")), str(getattr(lun_so, "name", "")))
+                luns_by_so.setdefault(key, []).append((target, tpg, lun))
+
+    backups: list[tuple[Any, list[Any], LioStorageBackup]] = []
+    active_reasons: list[str] = []
+
+    for so in matched_sos:
+        so_dump = so.dump() if hasattr(so, "dump") else {}
+        plugin = str(getattr(so, "plugin", so_dump.get("plugin", "block")))
+        name = str(getattr(so, "name", so_dump.get("name", "")))
+        raw_dev = str(getattr(so, "udev_path", so_dump.get("dev", f"/dev/{vg}/{lv_name}")))
+        dev = normalize_clone_backing_dev(raw_dev, vg, lv_name)
+        wwn = getattr(so, "wwn", so_dump.get("wwn"))
+        readonly = bool(so_dump.get("readonly", False))
+        write_back = bool(so_dump.get("write_back", False))
+        attrs = (
+            dict(so_dump.get("attributes", {}))
+            if isinstance(so_dump.get("attributes"), dict)
+            else {}
+        )
+
+        attached_entries = luns_by_so.get((plugin, name), [])
+        attached_lun_objs: list[Any] = []
+        lun_specs: list[LioLunSpec] = []
+        for target, tpg, lun in attached_entries:
+            attached_lun_objs.append(lun)
+            fabric = target.fabric_module.name
+            target_wwn = target.wwn
+            tpg_tag = int(tpg.tag)
+            lun_idx = int(lun.lun)
+
+            node_acls = list(getattr(tpg, "node_acls", []))
+            sessions = check_lio_tpg_active_sessions(
+                target_wwn=target_wwn,
+                tpg_tag=tpg_tag,
+                configfs_root=configfs_root,
+                node_acls=node_acls,
+            )
+            if sessions:
+                active_reasons.append(f"{target_wwn}/tpg{tpg_tag} ({', '.join(sessions)})")
+
+            mapped: list[LioMappedLunSpec] = []
+            for acl in node_acls:
+                for ml in list(getattr(acl, "mapped_luns", [])):
+                    try:
+                        ml_tpg_lun = int(ml.tpg_lun.lun)
+                    except AttributeError:
+                        ml_tpg_lun = int(ml.tpg_lun)
+                    if ml_tpg_lun == lun_idx:
+                        mapped.append(
+                            LioMappedLunSpec(
+                                initiator_wwn=str(acl.node_wwn),
+                                mapped_lun=int(ml.mapped_lun),
+                                write_protect=bool(getattr(ml, "write_protect", False)),
+                            )
+                        )
+
+            lun_specs.append(
+                LioLunSpec(
+                    target_wwn=target_wwn,
+                    fabric=fabric,
+                    tpg_tag=tpg_tag,
+                    lun_index=lun_idx,
+                    mapped_luns=mapped,
+                )
+            )
+
+        backups.append(
+            (
+                so,
+                attached_lun_objs,
+                LioStorageBackup(
+                    plugin=plugin,
+                    name=name,
+                    dev=dev,
+                    wwn=str(wwn) if wwn else None,
+                    readonly=readonly,
+                    write_back=write_back,
+                    attributes=attrs,
+                    luns=lun_specs,
+                ),
+            )
+        )
+
+    return backups, active_reasons
+
+
+def restore_lio_storage_object(
+    rtslib_mod: Any,
+    spec: LioStorageBackup,
+    logger: nc.RunLogger,
+    log_prefix: str = "[CLONE]",
+) -> None:
+    if spec.plugin == "block":
+        so = _call_with_supported_kwargs(
+            rtslib_mod.BlockStorageObject,
+            name=spec.name,
+            dev=spec.dev,
+            wwn=spec.wwn,
+            readonly=spec.readonly,
+        )
+    elif spec.plugin == "fileio":
+        so = _call_with_supported_kwargs(
+            rtslib_mod.FileIOStorageObject,
+            name=spec.name,
+            dev=spec.dev,
+            wwn=spec.wwn,
+            write_back=spec.write_back,
+        )
+    else:
+        raise RuntimeError(f"Unsupported LIO backstore plugin '{spec.plugin}' for {spec.name}")
+
+    if spec.wwn and getattr(so, "wwn", None) != spec.wwn:
+        try:
+            so.wwn = spec.wwn
+        except Exception:
+            pass
+
+    for attr_name, attr_val in spec.attributes.items():
+        try:
+            so.set_attribute(attr_name, str(attr_val))
+        except Exception:
+            pass
+
+    # Re-attach LUNs and ACL MappedLUNs
+    root = rtslib_mod.RTSRoot()
+    tpg_index: dict[tuple[str, str, int], Any] = {}
+    for target in list(root.targets):
+        for tpg in list(target.tpgs):
+            tpg_index[(target.fabric_module.name, target.wwn, int(tpg.tag))] = tpg
+
+    for lun_spec in spec.luns:
+        tpg = tpg_index.get((lun_spec.fabric, lun_spec.target_wwn, lun_spec.tpg_tag))
+        if tpg is None:
+            raise RuntimeError(
+                f"TPG {lun_spec.fabric}/{lun_spec.target_wwn}/tpg{lun_spec.tpg_tag} not found."
+            )
+        new_lun = rtslib_mod.LUN(tpg, storage_object=so, lun=lun_spec.lun_index)
+        logger.log(
+            f"{log_prefix} Re-attached LUN {new_lun.lun} -> {lun_spec.target_wwn}/tpg{lun_spec.tpg_tag}"
+        )
+
+        # Reconcile NodeACL MappedLUNs: when LIO auto_add_mapped_luns=1 (default) is active
+        # on a multi-ACL TPG, `LUN(tpg, ...)` auto-maps the new LUN into EVERY NodeACL on the
+        # TPG. Prune any unsolicited mappings for `lun_spec.lun_index` so one PC's writable
+        # clone LUN never leaks into another PC's NodeACL, then restore desired mappings.
+        wanted_by_wwn: dict[str, dict[int, LioMappedLunSpec]] = {}
+        for ml_spec in lun_spec.mapped_luns:
+            wanted_by_wwn.setdefault(ml_spec.initiator_wwn, {})[ml_spec.mapped_lun] = ml_spec
+
+        for acl in list(getattr(tpg, "node_acls", [])):
+            wwn = str(acl.node_wwn)
+            wanted_for_acl = wanted_by_wwn.get(wwn, {})
+
+            for ml in list(getattr(acl, "mapped_luns", [])):
+                if _extract_mapped_tpg_lun_index(ml) != lun_spec.lun_index:
+                    continue
+                if int(ml.mapped_lun) not in wanted_for_acl and hasattr(ml, "delete"):
+                    ml.delete()
+
+            for mapped_idx, ml_spec in wanted_for_acl.items():
+                existing_ml = None
+                for ml in list(getattr(acl, "mapped_luns", [])):
+                    if (
+                        int(ml.mapped_lun) == mapped_idx
+                        and _extract_mapped_tpg_lun_index(ml) == lun_spec.lun_index
+                    ):
+                        existing_ml = ml
+                        break
+                if existing_ml is not None:
+                    try:
+                        existing_ml.write_protect = ml_spec.write_protect
+                    except Exception:
+                        pass
+                else:
+                    _call_with_supported_kwargs(
+                        rtslib_mod.MappedLUN,
+                        acl,
+                        mapped_lun=ml_spec.mapped_lun,
+                        tpg_lun=lun_spec.lun_index,
+                        write_protect=ml_spec.write_protect,
+                    )
+
+
+class MasterIscsiQuiesce:
+    """
+    If `vg_raid0/lv_game_master` is exported via an LIO iSCSI backstore (for example,
+    an admin target for `admin-pc`), verify zero active iSCSI sessions exist,
+    temporarily detach the LUN + backstore across host-mount / VM-update / clone-refresh
+    phases (without overwriting saveconfig.json while detached), and re-attach it with
+    its exact original WWN, attributes, and ACL MappedLUNs on exit.
+    """
+
+    def __init__(
+        self,
+        cfg: Any,
+        logger: nc.RunLogger,
+        rtslib_mod: Any | None = None,
+        configfs_root: Path = DEFAULT_CONFIGFS_ROOT,
+    ) -> None:
+        self.cfg = cfg
+        self.logger = logger
+        self._explicit_rtslib = rtslib_mod
+        self._rtslib_mod: Any | None = None
+        self.configfs_root = configfs_root
+        self._detached: list[LioStorageBackup] = []
+        self._lio_save_needed = False
+        self.dry_run_would_detach = False
+        self.restore_errors: list[str] = []
+
+    @property
+    def has_detached(self) -> bool:
+        return bool(self._detached)
+
+    def mark_lio_save_needed(self) -> None:
+        """Record that LIO configfs was modified (e.g. clone refresh) and needs saveconfig after restore."""
+        self._lio_save_needed = True
+
+    def __enter__(self) -> MasterIscsiQuiesce:
+        rtslib_mod = self._explicit_rtslib if self._explicit_rtslib is not None else _import_rtslib()
+        if rtslib_mod is None or not self.configfs_root.is_dir():
+            return self
+        self._rtslib_mod = rtslib_mod
+
+        backups, active_reasons = collect_lio_backups_for_lv(
+            self.cfg.vg,
+            self.cfg.master_lv,
+            rtslib_mod,
+            configfs_root=self.configfs_root,
+        )
+        if not backups:
+            return self
+
+        if active_reasons:
+            detail = "; ".join(active_reasons)
+            raise nc.SafetyAbortError(
+                f"Master LV {self.cfg.vg}/{self.cfg.master_lv} has active LIO iSCSI session(s): "
+                f"{detail}. Disconnect the iSCSI client before mounting or updating."
+            )
+
+        so_names = ", ".join(spec.name for _, _, spec in backups)
+        if getattr(self.cfg, "dry_run", False):
+            self.dry_run_would_detach = True
+            self.logger.log(
+                f"[DRY-RUN] Master LV {self.cfg.vg}/{self.cfg.master_lv} is idle in LIO "
+                f"(backstore: {so_names}); would temporarily detach and re-attach preserving WWN & ACLs."
+            )
+            return self
+
+        self.logger.log(
+            f"[ISCSI] Temporarily detaching idle LIO backstore(s) [{so_names}] "
+            f"for {self.cfg.vg}/{self.cfg.master_lv}..."
+        )
+        try:
+            for so, lun_objs, spec in backups:
+                for lun in lun_objs:
+                    lun.delete()
+                so.delete()
+                self._detached.append(spec)
+        except BaseException:
+            self._restore(ignore_quiescent_check=True, raise_on_error=False)
+            raise
+
+        nc.udev_settle()
+        # Wait briefly for kernel DM open_count to drop to 0 after LIO closes the block device
+        for _ in range(20):
+            lv_info = nc.get_lv_info(self.cfg.vg, self.cfg.master_lv)
+            if lv_info is None or not lv_info.is_open:
+                break
+            time.sleep(0.25)
+
+        return self
+
+    def _restore(self, ignore_quiescent_check: bool = False, raise_on_error: bool = True) -> None:
+        if not self._detached or self._rtslib_mod is None:
+            return
+
+        specs = list(self._detached)
+        so_names = ", ".join(s.name for s in specs)
+        self.restore_errors = []
+
+        if not ignore_quiescent_check:
+            vm_state = nc.get_incus_vm_state(self.cfg.vm_name, self.cfg.run_as_user)
+            host_mounted = nc.is_mountpoint(self.cfg.mount_dir)
+            mounted_kids = nc.find_mounted_children(self.cfg.master_dev_path)
+            if vm_state != "STOPPED" or host_mounted or mounted_kids:
+                reasons: list[str] = []
+                if vm_state != "STOPPED":
+                    reasons.append(f"VM '{self.cfg.vm_name}' is {vm_state}")
+                if host_mounted:
+                    reasons.append(f"{self.cfg.mount_dir} is still mounted")
+                if mounted_kids:
+                    reasons.append(
+                        "mounted children: " + ", ".join(f"{d}->{m}" for d, m in mounted_kids)
+                    )
+                msg = (
+                    f"Skipping LIO re-attach of [{so_names}] for {self.cfg.vg}/{self.cfg.master_lv} "
+                    f"because master volume is not quiescent ({'; '.join(reasons)}). "
+                    "Once quiesced, restore with `sudo targetctl restore`."
+                )
+                self.logger.log(f"[WARN] {msg}")
+                self.restore_errors.append(msg)
+                self._detached.clear()
+                if raise_on_error:
+                    raise RuntimeError(msg)
+                return
+
+            # Wait briefly for any transient post-umount / post-QEMU close before re-opening in LIO
+            for _ in range(8):
+                lv_info = nc.get_lv_info(self.cfg.vg, self.cfg.master_lv)
+                if lv_info is None or not lv_info.is_open:
+                    break
+                nc.udev_settle()
+                time.sleep(0.25)
+
+            lv_info = nc.get_lv_info(self.cfg.vg, self.cfg.master_lv)
+            if lv_info is None:
+                msg = f"Master LV {self.cfg.vg}/{self.cfg.master_lv} not found; skipping LIO re-attach."
+                self.logger.log(f"[ERROR] {msg}")
+                self.restore_errors.append(msg)
+                self._detached.clear()
+                if raise_on_error:
+                    raise RuntimeError(msg)
+                return
+            if lv_info.is_open:
+                msg = (
+                    f"Skipping LIO re-attach of [{so_names}]: "
+                    + format_open_lv_error(
+                        self.cfg.vg,
+                        self.cfg.master_lv,
+                        lv_info.attr,
+                        vm_name=self.cfg.vm_name,
+                    )
+                )
+                self.logger.log(f"[WARN] {msg}")
+                self.restore_errors.append(msg)
+                self._detached.clear()
+                if raise_on_error:
+                    raise RuntimeError(msg)
+                return
+
+        for spec in specs:
+            try:
+                restore_lio_storage_object(
+                    self._rtslib_mod,
+                    spec,
+                    self.logger,
+                    log_prefix="[ISCSI]",
+                )
+            except Exception as rest_exc:
+                self.restore_errors.append(f"{spec.name}: {rest_exc}")
+
+        self._detached.clear()
+
+        if self.restore_errors:
+            msg = "Failed to re-attach master LIO backstore(s): " + "; ".join(self.restore_errors)
+            self.logger.log(f"[ERROR] {msg}")
+            if raise_on_error:
+                raise RuntimeError(msg)
+            return
+
+        self.logger.log(
+            f"[ISCSI] Re-attached LIO backstore(s) [{so_names}] "
+            f"for {self.cfg.vg}/{self.cfg.master_lv} cleanly."
+        )
+        if self._lio_save_needed:
+            try:
+                self._rtslib_mod.RTSRoot().save_to_file()
+            except Exception as save_exc:
+                self.logger.log(f"[WARN] Could not persist LIO saveconfig.json: {save_exc}")
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self._restore(ignore_quiescent_check=False, raise_on_error=(exc_type is None))
+
+
+class CloneServingQuiesce:
+    """
+    Context manager managing the serving side of refreshing a single LVM thin clone
+    across LIO, `tgt`, or standalone LVM.
+
+    On entry: checks active client sessions; if busy, sets `skipped_reason` without
+    modifying targets. Otherwise (unless `dry_run=True`), detaches LUNs/backstores
+    so the caller can safely replace the LVM snapshot.
+
+    On exit: always re-attaches detached LIO backstores / `tgt` LUNs if the clone LV
+    exists, preserving exact WWN/attributes/ACL MappedLUNs (LIO) or SCSI ID/SN (tgt),
+    and recording any restore failures in `restore_errors` without masking an earlier
+    LVM exception.
+    """
+
+    def __init__(
+        self,
+        vg: str,
+        clone_lv: str,
+        logger: nc.RunLogger,
+        *,
+        rtslib_mod: Any | None = None,
+        configfs_root: Path = DEFAULT_CONFIGFS_ROOT,
+        dry_run: bool = False,
+        defer_lio_save: bool = False,
+    ) -> None:
+        self.vg = vg
+        self.clone_lv = clone_lv
+        self.logger = logger
+        self.rtslib_mod = rtslib_mod
+        self.configfs_root = configfs_root
+        self.dry_run = dry_run
+        self.defer_lio_save = defer_lio_save
+
+        self.backend: str = "standalone"
+        self.skipped_reason: str | None = None
+        self.dry_run_detail: str | None = None
+        self.detail_label: str = ""
+        self.restore_errors: list[str] = []
+
+        self._lio_detached: list[LioStorageBackup] = []
+        self._tgt_detached: list[TgtLunSpec] = []
+
+    @property
+    def can_proceed(self) -> bool:
+        return self.skipped_reason is None and not self.dry_run
+
+    def _restore_lio(self) -> None:
+        if not self._lio_detached or self.rtslib_mod is None:
+            return
+        specs = list(self._lio_detached)
+        self._lio_detached.clear()
+        if nc.get_lv_info(self.vg, self.clone_lv) is None:
+            return
+        for spec in specs:
+            try:
+                restore_lio_storage_object(self.rtslib_mod, spec, self.logger)
+            except Exception as rest_exc:
+                self.restore_errors.append(f"{spec.name}: {rest_exc}")
+        if not self.defer_lio_save:
+            try:
+                self.rtslib_mod.RTSRoot().save_to_file()
+            except Exception as save_exc:
+                self.logger.log(f"[WARN] Could not persist LIO saveconfig.json: {save_exc}")
+
+    def _restore_tgt(self) -> None:
+        if not self._tgt_detached:
+            return
+        specs = list(self._tgt_detached)
+        self._tgt_detached.clear()
+        if nc.get_lv_info(self.vg, self.clone_lv) is None:
+            return
+        for spec in specs:
+            backing_dev = normalize_clone_backing_dev(spec.backing_store, self.vg, self.clone_lv)
+            add_res = nc.run_capture(
+                [
+                    "tgtadm",
+                    "--lld",
+                    "iscsi",
+                    "--op",
+                    "new",
+                    "--mode",
+                    "logicalunit",
+                    "--tid",
+                    str(spec.tid),
+                    "--lun",
+                    str(spec.lun),
+                    "--backing-store",
+                    backing_dev,
+                ],
+                timeout=30,
+            )
+            if add_res.returncode != 0:
+                self.restore_errors.append(
+                    f"tid={spec.tid}/lun={spec.lun}: {(add_res.stderr or add_res.stdout).strip()}"
+                )
+                continue
+            params: list[str] = []
+            if spec.scsi_id:
+                params.append(f"scsi_id={spec.scsi_id}")
+            if spec.scsi_sn:
+                params.append(f"scsi_sn={spec.scsi_sn}")
+            if params:
+                nc.run_capture(
+                    [
+                        "tgtadm",
+                        "--lld",
+                        "iscsi",
+                        "--op",
+                        "update",
+                        "--mode",
+                        "logicalunit",
+                        "--tid",
+                        str(spec.tid),
+                        "--lun",
+                        str(spec.lun),
+                        "--params",
+                        ",".join(params),
+                    ],
+                    timeout=30,
+                )
+
+    def __enter__(self) -> CloneServingQuiesce:
+        # 1. Check LIO (primary)
+        if self.rtslib_mod is not None and self.configfs_root.is_dir():
+            backups, active_reasons = collect_lio_backups_for_lv(
+                self.vg,
+                self.clone_lv,
+                self.rtslib_mod,
+                configfs_root=self.configfs_root,
+            )
+            if backups:
+                self.backend = "lio"
+                so_names = ", ".join(b.name for _, _, b in backups)
+                self.detail_label = so_names
+                if active_reasons:
+                    detail = "; ".join(active_reasons)
+                    self.logger.log(
+                        f"[CLONE] SKIP {self.vg}/{self.clone_lv}: active LIO iSCSI session(s): {detail}"
+                    )
+                    self.skipped_reason = f"Active iSCSI session: {detail}"
+                    return self
+                if self.dry_run:
+                    self.logger.log(
+                        f"[DRY-RUN] Clone {self.vg}/{self.clone_lv} is idle in LIO (backstore: {so_names}); "
+                        "would detach, recreate thin snapshot, and re-attach preserving WWN."
+                    )
+                    self.dry_run_detail = f"Idle in LIO ({so_names})"
+                    return self
+
+                self.logger.log(
+                    f"[CLONE] Detaching idle LIO backstore(s) [{so_names}] for {self.vg}/{self.clone_lv}..."
+                )
+                try:
+                    for so, lun_objs, spec in backups:
+                        for lun in lun_objs:
+                            lun.delete()
+                        so.delete()
+                        self._lio_detached.append(spec)
+                    nc.udev_settle()
+                except BaseException:
+                    self._restore_lio()
+                    raise
+                return self
+
+        # 2. Check tgt (fallback)
+        if shutil.which("tgtadm"):
+            res = nc.run_capture(
+                ["tgtadm", "--lld", "iscsi", "--op", "show", "--mode", "target"],
+                timeout=30,
+            )
+            if res.returncode == 0:
+                target_ids = nc.clone_dev_identities(self.vg, self.clone_lv)
+                matched = [
+                    spec
+                    for spec in parse_tgtadm_targets(res.stdout)
+                    if target_ids & nc.canonical_dev_identities(spec.backing_store)
+                ]
+                if matched:
+                    self.backend = "tgt"
+                    tids = ", ".join(f"tid={s.tid}/lun={s.lun}" for s in matched)
+                    self.detail_label = tids
+                    busy = [
+                        f"{s.target_iqn} ({len(s.active_sessions)} session(s))"
+                        for s in matched
+                        if s.active_sessions
+                    ]
+                    if busy:
+                        detail = "; ".join(busy)
+                        self.logger.log(
+                            f"[CLONE] SKIP {self.vg}/{self.clone_lv}: active tgt iSCSI session(s): {detail}"
+                        )
+                        self.skipped_reason = f"Active tgt session: {detail}"
+                        return self
+                    if self.dry_run:
+                        self.logger.log(
+                            f"[DRY-RUN] Clone {self.vg}/{self.clone_lv} is idle in tgt ({tids}); "
+                            "would detach LUN, recreate thin snapshot, and re-add LUN."
+                        )
+                        self.dry_run_detail = f"Idle in tgt ({tids})"
+                        return self
+
+                    try:
+                        for spec in matched:
+                            del_res = nc.run_capture(
+                                [
+                                    "tgtadm",
+                                    "--lld",
+                                    "iscsi",
+                                    "--op",
+                                    "delete",
+                                    "--mode",
+                                    "logicalunit",
+                                    "--tid",
+                                    str(spec.tid),
+                                    "--lun",
+                                    str(spec.lun),
+                                ],
+                                timeout=30,
+                            )
+                            if del_res.returncode != 0:
+                                raise RuntimeError(
+                                    f"tgtadm delete LUN tid={spec.tid} lun={spec.lun} failed: "
+                                    f"{(del_res.stderr or del_res.stdout).strip()}"
+                                )
+                            self._tgt_detached.append(spec)
+                        nc.udev_settle()
+                    except BaseException:
+                        self._restore_tgt()
+                        raise
+                    return self
+
+        # 3. Standalone LVM
+        self.backend = "standalone"
+        lv_info = nc.get_lv_info(self.vg, self.clone_lv)
+        if lv_info is not None and lv_info.is_open:
+            self.logger.log(
+                f"[CLONE] SKIP {self.vg}/{self.clone_lv}: LV is open (attr={lv_info.attr}) by an "
+                "unrecognized holder (not LIO/tgt). Will not disrupt active consumer."
+            )
+            self.skipped_reason = f"LV open externally (attr={lv_info.attr})"
+            return self
+
+        if self.dry_run:
+            self.dry_run_detail = "Idle standalone LVM thin snapshot"
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self._restore_lio()
+        self._restore_tgt()
+
+
+# ---------------------------------------------------------------------------
+# Standalone CLI
+# ---------------------------------------------------------------------------
+
+
+def _add_common_serving_flags(parser: argparse.ArgumentParser, *, is_subparser: bool = False) -> None:
+    def _default(val: Any) -> Any:
+        return argparse.SUPPRESS if is_subparser else val
+
+    parser.add_argument(
+        "--vg",
+        default=_default(nc.DEFAULT_VG),
+        help=f"LVM volume group (default: {nc.DEFAULT_VG})",
+    )
+    parser.add_argument(
+        "--master-lv",
+        default=_default(nc.DEFAULT_MASTER_LV),
+        help=f"Master thin LV name (default: {nc.DEFAULT_MASTER_LV})",
+    )
+    parser.add_argument(
+        "--clones",
+        default=_default(",".join(nc.DEFAULT_CLONES)),
+        help=f"Comma-separated thin clone LV names (default: {','.join(nc.DEFAULT_CLONES)})",
+    )
+    parser.add_argument(
+        "--mount-dir",
+        default=_default(nc.DEFAULT_MOUNT_DIR),
+        help=f"Linux host mountpoint for master LV (default: {nc.DEFAULT_MOUNT_DIR})",
+    )
+    parser.add_argument(
+        "--vm-name",
+        default=_default(nc.DEFAULT_VM_NAME),
+        help=f"Incus VM sharing master LV (default: {nc.DEFAULT_VM_NAME})",
+    )
+    parser.add_argument(
+        "--run-as",
+        default=_default(nc.resolve_default_run_as()),
+        help="Non-root user used for Incus queries (default: nasuser)",
+    )
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Inspect and manage iSCSI/LVM serving status for NAS game thin clones "
+            "and master volume quiescence."
+        )
+    )
+    _add_common_serving_flags(parser, is_subparser=False)
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Emit JSON output (for status)",
+    )
+    parser.add_argument(
+        "--include-master",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Include master LV quiescence info in status output",
+    )
+
+    common_parent = argparse.ArgumentParser(add_help=False)
+    _add_common_serving_flags(common_parent, is_subparser=True)
+
+    subparsers = parser.add_subparsers(dest="command")
+
+    p_status = subparsers.add_parser(
+        "status",
+        parents=[common_parent],
+        help="Show serving state (IDLE/ACTIVE), backend, and targets for clones (default)",
+    )
+    p_status.add_argument(
+        "--json",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Emit JSON output",
+    )
+    p_status.add_argument(
+        "--include-master",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Include master LV quiescence status",
+    )
+
+    p_check_clone = subparsers.add_parser(
+        "check-clone",
+        parents=[common_parent],
+        help="Check whether a single clone is IDLE (exit 0) or ACTIVE/busy (exit 1)",
+    )
+    p_check_clone.add_argument("clone_lv", help="Clone LV name (e.g. lv_game_pc1)")
+
+    subparsers.add_parser(
+        "check-master",
+        parents=[common_parent],
+        help="Verify lv_game_master is unmounted, closed, and tiny10 is STOPPED (exit 0 if quiescent)",
+    )
+    return parser
+
+
+def _cmd_status(args: argparse.Namespace, clones: tuple[str, ...]) -> int:
+    statuses = get_clone_serving_statuses(args.vg, clones)
+    as_json = bool(getattr(args, "json", False))
+    include_master = bool(getattr(args, "include_master", False))
+
+    master_payload: dict[str, Any] | None = None
+    if include_master:
+        cfg = ServingConfig(
+            vg=args.vg,
+            master_lv=args.master_lv,
+            clones=clones,
+            mount_dir=Path(args.mount_dir),
+            vm_name=args.vm_name,
+            run_as_user=args.run_as,
+        )
+        try:
+            verify_master_quiescent(cfg)
+            master_payload = {"quiescent": True, "detail": "STOPPED and closed"}
+        except nc.SafetyAbortError as exc:
+            master_payload = {"quiescent": False, "detail": str(exc)}
+
+    if as_json:
+        payload: dict[str, Any] = {
+            "vg": args.vg,
+            "clones": [statuses[c].to_dict() for c in clones],
+        }
+        if master_payload is not None:
+            payload["master"] = master_payload
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    print(f"LVM Clone Serving Status (vg={args.vg}):")
+    for c in clones:
+        st = statuses[c]
+        targets_str = ", ".join(st.targets) if st.targets else "-"
+        sess_str = "; ".join(st.active_sessions) if st.active_sessions else "-"
+        lv_desc = st.lv_attr if st.lv_exists else "missing"
+        print(
+            f"  {st.clone_lv:<14} | {st.state:<6} | backend={st.backend:<10} "
+            f"| lv={lv_desc:<10} | targets={targets_str} | sessions={sess_str}"
+        )
+    if master_payload is not None:
+        state_lbl = "QUIESCENT" if master_payload["quiescent"] else "BUSY"
+        print(f"Master ({args.vg}/{args.master_lv}): {state_lbl} ({master_payload['detail']})")
+    return 0
+
+
+def _cmd_check_clone(args: argparse.Namespace) -> int:
+    statuses = get_clone_serving_statuses(args.vg, (args.clone_lv,))
+    st = statuses[args.clone_lv]
+    if not st.is_idle:
+        sess = "; ".join(st.active_sessions)
+        print(
+            f"{st.vg}/{st.clone_lv}: {st.state} (backend={st.backend}, sessions={sess})",
+        )
+        return 1
+    if st.lv_open:
+        print(
+            f"{st.vg}/{st.clone_lv}: BUSY (LV is open externally, attr={st.lv_attr})",
+        )
+        return 1
+    print(f"{st.vg}/{st.clone_lv}: {st.state} (backend={st.backend})")
+    return 0
+
+
+def _cmd_check_master(args: argparse.Namespace, clones: tuple[str, ...]) -> int:
+    cfg = ServingConfig(
+        vg=args.vg,
+        master_lv=args.master_lv,
+        clones=clones,
+        mount_dir=Path(args.mount_dir),
+        vm_name=args.vm_name,
+        run_as_user=args.run_as,
+    )
+    try:
+        verify_master_quiescent(cfg)
+    except nc.SafetyAbortError as exc:
+        print(f"[BUSY] {exc}", file=sys.stderr)
+        return 1
+    print(f"[QUIESCENT] {cfg.vg}/{cfg.master_lv} is unmounted, closed, and VM '{cfg.vm_name}' is STOPPED.")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    clones = tuple(c.strip() for c in args.clones.split(",") if c.strip())
+    if not clones:
+        parser.error("--clones must specify at least one LV name.")
+
+    cmd = args.command or "status"
+    if cmd == "status":
+        return _cmd_status(args, clones)
+    if cmd == "check-clone":
+        return _cmd_check_clone(args)
+    if cmd == "check-master":
+        return _cmd_check_master(args, clones)
+    parser.error(f"Unknown command: {cmd}")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
