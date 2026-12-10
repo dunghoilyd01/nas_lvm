@@ -678,6 +678,10 @@ class TestCockpitApi(unittest.TestCase):
         checker.feed(html_src)
         checker.close()
         self.assertEqual(checker.violations, [])
+        self.assertNotIn("<img", html_src.lower())
+
+        app_src = (COCKPIT_DIR / "app.js").read_text(encoding="utf-8")
+        self.assertNotIn('createElement("img")', app_src)
 
     def test_search_steam_and_hoyo_catalog(self) -> None:
         fake_store = [{"appid": "730", "name": "Counter-Strike 2", "price": "Free"}]
@@ -1084,6 +1088,127 @@ class TestCockpitApi(unittest.TestCase):
             )
             self.assertEqual(rc_perm, 0)
             self.assertEqual(p_perm["code"], "PERMISSION_DENIED")
+
+    def test_browse_steam_f2p_and_steam_dlcs(self) -> None:
+        fake_browse = {
+            "query": "dota",
+            "free_only": True,
+            "sort": "reviews",
+            "tag": "strategy",
+            "start": 25,
+            "count": 10,
+            "total_count": 40,
+            "has_more": True,
+            "items": [
+                {
+                    "appid": "570",
+                    "name": "Dota 2",
+                    "price": "Free",
+                    "is_free": True,
+                    "release_date": "9 Jul, 2013",
+                    "review_summary": "Very Positive (82%)",
+                }
+            ],
+        }
+        with patch.object(api.steam_store, "browse_steam_games", return_value=fake_browse) as mock_b:
+            rc, payload = self._run_cli(
+                [
+                    "browse-steam-f2p",
+                    "--query",
+                    "dota",
+                    "--free-only",
+                    "true",
+                    "--sort",
+                    "reviews",
+                    "--tag",
+                    "strategy",
+                    "--start",
+                    "25",
+                    "--count",
+                    "10",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["items"][0]["appid"], "570")
+        mock_b.assert_called_once_with(
+            query="dota",
+            free_only=True,
+            sort="reviews",
+            tag="strategy",
+            start=25,
+            count=10,
+        )
+
+        # Validation checks
+        rc_bad_sort, bad_sort = self._run_cli(["--cockpit", "browse-steam-f2p", "--sort", "bogus"])
+        self.assertEqual(rc_bad_sort, 0)
+        self.assertEqual(bad_sort["code"], "VALIDATION_ERROR")
+
+        rc_bad_cnt, bad_cnt = self._run_cli(["--cockpit", "browse-steam-f2p", "--count", "99"])
+        self.assertEqual(rc_bad_cnt, 0)
+        self.assertEqual(bad_cnt["code"], "VALIDATION_ERROR")
+
+        with patch.object(
+            api.steam_store,
+            "browse_steam_games",
+            side_effect=api.steam_store.SteamStoreError("HTTP 429"),
+        ):
+            rc_err, err_payload = self._run_cli(["--cockpit", "browse-steam-f2p"])
+        self.assertEqual(rc_err, 0)
+        self.assertEqual(err_payload["code"], "STEAM_STORE_ERROR")
+
+        # steam-dlcs
+        fake_dlcs = {
+            "appid": "570",
+            "game_name": "Dota 2",
+            "total_dlc_count": 3,
+            "free_dlc_count": 1,
+            "paid_dlc_count": 2,
+            "free_only": True,
+            "truncated_lookups": False,
+            "warnings": [],
+            "dlcs": [
+                {
+                    "appid": "476580",
+                    "name": "Dota 2 - Vulkan support",
+                    "price": "Free",
+                    "is_free": True,
+                    "installed": True,
+                    "has_windows_depot": True,
+                    "is_optional_dlc": True,
+                    "windows_supported": True,
+                }
+            ],
+        }
+        with patch.object(api.steam_store, "fetch_steam_game_dlcs", return_value=fake_dlcs) as mock_d:
+            rc_d, p_d = self._run_cli(
+                ["steam-dlcs", "--appid", "570", "--installed-dlcs", "476580"]
+            )
+        self.assertEqual(rc_d, 0)
+        self.assertTrue(p_d["ok"])
+        self.assertEqual(p_d["dlcs"][0]["appid"], "476580")
+        mock_d.assert_called_once_with("570", free_only=True, installed_dlcs=("476580",))
+
+        with patch.object(api.steam_store, "fetch_steam_game_dlcs", return_value=fake_dlcs) as mock_d2:
+            rc_d2, _p_d2 = self._run_cli(
+                ["steam-dlcs", "--appid", "570", "--free-only", "false"]
+            )
+        self.assertEqual(rc_d2, 0)
+        mock_d2.assert_called_once_with("570", free_only=False, installed_dlcs=())
+
+        rc_bad_id, bad_id = self._run_cli(["--cockpit", "steam-dlcs", "--appid", "570,440"])
+        self.assertEqual(rc_bad_id, 0)
+        self.assertEqual(bad_id["code"], "VALIDATION_ERROR")
+
+        with patch.object(
+            api.steam_store,
+            "fetch_steam_game_dlcs",
+            side_effect=api.steam_store.SteamStoreError("Network error"),
+        ):
+            rc_de, de_payload = self._run_cli(["--cockpit", "steam-dlcs", "--appid", "570"])
+        self.assertEqual(rc_de, 0)
+        self.assertEqual(de_payload["code"], "STEAM_STORE_ERROR")
 
 
 if __name__ == "__main__":

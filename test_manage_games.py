@@ -505,6 +505,77 @@ class TestManageGames(unittest.TestCase):
         ):
             self.assertEqual(mg.run_manager(cfg, args_redist, self.logger), 1)
 
+    def test_steam_menu_f2p_browse_and_free_dlcs(self) -> None:
+        mnt = self.tmp_path / "mnt_f2p_dlc"
+        steamapps = mnt / "SteamLibrary" / "steamapps"
+        steamapps.mkdir(parents=True)
+        (steamapps / "appmanifest_570.acf").write_text(
+            '"AppState"\n{\n\t"appid"\t\t"570"\n\t"name"\t\t"Dota 2"\n'
+            '\t"installdir"\t\t"dota 2 beta"\n\t"StateFlags"\t\t"4"\n\t"buildid"\t\t"200"\n}\n',
+            encoding="utf-8",
+        )
+        cfg = uag.OrchestratorConfig(mount_dir=mnt, log_dir=self.tmp_path / "logs")
+        ran_cmds: list[list[str]] = []
+
+        def fake_browse(**kwargs):
+            if kwargs.get("start", 0) == 0:
+                return {
+                    "items": [{"appid": "730", "name": "Counter-Strike 2", "price": "Free", "review_summary": "Very Positive (88%)"}],
+                    "total_count": 30,
+                    "has_more": True,
+                }
+            return {
+                "items": [{"appid": "230410", "name": "Warframe", "price": "Free", "review_summary": "Very Positive (87%)"}],
+                "total_count": 30,
+                "has_more": False,
+            }
+
+        def fake_dlcs(appid: str, **_kwargs):
+            return {
+                "appid": appid,
+                "game_name": f"Game {appid}",
+                "total_dlc_count": 1,
+                "dlcs": [
+                    {
+                        "appid": "476580",
+                        "name": "Free Vulkan DLC",
+                        "price": "Free",
+                        "installed": False,
+                        "is_optional_dlc": True,
+                        "has_windows_depot": True,
+                        "windows_supported": True,
+                    }
+                ],
+                "warnings": [],
+            }
+
+        inputs = iter([
+            "5", "", "n", "1", "public", "n",          # Option 5: page 2 -> Warframe 230410 -> install
+            "6", "1", "1", "public", "n",             # Option 6: installed Dota 2 (#1) -> DLC 476580 only
+            "6", "945360", "all", "public", "y",      # Option 6: non-installed parent -> 945360,476580 + validate
+            "0",
+        ])
+
+        with (
+            patch.object(mg.steam_store, "browse_steam_games", side_effect=fake_browse),
+            patch.object(mg.steam_store, "fetch_steam_game_dlcs", side_effect=fake_dlcs),
+            patch.object(
+                mg,
+                "run_user_interactive",
+                side_effect=lambda cmd, **_kw: (ran_cmds.append(list(cmd)), 0)[1],
+            ),
+            patch("builtins.input", side_effect=lambda _p="": next(inputs)),
+            redirect_stdout(io.StringIO()),
+        ):
+            changed = mg.steam_menu(cfg, mnt)
+
+        self.assertTrue(changed)
+        self.assertEqual(len(ran_cmds), 3)
+        self.assertEqual(ran_cmds[0][ran_cmds[0].index("--install") + 1], "230410")
+        self.assertEqual(ran_cmds[1][ran_cmds[1].index("--install") + 1], "476580")
+        self.assertEqual(ran_cmds[2][ran_cmds[2].index("--install") + 1], "945360,476580")
+        self.assertIn("--validate", ran_cmds[2])
+
 
 if __name__ == "__main__":
     unittest.main()

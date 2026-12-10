@@ -45,8 +45,26 @@
         gamesLastScannedIso: null,
         gamesCatalogWarning: "",
         steamGames: [],
-        steamSearchResults: [],
-        steamSearching: false,
+        steamBrowseItems: [],
+        steamBrowseTotal: 0,
+        steamBrowseStart: 0,
+        steamBrowseCount: 25,
+        steamBrowseHasMore: false,
+        steamBrowsing: false,
+        steamBrowseLoaded: false,
+        steamBrowseError: "",
+        steamBrowseReqId: 0,
+        steamDlcModalOpen: false,
+        steamDlcLoading: false,
+        steamDlcReqId: 0,
+        steamDlcParentAppid: null,
+        steamDlcParentName: "",
+        steamDlcBranch: "public",
+        steamDlcParentInstalled: false,
+        steamDlcInstalledIds: [],
+        steamDlcData: null,
+        steamDlcError: "",
+        steamDlcSelectedIds: [],
         hoyoGames: [],
         hoyoCatalogLoaded: false,
         hoyoLoadingCatalog: false,
@@ -75,9 +93,17 @@
             "games-last-scanned", "games-refresh-clones",
             "btn-games-scan", "games-status-notice",
             "steam-count-badge", "steam-installed-tbody",
-            "steam-search-input", "btn-steam-search", "steam-search-results",
             "steam-install-appid", "steam-install-branch", "steam-install-validate",
-            "btn-steam-install",
+            "btn-steam-install", "btn-steam-check-dlcs",
+            "steam-browse-count-badge", "steam-browse-query", "steam-browse-tag",
+            "steam-browse-sort", "steam-browse-free-only", "btn-steam-browse",
+            "steam-browse-tbody", "steam-browse-page-info",
+            "btn-steam-browse-prev", "btn-steam-browse-next",
+            "steam-dlc-modal", "steam-dlc-modal-title", "steam-dlc-modal-summary",
+            "steam-dlc-warning", "steam-dlc-show-paid",
+            "btn-steam-dlc-select-all", "btn-steam-dlc-clear",
+            "steam-dlc-list", "steam-dlc-selection-summary",
+            "btn-steam-dlc-cancel", "btn-steam-dlc-install",
             "hoyo-region-select", "btn-hoyo-reload-catalog", "hoyo-games-tbody",
             "hoyo-direct-biz", "btn-hoyo-direct-install",
             "hoyo-install-modal", "hoyo-modal-title", "hoyo-modal-summary",
@@ -695,14 +721,17 @@
 
         dom["btn-games-scan"].disabled = !canEdit || busy || state.gamesScanning || !m.quiescent;
         dom["btn-games-scan"].textContent = state.gamesScanning ? "Scanning..." : "Scan Installed Games";
-        dom["btn-steam-search"].disabled = state.steamSearching;
+        dom["btn-steam-browse"].disabled = state.steamBrowsing;
         dom["btn-hoyo-reload-catalog"].disabled = state.hoyoLoadingCatalog || state.gamesScanning;
         dom["btn-steam-install"].disabled = mutatingDisabled;
         dom["btn-hoyo-direct-install"].disabled = mutatingDisabled;
 
         renderSteamInstalledTable(canEdit, busy);
-        renderSteamSearchResults();
+        renderSteamBrowseTable(canEdit, busy);
         renderHoyoGamesTable(canEdit, busy);
+        if (state.steamDlcModalOpen) {
+            renderSteamDlcModal();
+        }
     }
 
     function renderMasterIscsiControls(st) {
@@ -853,6 +882,21 @@
             const group = document.createElement("div");
             group.className = "action-group";
 
+            const btnDlcs = document.createElement("button");
+            btnDlcs.type = "button";
+            btnDlcs.className = "btn btn-sm btn-secondary";
+            btnDlcs.textContent = "Free DLCs";
+            btnDlcs.title = `Browse & install free DLCs for ${app.name} (${app.appid})`;
+            btnDlcs.addEventListener("click", () => {
+                openSteamDlcModal({
+                    appid: app.appid,
+                    name: app.name,
+                    branch: app.branch || "public",
+                    installed: true,
+                    installedDlcs: Array.isArray(app.dlcs) ? app.dlcs : [],
+                });
+            });
+
             const btnValidate = document.createElement("button");
             btnValidate.type = "button";
             btnValidate.className = "btn btn-sm btn-secondary";
@@ -873,6 +917,7 @@
                 confirmUninstallSteam(app);
             });
 
+            group.appendChild(btnDlcs);
             group.appendChild(btnValidate);
             group.appendChild(btnRemove);
             tdAct.appendChild(group);
@@ -883,44 +928,148 @@
         tbody.replaceChildren(...rows);
     }
 
-    function renderSteamSearchResults() {
-        const container = dom["steam-search-results"];
-        const items = state.steamSearchResults || [];
-        if (!items.length) {
-            container.hidden = true;
-            container.replaceChildren();
+    function renderSteamBrowseTable(canEdit, busy) {
+        const tbody = dom["steam-browse-tbody"];
+        const items = state.steamBrowseItems || [];
+        const mutatingDisabled = !canEdit || busy || state.gamesScanning;
+
+        if (state.steamBrowsing) {
+            dom["steam-browse-count-badge"].textContent = "Loading...";
+        } else if (state.steamBrowseTotal > 0) {
+            dom["steam-browse-count-badge"].textContent = `${state.steamBrowseTotal} results`;
+        } else {
+            dom["steam-browse-count-badge"].textContent = `${items.length} shown`;
+        }
+
+        const renderEmptyRow = (msg) => {
+            const tr = document.createElement("tr");
+            const td = document.createElement("td");
+            td.colSpan = 5;
+            td.className = "empty-cell";
+            td.textContent = msg;
+            tr.replaceChildren(td);
+            tbody.replaceChildren(tr);
+            dom["steam-browse-page-info"].textContent = "Showing 0 results";
+            dom["btn-steam-browse-prev"].disabled = true;
+            dom["btn-steam-browse-next"].disabled = true;
+        };
+
+        if (state.steamBrowsing && !items.length) {
+            renderEmptyRow("Loading Steam Store catalog...");
             return;
         }
-        container.hidden = false;
-        const nodes = items.map((item) => {
-            const row = document.createElement("div");
-            row.className = "steam-search-item";
+        if (state.steamBrowseError && !items.length) {
+            renderEmptyRow(`Steam Store lookup failed: ${state.steamBrowseError}`);
+            return;
+        }
+        if (!state.steamBrowseLoaded) {
+            renderEmptyRow("Click \"Browse / Search\" to load Steam Store Free-to-Play games.");
+            return;
+        }
+        if (!items.length) {
+            renderEmptyRow("No matching Steam games found for the current filters.");
+            return;
+        }
 
-            const info = document.createElement("div");
-            info.className = "steam-search-info";
-            const title = document.createElement("span");
-            title.className = "steam-search-title";
-            title.textContent = item.name;
-            const meta = document.createElement("span");
-            meta.className = "steam-search-meta";
-            meta.textContent = `AppID: ${item.appid} · ${item.price || "Unknown"}`;
-            info.appendChild(title);
-            info.appendChild(meta);
+        const installedById = new Map(
+            (state.steamGames || []).map((a) => [String(a.appid), a])
+        );
+        const rows = items.map((item) => {
+            const appid = String(item.appid);
+            const installedApp = installedById.get(appid) || null;
+            const tr = document.createElement("tr");
 
-            const pickBtn = document.createElement("button");
-            pickBtn.type = "button";
-            pickBtn.className = "btn btn-sm btn-secondary";
-            pickBtn.textContent = "Select";
-            pickBtn.addEventListener("click", () => {
-                dom["steam-install-appid"].value = String(item.appid);
+            const tdGame = document.createElement("td");
+            const titleRow = document.createElement("div");
+            titleRow.className = "steam-browse-title-row";
+            const strong = document.createElement("strong");
+            strong.textContent = item.name || `App ${appid}`;
+            titleRow.appendChild(strong);
+            if (installedApp) {
+                titleRow.appendChild(createPill("Installed", "ok"));
+            }
+            tdGame.appendChild(titleRow);
+
+            const idLine = document.createElement("div");
+            idLine.className = "helper-text";
+            const code = document.createElement("code");
+            code.textContent = appid;
+            idLine.append("AppID: ", code);
+            tdGame.appendChild(idLine);
+            tr.appendChild(tdGame);
+
+            const tdPrice = document.createElement("td");
+            tdPrice.appendChild(
+                createPill(item.price || (item.is_free ? "Free" : "Paid"), item.is_free ? "ok" : "neutral")
+            );
+            tr.appendChild(tdPrice);
+
+            const tdRev = document.createElement("td");
+            tdRev.textContent = item.review_summary || "-";
+            tr.appendChild(tdRev);
+
+            const tdRel = document.createElement("td");
+            tdRel.textContent = item.release_date || "-";
+            tr.appendChild(tdRel);
+
+            const tdAct = document.createElement("td");
+            tdAct.className = "col-actions";
+            const group = document.createElement("div");
+            group.className = "action-group";
+
+            const btnInstall = document.createElement("button");
+            btnInstall.type = "button";
+            btnInstall.className = installedApp ? "btn btn-sm btn-secondary" : "btn btn-sm btn-primary";
+            btnInstall.textContent = installedApp ? "Validate" : "Install";
+            btnInstall.disabled = mutatingDisabled;
+            btnInstall.addEventListener("click", () => {
+                confirmInstallSteam(
+                    appid,
+                    installedApp ? (installedApp.branch || "public") : "public",
+                    Boolean(installedApp),
+                    item.name
+                );
+            });
+
+            const btnDlcs = document.createElement("button");
+            btnDlcs.type = "button";
+            btnDlcs.className = "btn btn-sm btn-secondary";
+            btnDlcs.textContent = "Free DLCs";
+            btnDlcs.addEventListener("click", () => {
+                openSteamDlcModal({
+                    appid,
+                    name: item.name,
+                    branch: installedApp ? (installedApp.branch || "public") : "public",
+                    installed: Boolean(installedApp),
+                    installedDlcs: installedApp && Array.isArray(installedApp.dlcs) ? installedApp.dlcs : [],
+                });
+            });
+
+            const btnUse = document.createElement("button");
+            btnUse.type = "button";
+            btnUse.className = "btn btn-sm btn-ghost";
+            btnUse.textContent = "Use ID";
+            btnUse.addEventListener("click", () => {
+                dom["steam-install-appid"].value = appid;
                 dom["steam-install-appid"].focus();
             });
 
-            row.appendChild(info);
-            row.appendChild(pickBtn);
-            return row;
+            group.appendChild(btnInstall);
+            group.appendChild(btnDlcs);
+            group.appendChild(btnUse);
+            tdAct.appendChild(group);
+            tr.appendChild(tdAct);
+            return tr;
         });
-        container.replaceChildren(...nodes);
+
+        tbody.replaceChildren(...rows);
+
+        const startIdx = state.steamBrowseStart;
+        const endIdx = startIdx + items.length;
+        const total = Math.max(endIdx, state.steamBrowseTotal || endIdx);
+        dom["steam-browse-page-info"].textContent = `Showing ${startIdx + 1}–${endIdx} of ${total}`;
+        dom["btn-steam-browse-prev"].disabled = state.steamBrowsing || startIdx <= 0;
+        dom["btn-steam-browse-next"].disabled = state.steamBrowsing || !state.steamBrowseHasMore;
     }
 
     function formatHoyoActionBadge(game) {
@@ -1175,34 +1324,352 @@
         } else if (!state.hoyoCatalogLoaded) {
             loadHoyoCatalog({ quiet: true });
         }
+        if (!state.steamBrowseLoaded && !state.steamBrowsing) {
+            browseSteamGamesAction({ resetPage: true, quiet: true });
+        }
     }
 
-    async function searchSteamStoreAction() {
-        const query = dom["steam-search-input"].value.trim();
-        if (!query) {
-            showToast("Enter a game name to search on Steam Store.", "warn");
+    async function browseSteamGamesAction(options) {
+        const opts = options || {};
+        let validated;
+        try {
+            validated = H.validateSteamBrowseOptions({
+                query: dom["steam-browse-query"].value,
+                freeOnly: dom["steam-browse-free-only"].checked,
+                sort: dom["steam-browse-sort"].value,
+                tag: dom["steam-browse-tag"].value,
+                start: opts.resetPage ? 0 : (opts.start !== undefined ? opts.start : state.steamBrowseStart),
+                count: state.steamBrowseCount,
+            });
+        } catch (err) {
+            showToast(err.message, "error");
             return;
         }
-        state.steamSearching = true;
+
+        const reqId = ++state.steamBrowseReqId;
+        state.steamBrowsing = true;
+        state.steamBrowseError = "";
+        if (opts.resetPage) {
+            state.steamBrowseStart = 0;
+        } else {
+            state.steamBrowseStart = validated.start;
+        }
         if (state.status) {
             renderTabGames(state.status);
+        } else {
+            renderSteamBrowseTable(hasAdminAccess(), state.busyAction || isJobRunning());
         }
+
         try {
-            const res = await runApi(["search-steam", "--query", query], {
-                requireAdmin: false,
-            });
-            state.steamSearchResults = Array.isArray(res.items) ? res.items : [];
-            if (!state.steamSearchResults.length) {
-                showToast(`No Steam Store matches found for '${query}'.`, "warn");
+            const res = await runApi(
+                [
+                    "browse-steam-f2p",
+                    "--query",
+                    validated.query,
+                    "--free-only",
+                    validated.freeOnly ? "true" : "false",
+                    "--sort",
+                    validated.sort,
+                    "--tag",
+                    validated.tag,
+                    "--start",
+                    String(validated.start),
+                    "--count",
+                    String(validated.count),
+                ],
+                { requireAdmin: false }
+            );
+            if (reqId !== state.steamBrowseReqId) {
+                return;
+            }
+            state.steamBrowseItems = Array.isArray(res.items) ? res.items : [];
+            state.steamBrowseTotal = Number(res.total_count) || state.steamBrowseItems.length;
+            state.steamBrowseHasMore = Boolean(res.has_more);
+            state.steamBrowseLoaded = true;
+            if (!state.steamBrowseItems.length && !opts.quiet) {
+                showToast("No Steam Store games matched those filters.", "warn");
             }
         } catch (err) {
-            showToast(`Steam Store search failed: ${H.formatCockpitError(err)}`, "error");
+            if (reqId !== state.steamBrowseReqId) {
+                return;
+            }
+            const msg = H.formatCockpitError(err);
+            state.steamBrowseError = msg;
+            if (!opts.quiet) {
+                showToast(`Steam Store browse failed: ${msg}`, "error");
+            }
         } finally {
-            state.steamSearching = false;
-            if (state.status) {
-                renderTabGames(state.status);
+            if (reqId === state.steamBrowseReqId) {
+                state.steamBrowsing = false;
+                if (state.status) {
+                    renderTabGames(state.status);
+                } else {
+                    renderSteamBrowseTable(hasAdminAccess(), state.busyAction || isJobRunning());
+                }
             }
         }
+    }
+
+    function openSteamDlcModal(opts) {
+        let appid;
+        try {
+            [appid] = H.parseSteamAppIds(opts && opts.appid, { single: true });
+        } catch (err) {
+            showToast(err.message, "error");
+            return;
+        }
+
+        const matchedInstalled = (state.steamGames || []).find(
+            (g) => String(g.appid) === String(appid)
+        );
+        const parentInstalled = opts.installed !== undefined
+            ? Boolean(opts.installed)
+            : Boolean(matchedInstalled);
+        const installedDlcs = Array.isArray(opts.installedDlcs)
+            ? opts.installedDlcs.map(String)
+            : (matchedInstalled && Array.isArray(matchedInstalled.dlcs)
+                ? matchedInstalled.dlcs.map(String)
+                : []);
+
+        state.steamDlcModalOpen = true;
+        state.steamDlcParentAppid = appid;
+        state.steamDlcParentName = opts.name || (matchedInstalled && matchedInstalled.name) || `App ${appid}`;
+        state.steamDlcBranch = opts.branch || (matchedInstalled && matchedInstalled.branch) || "public";
+        state.steamDlcParentInstalled = parentInstalled;
+        state.steamDlcInstalledIds = installedDlcs;
+        state.steamDlcData = null;
+        state.steamDlcError = "";
+        state.steamDlcSelectedIds = [];
+        dom["steam-dlc-show-paid"].checked = false;
+        dom["steam-dlc-modal"].hidden = false;
+        renderSteamDlcModal();
+        dom["btn-steam-dlc-cancel"].focus();
+        loadSteamDlcsForModal();
+    }
+
+    function closeSteamDlcModal() {
+        dom["steam-dlc-modal"].hidden = true;
+        state.steamDlcModalOpen = false;
+        state.steamDlcLoading = false;
+        state.steamDlcReqId += 1;
+    }
+
+    async function loadSteamDlcsForModal() {
+        if (!state.steamDlcParentAppid) {
+            return;
+        }
+        const reqId = ++state.steamDlcReqId;
+        state.steamDlcLoading = true;
+        state.steamDlcError = "";
+        renderSteamDlcModal();
+
+        const showPaid = dom["steam-dlc-show-paid"].checked;
+        const args = [
+            "steam-dlcs",
+            "--appid",
+            state.steamDlcParentAppid,
+            "--free-only",
+            showPaid ? "false" : "true",
+        ];
+        if (state.steamDlcInstalledIds.length > 0) {
+            args.push("--installed-dlcs", state.steamDlcInstalledIds.join(","));
+        }
+
+        try {
+            const res = await runApi(args, { requireAdmin: false });
+            if (reqId !== state.steamDlcReqId) {
+                return;
+            }
+            state.steamDlcData = res;
+            if (res.game_name) {
+                state.steamDlcParentName = res.game_name;
+            }
+            const validIds = new Set(
+                (Array.isArray(res.dlcs) ? res.dlcs : [])
+                    .filter((d) => !d.installed)
+                    .map((d) => String(d.appid))
+            );
+            state.steamDlcSelectedIds = state.steamDlcSelectedIds.filter((id) => validIds.has(id));
+        } catch (err) {
+            if (reqId !== state.steamDlcReqId) {
+                return;
+            }
+            state.steamDlcError = H.formatCockpitError(err);
+        } finally {
+            if (reqId === state.steamDlcReqId) {
+                state.steamDlcLoading = false;
+                renderSteamDlcModal();
+            }
+        }
+    }
+
+    function renderSteamDlcModal() {
+        if (!state.steamDlcModalOpen) {
+            return;
+        }
+        const canEdit = hasAdminAccess();
+        const busy = state.busyAction || isJobRunning() || state.gamesScanning;
+        const data = state.steamDlcData;
+        const dlcs = (data && Array.isArray(data.dlcs)) ? data.dlcs : [];
+        const selectedSet = new Set(state.steamDlcSelectedIds);
+
+        dom["steam-dlc-modal-title"].textContent = `Free DLCs — ${state.steamDlcParentName}`;
+        if (state.steamDlcLoading) {
+            dom["steam-dlc-modal-summary"].textContent =
+                `Querying Steam Store & SteamCMD metadata for AppID ${state.steamDlcParentAppid}...`;
+        } else if (data) {
+            dom["steam-dlc-modal-summary"].textContent =
+                `Parent AppID: ${data.appid} · Total DLCs found: ${data.total_dlc_count} · Free confirmed: ${data.free_dlc_count}`;
+        } else {
+            dom["steam-dlc-modal-summary"].textContent =
+                `Parent AppID: ${state.steamDlcParentAppid}`;
+        }
+
+        const warnings = (data && Array.isArray(data.warnings)) ? data.warnings : [];
+        if (warnings.length > 0) {
+            dom["steam-dlc-warning"].textContent = warnings.join(" | ");
+            dom["steam-dlc-warning"].hidden = false;
+        } else {
+            dom["steam-dlc-warning"].textContent = "";
+            dom["steam-dlc-warning"].hidden = true;
+        }
+
+        const listEl = dom["steam-dlc-list"];
+        if (state.steamDlcLoading) {
+            const p = document.createElement("div");
+            p.className = "empty-cell";
+            p.textContent = "Checking available DLCs and pricing...";
+            listEl.replaceChildren(p);
+        } else if (state.steamDlcError) {
+            const p = document.createElement("div");
+            p.className = "empty-cell";
+            p.textContent = `Failed to load DLCs: ${state.steamDlcError}`;
+            listEl.replaceChildren(p);
+        } else if (!dlcs.length) {
+            const p = document.createElement("div");
+            p.className = "empty-cell";
+            p.textContent = dom["steam-dlc-show-paid"].checked
+                ? "No DLC entries were found for this Steam AppID."
+                : "No confirmed free DLCs found for this Steam AppID.";
+            listEl.replaceChildren(p);
+        } else {
+            const nodes = dlcs.map((dlc) => {
+                const dlcId = String(dlc.appid);
+                const row = document.createElement("label");
+                row.className = "steam-dlc-row";
+
+                const main = document.createElement("div");
+                main.className = "steam-dlc-main";
+
+                const cb = document.createElement("input");
+                cb.type = "checkbox";
+                cb.value = dlcId;
+                cb.checked = Boolean(dlc.installed) || selectedSet.has(dlcId);
+                cb.disabled = Boolean(dlc.installed);
+                cb.addEventListener("change", () => {
+                    if (cb.checked) {
+                        if (!state.steamDlcSelectedIds.includes(dlcId)) {
+                            state.steamDlcSelectedIds.push(dlcId);
+                        }
+                    } else {
+                        state.steamDlcSelectedIds = state.steamDlcSelectedIds.filter((id) => id !== dlcId);
+                    }
+                    renderSteamDlcModal();
+                });
+
+                const info = document.createElement("div");
+                info.className = "steam-dlc-info";
+                const title = document.createElement("span");
+                title.className = "steam-dlc-title";
+                title.textContent = dlc.name || `DLC ${dlcId}`;
+                const meta = document.createElement("span");
+                meta.className = "steam-dlc-meta";
+                meta.textContent = `AppID: ${dlcId}`;
+                info.appendChild(title);
+                info.appendChild(meta);
+
+                main.appendChild(cb);
+                main.appendChild(info);
+
+                const badges = document.createElement("div");
+                badges.className = "steam-dlc-badges";
+                badges.appendChild(
+                    createPill(
+                        dlc.price || (dlc.is_free === true ? "Free" : "Paid"),
+                        dlc.is_free === true ? "ok" : "neutral"
+                    )
+                );
+                if (dlc.installed) {
+                    badges.appendChild(createPill("Installed", "ok"));
+                }
+                if (dlc.is_optional_dlc) {
+                    badges.appendChild(createPill("Optional DLC", "info"));
+                }
+                if (dlc.has_windows_depot === false) {
+                    badges.appendChild(createPill("No extra files", "neutral"));
+                }
+                if (dlc.windows_supported === false) {
+                    badges.appendChild(createPill("Non-Windows", "warn"));
+                }
+
+                row.appendChild(main);
+                row.appendChild(badges);
+                return row;
+            });
+            listEl.replaceChildren(...nodes);
+        }
+
+        const selectedCount = state.steamDlcSelectedIds.length;
+        dom["steam-dlc-selection-summary"].textContent = `${selectedCount} DLC${selectedCount === 1 ? "" : "s"} selected`;
+
+        const selectableFreeCount = dlcs.filter(
+            (d) =>
+                d.is_free === true &&
+                !d.installed &&
+                d.windows_supported !== false &&
+                d.has_windows_depot !== false
+        ).length;
+        dom["btn-steam-dlc-select-all"].disabled = state.steamDlcLoading || selectableFreeCount === 0;
+        dom["btn-steam-dlc-clear"].disabled = state.steamDlcLoading || selectedCount === 0;
+
+        if (state.steamDlcParentInstalled) {
+            dom["btn-steam-dlc-install"].textContent = "Install Selected DLCs";
+            dom["btn-steam-dlc-install"].disabled =
+                !canEdit || busy || state.steamDlcLoading || selectedCount === 0;
+        } else {
+            dom["btn-steam-dlc-install"].textContent =
+                selectedCount > 0 ? "Install Game + Selected DLCs" : "Install Base Game Only";
+            dom["btn-steam-dlc-install"].disabled =
+                !canEdit || busy || state.steamDlcLoading;
+        }
+    }
+
+    function submitSteamDlcModal() {
+        let appids;
+        let branch;
+        try {
+            appids = H.buildSteamDlcInstallAppIds(
+                state.steamDlcParentAppid,
+                state.steamDlcSelectedIds,
+                state.steamDlcParentInstalled
+            );
+            branch = H.validateSteamBranch(state.steamDlcBranch || "public");
+        } catch (err) {
+            showToast(err.message, "warn");
+            return;
+        }
+        const refreshAfter = dom["games-refresh-clones"].checked;
+        closeSteamDlcModal();
+
+        const args = [
+            "install-steam",
+            "--appid",
+            appids.join(","),
+            "--branch",
+            branch,
+            refreshAfter ? "--refresh-clones" : "--no-refresh-clones",
+        ];
+        runGameManagerAction("Steam DLC Install", args);
     }
 
     function runGameManagerAction(label, args) {
@@ -2149,12 +2616,31 @@
         dom["btn-games-scan"].addEventListener("click", () => {
             scanGames({ quiet: false });
         });
-        dom["btn-steam-search"].addEventListener("click", searchSteamStoreAction);
-        dom["steam-search-input"].addEventListener("keydown", (ev) => {
+        dom["btn-steam-browse"].addEventListener("click", () => {
+            browseSteamGamesAction({ resetPage: true, quiet: false });
+        });
+        dom["steam-browse-query"].addEventListener("keydown", (ev) => {
             if (ev.key === "Enter") {
                 ev.preventDefault();
-                searchSteamStoreAction();
+                browseSteamGamesAction({ resetPage: true, quiet: false });
             }
+        });
+        dom["steam-browse-tag"].addEventListener("change", () => {
+            browseSteamGamesAction({ resetPage: true, quiet: false });
+        });
+        dom["steam-browse-sort"].addEventListener("change", () => {
+            browseSteamGamesAction({ resetPage: true, quiet: false });
+        });
+        dom["steam-browse-free-only"].addEventListener("change", () => {
+            browseSteamGamesAction({ resetPage: true, quiet: false });
+        });
+        dom["btn-steam-browse-prev"].addEventListener("click", () => {
+            const prevStart = Math.max(0, state.steamBrowseStart - state.steamBrowseCount);
+            browseSteamGamesAction({ start: prevStart, quiet: false });
+        });
+        dom["btn-steam-browse-next"].addEventListener("click", () => {
+            const nextStart = state.steamBrowseStart + state.steamBrowseCount;
+            browseSteamGamesAction({ start: nextStart, quiet: false });
         });
         dom["btn-steam-install"].addEventListener("click", () => {
             confirmInstallSteam(
@@ -2163,6 +2649,44 @@
                 dom["steam-install-validate"].checked,
                 null
             );
+        });
+        dom["btn-steam-check-dlcs"].addEventListener("click", () => {
+            openSteamDlcModal({
+                appid: dom["steam-install-appid"].value,
+                branch: dom["steam-install-branch"].value,
+            });
+        });
+        dom["steam-dlc-show-paid"].addEventListener("change", () => {
+            loadSteamDlcsForModal();
+        });
+        dom["btn-steam-dlc-select-all"].addEventListener("click", () => {
+            const dlcs = (state.steamDlcData && Array.isArray(state.steamDlcData.dlcs))
+                ? state.steamDlcData.dlcs
+                : [];
+            const next = [];
+            for (const dlc of dlcs) {
+                if (
+                    dlc.is_free === true &&
+                    !dlc.installed &&
+                    dlc.windows_supported !== false &&
+                    dlc.has_windows_depot !== false
+                ) {
+                    next.push(String(dlc.appid));
+                }
+            }
+            state.steamDlcSelectedIds = next;
+            renderSteamDlcModal();
+        });
+        dom["btn-steam-dlc-clear"].addEventListener("click", () => {
+            state.steamDlcSelectedIds = [];
+            renderSteamDlcModal();
+        });
+        dom["btn-steam-dlc-cancel"].addEventListener("click", closeSteamDlcModal);
+        dom["btn-steam-dlc-install"].addEventListener("click", submitSteamDlcModal);
+        dom["steam-dlc-modal"].addEventListener("click", (ev) => {
+            if (ev.target === dom["steam-dlc-modal"]) {
+                closeSteamDlcModal();
+            }
         });
         dom["btn-hoyo-reload-catalog"].addEventListener("click", () => {
             loadHoyoCatalog({ quiet: false });
@@ -2432,6 +2956,8 @@
                     closeConfirmModal();
                 } else if (!dom["hoyo-install-modal"].hidden) {
                     closeHoyoInstallModal();
+                } else if (!dom["steam-dlc-modal"].hidden) {
+                    closeSteamDlcModal();
                 }
             }
         });

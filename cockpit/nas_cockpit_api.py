@@ -40,6 +40,7 @@ from hoyo_nas.engine import HoyoNasEngine
 from hoyo_nas import scanner as hoyo_scanner
 import manage_games as mg
 import nas_common as nc
+import steam_store
 import update_all_games as uag
 import update_steam_library as usl
 
@@ -1440,6 +1441,64 @@ def cmd_search_steam(query: str) -> dict[str, Any]:
     }
 
 
+def cmd_browse_steam_f2p(args: argparse.Namespace) -> dict[str, Any]:
+    try:
+        free_only = nc.parse_bool_flag(args.free_only, name="free-only")
+    except ValueError as exc:
+        raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+
+    if args.start < 0:
+        raise ApiError("VALIDATION_ERROR", "Offset '--start' must be >= 0.", exit_code=2)
+    if not (1 <= args.count <= 50):
+        raise ApiError(
+            "VALIDATION_ERROR",
+            "Page size '--count' must be between 1 and 50.",
+            exit_code=2,
+        )
+
+    try:
+        result = steam_store.browse_steam_games(
+            query=args.query,
+            free_only=free_only,
+            sort=args.sort,
+            tag=args.tag,
+            start=args.start,
+            count=args.count,
+        )
+    except ValueError as exc:
+        raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+    except steam_store.SteamStoreError as exc:
+        raise ApiError("STEAM_STORE_ERROR", str(exc)) from exc
+
+    return {"ok": True, **result}
+
+
+def cmd_steam_dlcs(args: argparse.Namespace) -> dict[str, Any]:
+    (appid,) = validate_steam_appids(args.appid, single=True)
+    try:
+        free_only = nc.parse_bool_flag(args.free_only, name="free-only")
+    except ValueError as exc:
+        raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+
+    raw_installed = (args.installed_dlcs or "").strip()
+    installed_dlcs = (
+        validate_steam_appids(raw_installed, single=False) if raw_installed else ()
+    )
+
+    try:
+        result = steam_store.fetch_steam_game_dlcs(
+            appid,
+            free_only=free_only,
+            installed_dlcs=installed_dlcs,
+        )
+    except ValueError as exc:
+        raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+    except steam_store.SteamStoreError as exc:
+        raise ApiError("STEAM_STORE_ERROR", str(exc)) from exc
+
+    return {"ok": True, **result}
+
+
 def cmd_hoyo_catalog(raw_regions: str) -> dict[str, Any]:
     regions = validate_hoyo_regions(raw_regions)
     client = HoyoApiClient()
@@ -2135,6 +2194,37 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_search = subparsers.add_parser("search-steam", help="Search the Steam Store catalog by keyword")
     p_search.add_argument("--query", required=True, help="Game or DLC search string")
 
+    p_browse = subparsers.add_parser(
+        "browse-steam-f2p",
+        help="Browse or search Free-to-Play and catalog Steam Store games",
+    )
+    p_browse.add_argument("--query", default="", help="Optional game title filter (blank = browse popular)")
+    p_browse.add_argument("--free-only", default="true", help="Only return free games (true/false)")
+    p_browse.add_argument(
+        "--sort",
+        default="popular",
+        help="Sort order: popular, reviews, released, name",
+    )
+    p_browse.add_argument(
+        "--tag",
+        default="",
+        help="Optional genre key (action, fps, rpg, strategy, multiplayer, coop, anime) or numeric tag ID",
+    )
+    p_browse.add_argument("--start", type=int, default=0, help="Pagination offset (>= 0)")
+    p_browse.add_argument("--count", type=int, default=25, help="Results per page (1-50, default: 25)")
+
+    p_dlcs = subparsers.add_parser(
+        "steam-dlcs",
+        help="Discover Free (or all) DLCs for a Steam AppID",
+    )
+    p_dlcs.add_argument("--appid", required=True, help="Single parent Steam AppID")
+    p_dlcs.add_argument("--free-only", default="true", help="Only return confirmed free DLCs (true/false)")
+    p_dlcs.add_argument(
+        "--installed-dlcs",
+        default="",
+        help="Optional comma-separated DLC AppIDs already installed on master LV",
+    )
+
     p_hoyo_cat = subparsers.add_parser("hoyo-catalog", help="Fetch the live HoYoPlay catalog")
     p_hoyo_cat.add_argument("--regions", default="OSREL", help="Comma-separated HoYo regions (default: OSREL)")
 
@@ -2215,6 +2305,10 @@ def dispatch(args: argparse.Namespace, paths: ApiPaths) -> dict[str, Any]:
         return cmd_journal(args.unit, args.lines)
     if cmd == "search-steam":
         return cmd_search_steam(args.query)
+    if cmd == "browse-steam-f2p":
+        return cmd_browse_steam_f2p(args)
+    if cmd == "steam-dlcs":
+        return cmd_steam_dlcs(args)
     if cmd == "hoyo-catalog":
         return cmd_hoyo_catalog(args.regions)
     if cmd == "scan-games":

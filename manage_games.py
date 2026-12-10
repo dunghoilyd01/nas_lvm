@@ -42,12 +42,10 @@ if str(SCRIPT_DIR / "hoyo_sophon") not in sys.path:
 import clone_serving as cs
 import nas_common as nc
 import refresh_clones as rc_mod
+import steam_store
 import update_all_games as uag
 import update_steam_library as usl
 
-STEAM_STORE_SEARCH_URL = (
-    "https://store.steampowered.com/api/storesearch/?term={term}&l=english&cc=us"
-)
 
 
 # ---------------------------------------------------------------------------
@@ -83,44 +81,18 @@ def run_user_interactive(
 
 def search_steam_store(query: str, timeout_sec: int = 10) -> list[dict[str, Any]]:
     """Search Steam Store for matching games, returning [{appid, name, price}]."""
-    url = STEAM_STORE_SEARCH_URL.format(term=urllib.parse.quote(query))
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": "NAS-Game-Manager/1.0"},
-    )
     try:
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+        items = steam_store.search_steam_store_simple(query, timeout_sec=timeout_sec)
+    except steam_store.SteamStoreError:
         return []
-
-    items = payload.get("items") if isinstance(payload, dict) else None
-    if not isinstance(items, list):
-        return []
-
-    results: list[dict[str, Any]] = []
-    for item in items[:10]:
-        if not isinstance(item, dict):
-            continue
-        appid = item.get("id")
-        name = item.get("name")
-        if appid is None or not name:
-            continue
-        price_info = item.get("price")
-        if isinstance(price_info, dict) and price_info.get("final") is not None:
-            cents = int(price_info["final"])
-            currency = str(price_info.get("currency") or "")
-            price_str = "Free" if cents == 0 else f"{cents / 100:.2f} {currency}".strip()
-        else:
-            price_str = "Free / Unknown"
-        results.append(
-            {
-                "appid": str(appid),
-                "name": str(name),
-                "price": price_str,
-            }
-        )
-    return results
+    return [
+        {
+            "appid": item["appid"],
+            "name": item["name"],
+            "price": item["price"],
+        }
+        for item in items
+    ]
 
 
 def ensure_user_writable_dir(target_dir: Path, run_as_user: str) -> None:
@@ -302,6 +274,176 @@ def run_steam_install_cli(
     return run_user_interactive(cmd, run_as_user=cfg.run_as_user)
 
 
+def browse_f2p_steam_interactive() -> str | None:
+    """Interactively browse or filter Free-to-Play Steam games with pagination."""
+    query = prompt_input(
+        "\nFilter Free-to-Play Steam games by name (blank = popular F2P, 'q' to cancel): "
+    )
+    if query.lower() == "q":
+        return None
+
+    start = 0
+    page_size = 15
+    while True:
+        label = f"'{query}'" if query else "popular Free-to-Play games"
+        print(f"Fetching {label} from Steam Store...")
+        try:
+            res = steam_store.browse_steam_games(
+                query=query,
+                free_only=True,
+                sort="popular",
+                start=start,
+                count=page_size,
+            )
+        except (steam_store.SteamStoreError, ValueError) as exc:
+            print(f"Could not load Steam Store catalog: {exc}")
+            return None
+
+        items = res.get("items") or []
+        if not items:
+            print("No Free-to-Play matches found.")
+            return None
+
+        page_num = (start // page_size) + 1
+        print(f"\nFree-to-Play Steam Games (Page {page_num}, total {res.get('total_count', len(items))}):")
+        for idx, item in enumerate(items, start=1):
+            review = f" — {item['review_summary']}" if item.get("review_summary") else ""
+            print(f"  {idx}) {item['name']}  [AppID: {item['appid']}]  ({item['price']}{review})")
+        if res.get("has_more"):
+            print("  n) Next page")
+        if start > 0:
+            print("  p) Previous page")
+        print("  0) Cancel")
+
+        pick = prompt_input("Select number (or enter AppID directly): ")
+        if not pick or pick == "0":
+            return None
+        if pick.lower() == "n" and res.get("has_more"):
+            start += page_size
+            continue
+        if pick.lower() == "p" and start > 0:
+            start = max(0, start - page_size)
+            continue
+        if pick.isdigit():
+            num = int(pick)
+            if 1 <= num <= len(items):
+                return str(items[num - 1]["appid"])
+            if len(pick) >= 3:
+                return pick
+        print("Invalid selection.")
+
+
+def _installed_dlc_ids(app: usl.InstalledApp) -> list[str]:
+    return sorted(
+        set(getattr(app, "mounted_optional_dlcs", ()))
+        | set(getattr(app, "user_optional_dlcs", ()))
+        | set(getattr(app, "installed_dlc_appids", ())),
+        key=int,
+    )
+
+
+def select_free_dlcs_interactive(installed: list[usl.InstalledApp]) -> str | None:
+    """Interactively pick Free DLCs for an installed or remote Steam game."""
+    if installed:
+        print("\nInstalled Steam games:")
+        for idx, app in enumerate(installed, start=1):
+            print(f"  {idx}) {app.name}  [AppID: {app.appid}]")
+        raw = prompt_input("Select installed game number or enter any parent AppID (blank to cancel): ")
+    else:
+        raw = prompt_input("\nEnter parent Steam AppID (blank to cancel): ")
+
+    if not raw or not raw.isdigit():
+        if raw:
+            print("Parent selection must be numeric.")
+        return None
+
+    parent_app: usl.InstalledApp | None = None
+    num = int(raw)
+    if installed and 1 <= num <= len(installed):
+        parent_app = installed[num - 1]
+        parent_appid = parent_app.appid
+    else:
+        parent_appid = raw
+        for app in installed:
+            if app.appid == parent_appid:
+                parent_app = app
+                break
+
+    installed_dlcs = _installed_dlc_ids(parent_app) if parent_app is not None else []
+    print(f"Checking Free DLCs for AppID {parent_appid}...")
+    try:
+        res = steam_store.fetch_steam_game_dlcs(
+            parent_appid,
+            free_only=True,
+            installed_dlcs=installed_dlcs,
+        )
+    except (steam_store.SteamStoreError, ValueError) as exc:
+        print(f"Failed to fetch DLCs for AppID {parent_appid}: {exc}")
+        return None
+
+    for warn in res.get("warnings") or []:
+        print(f"[WARN] {warn}")
+
+    dlcs = res.get("dlcs") or []
+    if not dlcs:
+        print(
+            f"No free DLCs found for {res.get('game_name', parent_appid)} "
+            f"(checked {res.get('total_dlc_count', 0)} DLC entry/entries)."
+        )
+        return None
+
+    print(f"\nFree DLCs for {res['game_name']} (AppID {res['appid']}):")
+    for idx, dlc in enumerate(dlcs, start=1):
+        tags: list[str] = [dlc["price"]]
+        if dlc.get("installed"):
+            tags.append("installed")
+        if dlc.get("is_optional_dlc"):
+            tags.append("optionaldlc")
+        if dlc.get("windows_supported") is False or dlc.get("has_windows_depot") is False:
+            tags.append("non-Windows/no depot")
+        print(f"  {idx}) {dlc['name']}  [AppID: {dlc['appid']}]  ({', '.join(tags)})")
+
+    pick = prompt_input(
+        "Enter DLC numbers (e.g. 1,2), 'all' for uninstalled free DLCs, or blank to cancel: "
+    )
+    if not pick:
+        return None
+
+    selected_ids: list[str] = []
+    seen: set[str] = set()
+    if pick.lower() == "all":
+        for dlc in dlcs:
+            if (
+                not dlc.get("installed")
+                and dlc.get("windows_supported") is not False
+                and dlc.get("has_windows_depot") is not False
+            ):
+                selected_ids.append(str(dlc["appid"]))
+        if not selected_ids:
+            print("All compatible Free DLCs are already installed.")
+            return None
+    else:
+        for tok in pick.split(","):
+            tok_c = tok.strip()
+            if not tok_c.isdigit():
+                print(f"Invalid DLC selection '{tok_c}'.")
+                return None
+            n = int(tok_c)
+            if not (1 <= n <= len(dlcs)):
+                print(f"DLC index {n} out of range 1..{len(dlcs)}.")
+                return None
+            aid = str(dlcs[n - 1]["appid"])
+            if aid not in seen:
+                seen.add(aid)
+                selected_ids.append(aid)
+
+    if not selected_ids:
+        return None
+    if parent_app is not None:
+        return ",".join(selected_ids)
+    return ",".join([parent_appid, *selected_ids])
+
+
 def steam_menu(cfg: uag.OrchestratorConfig, mnt: Path) -> bool:
     """Interactive SteamLibrary management submenu. Returns True if drive may have changed."""
     steam_dir = uag.resolve_case_insensitive_subdir(mnt, cfg.steam_subdir)
@@ -316,9 +458,11 @@ def steam_menu(cfg: uag.OrchestratorConfig, mnt: Path) -> bool:
             "  2) Update all outdated Steam games\n"
             "  3) Check for Steam updates (read-only)\n"
             "  4) Validate / repair an installed Steam game\n"
+            "  5) Browse / search Free-to-Play Steam games\n"
+            "  6) Browse & install Free DLCs for a Steam game\n"
             "  0) Back to main menu"
         )
-        choice = prompt_input("Select option [0-4]: ")
+        choice = prompt_input("Select option [0-6]: ")
 
         if choice in ("0", "q", "back"):
             return changed
@@ -362,6 +506,28 @@ def steam_menu(cfg: uag.OrchestratorConfig, mnt: Path) -> bool:
             rc = run_steam_install_cli(cfg, steam_dir, appid, validate=True)
             if rc == 0:
                 changed = True
+        elif choice == "5":
+            appid = browse_f2p_steam_interactive()
+            if not appid:
+                continue
+            branch = prompt_input("Branch [public]: ", "public")
+            validate = prompt_yes_no("Verify files (validate)?", default=False)
+            rc = run_steam_install_cli(cfg, steam_dir, appid, branch=branch, validate=validate)
+            if rc == 0:
+                changed = True
+            else:
+                print(f"[WARN] Steam install exited with status {rc}.")
+        elif choice == "6":
+            appid = select_free_dlcs_interactive(installed)
+            if not appid:
+                continue
+            branch = prompt_input("Branch [public]: ", "public")
+            validate = prompt_yes_no("Verify files (validate)?", default=False)
+            rc = run_steam_install_cli(cfg, steam_dir, appid, branch=branch, validate=validate)
+            if rc == 0:
+                changed = True
+            else:
+                print(f"[WARN] Steam DLC install exited with status {rc}.")
         else:
             print("Unknown option.")
 

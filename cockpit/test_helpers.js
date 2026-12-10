@@ -114,3 +114,43 @@ test("parseSteamAppIds, validateSteamBranch, and validateHoyoBiz", () => {
     assert.throws(() => H.validateHoyoBiz(""), /Invalid HoYoPlay/i);
     assert.throws(() => H.validateHoyoBiz("nap/global"), /Invalid HoYoPlay/i);
 });
+
+test("buildSteamDlcInstallAppIds and validateSteamBrowseOptions", () => {
+    // Installed parent requires at least 1 DLC and omits base parent ID
+    assert.deepEqual(
+        H.buildSteamDlcInstallAppIds("570", ["476580", "476580", "1001"], true),
+        ["476580", "1001"]
+    );
+    assert.throws(
+        () => H.buildSteamDlcInstallAppIds("570", [], true),
+        /at least one DLC/i
+    );
+
+    // Uninstalled parent includes base parent ID first without duplicates
+    assert.deepEqual(
+        H.buildSteamDlcInstallAppIds("570", ["476580", "570"], false),
+        ["570", "476580"]
+    );
+    assert.deepEqual(
+        H.buildSteamDlcInstallAppIds("730", [], false),
+        ["730"]
+    );
+    assert.throws(
+        () => H.buildSteamDlcInstallAppIds("570", ["notanid"], false),
+        /Invalid Steam DLC AppID/i
+    );
+
+    // Browse option validation & clamping
+    assert.deepEqual(
+        H.validateSteamBrowseOptions({ query: " dota ", count: 99, sort: "reviews", tag: "fps" }),
+        { query: "dota", freeOnly: true, sort: "reviews", tag: "fps", start: 0, count: 50 }
+    );
+    assert.deepEqual(
+        H.validateSteamBrowseOptions({ tag: "113", freeOnly: false, start: 25 }),
+        { query: "", freeOnly: false, sort: "popular", tag: "113", start: 25, count: 25 }
+    );
+    assert.throws(() => H.validateSteamBrowseOptions({ sort: "bogus" }), /Invalid Steam browse sort/i);
+    assert.throws(() => H.validateSteamBrowseOptions({ tag: "badtag" }), /Invalid Steam genre tag/i);
+    assert.throws(() => H.validateSteamBrowseOptions({ start: -1 }), /start offset/i);
+    assert.throws(() => H.validateSteamBrowseOptions({ query: "x".repeat(121) }), /120 characters/i);
+});

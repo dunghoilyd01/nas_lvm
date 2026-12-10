@@ -304,30 +304,11 @@
           <article class="card">
             <div class="card-header">
               <div>
-                <h2>Install Steam Game / DLC</h2>
-                <p class="helper-text">Search Steam Store or install directly by numeric AppID.</p>
+                <h2>Direct Install Steam by AppID / DLC</h2>
+                <p class="helper-text">Install a Steam game or DLC AppID directly, or check its free DLCs.</p>
               </div>
             </div>
             <div class="card-body">
-              <div class="form-row">
-                <label for="steam-search-input" class="form-label">Search Steam Store</label>
-                <div class="inline-input-row">
-                  <input
-                    id="steam-search-input"
-                    type="text"
-                    class="form-control"
-                    placeholder="Search game name (e.g. Counter-Strike, Dota 2)"
-                  >
-                  <button id="btn-steam-search" type="button" class="btn btn-secondary">
-                    Search
-                  </button>
-                </div>
-              </div>
-
-              <div id="steam-search-results" class="steam-search-list" hidden></div>
-
-              <hr class="section-divider">
-
               <div class="form-row">
                 <label for="steam-install-appid" class="form-label">AppID(s) to Install (comma-separated for DLCs)</label>
                 <input
@@ -357,10 +338,89 @@
                 <button id="btn-steam-install" type="button" class="btn btn-primary">
                   Install Steam AppID
                 </button>
+                <button id="btn-steam-check-dlcs" type="button" class="btn btn-secondary">
+                  Check Free DLCs
+                </button>
               </div>
             </div>
           </article>
         </div>
+
+        <article class="card card-full">
+          <div class="card-header">
+            <div>
+              <h2>Browse &amp; Search Steam Store (Free-to-Play)</h2>
+              <p class="helper-text">
+                Browse popular Windows Free-to-Play games or search Steam Store. Most F2P games &amp; free DLCs require a cached Steam account login (not <code>anonymous</code>).
+              </p>
+            </div>
+            <span id="steam-browse-count-badge" class="pill pill-neutral">-</span>
+          </div>
+
+          <div class="steam-browse-controls">
+            <input
+              id="steam-browse-query"
+              type="text"
+              class="form-control"
+              placeholder="Filter or search game name (blank = browse top Free-to-Play)"
+              aria-label="Filter or search Steam Store games"
+            >
+            <select id="steam-browse-tag" class="form-control form-control-sm" aria-label="Steam Store genre">
+              <option value="">All Genres</option>
+              <option value="action">Action</option>
+              <option value="fps">FPS</option>
+              <option value="rpg">RPG</option>
+              <option value="strategy">Strategy</option>
+              <option value="multiplayer">Multiplayer</option>
+              <option value="coop">Co-op</option>
+              <option value="anime">Anime</option>
+            </select>
+            <select id="steam-browse-sort" class="form-control form-control-sm" aria-label="Sort Steam results">
+              <option value="popular">Popular</option>
+              <option value="reviews">Top Rated</option>
+              <option value="released">Newest</option>
+              <option value="name">Name A–Z</option>
+            </select>
+            <label class="check-label">
+              <input id="steam-browse-free-only" type="checkbox" checked>
+              <span>Free-to-Play only</span>
+            </label>
+            <button id="btn-steam-browse" type="button" class="btn btn-secondary">
+              Browse / Search
+            </button>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Game &amp; AppID</th>
+                  <th>Price</th>
+                  <th>Reviews</th>
+                  <th>Released</th>
+                  <th class="col-actions">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="steam-browse-tbody">
+                <tr>
+                  <td colspan="5" class="empty-cell">Click "Browse / Search" to load Steam Store Free-to-Play games.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="steam-browse-footer">
+            <span id="steam-browse-page-info" class="helper-text">Showing 0 results</span>
+            <div class="btn-row">
+              <button id="btn-steam-browse-prev" type="button" class="btn btn-sm btn-secondary" disabled>
+                Previous
+              </button>
+              <button id="btn-steam-browse-next" type="button" class="btn btn-sm btn-secondary" disabled>
+                Next
+              </button>
+            </div>
+          </div>
+        </article>
 
         <article class="card card-full">
           <div class="card-header">
@@ -768,6 +828,41 @@
       <div class="modal-footer">
         <button id="btn-hoyo-modal-cancel" type="button" class="btn btn-ghost">Cancel</button>
         <button id="btn-hoyo-modal-ok" type="button" class="btn btn-primary">Start Install</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Steam Free DLCs Modal -->
+  <div id="steam-dlc-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="steam-dlc-modal-title" hidden>
+    <div class="modal-dialog modal-dialog-wide">
+      <div class="modal-header">
+        <h3 id="steam-dlc-modal-title">Steam Free DLCs</h3>
+      </div>
+      <div class="modal-body">
+        <p id="steam-dlc-modal-summary"></p>
+        <div id="steam-dlc-warning" class="log-status-bar muted steam-dlc-warning" hidden></div>
+        <div class="steam-dlc-toolbar">
+          <label class="check-label check-label-sm">
+            <input id="steam-dlc-show-paid" type="checkbox">
+            <span>Show paid DLCs</span>
+          </label>
+          <div class="btn-row">
+            <button id="btn-steam-dlc-select-all" type="button" class="btn btn-sm btn-secondary">
+              Select All Free
+            </button>
+            <button id="btn-steam-dlc-clear" type="button" class="btn btn-sm btn-ghost">
+              Clear
+            </button>
+          </div>
+        </div>
+        <div id="steam-dlc-list" class="steam-dlc-list"></div>
+      </div>
+      <div class="modal-footer steam-dlc-footer-wrap">
+        <span id="steam-dlc-selection-summary" class="helper-text">0 DLCs selected</span>
+        <div class="btn-row">
+          <button id="btn-steam-dlc-cancel" type="button" class="btn btn-ghost">Cancel</button>
+          <button id="btn-steam-dlc-install" type="button" class="btn btn-primary">Install Selected</button>
+        </div>
       </div>
     </div>
   </div>

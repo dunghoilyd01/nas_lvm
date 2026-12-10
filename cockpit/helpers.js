@@ -12,6 +12,17 @@
     const CLONE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/;
     const STEAM_BRANCH_RE = /^[A-Za-z0-9._+-]{1,64}$/;
     const HOYO_BIZ_RE = /^[A-Za-z0-9_+-]{2,64}$/;
+    const VALID_STEAM_SORTS = new Set(["popular", "reviews", "released", "name"]);
+    const VALID_STEAM_TAGS = new Set([
+        "",
+        "action",
+        "fps",
+        "rpg",
+        "strategy",
+        "multiplayer",
+        "coop",
+        "anime",
+    ]);
     const VALID_TABS = new Set(["clones", "games", "updates", "settings"]);
 
     function pad2(num) {
@@ -351,6 +362,83 @@
         return cleaned;
     }
 
+    function buildSteamDlcInstallAppIds(parentAppid, selectedDlcIds, parentInstalled) {
+        const [parent] = parseSteamAppIds(parentAppid, { single: true });
+        const rawList = Array.isArray(selectedDlcIds) ? selectedDlcIds : [];
+        const dedupedDlcs = [];
+        const seen = new Set();
+
+        for (const item of rawList) {
+            const cleaned = String(item || "").trim();
+            if (!cleaned) {
+                continue;
+            }
+            if (!/^\d+$/.test(cleaned) || Number(cleaned) <= 0) {
+                throw new Error(`Invalid Steam DLC AppID '${cleaned}': must be a positive integer.`);
+            }
+            if (!seen.has(cleaned)) {
+                seen.add(cleaned);
+                dedupedDlcs.push(cleaned);
+            }
+        }
+
+        if (parentInstalled && dedupedDlcs.length === 0) {
+            throw new Error("Select at least one DLC to install.");
+        }
+
+        if (parentInstalled) {
+            return dedupedDlcs;
+        }
+
+        const combined = [parent];
+        for (const dlcId of dedupedDlcs) {
+            if (dlcId !== parent) {
+                combined.push(dlcId);
+            }
+        }
+        return combined;
+    }
+
+    function validateSteamBrowseOptions(opts) {
+        const input = opts || {};
+        const query = String(input.query || "").trim();
+        if (query.length > 120) {
+            throw new Error("Steam Store search query must be 120 characters or fewer.");
+        }
+
+        const sort = String(input.sort || "popular").trim().toLowerCase();
+        if (!VALID_STEAM_SORTS.has(sort)) {
+            throw new Error(`Invalid Steam browse sort '${input.sort}'.`);
+        }
+
+        const tag = String(input.tag || "").trim().toLowerCase();
+        const isNumericTag = /^\d+$/.test(tag) && Number(tag) > 0;
+        if (!VALID_STEAM_TAGS.has(tag) && !isNumericTag) {
+            throw new Error(`Invalid Steam genre tag '${input.tag}'.`);
+        }
+
+        const rawStart = input.start === undefined ? 0 : Number(input.start);
+        if (!Number.isFinite(rawStart) || rawStart < 0) {
+            throw new Error("Steam browse start offset must be >= 0.");
+        }
+        const start = Math.floor(rawStart);
+
+        const rawCount = input.count === undefined ? 25 : Number(input.count);
+        if (!Number.isFinite(rawCount) || rawCount < 1) {
+            throw new Error("Steam browse page size must be >= 1.");
+        }
+        const count = Math.min(50, Math.max(1, Math.floor(rawCount)));
+
+        return {
+            query,
+            freeOnly: input.freeOnly === undefined ? true : Boolean(input.freeOnly),
+            sort,
+            tag,
+            start,
+            count,
+        };
+    }
+
     return {
         parseScheduleTimes,
         formatSystemdOnCalendar,
@@ -363,5 +451,7 @@
         parseSteamAppIds,
         validateSteamBranch,
         validateHoyoBiz,
+        buildSteamDlcInstallAppIds,
+        validateSteamBrowseOptions,
     };
 }));
