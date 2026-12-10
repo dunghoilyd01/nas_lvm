@@ -17,7 +17,7 @@
             <span id="hdr-lock-text">Idle</span>
           </span>
         </div>
-        <p class="subtitle">HoYoPlay &middot; SteamLibrary &middot; FC Online (tiny10) &middot; LVM/iSCSI Thin Clones</p>
+        <p class="subtitle">SteamLibrary &middot; HoYoPlay &middot; Windows VM (tiny10) &middot; LVM/iSCSI Thin Clones</p>
         <div class="header-meta">
           <span class="meta-item">Timezone: <strong id="hdr-timezone">-</strong></span>
           <span class="meta-item">Last updated: <strong id="hdr-last-updated">-</strong></span>
@@ -71,15 +71,37 @@
         Clones &amp; Serving
       </button>
       <button
-        id="tab-games"
+        id="tab-steam"
         class="tab-btn"
         type="button"
         role="tab"
         aria-selected="false"
-        aria-controls="panel-games"
-        data-tab="games"
+        aria-controls="panel-steam"
+        data-tab="steam"
       >
-        Games
+        Steam
+      </button>
+      <button
+        id="tab-hoyo"
+        class="tab-btn"
+        type="button"
+        role="tab"
+        aria-selected="false"
+        aria-controls="panel-hoyo"
+        data-tab="hoyo"
+      >
+        HoYoPlay
+      </button>
+      <button
+        id="tab-vm"
+        class="tab-btn"
+        type="button"
+        role="tab"
+        aria-selected="false"
+        aria-controls="panel-vm"
+        data-tab="vm"
+      >
+        Windows VM
       </button>
       <button
         id="tab-updates"
@@ -245,31 +267,34 @@
         </article>
       </section>
 
-      <!-- TAB 2: Games (HoYoPlay & Steam) -->
-      <section id="panel-games" class="tab-panel" role="tabpanel" aria-labelledby="tab-games" hidden>
+      <!-- TAB 2: Steam -->
+      <section id="panel-steam" class="tab-panel" role="tabpanel" aria-labelledby="tab-steam" hidden>
         <article class="card card-full">
           <div class="card-body games-toolbar">
             <div class="games-toolbar-left">
-              <span id="games-master-badge" class="pill pill-neutral">-</span>
-              <span id="games-iscsi-badge" class="pill pill-neutral">-</span>
+              <span id="steam-master-badge" class="pill pill-neutral">-</span>
+              <span id="steam-iscsi-badge" class="pill pill-neutral">-</span>
               <label class="toggle-switch toggle-switch-sm">
-                <input id="games-toggle-master-expose" type="checkbox">
+                <input id="steam-toggle-master-expose" type="checkbox">
                 <span class="toggle-slider" aria-hidden="true"></span>
                 <span>Expose <code>game_master</code></span>
               </label>
-              <span class="muted">Last scan: <strong id="games-last-scanned">Not scanned yet</strong></span>
+              <span class="muted">Last scan: <strong id="steam-last-scanned">Not scanned yet</strong></span>
               <label class="check-label">
-                <input id="games-refresh-clones" type="checkbox" checked>
+                <input id="steam-refresh-clones" type="checkbox" checked>
                 <span>Refresh idle PC clones after install/remove</span>
               </label>
             </div>
-            <div class="games-toolbar-right">
-              <button id="btn-games-scan" type="button" class="btn btn-primary">
-                Scan Installed Games
+            <div class="games-toolbar-right btn-row">
+              <button id="btn-steam-scan" type="button" class="btn btn-secondary">
+                Scan Steam
+              </button>
+              <button id="btn-steam-update-all" type="button" class="btn btn-primary">
+                Update All Steam
               </button>
             </div>
           </div>
-          <div id="games-status-notice" class="log-status-bar muted" hidden></div>
+          <div id="steam-status-notice" class="log-status-bar muted" hidden></div>
         </article>
 
         <div class="cards-grid cards-grid-2">
@@ -294,7 +319,7 @@
                 </thead>
                 <tbody id="steam-installed-tbody">
                   <tr>
-                    <td colspan="5" class="empty-cell">Click "Scan Installed Games" to inspect SteamLibrary.</td>
+                    <td colspan="5" class="empty-cell">Click "Scan Steam" to inspect SteamLibrary.</td>
                   </tr>
                 </tbody>
               </table>
@@ -421,6 +446,37 @@
             </div>
           </div>
         </article>
+      </section>
+
+      <!-- TAB 3: HoYoPlay -->
+      <section id="panel-hoyo" class="tab-panel" role="tabpanel" aria-labelledby="tab-hoyo" hidden>
+        <article class="card card-full">
+          <div class="card-body games-toolbar">
+            <div class="games-toolbar-left">
+              <span id="hoyo-master-badge" class="pill pill-neutral">-</span>
+              <span id="hoyo-iscsi-badge" class="pill pill-neutral">-</span>
+              <label class="toggle-switch toggle-switch-sm">
+                <input id="hoyo-toggle-master-expose" type="checkbox">
+                <span class="toggle-slider" aria-hidden="true"></span>
+                <span>Expose <code>game_master</code></span>
+              </label>
+              <span class="muted">Last scan: <strong id="hoyo-last-scanned">Not scanned yet</strong></span>
+              <label class="check-label">
+                <input id="hoyo-refresh-clones" type="checkbox" checked>
+                <span>Refresh idle PC clones after install/remove</span>
+              </label>
+            </div>
+            <div class="games-toolbar-right btn-row">
+              <button id="btn-hoyo-scan" type="button" class="btn btn-secondary">
+                Scan Installed
+              </button>
+              <button id="btn-hoyo-update-all" type="button" class="btn btn-primary">
+                Update All HoYo
+              </button>
+            </div>
+          </div>
+          <div id="hoyo-status-notice" class="log-status-bar muted" hidden></div>
+        </article>
 
         <article class="card card-full">
           <div class="card-header">
@@ -453,7 +509,7 @@
               </thead>
               <tbody id="hoyo-games-tbody">
                 <tr>
-                  <td colspan="5" class="empty-cell">Click "Load Catalog" or "Scan Installed Games" to view HoYoPlay titles.</td>
+                  <td colspan="5" class="empty-cell">Click "Load Catalog" or "Scan Installed" to view HoYoPlay titles.</td>
                 </tr>
               </tbody>
             </table>
@@ -471,6 +527,137 @@
               Install HoYo Game...
             </button>
           </div>
+        </article>
+      </section>
+
+      <!-- TAB 4: Windows VM -->
+      <section id="panel-vm" class="tab-panel" role="tabpanel" aria-labelledby="tab-vm" hidden>
+        <div class="cards-grid cards-grid-2">
+          <article class="card">
+            <div class="card-header">
+              <h2>Windows Updater VM</h2>
+              <span id="vm-state-badge" class="pill pill-neutral">-</span>
+            </div>
+            <div class="card-body">
+              <dl class="kv-list">
+                <div class="kv-row">
+                  <dt>VM Name</dt>
+                  <dd><code id="vm-name-text">-</code></dd>
+                </div>
+                <div class="kv-row">
+                  <dt>Host Mount</dt>
+                  <dd id="vm-host-mount-text">-</dd>
+                </div>
+                <div class="kv-row">
+                  <dt>Master iSCSI</dt>
+                  <dd><span id="vm-iscsi-badge" class="pill pill-neutral">-</span></dd>
+                </div>
+              </dl>
+              <div class="master-expose-row">
+                <label class="toggle-switch toggle-switch-sm">
+                  <input id="vm-toggle-master-expose" type="checkbox">
+                  <span class="toggle-slider" aria-hidden="true"></span>
+                  <span>Expose <code>game_master</code> via iSCSI</span>
+                </label>
+                <div id="vm-iscsi-target" class="helper-text">-</div>
+              </div>
+              <p id="vm-safety-detail" class="helper-text">-</p>
+              <div class="btn-row">
+                <button id="btn-vm-start" type="button" class="btn btn-primary">
+                  Start VM
+                </button>
+                <button id="btn-vm-stop" type="button" class="btn btn-secondary">
+                  Shutdown VM
+                </button>
+                <button id="btn-vm-force-stop" type="button" class="btn btn-danger">
+                  Force Stop
+                </button>
+              </div>
+            </div>
+          </article>
+
+          <article class="card">
+            <div class="card-header">
+              <div>
+                <h2>Automated VM Updates</h2>
+                <p class="helper-text">Runs updates requiring Windows inside the Incus VM (such as FC Online), then shuts down and refreshes idle clones.</p>
+              </div>
+            </div>
+            <div class="card-body">
+              <p class="helper-text">
+                Starting the VM automatically enforces master volume quiescence (unmounted on host and unexposed from iSCSI) to protect shared NTFS integrity.
+              </p>
+              <label class="check-label">
+                <input id="vm-refresh-clones" type="checkbox" checked>
+                <span>Refresh idle PC clones after VM update</span>
+              </label>
+              <div class="btn-row">
+                <button id="btn-vm-update-all" type="button" class="btn btn-primary">
+                  Run All VM Updates
+                </button>
+                <button id="btn-vm-dry-run" type="button" class="btn btn-secondary">
+                  Dry Run VM Update
+                </button>
+                <button id="btn-vm-open-logs" type="button" class="btn btn-ghost">
+                  View Updater Logs
+                </button>
+              </div>
+            </div>
+          </article>
+        </div>
+
+        <article class="card card-full">
+          <div class="card-header">
+            <div>
+              <h2>Windows VM Games</h2>
+              <p class="helper-text">Titles updated inside the Windows VM instead of Linux-native updaters.</p>
+            </div>
+            <span id="vm-games-count-badge" class="pill pill-neutral">0 games</span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Game</th>
+                  <th>Launcher / Method</th>
+                  <th>Phase &amp; Script</th>
+                  <th>Last VM Run</th>
+                  <th class="col-actions">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="vm-games-tbody">
+                <tr>
+                  <td colspan="5" class="empty-cell">Loading Windows VM games...</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </article>
+
+        <article class="card card-full">
+          <div class="card-header log-header">
+            <div class="log-controls-left">
+              <h2>VM Serial Console (COM1) &amp; Run Logs</h2>
+            </div>
+            <div class="log-controls-right">
+              <label class="inline-control">
+                <select id="vm-log-source" class="form-control form-control-sm" aria-label="VM Log Source">
+                  <option value="serial">Live COM1 Serial (/tmp/fco_vm_status.log)</option>
+                  <option value="file">Archived fco/*.log File</option>
+                </select>
+              </label>
+              <label id="vm-log-file-wrap" class="inline-control" hidden>
+                <select id="vm-log-file-select" class="form-control form-control-sm" aria-label="VM Log File">
+                  <option value="">(no archived logs)</option>
+                </select>
+              </label>
+              <button id="btn-vm-log-reload" type="button" class="btn btn-sm btn-secondary">Reload</button>
+            </div>
+          </div>
+          <div class="log-status-bar">
+            <span id="vm-log-meta" class="muted">Select COM1 serial output or an archived VM run log.</span>
+          </div>
+          <pre id="vm-log-output" class="log-console log-console-compact">(loading...)</pre>
         </article>
       </section>
 
@@ -496,7 +683,7 @@
                   </label>
                   <label class="check-label">
                     <input id="phase-fco" type="checkbox" checked>
-                    <span>FC Online VM (<code>tiny10</code>)</span>
+                    <span>Windows VM / FC Online (<code>fco</code>)</span>
                   </label>
                 </div>
               </fieldset>
@@ -863,6 +1050,45 @@
           <button id="btn-steam-dlc-cancel" type="button" class="btn btn-ghost">Cancel</button>
           <button id="btn-steam-dlc-install" type="button" class="btn btn-primary">Install Selected</button>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Steam Modify Game Modal -->
+  <div id="steam-modify-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="steam-modify-modal-title" hidden>
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="steam-modify-modal-title">Modify Steam Game</h3>
+      </div>
+      <div class="modal-body">
+        <p id="steam-modify-modal-summary"></p>
+        <div class="form-row steam-modify-field">
+          <label for="steam-modify-branch" class="form-label">Beta Branch</label>
+          <input
+            id="steam-modify-branch"
+            type="text"
+            class="form-control"
+            value="public"
+            placeholder="public"
+          >
+        </div>
+        <div class="form-row steam-modify-field">
+          <label for="steam-modify-extra-dlcs" class="form-label">Additional DLC AppID(s) (optional, comma-separated)</label>
+          <input
+            id="steam-modify-extra-dlcs"
+            type="text"
+            class="form-control"
+            placeholder="e.g. 476580"
+          >
+        </div>
+        <label class="check-label steam-modify-field">
+          <input id="steam-modify-validate" type="checkbox" checked>
+          <span>Verify integrity of game files (<code>--validate</code>)</span>
+        </label>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-steam-modify-cancel" type="button" class="btn btn-ghost">Cancel</button>
+        <button id="btn-steam-modify-ok" type="button" class="btn btn-primary">Apply Changes</button>
       </div>
     </div>
   </div>

@@ -23,7 +23,7 @@
         "coop",
         "anime",
     ]);
-    const VALID_TABS = new Set(["clones", "games", "updates", "settings"]);
+    const VALID_TABS = new Set(["clones", "steam", "hoyo", "vm", "updates", "settings"]);
 
     function pad2(num) {
         return String(num).padStart(2, "0");
@@ -279,7 +279,8 @@
         } else if (typeof pathInput === "string") {
             segments = pathInput.replace(/^#?\/?/, "").split("/");
         }
-        const first = String(segments[0] || "").trim().toLowerCase();
+        const raw = String(segments[0] || "").trim().toLowerCase();
+        const first = raw === "games" ? "steam" : raw;
         return VALID_TABS.has(first) ? first : "clones";
     }
 
@@ -439,6 +440,16 @@
         };
     }
 
+    function buildSteamModifyAppIds(baseAppid, extraRaw) {
+        const [base] = parseSteamAppIds(baseAppid, { single: true });
+        const cleanedExtra = String(extraRaw || "").trim();
+        if (!cleanedExtra) {
+            return [base];
+        }
+        const extraIds = parseSteamAppIds(cleanedExtra, { single: false });
+        return buildSteamDlcInstallAppIds(base, extraIds, false);
+    }
+
     return {
         parseScheduleTimes,
         formatSystemdOnCalendar,
@@ -453,5 +464,6 @@
         validateHoyoBiz,
         buildSteamDlcInstallAppIds,
         validateSteamBrowseOptions,
+        buildSteamModifyAppIds,
     };
 }));

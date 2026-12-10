@@ -182,6 +182,7 @@ code {
 /* Tabs */
 .tabs-bar {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
   border-bottom: 1px solid var(--border-color);
   margin-bottom: 18px;
@@ -1058,6 +1059,15 @@ select:focus-visible {
 .toggle-switch:has(input:disabled) {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+.log-console-compact {
+  min-height: 220px;
+  max-height: 360px;
+}
+
+.steam-modify-field {
+  margin-top: 12px;
 }
 
 @media (max-width: 1024px) {

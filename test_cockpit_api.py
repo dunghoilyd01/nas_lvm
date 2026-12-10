@@ -1210,6 +1210,193 @@ class TestCockpitApi(unittest.TestCase):
         self.assertEqual(rc_de, 0)
         self.assertEqual(de_payload["code"], "STEAM_STORE_ERROR")
 
+    def test_status_vm_metadata_vm_power_and_read_vm_log(self) -> None:
+        fake_repo = self.tmp_path / "repo_vm"
+        fco_dir = fake_repo / "fco"
+        fco_dir.mkdir(parents=True)
+        (fco_dir / "update-fco.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+        (fco_dir / "10-12-26-040000.log").write_text(
+            "[2026-12-10 04:00:00] Starting FC Online update\nSTATUS=NO_UPDATE\n",
+            encoding="utf-8",
+        )
+        outside = self.tmp_path / "secret.log"
+        outside.write_text("SECRET\n", encoding="utf-8")
+        (fco_dir / "escape.log").symlink_to(outside)
+
+        serial_log = self.tmp_path / "fco_vm_status.log"
+        serial_log.write_bytes(b"Booting Windows...\r\x00\nSTATUS=UPDATED\r\n")
+
+        custom_paths = api.ApiPaths(
+            repo_dir=fake_repo,
+            schedule_config=self.sched_cfg,
+            watcher_config=self.watch_cfg,
+            systemd_dir=self.systemd_dir,
+            lock_file=self.lock_file,
+            log_dir=self.log_dir,
+            vg="vg_raid0",
+            master_lv="lv_game_master",
+            thinpool_lv="thinpool_game",
+            vm_name="tiny10",
+            mount_dir=self.tmp_path / "mnt",
+            run_as_user="nasuser",
+            python_bin=sys.executable,
+            vm_status_log=serial_log,
+        )
+
+        with (
+            patch.object(api.ApiPaths, "from_env", return_value=custom_paths),
+            patch.object(api.shutil, "which", return_value=None),
+            patch.object(nc, "get_lv_info", return_value=None),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(nc, "is_mountpoint", return_value=False),
+            patch.object(nc, "find_mounted_children", return_value=[]),
+            patch.object(cs, "verify_master_quiescent"),
+            patch.object(cs, "get_clone_serving_statuses", return_value={}),
+            patch.object(
+                cs,
+                "get_master_iscsi_status",
+                return_value={
+                    "exposed": False,
+                    "state": "UNEXPOSED",
+                    "backstores": [],
+                    "targets": [],
+                    "active_sessions": [],
+                    "has_saved_backup": False,
+                    "saved_backstores": [],
+                    "saved_targets": [],
+                    "backup_file": str(self.tmp_path / "backup.json"),
+                    "can_expose": False,
+                    "can_unexpose": False,
+                },
+            ),
+        ):
+            rc_st, st_payload = self._run_cli(["status"])
+
+        self.assertEqual(rc_st, 0)
+        self.assertEqual(st_payload["system"]["vm_status_log"], str(serial_log))
+        vm_info = st_payload["vm"]
+        self.assertEqual(vm_info["name"], "tiny10")
+        self.assertEqual(vm_info["state"], "STOPPED")
+        self.assertTrue(vm_info["status_log_exists"])
+        self.assertEqual([g["id"] for g in vm_info["games"]], ["fco"])
+        self.assertTrue(vm_info["games"][0]["script_exists"])
+        self.assertEqual([f["name"] for f in vm_info["logs"]], ["10-12-26-040000.log"])
+
+        # read-vm-log serial (strips \r and \x00), missing serial, file, traversal guard
+        with patch.object(api.ApiPaths, "from_env", return_value=custom_paths):
+            rc_s, s_payload = self._run_cli(["read-vm-log", "--source", "serial"])
+            serial_log.unlink()
+            rc_miss, miss_payload = self._run_cli(["read-vm-log", "--source", "serial"])
+            rc_f, f_payload = self._run_cli(
+                ["read-vm-log", "--source", "file", "--name", "10-12-26-040000.log"]
+            )
+            rc_badf, badf_payload = self._run_cli(
+                ["--cockpit", "read-vm-log", "--source", "file", "--name", "../secret.log"]
+            )
+            rc_sym, sym_payload = self._run_cli(
+                ["--cockpit", "read-vm-log", "--source", "file", "--name", "escape.log"]
+            )
+
+        self.assertEqual(rc_s, 0)
+        self.assertTrue(s_payload["exists"])
+        self.assertNotIn("\r", s_payload["content"])
+        self.assertNotIn("\x00", s_payload["content"])
+        self.assertIn("STATUS=UPDATED", s_payload["content"])
+        self.assertEqual(rc_miss, 0)
+        self.assertFalse(miss_payload["exists"])
+        self.assertEqual(rc_f, 0)
+        self.assertIn("STATUS=NO_UPDATE", f_payload["content"])
+        self.assertEqual(rc_badf, 0)
+        self.assertEqual(badf_payload["code"], "VALIDATION_ERROR")
+        self.assertEqual(rc_sym, 0)
+        self.assertEqual(sym_payload["code"], "VALIDATION_ERROR")
+
+        # vm-power start refuses when master LV is not strictly quiescent (e.g. exposed or mounted)
+        with (
+            patch.object(api.ApiPaths, "from_env", return_value=custom_paths),
+            patch.object(api.shutil, "which", return_value=None),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(
+                cs,
+                "verify_master_quiescent",
+                side_effect=nc.SafetyAbortError("Master LV open via LIO backstore"),
+            ),
+            patch.object(nc, "run_capture") as mock_incus_blocked,
+        ):
+            rc_blk, blk_payload = self._run_cli(["--cockpit", "vm-power", "--action", "start"])
+        self.assertEqual(rc_blk, 0)
+        self.assertEqual(blk_payload["code"], "MASTER_BUSY")
+        mock_incus_blocked.assert_not_called()
+
+        # vm-power start -> stop -> force-stop happy paths via build_user_command
+        ran_vm_cmds: list[list[str]] = []
+
+        def fake_user_cmd(cmd: list[str], run_as_user: str = "nasuser", **_kw):
+            ran_vm_cmds.append(list(cmd))
+            return list(cmd), {}
+
+        with (
+            patch.object(api.ApiPaths, "from_env", return_value=custom_paths),
+            patch.object(api.shutil, "which", return_value=None),
+            patch.object(nc, "get_incus_vm_state", side_effect=["STOPPED", "RUNNING"]),
+            patch.object(cs, "verify_master_quiescent"),
+            patch.object(nc, "build_user_command", side_effect=fake_user_cmd),
+            patch.object(nc, "run_capture", return_value=_cp(0, "started", "")),
+        ):
+            rc_go, go_payload = self._run_cli(["vm-power", "--action", "start"])
+        self.assertEqual(rc_go, 0)
+        self.assertTrue(go_payload["changed"])
+        self.assertEqual(go_payload["vm_state"], "RUNNING")
+        self.assertEqual(ran_vm_cmds[-1], ["incus", "start", "tiny10"])
+
+        with (
+            patch.object(api.ApiPaths, "from_env", return_value=custom_paths),
+            patch.object(api.shutil, "which", return_value=None),
+            patch.object(nc, "get_incus_vm_state", side_effect=["RUNNING", "STOPPED"]),
+            patch.object(nc, "build_user_command", side_effect=fake_user_cmd),
+            patch.object(nc, "run_capture", return_value=_cp(0, "stopped", "")),
+        ):
+            rc_stp, stp_payload = self._run_cli(["vm-power", "--action", "force-stop"])
+        self.assertEqual(rc_stp, 0)
+        self.assertTrue(stp_payload["changed"])
+        self.assertEqual(stp_payload["vm_state"], "STOPPED")
+        self.assertEqual(ran_vm_cmds[-1], ["incus", "stop", "--force", "tiny10"])
+
+        # Already stopped -> clean no-op
+        with (
+            patch.object(api.ApiPaths, "from_env", return_value=custom_paths),
+            patch.object(api.shutil, "which", return_value=None),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(nc, "run_capture") as mock_noop,
+        ):
+            rc_np, np_payload = self._run_cli(["vm-power", "--action", "stop"])
+        self.assertEqual(rc_np, 0)
+        self.assertFalse(np_payload["changed"])
+        mock_noop.assert_not_called()
+
+        # Held lock -> LOCK_BUSY; non-root -> PERMISSION_DENIED
+        lock = nc.ExclusiveLock(self.lock_file)
+        self.assertTrue(lock.acquire())
+        try:
+            with (
+                patch.object(api.ApiPaths, "from_env", return_value=custom_paths),
+                patch.object(api.shutil, "which", return_value=None),
+            ):
+                rc_lk, lk_payload = self._run_cli(["--cockpit", "vm-power", "--action", "start"])
+        finally:
+            lock.release()
+        self.assertEqual(rc_lk, 0)
+        self.assertEqual(lk_payload["code"], "LOCK_BUSY")
+
+        if os.geteuid() != 0:
+            with patch.object(api.ApiPaths, "from_env", return_value=custom_paths):
+                rc_perm, perm_payload = self._run_cli(
+                    ["--cockpit", "vm-power", "--action", "start"],
+                    allow_nonroot=False,
+                )
+            self.assertEqual(rc_perm, 0)
+            self.assertEqual(perm_payload["code"], "PERMISSION_DENIED")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -81,11 +81,15 @@ test("formatRelativeTime and formatBytes", () => {
 
 test("resolveTabFromLocation and formatCockpitError", () => {
     assert.equal(H.resolveTabFromLocation([]), "clones");
-    assert.equal(H.resolveTabFromLocation(["games"]), "games");
+    assert.equal(H.resolveTabFromLocation(["steam"]), "steam");
+    assert.equal(H.resolveTabFromLocation(["hoyo"]), "hoyo");
+    assert.equal(H.resolveTabFromLocation(["vm"]), "vm");
+    assert.equal(H.resolveTabFromLocation(["games"]), "steam");
     assert.equal(H.resolveTabFromLocation(["updates"]), "updates");
     assert.equal(H.resolveTabFromLocation(["settings"]), "settings");
     assert.equal(H.resolveTabFromLocation(["unknown"]), "clones");
-    assert.equal(H.resolveTabFromLocation("#/games"), "games");
+    assert.equal(H.resolveTabFromLocation("#/games"), "steam");
+    assert.equal(H.resolveTabFromLocation("#/vm"), "vm");
     assert.equal(H.resolveTabFromLocation("#/settings"), "settings");
 
     assert.match(H.formatCockpitError({ problem: "access-denied" }), /Administrative privileges/);
@@ -153,4 +157,15 @@ test("buildSteamDlcInstallAppIds and validateSteamBrowseOptions", () => {
     assert.throws(() => H.validateSteamBrowseOptions({ tag: "badtag" }), /Invalid Steam genre tag/i);
     assert.throws(() => H.validateSteamBrowseOptions({ start: -1 }), /start offset/i);
     assert.throws(() => H.validateSteamBrowseOptions({ query: "x".repeat(121) }), /120 characters/i);
+});
+
+test("buildSteamModifyAppIds combines base app and optional DLCs", () => {
+    assert.deepEqual(H.buildSteamModifyAppIds("730", ""), ["730"]);
+    assert.deepEqual(H.buildSteamModifyAppIds("730", "   "), ["730"]);
+    assert.deepEqual(
+        H.buildSteamModifyAppIds("570", "476580, 570, 1001"),
+        ["570", "476580", "1001"]
+    );
+    assert.throws(() => H.buildSteamModifyAppIds("abc", ""), /Invalid Steam AppID/i);
+    assert.throws(() => H.buildSteamModifyAppIds("570", "476580,bad"), /Invalid Steam AppID/i);
 });

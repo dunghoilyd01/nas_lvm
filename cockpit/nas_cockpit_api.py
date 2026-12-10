@@ -139,6 +139,7 @@ class ApiPaths:
     run_as_user: str
     python_bin: str
     master_lio_backup: Path = cs.DEFAULT_MASTER_LIO_BACKUP_FILE
+    vm_status_log: Path = Path("/tmp/fco_vm_status.log")
 
     @classmethod
     def from_env(cls) -> ApiPaths:
@@ -171,6 +172,9 @@ class ApiPaths:
                     "NAS_MASTER_LIO_BACKUP",
                     str(cs.DEFAULT_MASTER_LIO_BACKUP_FILE),
                 )
+            ),
+            vm_status_log=Path(
+                nc.resolve_env_value("NAS_VM_STATUS_LOG", "/tmp/fco_vm_status.log")
             ),
         )
 
@@ -856,6 +860,7 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
     timer_unit = units[UPDATER_TIMER_UNIT]
     service_unit = units[UPDATER_SERVICE_UNIT]
     watcher_unit = units[WATCHER_SERVICE_UNIT]
+    fco_logs = _list_fco_logs(paths.repo_dir / "fco")
 
     return {
         "ok": True,
@@ -871,6 +876,15 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
             "systemd_dir": str(paths.systemd_dir),
             "python_bin": paths.python_bin,
             "master_lio_backup": str(paths.master_lio_backup),
+            "vm_status_log": str(paths.vm_status_log),
+        },
+        "vm": {
+            "name": paths.vm_name,
+            "state": vm_state,
+            "status_log": str(paths.vm_status_log),
+            "status_log_exists": paths.vm_status_log.is_file(),
+            "logs": fco_logs,
+            "games": discover_vm_games(paths, fco_logs),
         },
         "lock": {
             "path": str(paths.lock_file),
@@ -1987,16 +2001,23 @@ def _resolve_safe_log_file(log_dir: Path, name: str) -> Path:
     return resolved_candidate
 
 
-def cmd_list_logs(paths: ApiPaths) -> dict[str, Any]:
-    if not paths.log_dir.is_dir():
-        return {"ok": True, "log_dir": str(paths.log_dir), "files": []}
+def _list_log_dir_entries(
+    log_dir: Path,
+    *,
+    include_kind: bool,
+    ignore_errors: bool = False,
+) -> list[dict[str, Any]]:
+    if not log_dir.is_dir():
+        return []
 
-    resolved_dir = paths.log_dir.resolve()
+    resolved_dir = log_dir.resolve()
     rows: list[tuple[float, str, dict[str, Any]]] = []
     try:
-        entries = list(paths.log_dir.iterdir())
+        entries = list(log_dir.iterdir())
     except OSError as exc:
-        raise ApiError("IO_ERROR", f"Cannot list log directory {paths.log_dir}: {exc}") from exc
+        if ignore_errors:
+            return []
+        raise ApiError("IO_ERROR", f"Cannot list log directory {log_dir}: {exc}") from exc
 
     for entry in entries:
         if entry.suffix != ".log":
@@ -2011,32 +2032,53 @@ def cmd_list_logs(paths: ApiPaths) -> dict[str, Any]:
         mtime_iso = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).astimezone().isoformat(
             timespec="seconds"
         )
-        rows.append(
-            (
-                st.st_mtime,
-                entry.name,
-                {
-                    "name": entry.name,
-                    "kind": _classify_log_kind(entry.name),
-                    "size_bytes": st.st_size,
-                    "mtime_iso": mtime_iso,
-                    "mtime_epoch_ms": int(round(st.st_mtime * 1000.0)),
-                },
-            )
-        )
+        item: dict[str, Any] = {
+            "name": entry.name,
+            "size_bytes": st.st_size,
+            "mtime_iso": mtime_iso,
+            "mtime_epoch_ms": int(round(st.st_mtime * 1000.0)),
+        }
+        if include_kind:
+            item["kind"] = _classify_log_kind(entry.name)
+        rows.append((st.st_mtime, entry.name, item))
 
     rows.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    files = [item[2] for item in rows[:DEFAULT_LOG_LIST_LIMIT]]
-    return {
-        "ok": True,
-        "log_dir": str(paths.log_dir),
-        "files": files,
-    }
+    return [item[2] for item in rows[:DEFAULT_LOG_LIST_LIMIT]]
 
 
-def cmd_read_log(paths: ApiPaths, name: str, tail: int) -> dict[str, Any]:
+def _list_fco_logs(fco_dir: Path) -> list[dict[str, Any]]:
+    return _list_log_dir_entries(fco_dir, include_kind=False, ignore_errors=True)
+
+
+def discover_vm_games(
+    paths: ApiPaths, fco_logs: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    fco_script = paths.repo_dir / "fco" / "update-fco.sh"
+    return [
+        {
+            "id": "fco",
+            "name": "FC Online",
+            "launcher": "Garena (gxxupdate.exe)",
+            "phase": "fco",
+            "vm_name": paths.vm_name,
+            "script": str(fco_script),
+            "script_exists": fco_script.is_file(),
+            "description": (
+                "Boots Windows VM, runs Garena updater via COM1 serial logging, "
+                "mirrors ProgramData to master drive, and shuts down cleanly."
+            ),
+            "last_log": fco_logs[0] if fco_logs else None,
+        }
+    ]
+
+
+def _read_tail_lines(
+    log_path: Path,
+    tail: int,
+    *,
+    strip_null_cr: bool = False,
+) -> tuple[list[str], bool]:
     tail_clamped = max(1, min(5000, int(tail)))
-    log_path = _resolve_safe_log_file(paths.log_dir, name)
     truncated = False
 
     try:
@@ -2052,17 +2094,189 @@ def cmd_read_log(paths: ApiPaths, name: str, tail: int) -> dict[str, Any]:
             else:
                 raw_bytes = fp.read()
     except OSError as exc:
-        raise ApiError("IO_ERROR", f"Cannot read log file {name}: {exc}") from exc
+        raise ApiError("IO_ERROR", f"Cannot read log file {log_path.name}: {exc}") from exc
+
+    if strip_null_cr:
+        raw_bytes = raw_bytes.replace(b"\x00", b"").replace(b"\r", b"")
 
     text = raw_bytes.decode("utf-8", errors="replace")
     all_lines = text.splitlines()
     if len(all_lines) > tail_clamped:
         all_lines = all_lines[-tail_clamped:]
         truncated = True
+    return all_lines, truncated
+
+
+def cmd_list_logs(paths: ApiPaths) -> dict[str, Any]:
+    files = _list_log_dir_entries(paths.log_dir, include_kind=True, ignore_errors=False)
+    return {
+        "ok": True,
+        "log_dir": str(paths.log_dir),
+        "files": files,
+    }
+
+
+def cmd_read_log(paths: ApiPaths, name: str, tail: int) -> dict[str, Any]:
+    log_path = _resolve_safe_log_file(paths.log_dir, name)
+    all_lines, truncated = _read_tail_lines(log_path, tail)
 
     return {
         "ok": True,
         "name": name,
+        "lines": len(all_lines),
+        "truncated": truncated,
+        "content": "\n".join(all_lines),
+    }
+
+
+def cmd_vm_power(paths: ApiPaths, action: str) -> dict[str, Any]:
+    if action not in ("start", "stop", "force-stop"):
+        raise ApiError(
+            "VALIDATION_ERROR",
+            f"Unsupported VM power action {action!r}. Expected start, stop, or force-stop.",
+            exit_code=2,
+        )
+
+    require_privileged(f"{action} Windows VM '{paths.vm_name}'")
+
+    units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+    _check_busy_or_raise(paths, units)
+
+    lock = nc.ExclusiveLock(paths.lock_file)
+    if not lock.acquire():
+        raise ApiError(
+            "LOCK_BUSY",
+            f"Updater lock {lock.active_path or paths.lock_file} is currently busy.",
+            "Wait for the running operation to finish.",
+        )
+
+    try:
+        current_state = nc.get_incus_vm_state(paths.vm_name, paths.run_as_user)
+        if action == "start":
+            if current_state == "RUNNING":
+                return {
+                    "ok": True,
+                    "changed": False,
+                    "action": action,
+                    "vm_name": paths.vm_name,
+                    "vm_state": "RUNNING",
+                    "message": f"VM '{paths.vm_name}' is already running.",
+                }
+            clones = _configured_clones(paths)
+            serving_cfg = cs.ServingConfig(
+                vg=paths.vg,
+                master_lv=paths.master_lv,
+                clones=clones,
+                mount_dir=paths.mount_dir,
+                vm_name=paths.vm_name,
+                run_as_user=paths.run_as_user,
+            )
+            try:
+                cs.verify_master_quiescent(serving_cfg)
+            except nc.SafetyAbortError as exc:
+                raise ApiError("MASTER_BUSY", str(exc)) from exc
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise ApiError(
+                    "VM_ERROR",
+                    f"Unable to verify master LV safety before starting VM '{paths.vm_name}': {exc}",
+                ) from exc
+
+            incus_args = ["incus", "start", paths.vm_name]
+            timeout_sec = 60
+        else:
+            if current_state == "STOPPED":
+                return {
+                    "ok": True,
+                    "changed": False,
+                    "action": action,
+                    "vm_name": paths.vm_name,
+                    "vm_state": "STOPPED",
+                    "message": f"VM '{paths.vm_name}' is already stopped.",
+                }
+            incus_args = (
+                ["incus", "stop", "--force", paths.vm_name]
+                if action == "force-stop"
+                else ["incus", "stop", paths.vm_name]
+            )
+            timeout_sec = 60 if action == "force-stop" else 120
+
+        cmd, env = nc.build_user_command(incus_args, run_as_user=paths.run_as_user)
+        try:
+            res = nc.run_capture(cmd, env=env, timeout=timeout_sec)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise ApiError(
+                "VM_ERROR",
+                f"Failed to {action} VM '{paths.vm_name}': {exc}",
+            ) from exc
+
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or f"exit code {res.returncode}").strip()
+            raise ApiError(
+                "VM_ERROR",
+                f"Incus command {action!r} failed for VM '{paths.vm_name}': {detail}",
+            )
+
+        new_state = nc.get_incus_vm_state(paths.vm_name, paths.run_as_user)
+        return {
+            "ok": True,
+            "changed": True,
+            "action": action,
+            "vm_name": paths.vm_name,
+            "vm_state": new_state,
+            "message": f"VM '{paths.vm_name}' {action} completed (state: {new_state}).",
+        }
+    finally:
+        lock.release()
+
+
+def cmd_read_vm_log(
+    paths: ApiPaths, source: str, name: str | None, tail: int
+) -> dict[str, Any]:
+    if source not in ("serial", "file"):
+        raise ApiError(
+            "VALIDATION_ERROR",
+            f"Unsupported VM log source {source!r}. Expected serial or file.",
+            exit_code=2,
+        )
+
+    if source == "serial":
+        if not paths.vm_status_log.is_file():
+            return {
+                "ok": True,
+                "source": "serial",
+                "name": str(paths.vm_status_log),
+                "exists": False,
+                "lines": 0,
+                "truncated": False,
+                "content": "",
+            }
+        all_lines, truncated = _read_tail_lines(
+            paths.vm_status_log, tail, strip_null_cr=True
+        )
+        return {
+            "ok": True,
+            "source": "serial",
+            "name": str(paths.vm_status_log),
+            "exists": True,
+            "lines": len(all_lines),
+            "truncated": truncated,
+            "content": "\n".join(all_lines),
+        }
+
+    cleaned_name = (name or "").strip()
+    if not cleaned_name:
+        raise ApiError(
+            "VALIDATION_ERROR",
+            "Parameter '--name' is required when reading a VM run log file.",
+            exit_code=2,
+        )
+    log_path = _resolve_safe_log_file(paths.repo_dir / "fco", cleaned_name)
+    all_lines, truncated = _read_tail_lines(log_path, tail)
+    return {
+        "ok": True,
+        "source": "file",
+        "name": cleaned_name,
+        "exists": True,
         "lines": len(all_lines),
         "truncated": truncated,
         "content": "\n".join(all_lines),
@@ -2280,6 +2494,39 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="true to expose saved LIO target for lv_game_master, false to unexpose",
     )
 
+    p_vm_pwr = subparsers.add_parser(
+        "vm-power",
+        help="Start, gracefully stop, or force-stop the Windows Updater VM (tiny10)",
+    )
+    p_vm_pwr.add_argument(
+        "--action",
+        required=True,
+        choices=("start", "stop", "force-stop"),
+        help="VM power action: start, stop, or force-stop",
+    )
+
+    p_vm_log = subparsers.add_parser(
+        "read-vm-log",
+        help="Read Windows VM COM1 serial log or archived fco/*.log file",
+    )
+    p_vm_log.add_argument(
+        "--source",
+        default="serial",
+        choices=("serial", "file"),
+        help="Log source: serial (/tmp/fco_vm_status.log) or file (fco/*.log)",
+    )
+    p_vm_log.add_argument(
+        "--name",
+        default=None,
+        help="Filename inside fco/ directory when --source file is selected",
+    )
+    p_vm_log.add_argument(
+        "--tail",
+        type=int,
+        default=300,
+        help="Number of trailing lines (default: 300)",
+    )
+
     return parser
 
 
@@ -2323,6 +2570,10 @@ def dispatch(args: argparse.Namespace, paths: ApiPaths) -> dict[str, Any]:
         return cmd_uninstall_hoyo(paths, args)
     if cmd == "set-master-expose":
         return cmd_set_master_expose(paths, args.expose)
+    if cmd == "vm-power":
+        return cmd_vm_power(paths, args.action)
+    if cmd == "read-vm-log":
+        return cmd_read_vm_log(paths, args.source, args.name, args.tail)
     raise ApiError("UNKNOWN_COMMAND", f"Unsupported command: {cmd}", exit_code=2)
 
 

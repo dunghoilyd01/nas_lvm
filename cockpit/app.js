@@ -44,6 +44,7 @@
         gamesStale: false,
         gamesLastScannedIso: null,
         gamesCatalogWarning: "",
+        refreshClonesAfterOp: true,
         steamGames: [],
         steamBrowseItems: [],
         steamBrowseTotal: 0,
@@ -65,6 +66,7 @@
         steamDlcData: null,
         steamDlcError: "",
         steamDlcSelectedIds: [],
+        steamModifyApp: null,
         hoyoGames: [],
         hoyoCatalogLoaded: false,
         hoyoLoadingCatalog: false,
@@ -72,7 +74,11 @@
         hoyoModalName: "",
         hoyoModalSupportsVoice: true,
         hoyoModalInstalled: false,
+        vmLogLoading: false,
+        vmLogLoaded: false,
+        vmLogReqId: 0,
         prevManagerRunning: false,
+        prevUpdaterRunning: false,
     };
 
     const dom = {};
@@ -87,11 +93,11 @@
             "btn-hdr-force-update", "btn-hdr-force-refresh", "btn-hdr-reload",
             "banner-admin", "banner-warnings", "banner-warnings-text",
             "banner-active-job", "banner-active-job-text", "btn-jump-logs",
-            "tab-clones", "tab-games", "tab-updates", "tab-settings",
-            "panel-clones", "panel-games", "panel-updates", "panel-settings",
-            "games-master-badge", "games-iscsi-badge", "games-toggle-master-expose",
-            "games-last-scanned", "games-refresh-clones",
-            "btn-games-scan", "games-status-notice",
+            "tab-clones", "tab-steam", "tab-hoyo", "tab-vm", "tab-updates", "tab-settings",
+            "panel-clones", "panel-steam", "panel-hoyo", "panel-vm", "panel-updates", "panel-settings",
+            "steam-master-badge", "steam-iscsi-badge", "steam-toggle-master-expose",
+            "steam-last-scanned", "steam-refresh-clones",
+            "btn-steam-scan", "btn-steam-update-all", "steam-status-notice",
             "steam-count-badge", "steam-installed-tbody",
             "steam-install-appid", "steam-install-branch", "steam-install-validate",
             "btn-steam-install", "btn-steam-check-dlcs",
@@ -104,12 +110,25 @@
             "btn-steam-dlc-select-all", "btn-steam-dlc-clear",
             "steam-dlc-list", "steam-dlc-selection-summary",
             "btn-steam-dlc-cancel", "btn-steam-dlc-install",
+            "steam-modify-modal", "steam-modify-modal-title", "steam-modify-modal-summary",
+            "steam-modify-branch", "steam-modify-extra-dlcs", "steam-modify-validate",
+            "btn-steam-modify-cancel", "btn-steam-modify-ok",
+            "hoyo-master-badge", "hoyo-iscsi-badge", "hoyo-toggle-master-expose",
+            "hoyo-last-scanned", "hoyo-refresh-clones",
+            "btn-hoyo-scan", "btn-hoyo-update-all", "hoyo-status-notice",
             "hoyo-region-select", "btn-hoyo-reload-catalog", "hoyo-games-tbody",
             "hoyo-direct-biz", "btn-hoyo-direct-install",
             "hoyo-install-modal", "hoyo-modal-title", "hoyo-modal-summary",
             "hoyo-voice-fieldset", "hoyo-voice-ja-jp", "hoyo-voice-en-us",
             "hoyo-voice-zh-cn", "hoyo-voice-ko-kr",
             "btn-hoyo-modal-cancel", "btn-hoyo-modal-ok",
+            "vm-state-badge", "vm-name-text", "vm-host-mount-text",
+            "vm-iscsi-badge", "vm-toggle-master-expose", "vm-iscsi-target",
+            "vm-safety-detail", "btn-vm-start", "btn-vm-stop", "btn-vm-force-stop",
+            "vm-refresh-clones", "btn-vm-update-all", "btn-vm-dry-run", "btn-vm-open-logs",
+            "vm-games-count-badge", "vm-games-tbody",
+            "vm-log-source", "vm-log-file-wrap", "vm-log-file-select",
+            "btn-vm-log-reload", "vm-log-meta", "vm-log-output",
             "master-quiescent-badge", "master-lv-name", "master-lv-attr",
             "master-vm-badge", "master-mount-status", "master-detail",
             "master-iscsi-badge", "master-iscsi-target", "toggle-master-expose",
@@ -306,7 +325,9 @@
 
         const tabs = [
             ["clones", dom["tab-clones"], dom["panel-clones"]],
-            ["games", dom["tab-games"], dom["panel-games"]],
+            ["steam", dom["tab-steam"], dom["panel-steam"]],
+            ["hoyo", dom["tab-hoyo"], dom["panel-hoyo"]],
+            ["vm", dom["tab-vm"], dom["panel-vm"]],
             ["updates", dom["tab-updates"], dom["panel-updates"]],
             ["settings", dom["tab-settings"], dom["panel-settings"]],
         ];
@@ -321,8 +342,12 @@
             cockpit.location.go([resolved]);
         }
 
-        if (resolved === "games") {
-            onGamesTabActivated();
+        if (resolved === "steam") {
+            onSteamTabActivated();
+        } else if (resolved === "hoyo") {
+            onHoyoTabActivated();
+        } else if (resolved === "vm") {
+            onVmTabActivated();
         } else if (resolved === "updates") {
             refreshLogViewIfNeeded();
         }
@@ -377,6 +402,20 @@
                 }
                 state.prevManagerRunning = mgrRunning;
 
+                const updManual = data.units && data.units["nas-game-updater-manual.service"];
+                const updSched = data.units && data.units["nas-game-updater.service"];
+                const updRunning = Boolean(
+                    (updManual && ["active", "activating", "deactivating"].includes(updManual.active_state)) ||
+                    (updSched && ["active", "activating", "deactivating"].includes(updSched.active_state))
+                );
+                if (state.prevUpdaterRunning && !updRunning) {
+                    state.gamesStale = true;
+                    if (state.activeTab === "vm") {
+                        loadVmLog({ quiet: true });
+                    }
+                }
+                state.prevUpdaterRunning = updRunning;
+
                 state.status = data;
                 if (!state.scheduleDirty) {
                     syncScheduleFormFromStatus();
@@ -389,7 +428,7 @@
                     syncActiveLogFollowState();
                 }
                 if (
-                    state.activeTab === "games" &&
+                    (state.activeTab === "steam" || state.activeTab === "hoyo") &&
                     state.gamesStale &&
                     hasAdminAccess() &&
                     !isJobRunning() &&
@@ -418,7 +457,9 @@
         }
         renderHeaderAndBanners(st);
         renderTabClones(st);
-        renderTabGames(st);
+        renderTabSteam(st);
+        renderTabHoyo(st);
+        renderTabVm(st);
         renderTabUpdates(st);
         renderTabSettings(st);
     }
@@ -680,27 +721,25 @@
     }
 
     // -----------------------------------------------------------------------
-    // Tab 2: Games (HoYoPlay & Steam)
+    // Tabs 2, 3, 4: Steam, HoYoPlay & Windows VM
     // -----------------------------------------------------------------------
 
-    function renderTabGames(st) {
-        if (!st) {
-            return;
+    function setRefreshClonesPref(checked) {
+        const val = Boolean(checked);
+        state.refreshClonesAfterOp = val;
+        for (const cb of [
+            dom["steam-refresh-clones"],
+            dom["hoyo-refresh-clones"],
+            dom["vm-refresh-clones"],
+        ]) {
+            if (cb) {
+                cb.checked = val;
+            }
         }
-        const canEdit = hasAdminAccess();
-        const busy = state.busyAction || isJobRunning();
-        const mutatingDisabled = !canEdit || busy || state.gamesScanning;
+    }
+
+    function collectMasterNotices(st) {
         const m = st.master || {};
-
-        setPill(
-            dom["games-master-badge"],
-            m.quiescent ? "Master: QUIESCENT" : `Master: BUSY (${m.vm_state || "open"})`,
-            m.quiescent ? "ok" : "warn"
-        );
-        dom["games-last-scanned"].textContent = state.gamesScanning
-            ? "Scanning..."
-            : (state.gamesLastScannedIso || "Not scanned yet");
-
         const notices = [];
         if (!m.quiescent && m.detail) {
             notices.push(m.detail);
@@ -712,26 +751,258 @@
             const job = st.active_job || {};
             notices.push(
                 job.unit
-                    ? `Waiting for ${job.unit} to finish before scanning or starting another game task.`
+                    ? `Waiting for ${job.unit} to finish before scanning or starting another task.`
                     : "Another task holds the updater lock."
             );
         }
-        dom["games-status-notice"].textContent = notices.join(" | ");
-        dom["games-status-notice"].hidden = notices.length === 0;
+        return notices;
+    }
 
-        dom["btn-games-scan"].disabled = !canEdit || busy || state.gamesScanning || !m.quiescent;
-        dom["btn-games-scan"].textContent = state.gamesScanning ? "Scanning..." : "Scan Installed Games";
+    function renderScanToolbar(st, cfg) {
+        const canEdit = hasAdminAccess();
+        const busy = state.busyAction || isJobRunning();
+        const mutatingDisabled = !canEdit || busy || state.gamesScanning;
+        const m = st.master || {};
+
+        setPill(
+            cfg.masterBadge,
+            m.quiescent ? "Master: QUIESCENT" : `Master: BUSY (${m.vm_state || "open"})`,
+            m.quiescent ? "ok" : "warn"
+        );
+        cfg.lastScannedEl.textContent = state.gamesScanning
+            ? "Scanning..."
+            : (state.gamesLastScannedIso || "Not scanned yet");
+
+        const notices = collectMasterNotices(st);
+        cfg.noticeEl.textContent = notices.join(" | ");
+        cfg.noticeEl.hidden = notices.length === 0;
+
+        cfg.scanBtn.disabled = !canEdit || busy || state.gamesScanning || !m.quiescent;
+        cfg.scanBtn.textContent = state.gamesScanning ? "Scanning..." : cfg.scanLabel;
+        if (cfg.updateBtn) {
+            cfg.updateBtn.disabled = mutatingDisabled;
+        }
+        return { canEdit, busy, mutatingDisabled };
+    }
+
+    function renderTabSteam(st) {
+        if (!st) {
+            return;
+        }
+        const { canEdit, busy, mutatingDisabled } = renderScanToolbar(st, {
+            masterBadge: dom["steam-master-badge"],
+            lastScannedEl: dom["steam-last-scanned"],
+            noticeEl: dom["steam-status-notice"],
+            scanBtn: dom["btn-steam-scan"],
+            scanLabel: "Scan Steam",
+            updateBtn: dom["btn-steam-update-all"],
+        });
+
         dom["btn-steam-browse"].disabled = state.steamBrowsing;
-        dom["btn-hoyo-reload-catalog"].disabled = state.hoyoLoadingCatalog || state.gamesScanning;
         dom["btn-steam-install"].disabled = mutatingDisabled;
-        dom["btn-hoyo-direct-install"].disabled = mutatingDisabled;
 
         renderSteamInstalledTable(canEdit, busy);
         renderSteamBrowseTable(canEdit, busy);
-        renderHoyoGamesTable(canEdit, busy);
         if (state.steamDlcModalOpen) {
             renderSteamDlcModal();
         }
+    }
+
+    function renderTabHoyo(st) {
+        if (!st) {
+            return;
+        }
+        const { canEdit, busy, mutatingDisabled } = renderScanToolbar(st, {
+            masterBadge: dom["hoyo-master-badge"],
+            lastScannedEl: dom["hoyo-last-scanned"],
+            noticeEl: dom["hoyo-status-notice"],
+            scanBtn: dom["btn-hoyo-scan"],
+            scanLabel: "Scan Installed",
+            updateBtn: dom["btn-hoyo-update-all"],
+        });
+
+        dom["btn-hoyo-reload-catalog"].disabled = state.hoyoLoadingCatalog || state.gamesScanning;
+        dom["btn-hoyo-direct-install"].disabled = mutatingDisabled;
+
+        renderHoyoGamesTable(canEdit, busy);
+    }
+
+    function renderVmGamesTable(st, canEdit, busy) {
+        const tbody = dom["vm-games-tbody"];
+        const vm = st.vm || {};
+        const games = Array.isArray(vm.games) ? vm.games : [];
+        dom["vm-games-count-badge"].textContent = `${games.length} game${games.length === 1 ? "" : "s"}`;
+
+        if (!games.length) {
+            const tr = document.createElement("tr");
+            const td = document.createElement("td");
+            td.colSpan = 5;
+            td.className = "empty-cell";
+            td.textContent = "No Windows VM games configured.";
+            tr.replaceChildren(td);
+            tbody.replaceChildren(tr);
+            return;
+        }
+
+        const nowMs = st.generated_at_epoch_ms || Date.now();
+        const mutatingDisabled = !canEdit || busy || state.gamesScanning;
+        const rows = games.map((game) => {
+            const tr = document.createElement("tr");
+
+            const tdName = document.createElement("td");
+            const strong = document.createElement("strong");
+            strong.textContent = game.name || game.id || "VM Game";
+            tdName.appendChild(strong);
+            if (game.description) {
+                const desc = document.createElement("div");
+                desc.className = "helper-text";
+                desc.textContent = game.description;
+                tdName.appendChild(desc);
+            }
+            tr.appendChild(tdName);
+
+            const tdLauncher = document.createElement("td");
+            tdLauncher.textContent = game.launcher || "-";
+            const vmSub = document.createElement("div");
+            vmSub.className = "helper-text";
+            vmSub.textContent = `VM: ${game.vm_name || vm.name || "tiny10"}`;
+            tdLauncher.appendChild(vmSub);
+            tr.appendChild(tdLauncher);
+
+            const tdPhase = document.createElement("td");
+            tdPhase.appendChild(createPill(game.phase || "fco", "info"));
+            if (game.script) {
+                const scriptLine = document.createElement("div");
+                scriptLine.className = "helper-text";
+                const code = document.createElement("code");
+                code.textContent = game.script;
+                scriptLine.appendChild(code);
+                if (game.script_exists === false) {
+                    scriptLine.append(" (missing)");
+                }
+                tdPhase.appendChild(scriptLine);
+            }
+            tr.appendChild(tdPhase);
+
+            const tdLast = document.createElement("td");
+            if (game.last_log && game.last_log.name) {
+                const logName = document.createElement("div");
+                logName.textContent = game.last_log.name;
+                tdLast.appendChild(logName);
+                const rel = document.createElement("div");
+                rel.className = "helper-text";
+                rel.textContent = H.formatRelativeTime(game.last_log.mtime_epoch_ms, nowMs);
+                tdLast.appendChild(rel);
+            } else {
+                tdLast.textContent = "No run logs yet";
+            }
+            tr.appendChild(tdLast);
+
+            const tdAct = document.createElement("td");
+            tdAct.className = "col-actions";
+            const group = document.createElement("div");
+            group.className = "action-group";
+            const phaseName = game.phase || "fco";
+
+            const btnUpdate = document.createElement("button");
+            btnUpdate.type = "button";
+            btnUpdate.className = "btn btn-sm btn-primary";
+            btnUpdate.textContent = "Update Now";
+            btnUpdate.disabled = mutatingDisabled;
+            btnUpdate.addEventListener("click", () => {
+                triggerForceUpdate({
+                    phases: [phaseName],
+                    dryRun: false,
+                    noFstrim: false,
+                    cloneMode: state.refreshClonesAfterOp ? "refresh" : "skip",
+                });
+            });
+
+            const btnDry = document.createElement("button");
+            btnDry.type = "button";
+            btnDry.className = "btn btn-sm btn-secondary";
+            btnDry.textContent = "Dry Run";
+            btnDry.disabled = mutatingDisabled;
+            btnDry.addEventListener("click", () => {
+                triggerForceUpdate({
+                    phases: [phaseName],
+                    dryRun: true,
+                    noFstrim: false,
+                    cloneMode: state.refreshClonesAfterOp ? "refresh" : "skip",
+                });
+            });
+
+            group.appendChild(btnUpdate);
+            group.appendChild(btnDry);
+
+            if (game.last_log && game.last_log.name) {
+                const btnLog = document.createElement("button");
+                btnLog.type = "button";
+                btnLog.className = "btn btn-sm btn-ghost";
+                btnLog.textContent = "View Last Log";
+                btnLog.addEventListener("click", () => {
+                    dom["vm-log-source"].value = "file";
+                    dom["vm-log-file-select"].value = game.last_log.name;
+                    loadVmLog({ quiet: false });
+                });
+                group.appendChild(btnLog);
+            }
+
+            tdAct.appendChild(group);
+            tr.appendChild(tdAct);
+            return tr;
+        });
+
+        tbody.replaceChildren(...rows);
+    }
+
+    function renderTabVm(st) {
+        if (!st) {
+            return;
+        }
+        const canEdit = hasAdminAccess();
+        const busy = state.busyAction || isJobRunning() || state.gamesScanning;
+        const m = st.master || {};
+        const vm = st.vm || {};
+        const vmState = vm.state || m.vm_state || "UNKNOWN";
+        const vmVariant = vmState === "STOPPED" ? "ok" : vmState === "RUNNING" ? "info" : "warn";
+
+        setPill(dom["vm-state-badge"], vmState, vmVariant);
+        dom["vm-name-text"].textContent = vm.name || m.vm_name || "tiny10";
+        dom["vm-host-mount-text"].textContent = m.host_mounted
+            ? `MOUNTED (${m.mount_dir || "/mnt/game_master"})`
+            : "Unmounted";
+        dom["vm-safety-detail"].textContent = m.detail || "-";
+
+        dom["btn-vm-start"].disabled = !canEdit || busy || vmState === "RUNNING";
+        dom["btn-vm-stop"].disabled = !canEdit || busy || vmState === "STOPPED";
+        dom["btn-vm-force-stop"].disabled = !canEdit || busy || vmState === "STOPPED";
+        dom["btn-vm-update-all"].disabled = !canEdit || busy;
+        dom["btn-vm-dry-run"].disabled = !canEdit || busy;
+
+        renderVmGamesTable(st, canEdit, busy);
+
+        const logs = Array.isArray(vm.logs) ? vm.logs : [];
+        const fileSelect = dom["vm-log-file-select"];
+        const prevChoice = fileSelect.value;
+        if (!logs.length) {
+            const opt = document.createElement("option");
+            opt.value = "";
+            opt.textContent = "(no archived logs)";
+            fileSelect.replaceChildren(opt);
+        } else {
+            const opts = logs.map((entry) => {
+                const opt = document.createElement("option");
+                opt.value = entry.name;
+                opt.textContent = `${entry.name} (${H.formatBytes(entry.size_bytes)})`;
+                return opt;
+            });
+            fileSelect.replaceChildren(...opts);
+            if (prevChoice && logs.some((e) => e.name === prevChoice)) {
+                fileSelect.value = prevChoice;
+            }
+        }
+        dom["vm-log-file-wrap"].hidden = dom["vm-log-source"].value !== "file";
     }
 
     function renderMasterIscsiControls(st) {
@@ -756,23 +1027,26 @@
             badgeVariant = "info";
         }
         setPill(dom["master-iscsi-badge"], badgeText, badgeVariant);
-        setPill(dom["games-iscsi-badge"], `iSCSI: ${badgeText}`, badgeVariant);
+        setPill(dom["steam-iscsi-badge"], `iSCSI: ${badgeText}`, badgeVariant);
+        setPill(dom["hoyo-iscsi-badge"], `iSCSI: ${badgeText}`, badgeVariant);
+        setPill(dom["vm-iscsi-badge"], badgeText, badgeVariant);
 
+        let targetLine = "No saved LIO target backup";
         if (exposed) {
             const targetDesc = liveTargets.length
                 ? liveTargets.join(", ")
                 : (liveBackstores.join(", ") || "LIO backstore active");
-            dom["master-iscsi-target"].textContent = activeSessions.length
+            targetLine = activeSessions.length
                 ? `Target: ${targetDesc} · Session: ${activeSessions.join("; ")}`
                 : `Target: ${targetDesc}`;
         } else if (iscsi.has_saved_backup) {
             const savedDesc = savedTargets.length
                 ? savedTargets.join(", ")
                 : (savedBackstores.join(", ") || "Saved backup ready");
-            dom["master-iscsi-target"].textContent = `Saved target: ${savedDesc}`;
-        } else {
-            dom["master-iscsi-target"].textContent = "No saved LIO target backup";
+            targetLine = `Saved target: ${savedDesc}`;
         }
+        dom["master-iscsi-target"].textContent = targetLine;
+        dom["vm-iscsi-target"].textContent = targetLine;
 
         let disabled = false;
         let reason = "";
@@ -797,7 +1071,12 @@
                 : "Re-expose saved LIO iSCSI target for lv_game_master";
         }
 
-        for (const toggleEl of [dom["toggle-master-expose"], dom["games-toggle-master-expose"]]) {
+        for (const toggleEl of [
+            dom["toggle-master-expose"],
+            dom["steam-toggle-master-expose"],
+            dom["hoyo-toggle-master-expose"],
+            dom["vm-toggle-master-expose"],
+        ]) {
             toggleEl.checked = exposed;
             toggleEl.disabled = disabled;
             toggleEl.title = reason;
@@ -819,7 +1098,7 @@
             td.className = "empty-cell";
             td.textContent = state.gamesScanning
                 ? "Scanning SteamLibrary on master volume..."
-                : "Click \"Scan Installed Games\" to inspect SteamLibrary.";
+                : "Click \"Scan Steam\" to inspect SteamLibrary.";
             tr.replaceChildren(td);
             tbody.replaceChildren(tr);
             return;
@@ -897,6 +1176,16 @@
                 });
             });
 
+            const btnModify = document.createElement("button");
+            btnModify.type = "button";
+            btnModify.className = "btn btn-sm btn-secondary";
+            btnModify.textContent = "Modify";
+            btnModify.disabled = mutatingDisabled;
+            btnModify.title = `Modify branch, DLCs, or validate ${app.name} (${app.appid})`;
+            btnModify.addEventListener("click", () => {
+                openSteamModifyModal(app);
+            });
+
             const btnValidate = document.createElement("button");
             btnValidate.type = "button";
             btnValidate.className = "btn btn-sm btn-secondary";
@@ -918,6 +1207,7 @@
             });
 
             group.appendChild(btnDlcs);
+            group.appendChild(btnModify);
             group.appendChild(btnValidate);
             group.appendChild(btnRemove);
             tdAct.appendChild(group);
@@ -1099,7 +1389,7 @@
             td.className = "empty-cell";
             td.textContent = state.hoyoLoadingCatalog || state.gamesScanning
                 ? "Loading HoYoPlay catalog..."
-                : "Click \"Load Catalog\" or \"Scan Installed Games\" to view HoYoPlay titles.";
+                : "Click \"Load Catalog\" or \"Scan Installed\" to view HoYoPlay titles.";
             tr.replaceChildren(td);
             tbody.replaceChildren(tr);
             return;
@@ -1225,7 +1515,7 @@
         }
         state.hoyoLoadingCatalog = true;
         if (state.status) {
-            renderTabGames(state.status);
+            renderTabHoyo(state.status);
         }
         const regions = dom["hoyo-region-select"].value || "OSREL";
         try {
@@ -1266,7 +1556,7 @@
         } finally {
             state.hoyoLoadingCatalog = false;
             if (state.status) {
-                renderTabGames(state.status);
+                renderTabHoyo(state.status);
             }
         }
     }
@@ -1278,7 +1568,8 @@
         }
         state.gamesScanning = true;
         if (state.status) {
-            renderTabGames(state.status);
+            renderTabSteam(state.status);
+            renderTabHoyo(state.status);
         }
         const regions = dom["hoyo-region-select"].value || "OSREL";
         try {
@@ -1305,12 +1596,30 @@
         } finally {
             state.gamesScanning = false;
             if (state.status) {
-                renderTabGames(state.status);
+                renderTabSteam(state.status);
+                renderTabHoyo(state.status);
             }
         }
     }
 
-    function onGamesTabActivated() {
+    function onSteamTabActivated() {
+        const canEdit = hasAdminAccess();
+        const m = state.status && state.status.master;
+        if (
+            canEdit &&
+            !isJobRunning() &&
+            m &&
+            m.quiescent &&
+            (!state.gamesScannedOnce || state.gamesStale)
+        ) {
+            scanGames({ quiet: true });
+        }
+        if (!state.steamBrowseLoaded && !state.steamBrowsing) {
+            browseSteamGamesAction({ resetPage: true, quiet: true });
+        }
+    }
+
+    function onHoyoTabActivated() {
         const canEdit = hasAdminAccess();
         const m = state.status && state.status.master;
         if (
@@ -1324,8 +1633,11 @@
         } else if (!state.hoyoCatalogLoaded) {
             loadHoyoCatalog({ quiet: true });
         }
-        if (!state.steamBrowseLoaded && !state.steamBrowsing) {
-            browseSteamGamesAction({ resetPage: true, quiet: true });
+    }
+
+    function onVmTabActivated() {
+        if (!state.vmLogLoaded && !state.vmLogLoading) {
+            loadVmLog({ quiet: true });
         }
     }
 
@@ -1355,7 +1667,7 @@
             state.steamBrowseStart = validated.start;
         }
         if (state.status) {
-            renderTabGames(state.status);
+            renderTabSteam(state.status);
         } else {
             renderSteamBrowseTable(hasAdminAccess(), state.busyAction || isJobRunning());
         }
@@ -1402,7 +1714,7 @@
             if (reqId === state.steamBrowseReqId) {
                 state.steamBrowsing = false;
                 if (state.status) {
-                    renderTabGames(state.status);
+                    renderTabSteam(state.status);
                 } else {
                     renderSteamBrowseTable(hasAdminAccess(), state.busyAction || isJobRunning());
                 }
@@ -1658,7 +1970,7 @@
             showToast(err.message, "warn");
             return;
         }
-        const refreshAfter = dom["games-refresh-clones"].checked;
+        const refreshAfter = state.refreshClonesAfterOp;
         closeSteamDlcModal();
 
         const args = [
@@ -1670,6 +1982,159 @@
             refreshAfter ? "--refresh-clones" : "--no-refresh-clones",
         ];
         runGameManagerAction("Steam DLC Install", args);
+    }
+
+    function openSteamModifyModal(app) {
+        state.steamModifyApp = app;
+        dom["steam-modify-modal-title"].textContent = `Modify Steam Game — ${app.name || `App ${app.appid}`}`;
+        dom["steam-modify-modal-summary"].textContent =
+            `AppID: ${app.appid} · Branch: ${app.branch || "public"} · Build: ${app.local_buildid || "0"}`;
+        dom["steam-modify-branch"].value = app.branch || "public";
+        dom["steam-modify-extra-dlcs"].value = "";
+        dom["steam-modify-validate"].checked = true;
+        dom["steam-modify-modal"].hidden = false;
+        dom["steam-modify-branch"].focus();
+    }
+
+    function closeSteamModifyModal() {
+        dom["steam-modify-modal"].hidden = true;
+        state.steamModifyApp = null;
+    }
+
+    function submitSteamModifyModal() {
+        const app = state.steamModifyApp;
+        if (!app) {
+            closeSteamModifyModal();
+            return;
+        }
+        let appids;
+        let branch;
+        try {
+            appids = H.buildSteamModifyAppIds(app.appid, dom["steam-modify-extra-dlcs"].value);
+            branch = H.validateSteamBranch(dom["steam-modify-branch"].value || "public");
+        } catch (err) {
+            showToast(err.message, "warn");
+            return;
+        }
+        const validate = dom["steam-modify-validate"].checked;
+        const refreshAfter = state.refreshClonesAfterOp;
+        closeSteamModifyModal();
+
+        const args = [
+            "install-steam",
+            "--appid",
+            appids.join(","),
+            "--branch",
+            branch,
+            refreshAfter ? "--refresh-clones" : "--no-refresh-clones",
+        ];
+        if (validate) {
+            args.push("--validate");
+        }
+        runGameManagerAction("Steam Modify", args);
+    }
+
+    function confirmVmPower(action) {
+        const vm = (state.status && state.status.vm) || {};
+        const m = (state.status && state.status.master) || {};
+        const vmName = vm.name || m.vm_name || "tiny10";
+        let title = `Windows VM: ${action}`;
+        let body = "";
+        let confirmLabel = action;
+        let isDanger = false;
+
+        if (action === "start") {
+            title = `Start Windows VM (${vmName})`;
+            body =
+                `Boot Incus VM '${vmName}' now?\n\n` +
+                "For NTFS safety, the backend verifies that lv_game_master is completely unmounted and unexposed from iSCSI first.";
+            confirmLabel = "Start VM";
+        } else if (action === "stop") {
+            title = `Shutdown Windows VM (${vmName})`;
+            body =
+                `Send graceful ACPI shutdown signal to Incus VM '${vmName}'?\n\n` +
+                "Once STOPPED, host scans and Steam/HoYo updates can safely mount lv_game_master.";
+            confirmLabel = "Shutdown VM";
+        } else {
+            title = `Force Stop Windows VM (${vmName})`;
+            body =
+                `Immediately power off Incus VM '${vmName}' (--force)?\n\n` +
+                "Warning: Forcing power off can leave the master NTFS volume dirty if Windows is actively writing.";
+            confirmLabel = "Force Stop";
+            isDanger = true;
+        }
+
+        openConfirmModal(
+            title,
+            body,
+            confirmLabel,
+            () => {
+                runMutatingAction("VM Power Control", ["vm-power", "--action", action], (payload) => {
+                    showToast(payload.message || `VM '${vmName}' ${action} finished.`, "ok");
+                });
+            },
+            isDanger
+        );
+    }
+
+    async function loadVmLog(options) {
+        const opts = options || {};
+        const src = dom["vm-log-source"].value || "serial";
+        const isFile = src === "file";
+        dom["vm-log-file-wrap"].hidden = !isFile;
+
+        const fileName = isFile ? dom["vm-log-file-select"].value : "";
+        if (isFile && !fileName) {
+            dom["vm-log-output"].textContent = "(No archived log files found in fco/ directory)";
+            dom["vm-log-meta"].textContent = "Archived fco/*.log";
+            state.vmLogLoaded = true;
+            return;
+        }
+
+        const reqId = ++state.vmLogReqId;
+        state.vmLogLoading = true;
+        if (!opts.quiet) {
+            dom["vm-log-meta"].textContent = isFile
+                ? `Loading ${fileName}...`
+                : "Loading live COM1 serial log...";
+        }
+
+        const args = ["read-vm-log", "--source", src, "--tail", "300"];
+        if (isFile) {
+            args.push("--name", fileName);
+        }
+
+        try {
+            const data = await runApi(args, { requireAdmin: false });
+            if (reqId !== state.vmLogReqId) {
+                return;
+            }
+            state.vmLogLoaded = true;
+            if (!data.exists) {
+                dom["vm-log-output"].textContent = isFile
+                    ? `(Log file not found: ${fileName})`
+                    : "(No COM1 serial output yet — /tmp/fco_vm_status.log has not been created)";
+                dom["vm-log-meta"].textContent = data.name || (isFile ? fileName : "COM1 serial log");
+                return;
+            }
+            dom["vm-log-output"].textContent = data.content || "(empty log)";
+            dom["vm-log-meta"].textContent =
+                `${data.name} · ${data.lines} line(s)${data.truncated ? " (showing tail)" : ""}`;
+        } catch (err) {
+            if (reqId !== state.vmLogReqId) {
+                return;
+            }
+            const msg = H.formatCockpitError(err);
+            dom["vm-log-output"].textContent = `Could not load VM log: ${msg}`;
+            dom["vm-log-meta"].textContent = isFile ? fileName : "COM1 serial log";
+            if (!opts.quiet) {
+                showToast(`Failed to load VM log: ${msg}`, "error");
+            }
+        } finally {
+            if (reqId === state.vmLogReqId) {
+                state.vmLogLoading = false;
+            }
+        }
     }
 
     function runGameManagerAction(label, args) {
@@ -1693,7 +2158,7 @@
             showToast(err.message, "error");
             return;
         }
-        const refreshAfter = dom["games-refresh-clones"].checked;
+        const refreshAfter = state.refreshClonesAfterOp;
         const args = [
             "install-steam",
             "--appid",
@@ -1724,7 +2189,7 @@
             showToast(err.message, "error");
             return;
         }
-        const refreshAfter = dom["games-refresh-clones"].checked;
+        const refreshAfter = state.refreshClonesAfterOp;
         const args = [
             "uninstall-steam",
             "--appid",
@@ -1799,7 +2264,7 @@
             audioList = chosen;
         }
         const regions = dom["hoyo-region-select"].value || "OSREL";
-        const refreshAfter = dom["games-refresh-clones"].checked;
+        const refreshAfter = state.refreshClonesAfterOp;
         closeHoyoInstallModal();
 
         const args = [
@@ -1817,7 +2282,7 @@
 
     function confirmUninstallHoyo(game) {
         const regions = dom["hoyo-region-select"].value || "OSREL";
-        const refreshAfter = dom["games-refresh-clones"].checked;
+        const refreshAfter = state.refreshClonesAfterOp;
         const args = [
             "uninstall-hoyo",
             "--biz",
@@ -2004,6 +2469,7 @@
             ["Updater VM", st.master.vm_name],
             ["Master Mountpoint", st.master.mount_dir],
             ["Master LIO Backup", st.system.master_lio_backup],
+            ["VM Serial Log", st.system.vm_status_log],
             ["Host Timezone", st.system.timezone],
         ];
         const nodes = pathEntries.map(([label, val]) => {
@@ -2596,7 +3062,9 @@
         // Tabs
         for (const tabBtn of [
             dom["tab-clones"],
-            dom["tab-games"],
+            dom["tab-steam"],
+            dom["tab-hoyo"],
+            dom["tab-vm"],
             dom["tab-updates"],
             dom["tab-settings"],
         ]) {
@@ -2606,15 +3074,104 @@
         }
 
         // Master iSCSI export toggles
-        for (const toggleEl of [dom["toggle-master-expose"], dom["games-toggle-master-expose"]]) {
+        for (const toggleEl of [
+            dom["toggle-master-expose"],
+            dom["steam-toggle-master-expose"],
+            dom["hoyo-toggle-master-expose"],
+            dom["vm-toggle-master-expose"],
+        ]) {
             toggleEl.addEventListener("change", () => {
                 handleMasterExposeToggle(toggleEl);
             });
         }
 
-        // Tab 2 (Games) actions
-        dom["btn-games-scan"].addEventListener("click", () => {
+        // Shared post-operation clone refresh toggle across Steam, HoYo, VM tabs
+        for (const cb of [
+            dom["steam-refresh-clones"],
+            dom["hoyo-refresh-clones"],
+            dom["vm-refresh-clones"],
+        ]) {
+            cb.addEventListener("change", () => {
+                setRefreshClonesPref(cb.checked);
+            });
+        }
+
+        // Steam Tab toolbar & actions
+        dom["btn-steam-scan"].addEventListener("click", () => {
             scanGames({ quiet: false });
+        });
+        dom["btn-steam-update-all"].addEventListener("click", () => {
+            triggerForceUpdate({
+                phases: ["steam"],
+                dryRun: false,
+                noFstrim: false,
+                cloneMode: state.refreshClonesAfterOp ? "refresh" : "skip",
+            });
+        });
+
+        // HoYoPlay Tab toolbar actions
+        dom["btn-hoyo-scan"].addEventListener("click", () => {
+            scanGames({ quiet: false });
+        });
+        dom["btn-hoyo-update-all"].addEventListener("click", () => {
+            triggerForceUpdate({
+                phases: ["hoyo"],
+                dryRun: false,
+                noFstrim: false,
+                cloneMode: state.refreshClonesAfterOp ? "refresh" : "skip",
+            });
+        });
+
+        // Windows VM Tab actions & logs
+        dom["btn-vm-start"].addEventListener("click", () => {
+            confirmVmPower("start");
+        });
+        dom["btn-vm-stop"].addEventListener("click", () => {
+            confirmVmPower("stop");
+        });
+        dom["btn-vm-force-stop"].addEventListener("click", () => {
+            confirmVmPower("force-stop");
+        });
+        dom["btn-vm-update-all"].addEventListener("click", () => {
+            triggerForceUpdate({
+                phases: ["fco"],
+                dryRun: false,
+                noFstrim: false,
+                cloneMode: state.refreshClonesAfterOp ? "refresh" : "skip",
+            });
+        });
+        dom["btn-vm-dry-run"].addEventListener("click", () => {
+            triggerForceUpdate({
+                phases: ["fco"],
+                dryRun: true,
+                noFstrim: false,
+                cloneMode: state.refreshClonesAfterOp ? "refresh" : "skip",
+            });
+        });
+        dom["btn-vm-open-logs"].addEventListener("click", () => {
+            switchTab("updates", true);
+            dom["log-source-select"].value = isJobRunning() ? "active" : "file";
+            loadSelectedLogSource();
+        });
+        dom["vm-log-source"].addEventListener("change", () => {
+            loadVmLog({ quiet: false });
+        });
+        dom["vm-log-file-select"].addEventListener("change", () => {
+            if (dom["vm-log-source"].value === "file") {
+                loadVmLog({ quiet: false });
+            }
+        });
+        dom["btn-vm-log-reload"].addEventListener("click", () => {
+            loadVmLog({ quiet: false });
+        });
+
+        // Steam Modify modal
+        dom["btn-steam-modify-cancel"].addEventListener("click", closeSteamModifyModal);
+        dom["btn-steam-modify-ok"].addEventListener("click", submitSteamModifyModal);
+        dom["steam-modify-modal"].addEventListener("click", (ev) => {
+            if (ev.target === dom["steam-modify-modal"]) {
+                closeSteamModifyModal();
+            }
         });
         dom["btn-steam-browse"].addEventListener("click", () => {
             browseSteamGamesAction({ resetPage: true, quiet: false });
@@ -2958,6 +3515,8 @@
                     closeHoyoInstallModal();
                 } else if (!dom["steam-dlc-modal"].hidden) {
                     closeSteamDlcModal();
+                } else if (!dom["steam-modify-modal"].hidden) {
+                    closeSteamModifyModal();
                 }
             }
         });
@@ -3010,8 +3569,14 @@
             });
 
             await refreshStatus({ quiet: false });
-            if (state.activeTab === "games") {
-                onGamesTabActivated();
+            if (state.activeTab === "steam") {
+                onSteamTabActivated();
+            } else if (state.activeTab === "hoyo") {
+                onHoyoTabActivated();
+            } else if (state.activeTab === "vm") {
+                onVmTabActivated();
+            } else if (state.activeTab === "updates") {
+                refreshLogViewIfNeeded();
             }
         });
     }

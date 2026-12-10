@@ -20,7 +20,9 @@
             "fco",
             "iscsi",
             "clone",
-            "clones"
+            "clones",
+            "vm",
+            "tiny10"
           ]
         }
       ]
