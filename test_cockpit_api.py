@@ -539,6 +539,8 @@ class TestCockpitApi(unittest.TestCase):
         self.assertIn(["systemctl", "reset-failed", "nas-game-updater-manual.service"], recorded)
         run_cmd = next(c for c in recorded if c[0] == "systemd-run")
         self.assertIn("--unit=nas-game-updater-manual", run_cmd)
+        self.assertIn("--property=TimeoutStartSec=infinity", run_cmd)
+        self.assertNotIn("--property=TimeoutStartSec=0", run_cmd)
         self.assertIn("--setenv=AUTO_REFRESH_CLONES=false", run_cmd)
         self.assertIn("--only", run_cmd)
         self.assertIn("hoyo,steam", run_cmd)
@@ -560,6 +562,8 @@ class TestCockpitApi(unittest.TestCase):
         self.assertEqual(payload["clones"], ["lv_game_pc2"])
         run_cmd = next(c for c in recorded if c[0] == "systemd-run")
         self.assertIn("--unit=nas-clone-refresh-manual", run_cmd)
+        self.assertIn("--property=TimeoutStartSec=infinity", run_cmd)
+        self.assertNotIn("--property=TimeoutStartSec=0", run_cmd)
         self.assertIn("lv_game_pc2", run_cmd)
         self.assertIn("--dry-run", run_cmd)
 
@@ -944,6 +948,8 @@ class TestCockpitApi(unittest.TestCase):
         self.assertIn("--uninstall-steam", run_cmds[1])
         self.assertIn("730", run_cmds[1])
         self.assertIn("--no-refresh-clones", run_cmds[1])
+        self.assertIn("--property=TimeoutStartSec=infinity", run_cmds[1])
+        self.assertNotIn("--property=TimeoutStartSec=0", run_cmds[1])
 
         self.assertIn("--install-hoyo", run_cmds[2])
         self.assertIn("en-us,ja-jp", run_cmds[2])

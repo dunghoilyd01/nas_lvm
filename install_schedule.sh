@@ -436,7 +436,7 @@ Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/
 EnvironmentFile=-${SCRIPT_DIR}/.env
 EnvironmentFile=-${CONFIG_PATH}
 ExecStart=${PYTHON_BIN} ${ORCHESTRATOR} --run-as ${RUN_AS_USER}${EXTRA_SUFFIX}
-TimeoutStartSec=0
+TimeoutStartSec=infinity
 StandardOutput=journal
 StandardError=journal
 EOF

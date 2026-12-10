@@ -737,6 +737,7 @@ class TestUpdateAllGames(unittest.TestCase):
         cfg_path.unlink(missing_ok=True)
         subprocess.run(["bash", str(installer)], env=mock_env, capture_output=True, text=True, check=True)
         self.assertIn("OnCalendar=*-*-* 04,06,08:00:00", timer_path.read_text(encoding="utf-8"))
+        self.assertIn("TimeoutStartSec=infinity", svc_path.read_text(encoding="utf-8"))
 
         # Post-install --set-times changes both CONFIG_PATH and TIMER_PATH and restarts timer
         sys_log.write_text("", encoding="utf-8")
