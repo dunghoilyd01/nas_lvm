@@ -15,6 +15,8 @@ Optionally offers to refresh idle iSCSI thin clones (`lv_game_pc1..3`) via
 from __future__ import annotations
 
 import argparse
+import builtins
+import getpass
 import json
 import os
 from pathlib import Path
@@ -156,6 +158,9 @@ def fetch_hoyo_catalog_summary(regions: tuple[str, ...] = ("OSREL",)) -> list[tu
 # ---------------------------------------------------------------------------
 
 
+_ORIG_INPUT = builtins.input
+
+
 def prompt_input(label: str, default: str = "") -> str:
     try:
         raw = input(label)
@@ -163,6 +168,18 @@ def prompt_input(label: str, default: str = "") -> str:
         return default
     cleaned = raw.strip()
     return cleaned if cleaned else default
+
+
+def prompt_secret(label: str, default: str = "") -> str:
+    """Prompt for a secret without echo on an interactive TTY, falling back to prompt_input."""
+    if sys.stdin.isatty() and builtins.input is _ORIG_INPUT:
+        try:
+            raw = getpass.getpass(label)
+        except EOFError:
+            return default
+        cleaned = raw.strip()
+        return cleaned if cleaned else default
+    return prompt_input(label, default)
 
 
 def prompt_yes_no(label: str, default: bool = False) -> bool:
@@ -253,8 +270,9 @@ def run_steam_install_cli(
     cfg: uag.OrchestratorConfig,
     steam_dir: Path,
     appid: str,
-    branch: str = "public",
+    branch: str | None = "public",
     validate: bool = False,
+    beta_password: str = "",
 ) -> int:
     updater = cfg.repo_dir / "steamcmd" / "update_steam_library.py"
     ensure_user_writable_dir(steam_dir, cfg.run_as_user)
@@ -264,14 +282,122 @@ def run_steam_install_cli(
         str(steam_dir),
         "--install",
         appid,
-        "--branch",
-        branch,
         "--steam-user",
         cfg.steam_user,
     ]
+    if branch:
+        cmd.extend(["--branch", branch])
     if validate:
         cmd.append("--validate")
-    return run_user_interactive(cmd, run_as_user=cfg.run_as_user)
+    extra_env = {"STEAM_BETA_PASSWORD": beta_password} if beta_password else None
+    return run_user_interactive(cmd, run_as_user=cfg.run_as_user, extra_env=extra_env)
+
+
+def fetch_steam_branches_best_effort(
+    appid: str,
+    cfg: uag.OrchestratorConfig | None = None,
+) -> dict[str, Any] | None:
+    """Best-effort lookup of available branches/builds for a Steam AppID."""
+    first_id = next((p.strip() for p in str(appid or "").split(",") if p.strip().isdigit()), "")
+    if not first_id or int(first_id) <= 0:
+        return None
+
+    web_res: dict[str, Any] | None = None
+    try:
+        web_res = steam_store.fetch_steam_game_branches(first_id)
+        if web_res.get("branches"):
+            return web_res
+    except (steam_store.SteamStoreError, ValueError, OSError):
+        web_res = None
+
+    if cfg is not None:
+        updater = cfg.repo_dir / "steamcmd" / "update_steam_library.py"
+        if updater.is_file():
+            cmd = [
+                cfg.python_bin,
+                str(updater),
+                "--list-branches",
+                first_id,
+                "--check-method",
+                "steamcmd",
+                "--steam-user",
+                cfg.steam_user,
+                "--json",
+            ]
+            try:
+                wrapped, env = nc.build_user_command(cmd, run_as_user=cfg.run_as_user)
+                res = nc.run_capture(wrapped, env=env, timeout=30)
+                if res.returncode == 0 and res.stdout.strip():
+                    parsed = json.loads(res.stdout)
+                    if isinstance(parsed, dict) and parsed.get("branches"):
+                        return parsed
+            except (OSError, subprocess.SubprocessError, ValueError, json.JSONDecodeError):
+                pass
+
+    return web_res
+
+
+def select_steam_branch_interactive(
+    appid: str,
+    default_branch: str = "public",
+    *,
+    cfg: uag.OrchestratorConfig | None = None,
+    current_branch: str | None = None,
+    current_buildid: str | None = None,
+) -> tuple[str, str]:
+    """Display available branches/builds when reachable and prompt for branch (+ optional password)."""
+    info = fetch_steam_branches_best_effort(appid, cfg=cfg)
+    branches: list[dict[str, Any]] = list(info.get("branches") or []) if info else []
+
+    if branches:
+        resolved_id = info.get("resolved_appid", appid) if info else appid
+        game_name = (info.get("game_name") or f"AppID {resolved_id}") if info else f"AppID {resolved_id}"
+        print(f"\nAvailable branches/builds for {game_name} (AppID {resolved_id}):")
+        for warn in (info.get("warnings") or []) if info else []:
+            print(f"[WARN] {warn}")
+        for idx, b in enumerate(branches, start=1):
+            bid = b.get("buildid") or "N/A"
+            meta_parts = [f"build {bid}"]
+            if b.get("description"):
+                meta_parts.append(str(b["description"]))
+            if b.get("updated_utc"):
+                meta_parts.append(str(b["updated_utc"]))
+            if b.get("pwdrequired"):
+                meta_parts.append("password required")
+            cur_note = ""
+            if current_branch and str(b.get("name", "")).lower() == current_branch.lower():
+                cur_note = (
+                    f"  * current (local build {current_buildid})"
+                    if current_buildid
+                    else "  * current"
+                )
+            print(f"  {idx}) {b['name']:<20} [{', '.join(meta_parts)}]{cur_note}")
+
+        raw = prompt_input(
+            f"Select branch number or enter branch name [{default_branch}]: ",
+            default_branch,
+        )
+        if (
+            raw.isdigit()
+            and 1 <= int(raw) <= len(branches)
+            and not any(str(b.get("name", "")) == raw for b in branches)
+        ):
+            chosen = str(branches[int(raw) - 1]["name"])
+        else:
+            chosen = raw
+    else:
+        chosen = prompt_input(f"Branch [{default_branch}]: ", default_branch)
+
+    beta_password = ""
+    matched = next(
+        (b for b in branches if str(b.get("name", "")).lower() == chosen.lower()),
+        None,
+    )
+    if matched and matched.get("pwdrequired"):
+        prompt_text = f"Beta password for '{chosen}' (blank if cached): "
+        beta_password = prompt_secret(prompt_text, "")
+
+    return chosen, beta_password
 
 
 def browse_f2p_steam_interactive() -> str | None:
@@ -460,9 +586,10 @@ def steam_menu(cfg: uag.OrchestratorConfig, mnt: Path) -> bool:
             "  4) Validate / repair an installed Steam game\n"
             "  5) Browse / search Free-to-Play Steam games\n"
             "  6) Browse & install Free DLCs for a Steam game\n"
+            "  7) Switch branch / build for an installed Steam game\n"
             "  0) Back to main menu"
         )
-        choice = prompt_input("Select option [0-6]: ")
+        choice = prompt_input("Select option [0-7]: ")
 
         if choice in ("0", "q", "back"):
             return changed
@@ -470,9 +597,18 @@ def steam_menu(cfg: uag.OrchestratorConfig, mnt: Path) -> bool:
             appid = resolve_steam_appid_interactive()
             if not appid:
                 continue
-            branch = prompt_input("Branch [public]: ", "public")
+            branch, beta_password = select_steam_branch_interactive(
+                appid, default_branch="public", cfg=cfg
+            )
             validate = prompt_yes_no("Verify files (validate)?", default=False)
-            rc = run_steam_install_cli(cfg, steam_dir, appid, branch=branch, validate=validate)
+            rc = run_steam_install_cli(
+                cfg,
+                steam_dir,
+                appid,
+                branch=branch,
+                validate=validate,
+                beta_password=beta_password,
+            )
             if rc == 0:
                 changed = True
             else:
@@ -499,20 +635,41 @@ def steam_menu(cfg: uag.OrchestratorConfig, mnt: Path) -> bool:
         elif choice == "4":
             if not installed:
                 continue
-            appid = prompt_input("Enter AppID to validate/repair: ")
-            if not appid.isdigit():
+            pick = prompt_input("Enter AppID to validate/repair: ")
+            if not pick.isdigit():
                 print("AppID must be numeric.")
                 continue
-            rc = run_steam_install_cli(cfg, steam_dir, appid, validate=True)
+            matched_app = next((a for a in installed if a.appid == pick), None)
+            if matched_app is None and 1 <= int(pick) <= len(installed):
+                matched_app = installed[int(pick) - 1]
+                appid = matched_app.appid
+            else:
+                appid = pick
+            rc = run_steam_install_cli(
+                cfg,
+                steam_dir,
+                appid,
+                branch=matched_app.branch if matched_app else None,
+                validate=True,
+            )
             if rc == 0:
                 changed = True
         elif choice == "5":
             appid = browse_f2p_steam_interactive()
             if not appid:
                 continue
-            branch = prompt_input("Branch [public]: ", "public")
+            branch, beta_password = select_steam_branch_interactive(
+                appid, default_branch="public", cfg=cfg
+            )
             validate = prompt_yes_no("Verify files (validate)?", default=False)
-            rc = run_steam_install_cli(cfg, steam_dir, appid, branch=branch, validate=validate)
+            rc = run_steam_install_cli(
+                cfg,
+                steam_dir,
+                appid,
+                branch=branch,
+                validate=validate,
+                beta_password=beta_password,
+            )
             if rc == 0:
                 changed = True
             else:
@@ -521,13 +678,66 @@ def steam_menu(cfg: uag.OrchestratorConfig, mnt: Path) -> bool:
             appid = select_free_dlcs_interactive(installed)
             if not appid:
                 continue
-            branch = prompt_input("Branch [public]: ", "public")
+            branch, beta_password = select_steam_branch_interactive(
+                appid, default_branch="public", cfg=cfg
+            )
             validate = prompt_yes_no("Verify files (validate)?", default=False)
-            rc = run_steam_install_cli(cfg, steam_dir, appid, branch=branch, validate=validate)
+            rc = run_steam_install_cli(
+                cfg,
+                steam_dir,
+                appid,
+                branch=branch,
+                validate=validate,
+                beta_password=beta_password,
+            )
             if rc == 0:
                 changed = True
             else:
                 print(f"[WARN] Steam DLC install exited with status {rc}.")
+        elif choice == "7":
+            if not installed:
+                print("  No installed Steam games detected yet.")
+                continue
+            print("\nInstalled Steam games:")
+            for idx, app in enumerate(installed, start=1):
+                print(
+                    f"  {idx}) {app.name}  [AppID: {app.appid}]  "
+                    f"(branch={app.branch}, build={app.local_buildid})"
+                )
+            pick = prompt_input("Select game number or enter AppID (blank to cancel): ")
+            if not pick:
+                continue
+            if not pick.isdigit():
+                print("Selection must be numeric.")
+                continue
+            num = int(pick)
+            if 1 <= num <= len(installed) and not any(a.appid == pick for a in installed):
+                selected_app: usl.InstalledApp | None = installed[num - 1]
+            else:
+                selected_app = next((a for a in installed if a.appid == pick), None)
+            if selected_app is None:
+                print(f"AppID {pick} is not currently installed.")
+                continue
+            branch, beta_password = select_steam_branch_interactive(
+                selected_app.appid,
+                default_branch=selected_app.branch,
+                cfg=cfg,
+                current_branch=selected_app.branch,
+                current_buildid=selected_app.local_buildid,
+            )
+            validate = prompt_yes_no("Verify files (validate)?", default=True)
+            rc = run_steam_install_cli(
+                cfg,
+                steam_dir,
+                selected_app.appid,
+                branch=branch,
+                validate=validate,
+                beta_password=beta_password,
+            )
+            if rc == 0:
+                changed = True
+            else:
+                print(f"[WARN] Steam branch switch exited with status {rc}.")
         else:
             print("Unknown option.")
 
@@ -794,6 +1004,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Non-interactively uninstall a Steam AppID from SteamLibrary, then safely unmount",
     )
     mode_group.add_argument(
+        "--list-steam-branches",
+        metavar="APPID",
+        help="List available branches and build IDs for a Steam AppID (read-only, no mount needed)",
+    )
+    mode_group.add_argument(
         "--install-hoyo",
         metavar="BIZ_OR_ID",
         help="Non-interactively install HoYo game (e.g. nap_global), then safely unmount",
@@ -804,10 +1019,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Non-interactively uninstall a HoYo game (e.g. nap_global), then safely unmount",
     )
 
+    parser.set_defaults(branch_explicit=False)
     parser.add_argument(
         "--branch",
         default="public",
+        action=usl._StoreExplicitBranch,
         help="Steam branch used with --install-steam (default: public)",
+    )
+    parser.add_argument(
+        "--beta-password",
+        default=None,
+        help="Optional beta password for password-protected branches (or set STEAM_BETA_PASSWORD)",
     )
     parser.add_argument(
         "--validate",
@@ -929,6 +1151,15 @@ def run_manager(
     prev_stream_logger = _ACTIVE_STREAM_LOGGER
     _ACTIVE_STREAM_LOGGER = logger
 
+    beta_password = getattr(args, "beta_password", None)
+    if beta_password is None:
+        beta_password = os.environ.get("STEAM_BETA_PASSWORD", "")
+    explicit_install_branch: str | None = (
+        args.branch
+        if getattr(args, "branch_explicit", False) or args.branch != "public"
+        else None
+    )
+
     rc = 0
     changed = False
     try:
@@ -941,8 +1172,9 @@ def run_manager(
                             cfg,
                             steam_dir,
                             normalized_install_steam,
-                            branch=args.branch,
+                            branch=explicit_install_branch,
                             validate=args.validate,
+                            beta_password=beta_password,
                         )
                         changed = rc == 0
                     elif normalized_uninstall_steam:
@@ -1050,6 +1282,17 @@ def main(argv: list[str] | None = None) -> int:
         lock_file=Path(args.lock_file),
         run_fstrim=not args.no_fstrim,
     )
+
+    if getattr(args, "list_steam_branches", None):
+        raw_bid = str(args.list_steam_branches).strip()
+        if not raw_bid.isdigit() or int(raw_bid) <= 0:
+            parser.error(f"--list-steam-branches AppID must be a positive integer, got '{args.list_steam_branches}'.")
+        payload = fetch_steam_branches_best_effort(raw_bid, cfg=cfg)
+        if payload is None:
+            print(f"[ERROR] Could not retrieve branches for AppID {raw_bid}.", file=sys.stderr)
+            return 1
+        usl.print_branches_table(payload)
+        return 0
 
     lock = nc.ExclusiveLock(cfg.lock_file)
     if not lock.acquire():

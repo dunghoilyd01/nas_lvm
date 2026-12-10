@@ -638,6 +638,75 @@ class TestSteamStore(unittest.TestCase):
         mock_mk.assert_called_once()
         ctx.set_alpn_protocols.assert_called_once_with(["http/1.1"])
 
+    def test_fetch_steam_game_branches_sorting_dlc_redirect_and_errors(self) -> None:
+        with self.assertRaises(ValueError):
+            ss.fetch_steam_game_branches("abc")
+
+        def fake_get(url: str, timeout_sec: int = 12):
+            if "api.steamcmd.net/v1/info/570" in url:
+                return {
+                    "data": {
+                        "570": {
+                            "common": {"name": "Dota 2", "type": "Game"},
+                            "depots": {
+                                "branches": {
+                                    "legacy": {
+                                        "buildid": 20000000,
+                                        "description": "Legacy build",
+                                        "pwdrequired": "1",
+                                        "timeupdated": "1700000000",
+                                    },
+                                    "beta": {
+                                        "buildid": "27219000",
+                                        "description": "Public Beta",
+                                        "timeupdated": "1760100000",
+                                    },
+                                    "public": {
+                                        "buildid": "27217480",
+                                        "timeupdated": "1760000000",
+                                    },
+                                }
+                            },
+                        }
+                    }
+                }
+            if "api.steamcmd.net/v1/info/476580" in url:
+                return {
+                    "data": {
+                        "476580": {
+                            "common": {"name": "Dota 2 - Vulkan support", "type": "DLC", "parent": "570"},
+                            "extended": {"dlcforappid": "570", "optionaldlc": "1"},
+                        }
+                    }
+                }
+            if "api.steamcmd.net/v1/info/999999" in url:
+                return {"data": {}}
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with patch.object(ss, "_http_get_json", side_effect=fake_get):
+            res = ss.fetch_steam_game_branches("570")
+        self.assertEqual(res["appid"], "570")
+        self.assertEqual(res["resolved_appid"], "570")
+        self.assertEqual(res["game_name"], "Dota 2")
+        self.assertEqual([b["name"] for b in res["branches"]], ["public", "beta", "legacy"])
+        self.assertEqual(res["branches"][0]["buildid"], "27217480")
+        self.assertIn("UTC", res["branches"][0]["updated_utc"])
+        self.assertTrue(res["branches"][2]["pwdrequired"])
+        self.assertEqual(res["warnings"], [])
+
+        # DLC AppID transparently resolves parent AppID branches
+        with patch.object(ss, "_http_get_json", side_effect=fake_get):
+            dlc_res = ss.fetch_steam_game_branches("476580")
+        self.assertEqual(dlc_res["appid"], "476580")
+        self.assertEqual(dlc_res["resolved_appid"], "570")
+        self.assertEqual(dlc_res["game_name"], "Dota 2")
+        self.assertEqual([b["name"] for b in dlc_res["branches"]], ["public", "beta", "legacy"])
+        self.assertTrue(any("parent AppID 570" in w for w in dlc_res["warnings"]))
+
+        with patch.object(ss, "_http_get_json", side_effect=fake_get):
+            with self.assertRaises(ss.SteamStoreError):
+                ss.fetch_steam_game_branches("999999")
+
 
 if __name__ == "__main__":
     unittest.main()

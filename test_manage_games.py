@@ -576,6 +576,145 @@ class TestManageGames(unittest.TestCase):
         self.assertEqual(ran_cmds[2][ran_cmds[2].index("--install") + 1], "945360,476580")
         self.assertIn("--validate", ran_cmds[2])
 
+    def test_steam_menu_switch_branch_and_validate_preserves_branch(self) -> None:
+        mnt = self.tmp_path / "mnt_branch"
+        steamapps = mnt / "SteamLibrary" / "steamapps"
+        steamapps.mkdir(parents=True)
+        (steamapps / "appmanifest_440.acf").write_text(
+            '"AppState"\n{\n\t"appid"\t\t"440"\n\t"name"\t\t"Team Fortress 2"\n'
+            '\t"installdir"\t\t"Team Fortress 2"\n\t"StateFlags"\t\t"4"\n\t"buildid"\t\t"300"\n'
+            '\t"UserConfig"\n\t{\n\t\t"BetaKey"\t\t"prerelease"\n\t}\n}\n',
+            encoding="utf-8",
+        )
+        cfg = uag.OrchestratorConfig(mount_dir=mnt, log_dir=self.tmp_path / "logs")
+        ran_calls: list[tuple[list[str], dict | None]] = []
+
+        fake_branches = {
+            "appid": "440",
+            "resolved_appid": "440",
+            "game_name": "Team Fortress 2",
+            "source": "webapi",
+            "warnings": [],
+            "branches": [
+                {
+                    "name": "public",
+                    "buildid": "290",
+                    "description": "",
+                    "updated_utc": "2026-12-01 00:00 UTC",
+                    "pwdrequired": False,
+                },
+                {
+                    "name": "prerelease",
+                    "buildid": "300",
+                    "description": "Prerelease testing",
+                    "updated_utc": "2026-12-05 00:00 UTC",
+                    "pwdrequired": False,
+                },
+                {
+                    "name": "secret_beta",
+                    "buildid": "310",
+                    "description": "Private build",
+                    "updated_utc": "2026-12-09 00:00 UTC",
+                    "pwdrequired": True,
+                },
+            ],
+        }
+
+        inputs = iter([
+            "4", "440",                         # Option 4: validate keeps existing prerelease branch
+            "7", "1", "3", "betasecret", "y",   # Option 7: pick game #1 -> branch #3 -> password -> validate
+            "0",
+        ])
+
+        def fake_interactive(cmd: list[str], run_as_user: str, extra_env=None) -> int:
+            ran_calls.append((list(cmd), dict(extra_env) if extra_env else None))
+            return 0
+
+        with (
+            patch.object(mg.steam_store, "fetch_steam_game_branches", return_value=fake_branches),
+            patch.object(mg, "run_user_interactive", side_effect=fake_interactive),
+            patch("builtins.input", side_effect=lambda _p="": next(inputs)),
+            redirect_stdout(io.StringIO()),
+        ):
+            changed = mg.steam_menu(cfg, mnt)
+
+        self.assertTrue(changed)
+        self.assertEqual(len(ran_calls), 2)
+        cmd_val, env_val = ran_calls[0]
+        self.assertEqual(cmd_val[cmd_val.index("--branch") + 1], "prerelease")
+        self.assertIn("--validate", cmd_val)
+        self.assertIsNone(env_val)
+
+        cmd_sw, env_sw = ran_calls[1]
+        self.assertEqual(cmd_sw[cmd_sw.index("--install") + 1], "440")
+        self.assertEqual(cmd_sw[cmd_sw.index("--branch") + 1], "secret_beta")
+        self.assertIn("--validate", cmd_sw)
+        self.assertEqual(env_sw, {"STEAM_BETA_PASSWORD": "betasecret"})
+
+    def test_cli_branch_explicit_flag_and_list_steam_branches(self) -> None:
+        mnt = self.tmp_path / "mnt_cli_branch"
+        (mnt / "SteamLibrary" / "steamapps").mkdir(parents=True)
+        cfg = uag.OrchestratorConfig(mount_dir=mnt, log_dir=self.tmp_path / "logs")
+        healthy_pool = nc.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 40.0, 20.0)
+        captured: list[tuple[list[str], dict | None]] = []
+
+        class FakeMount:
+            def __init__(self, _cfg, _logger) -> None:
+                pass
+
+            def __enter__(self) -> Path:
+                return mnt
+
+            def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                pass
+
+        def fake_interactive(cmd: list[str], run_as_user: str, extra_env=None) -> int:
+            captured.append((list(cmd), dict(extra_env) if extra_env else None))
+            return 0
+
+        # 1) Omitting --branch omits --branch to update_steam_library.py (preserves installed parent branch)
+        args_no_branch = mg.build_arg_parser().parse_args(["--install-steam", "476580", "--no-refresh-clones"])
+        # 2) Passing --branch public explicitly forwards --branch public
+        args_pub_branch = mg.build_arg_parser().parse_args(
+            ["--install-steam", "730", "--branch", "public", "--no-refresh-clones"]
+        )
+
+        with (
+            patch.object(mg.os, "geteuid", return_value=0),
+            patch.object(nc, "get_lv_info", return_value=healthy_pool),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(uag, "MasterVolumeMount", FakeMount),
+            patch.object(cs, "verify_master_quiescent"),
+            patch.object(mg, "run_user_interactive", side_effect=fake_interactive),
+        ):
+            self.assertEqual(mg.run_manager(cfg, args_no_branch, self.logger), 0)
+            self.assertEqual(mg.run_manager(cfg, args_pub_branch, self.logger), 0)
+
+        self.assertNotIn("--branch", captured[0][0])
+        self.assertIn("--branch", captured[1][0])
+        self.assertEqual(captured[1][0][captured[1][0].index("--branch") + 1], "public")
+
+        # 3) --list-steam-branches works without locking/mounting
+        fake_branches = {
+            "appid": "730",
+            "resolved_appid": "730",
+            "game_name": "Counter-Strike 2",
+            "source": "webapi",
+            "warnings": [],
+            "branches": [
+                {"name": "public", "buildid": "777", "description": "", "updated_utc": "", "pwdrequired": False}
+            ],
+        }
+        buf = io.StringIO()
+        with (
+            patch.object(mg.steam_store, "fetch_steam_game_branches", return_value=fake_branches),
+            redirect_stdout(buf),
+        ):
+            rc = mg.main(["--list-steam-branches", "730"])
+        self.assertEqual(rc, 0)
+        self.assertIn("Counter-Strike 2", buf.getvalue())
+        self.assertIn("777", buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

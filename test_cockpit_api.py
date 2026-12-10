@@ -1397,6 +1397,106 @@ class TestCockpitApi(unittest.TestCase):
             self.assertEqual(rc_perm, 0)
             self.assertEqual(perm_payload["code"], "PERMISSION_DENIED")
 
+    def test_steam_branches_and_install_steam_beta_password(self) -> None:
+        fake_branches = {
+            "appid": "570",
+            "resolved_appid": "570",
+            "game_name": "Dota 2",
+            "source": "webapi",
+            "warnings": [],
+            "branches": [
+                {
+                    "name": "public",
+                    "buildid": "27217480",
+                    "description": "",
+                    "timeupdated": 1760000000,
+                    "updated_utc": "2025-10-09 00:00 UTC",
+                    "pwdrequired": False,
+                },
+                {
+                    "name": "beta",
+                    "buildid": "27219000",
+                    "description": "Public Beta",
+                    "timeupdated": 1760100000,
+                    "updated_utc": "2025-10-10 03:46 UTC",
+                    "pwdrequired": True,
+                },
+            ],
+        }
+        with patch.object(api.steam_store, "fetch_steam_game_branches", return_value=fake_branches) as mock_b:
+            rc_b, p_b = self._run_cli(["steam-branches", "--appid", "570"])
+        self.assertEqual(rc_b, 0)
+        self.assertTrue(p_b["ok"])
+        self.assertEqual([b["name"] for b in p_b["branches"]], ["public", "beta"])
+        mock_b.assert_called_once_with("570")
+
+        rc_bad_id, bad_id = self._run_cli(["--cockpit", "steam-branches", "--appid", "570,730"])
+        self.assertEqual(rc_bad_id, 0)
+        self.assertEqual(bad_id["code"], "VALIDATION_ERROR")
+
+        with patch.object(
+            api.steam_store,
+            "fetch_steam_game_branches",
+            side_effect=api.steam_store.SteamStoreError("Mirror unreachable"),
+        ):
+            rc_err, err_payload = self._run_cli(["--cockpit", "steam-branches", "--appid", "570"])
+        self.assertEqual(rc_err, 0)
+        self.assertEqual(err_payload["code"], "STEAM_STORE_ERROR")
+
+        # install-steam with --beta-password injects --setenv=STEAM_BETA_PASSWORD=... without leaking in summary
+        recorded: list[list[str]] = []
+
+        def fake_run(cmd: list[str], env=None, timeout=None):
+            recorded.append(list(cmd))
+            if cmd[:2] == ["systemctl", "show"]:
+                return _cp(
+                    0,
+                    stdout="Id=nas-game-manager-manual.service\nLoadState=loaded\nActiveState=inactive\nSubState=dead\n",
+                )
+            return _cp(0, stdout="")
+
+        with (
+            patch.object(api.shutil, "which", return_value="/usr/bin/systemd-run"),
+            patch.object(nc, "run_capture", side_effect=fake_run),
+        ):
+            rc_inst, p_inst = self._run_cli(
+                [
+                    "install-steam",
+                    "--appid",
+                    "570",
+                    "--branch",
+                    "beta",
+                    "--beta-password",
+                    "mysecret",
+                    "--validate",
+                ]
+            )
+        self.assertEqual(rc_inst, 0)
+        self.assertTrue(p_inst["ok"])
+        self.assertEqual(p_inst["branch"], "beta")
+        self.assertTrue(p_inst["has_beta_password"])
+        self.assertNotIn("mysecret", json.dumps(p_inst))
+        run_cmds = [c for c in recorded if c[0] == "systemd-run"]
+        self.assertEqual(len(run_cmds), 1)
+        self.assertIn("--setenv=STEAM_BETA_PASSWORD=mysecret", run_cmds[0])
+        self.assertNotIn("--beta-password", run_cmds[0])
+
+        # Reject invalid beta password with quotes
+        rc_bad_pw, p_bad_pw = self._run_cli(
+            [
+                "--cockpit",
+                "install-steam",
+                "--appid",
+                "570",
+                "--branch",
+                "beta",
+                "--beta-password",
+                'bad"pw',
+            ]
+        )
+        self.assertEqual(rc_bad_pw, 0)
+        self.assertEqual(p_bad_pw["code"], "VALIDATION_ERROR")
+
 
 if __name__ == "__main__":
     unittest.main()

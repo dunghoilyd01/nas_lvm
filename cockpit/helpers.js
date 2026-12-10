@@ -24,6 +24,7 @@
         "anime",
     ]);
     const VALID_TABS = new Set(["clones", "steam", "hoyo", "vm", "updates", "settings"]);
+    const CUSTOM_STEAM_BRANCH_VALUE = "__custom__";
 
     function pad2(num) {
         return String(num).padStart(2, "0");
@@ -353,6 +354,149 @@
         return cleaned;
     }
 
+    function validateSteamBetaPassword(raw) {
+        const cleaned = String(raw || "").trim();
+        if (!cleaned) {
+            return "";
+        }
+        if (cleaned.length > 128 || /["\r\n\0]/.test(cleaned)) {
+            throw new Error(
+                "Invalid Steam beta password (must be <= 128 characters without quotes or newlines)."
+            );
+        }
+        return cleaned;
+    }
+
+    function extractPrimarySteamAppId(raw) {
+        const parts = String(raw || "")
+            .split(",")
+            .map((p) => p.trim())
+            .filter(Boolean);
+        if (parts.length === 0) {
+            return null;
+        }
+        for (const part of parts) {
+            if (!/^\d+$/.test(part) || Number(part) <= 0) {
+                return null;
+            }
+        }
+        return parts[0];
+    }
+
+    function formatSteamBranchOptionLabel(branchObj, currentBranch) {
+        const b = branchObj || {};
+        const name = String(b.name || "").trim();
+        const details = [];
+        if (b.buildid) {
+            details.push(`build ${b.buildid}`);
+        }
+        if (b.description) {
+            const desc = String(b.description).trim();
+            details.push(desc.length > 44 ? `${desc.slice(0, 41)}...` : desc);
+        }
+        let label = details.length > 0 ? `${name} — ${details.join(" · ")}` : name;
+        if (b.pwdrequired) {
+            label += " [Password]";
+        }
+        if (currentBranch && name.toLowerCase() === String(currentBranch).trim().toLowerCase()) {
+            label += " [Current]";
+        }
+        return label;
+    }
+
+    function formatSteamBranchSummary(branchObj) {
+        if (!branchObj || !branchObj.name) {
+            return "";
+        }
+        const parts = [`Branch: ${branchObj.name}`];
+        if (branchObj.buildid) {
+            parts.push(`Build: ${branchObj.buildid}`);
+        }
+        if (branchObj.updated_utc) {
+            parts.push(`Updated: ${branchObj.updated_utc}`);
+        }
+        if (branchObj.description) {
+            parts.push(String(branchObj.description).trim());
+        }
+        if (branchObj.pwdrequired) {
+            parts.push("Beta password required");
+        }
+        return parts.join(" · ");
+    }
+
+    function buildSteamBranchSelectModel(branches, currentBranch, selectedBranch) {
+        const list = Array.isArray(branches) ? branches : [];
+        const seenLower = new Set();
+        const normalized = [];
+
+        for (const entry of list) {
+            if (!entry || !entry.name) {
+                continue;
+            }
+            const name = String(entry.name).trim();
+            const key = name.toLowerCase();
+            if (!name || seenLower.has(key)) {
+                continue;
+            }
+            seenLower.add(key);
+            normalized.push({
+                name,
+                buildid: entry.buildid ? String(entry.buildid) : null,
+                description: entry.description ? String(entry.description) : "",
+                updated_utc: entry.updated_utc ? String(entry.updated_utc) : "",
+                pwdrequired: Boolean(entry.pwdrequired),
+                synthetic: Boolean(entry.synthetic),
+            });
+        }
+
+        if (!seenLower.has("public")) {
+            seenLower.add("public");
+            normalized.unshift({
+                name: "public",
+                buildid: null,
+                description: "Default release",
+                updated_utc: "",
+                pwdrequired: false,
+                synthetic: true,
+            });
+        }
+
+        const curClean = String(currentBranch || "").trim();
+        if (curClean && !seenLower.has(curClean.toLowerCase())) {
+            seenLower.add(curClean.toLowerCase());
+            normalized.push({
+                name: curClean,
+                buildid: null,
+                description: "Currently installed branch",
+                updated_utc: "",
+                pwdrequired: false,
+                synthetic: true,
+            });
+        }
+
+        const options = normalized.map((branchObj) => ({
+            value: branchObj.name,
+            label: formatSteamBranchOptionLabel(branchObj, curClean),
+            branch: branchObj,
+        }));
+        options.push({
+            value: CUSTOM_STEAM_BRANCH_VALUE,
+            label: "Custom / unlisted branch...",
+            branch: null,
+        });
+
+        const desired = String(selectedBranch || curClean || "public").trim() || "public";
+        const matched = normalized.find((b) => b.name.toLowerCase() === desired.toLowerCase()) || null;
+        const selectValue = matched ? matched.name : CUSTOM_STEAM_BRANCH_VALUE;
+
+        return {
+            options,
+            selectValue,
+            matchedBranch: matched,
+            isCustom: selectValue === CUSTOM_STEAM_BRANCH_VALUE,
+        };
+    }
+
     function validateHoyoBiz(raw) {
         const cleaned = String(raw || "").trim();
         if (!HOYO_BIZ_RE.test(cleaned)) {
@@ -469,6 +613,12 @@
         formatCockpitError,
         parseSteamAppIds,
         validateSteamBranch,
+        validateSteamBetaPassword,
+        extractPrimarySteamAppId,
+        formatSteamBranchOptionLabel,
+        formatSteamBranchSummary,
+        buildSteamBranchSelectModel,
+        CUSTOM_STEAM_BRANCH_VALUE,
         validateHoyoBiz,
         buildSteamDlcInstallAppIds,
         validateSteamBrowseOptions,

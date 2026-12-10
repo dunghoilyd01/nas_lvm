@@ -316,6 +316,19 @@ def validate_steam_branch(raw: str) -> str:
     return cleaned
 
 
+def validate_steam_beta_password(raw: str) -> str:
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) > 128 or any(ch in cleaned for ch in ('"', "\n", "\r", "\x00")):
+        raise ApiError(
+            "VALIDATION_ERROR",
+            "Invalid Steam beta password (must be <= 128 chars without quotes or newlines).",
+            exit_code=2,
+        )
+    return cleaned
+
+
 def validate_hoyo_biz(raw: str) -> str:
     cleaned = (raw or "").strip()
     if not _HOYO_BIZ_RE.match(cleaned):
@@ -1513,6 +1526,18 @@ def cmd_steam_dlcs(args: argparse.Namespace) -> dict[str, Any]:
     return {"ok": True, **result}
 
 
+def cmd_steam_branches(args: argparse.Namespace) -> dict[str, Any]:
+    (appid,) = validate_steam_appids(args.appid, single=True)
+    try:
+        result = steam_store.fetch_steam_game_branches(appid)
+    except ValueError as exc:
+        raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+    except steam_store.SteamStoreError as exc:
+        raise ApiError("STEAM_STORE_ERROR", str(exc)) from exc
+
+    return {"ok": True, **result}
+
+
 def cmd_hoyo_catalog(raw_regions: str) -> dict[str, Any]:
     regions = validate_hoyo_regions(raw_regions)
     client = HoyoApiClient()
@@ -1737,6 +1762,7 @@ def _launch_manage_games(
     summary_fields: dict[str, Any],
     *,
     action_label: str,
+    extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     require_privileged(action_label)
 
@@ -1757,6 +1783,14 @@ def _launch_manage_games(
 
     unit_base = MANAGER_MANUAL_UNIT[:-8]
     clones = _configured_clones(paths)
+    env_args = [
+        "--setenv=PYTHONDONTWRITEBYTECODE=1",
+        "--setenv=PYTHONUNBUFFERED=1",
+        f"--setenv=PATH={nc.ENRICHED_PATH}",
+    ]
+    for env_key, env_val in (extra_env or {}).items():
+        env_args.append(f"--setenv={env_key}={env_val}")
+
     cmd = [
         "systemd-run",
         f"--unit={unit_base}",
@@ -1764,9 +1798,7 @@ def _launch_manage_games(
         "--service-type=oneshot",
         "--no-block",
         f"--working-directory={paths.repo_dir}",
-        "--setenv=PYTHONDONTWRITEBYTECODE=1",
-        "--setenv=PYTHONUNBUFFERED=1",
-        f"--setenv=PATH={nc.ENRICHED_PATH}",
+        *env_args,
         "--property=TimeoutStartSec=0",
         "--property=StandardOutput=journal",
         "--property=StandardError=journal",
@@ -1803,6 +1835,7 @@ def _launch_manage_games(
 def cmd_install_steam(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
     appids = validate_steam_appids(args.appid, single=False)
     branch = validate_steam_branch(args.branch)
+    beta_password = validate_steam_beta_password(getattr(args, "beta_password", "") or "")
     refresh_flag = "--refresh-clones" if args.refresh_clones is True else "--no-refresh-clones"
     extra = [
         "--install-steam",
@@ -1814,6 +1847,7 @@ def cmd_install_steam(paths: ApiPaths, args: argparse.Namespace) -> dict[str, An
     if args.validate:
         extra.append("--validate")
 
+    extra_env = {"STEAM_BETA_PASSWORD": beta_password} if beta_password else None
     return _launch_manage_games(
         paths,
         extra,
@@ -1823,9 +1857,11 @@ def cmd_install_steam(paths: ApiPaths, args: argparse.Namespace) -> dict[str, An
             "appids": list(appids),
             "branch": branch,
             "validate": bool(args.validate),
+            "has_beta_password": bool(beta_password),
             "refresh_clones": bool(args.refresh_clones is True),
         },
         action_label="install Steam games",
+        extra_env=extra_env,
     )
 
 
@@ -2439,6 +2475,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional comma-separated DLC AppIDs already installed on master LV",
     )
 
+    p_branches = subparsers.add_parser(
+        "steam-branches",
+        help="List available depot branches and build IDs for a Steam AppID",
+    )
+    p_branches.add_argument("--appid", required=True, help="Single Steam AppID")
+
     p_hoyo_cat = subparsers.add_parser("hoyo-catalog", help="Fetch the live HoYoPlay catalog")
     p_hoyo_cat.add_argument("--regions", default="OSREL", help="Comma-separated HoYo regions (default: OSREL)")
 
@@ -2466,6 +2508,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_inst_steam = subparsers.add_parser("install-steam", help="Install Steam AppID(s) asynchronously")
     p_inst_steam.add_argument("--appid", required=True, help="Steam AppID or comma-separated AppIDs")
     p_inst_steam.add_argument("--branch", default="public", help="Steam branch (default: public)")
+    p_inst_steam.add_argument(
+        "--beta-password",
+        default="",
+        help="Optional beta access password for password-protected branches",
+    )
     p_inst_steam.add_argument("--validate", action="store_true", help="Verify existing files during install")
     _add_refresh_toggle(p_inst_steam)
 
@@ -2556,6 +2603,8 @@ def dispatch(args: argparse.Namespace, paths: ApiPaths) -> dict[str, Any]:
         return cmd_browse_steam_f2p(args)
     if cmd == "steam-dlcs":
         return cmd_steam_dlcs(args)
+    if cmd == "steam-branches":
+        return cmd_steam_branches(args)
     if cmd == "hoyo-catalog":
         return cmd_hoyo_catalog(args.regions)
     if cmd == "scan-games":

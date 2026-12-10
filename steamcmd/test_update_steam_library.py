@@ -1181,6 +1181,295 @@ class TestSteamLibraryUpdater(unittest.TestCase):
                 usl.uninstall_app(steamapps, "999")
             self.assertTrue((steamapps / "appmanifest_999.acf").exists())
 
+    def test_extract_branches_and_list_branches_cli(self) -> None:
+        import io
+        import json
+        from contextlib import redirect_stdout
+
+        app_node = {
+            "common": {"name": "Counter-Strike 2", "type": "Game"},
+            "depots": {
+                "branches": {
+                    "legacy_1_0": {
+                        "buildid": "11000",
+                        "description": "Legacy build",
+                        "timeupdated": "1700000000",
+                        "pwdrequired": "1",
+                    },
+                    "beta": {
+                        "buildid": "22000",
+                        "description": "Public Beta",
+                        "timeupdated": "1760000000",
+                    },
+                    "public": {
+                        "buildid": "21000",
+                        "timeupdated": "1750000000",
+                    },
+                }
+            },
+        }
+        branches = usl.extract_branches_from_appinfo(app_node)
+        self.assertEqual([b["name"] for b in branches], ["public", "beta", "legacy_1_0"])
+        self.assertEqual(branches[0]["buildid"], "21000")
+        self.assertFalse(branches[1]["pwdrequired"])
+        self.assertTrue(branches[2]["pwdrequired"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            steamcmd_root = root / "steamcmd_home"
+            (steamcmd_root / "linux32").mkdir(parents=True)
+            (steamcmd_root / "linux32" / "steamcmd").write_text("", encoding="utf-8")
+            fake_steamcmd = steamcmd_root / "steamcmd.sh"
+            fake_steamcmd.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "from pathlib import Path\n"
+                "content = Path(sys.argv[2]).read_text(encoding='utf-8')\n"
+                "if 'app_info_print 730' in content:\n"
+                "    print('\"730\"')\n"
+                "    print('{')\n"
+                "    print('  \"common\" { \"name\" \"Counter-Strike 2\" \"type\" \"Game\" }')\n"
+                "    print('  \"depots\" { \"branches\" {')\n"
+                "    print('    \"public\" { \"buildid\" \"21000\" \"timeupdated\" \"1750000000\" }')\n"
+                "    print('    \"beta\" { \"buildid\" \"22000\" \"description\" \"Beta\" \"timeupdated\" \"1760000000\" }')\n"
+                "    print('  } }')\n"
+                "    print('}')\n",
+                encoding="utf-8",
+            )
+            fake_steamcmd.chmod(fake_steamcmd.stat().st_mode | stat.S_IXUSR)
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = usl.main(
+                    [
+                        "--list-branches",
+                        "730",
+                        "--steamcmd",
+                        str(fake_steamcmd),
+                        "--steam-user",
+                        "steamuser",
+                        "--check-method",
+                        "steamcmd",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(rc, usl.EXIT_OK_NO_UPDATES)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload["appid"], "730")
+            self.assertEqual(payload["game_name"], "Counter-Strike 2")
+            self.assertEqual([b["name"] for b in payload["branches"]], ["public", "beta"])
+
+    def test_switch_branch_forward_back_to_public_password_and_dlc_preservation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib_dir = root / "SteamLibrary"
+            steamapps = lib_dir / "steamapps"
+            (steamapps / "common").mkdir(parents=True)
+
+            acf_path = steamapps / "appmanifest_730.acf"
+            acf_path.write_text(
+                '"AppState"\n{\n\t"appid"\t\t"730"\n\t"name"\t\t"CS2"\n'
+                '\t"installdir"\t\t"CS2"\n\t"StateFlags"\t\t"4"\n\t"buildid"\t\t"100"\n}\n',
+                encoding="utf-8",
+            )
+
+            steamcmd_root = root / "steamcmd_home"
+            (steamcmd_root / "linux32").mkdir(parents=True)
+            (steamcmd_root / "linux32" / "steamcmd").write_text("", encoding="utf-8")
+            calls_log = root / "calls.log"
+            fake_steamcmd = steamcmd_root / "steamcmd.sh"
+            fake_steamcmd.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, sys\n"
+                "from pathlib import Path\n"
+                f"steam_root = Path({str(steamcmd_root)!r})\n"
+                f"calls_log = Path({str(calls_log)!r})\n"
+                "content = Path(sys.argv[2]).read_text(encoding='utf-8')\n"
+                "with calls_log.open('a', encoding='utf-8') as fp:\n"
+                "    fp.write(content + '\\n---\\n')\n"
+                "if 'app_info_print 730' in content:\n"
+                "    print('\"730\"')\n"
+                "    print('{')\n"
+                "    print('  \"common\" { \"name\" \"CS2\" \"type\" \"Game\" }')\n"
+                "    print('  \"depots\" {')\n"
+                "    print('    \"731\" { \"dlcappid\" \"7301\" \"config\" { \"oslist\" \"windows\" } \"manifests\" { \"public\" { \"gid\" \"1\" } } }')\n"
+                "    print('    \"branches\" {')\n"
+                "    print('      \"public\" { \"buildid\" \"100\" }')\n"
+                "    print('      \"beta\" { \"buildid\" \"100\" \"description\" \"Same build beta\" }')\n"
+                "    print('      \"secret\" { \"buildid\" \"90\" \"pwdrequired\" \"1\" }')\n"
+                "    print('    }')\n"
+                "    print('  }')\n"
+                "    print('}')\n"
+                "if 'app_info_print 7301' in content:\n"
+                "    print('\"7301\"')\n"
+                "    print('{\"common\" {\"name\" \"CS2 DLC\" \"type\" \"DLC\" \"parent\" \"730\" \"oslist\" \"windows\"} \"extended\" {\"dlcforappid\" \"730\" \"optionaldlc\" \"1\"}}')\n"
+                "sa = steam_root / 'steamapps'\n"
+                "if 'app_update 730 -beta beta' in content:\n"
+                "    (sa / 'appmanifest_730.acf').write_text(\n"
+                "        '\"AppState\"\\n{\\n\\t\"appid\"\\t\\t\"730\"\\n\\t\"name\"\\t\\t\"CS2\"\\n'\n"
+                "        '\\t\"installdir\"\\t\\t\"CS2\"\\n\\t\"StateFlags\"\\t\\t\"4\"\\n\\t\"buildid\"\\t\\t\"100\"\\n'\n"
+                "        '\\t\"UserConfig\"\\n\\t{\\n\\t\\t\"BetaKey\"\\t\\t\"beta\"\\n\\t}\\n'\n"
+                "        '\\t\"MountedConfig\"\\n\\t{\\n\\t\\t\"BetaKey\"\\t\\t\"beta\"\\n\\t}\\n}\\n',\n"
+                "        encoding='utf-8',\n"
+                "    )\n"
+                "elif 'app_update 730 -beta secret -betapassword topsecret' in content:\n"
+                "    print('echo app_update 730 -beta secret -betapassword topsecret')\n"
+                "    (sa / 'appmanifest_730.acf').write_text(\n"
+                "        '\"AppState\"\\n{\\n\\t\"appid\"\\t\\t\"730\"\\n\\t\"name\"\\t\\t\"CS2\"\\n'\n"
+                "        '\\t\"installdir\"\\t\\t\"CS2\"\\n\\t\"StateFlags\"\\t\\t\"4\"\\n\\t\"buildid\"\\t\\t\"90\"\\n'\n"
+                "        '\\t\"UserConfig\"\\n\\t{\\n\\t\\t\"BetaKey\"\\t\\t\"secret\"\\n\\t}\\n'\n"
+                "        '\\t\"MountedConfig\"\\n\\t{\\n\\t\\t\"BetaKey\"\\t\\t\"secret\"\\n\\t}\\n}\\n',\n"
+                "        encoding='utf-8',\n"
+                "    )\n"
+                "elif 'app_update 730 -beta public' in content:\n"
+                "    if not os.environ.get('FAIL_PUBLIC_SWITCH'):\n"
+                "        (sa / 'appmanifest_730.acf').write_text(\n"
+                "            '\"AppState\"\\n{\\n\\t\"appid\"\\t\\t\"730\"\\n\\t\"name\"\\t\\t\"CS2\"\\n'\n"
+                "            '\\t\"installdir\"\\t\\t\"CS2\"\\n\\t\"StateFlags\"\\t\\t\"4\"\\n\\t\"buildid\"\\t\\t\"100\"\\n}\\n',\n"
+                "            encoding='utf-8',\n"
+                "        )\n",
+                encoding="utf-8",
+            )
+            fake_steamcmd.chmod(fake_steamcmd.stat().st_mode | stat.S_IXUSR)
+            lock_file = root / "branch.lock"
+
+            # 1) Unknown branch rejected before update
+            rc_bad = usl.main(
+                [
+                    str(lib_dir),
+                    "--install",
+                    "730",
+                    "--branch",
+                    "no_such_branch",
+                    "--steamcmd",
+                    str(fake_steamcmd),
+                    "--steam-user",
+                    "steamuser",
+                    "--check-method",
+                    "steamcmd",
+                    "--lock-file",
+                    str(lock_file),
+                ]
+            )
+            self.assertEqual(rc_bad, usl.EXIT_ERROR)
+            self.assertNotIn("app_update", calls_log.read_text(encoding="utf-8"))
+
+            # 2) Switch public -> beta even though both have buildid 100
+            rc_beta = usl.main(
+                [
+                    str(lib_dir),
+                    "--install",
+                    "730",
+                    "--branch",
+                    "beta",
+                    "--steamcmd",
+                    str(fake_steamcmd),
+                    "--steam-user",
+                    "steamuser",
+                    "--check-method",
+                    "steamcmd",
+                    "--lock-file",
+                    str(lock_file),
+                ]
+            )
+            self.assertEqual(rc_beta, usl.EXIT_OK_UPDATED)
+            parsed = usl.parse_manifest_file(acf_path)
+            assert parsed is not None
+            self.assertEqual(parsed.branch, "beta")
+
+            # 3) Installing DLC 7301 without --branch preserves parent's 'beta' branch
+            targets, _dlcs, _info = usl.resolve_install_targets(
+                steamapps_dir=steamapps,
+                install_ids={"7301"},
+                default_branch="public",
+                check_method="steamcmd",
+                steamcmd_bin=fake_steamcmd,
+                steam_user="steamuser",
+                platform="windows",
+                explicit_branch=False,
+            )
+            self.assertEqual(targets[0].branch, "beta")
+
+            # 4) Failed switch back to public restores UserConfig.BetaKey
+            with patch.dict(os.environ, {"FAIL_PUBLIC_SWITCH": "1"}):
+                rc_fail_pub = usl.main(
+                    [
+                        str(lib_dir),
+                        "--install",
+                        "730",
+                        "--branch",
+                        "public",
+                        "--steamcmd",
+                        str(fake_steamcmd),
+                        "--steam-user",
+                        "steamuser",
+                        "--check-method",
+                        "steamcmd",
+                        "--lock-file",
+                        str(lock_file),
+                    ]
+                )
+            self.assertEqual(rc_fail_pub, usl.EXIT_ERROR)
+            parsed_reverted = usl.parse_manifest_file(acf_path)
+            assert parsed_reverted is not None
+            self.assertEqual(parsed_reverted.branch, "beta")
+
+            # 5) Successful switch back to public clears BetaKey
+            rc_pub = usl.main(
+                [
+                    str(lib_dir),
+                    "--install",
+                    "730",
+                    "--branch",
+                    "public",
+                    "--steamcmd",
+                    str(fake_steamcmd),
+                    "--steam-user",
+                    "steamuser",
+                    "--check-method",
+                    "steamcmd",
+                    "--lock-file",
+                    str(lock_file),
+                ]
+            )
+            self.assertEqual(rc_pub, usl.EXIT_OK_UPDATED)
+            self.assertIn("app_update 730 -beta public", calls_log.read_text(encoding="utf-8"))
+            parsed_pub = usl.parse_manifest_file(acf_path)
+            assert parsed_pub is not None
+            self.assertEqual(parsed_pub.branch, "public")
+
+            # 6) Password-protected branch sends -betapassword and redacts password from stdout
+            import io
+            from contextlib import redirect_stdout
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_sec = usl.main(
+                    [
+                        str(lib_dir),
+                        "--install",
+                        "730",
+                        "--branch",
+                        "secret",
+                        "--beta-password",
+                        "topsecret",
+                        "--steamcmd",
+                        str(fake_steamcmd),
+                        "--steam-user",
+                        "steamuser",
+                        "--check-method",
+                        "steamcmd",
+                        "--lock-file",
+                        str(lock_file),
+                    ]
+                )
+            self.assertEqual(rc_sec, usl.EXIT_OK_UPDATED)
+            self.assertNotIn("topsecret", buf.getvalue())
+            parsed_sec = usl.parse_manifest_file(acf_path)
+            assert parsed_sec is not None
+            self.assertEqual(parsed_sec.branch, "secret")
+            self.assertEqual(parsed_sec.local_buildid, "90")
+
 
 if __name__ == "__main__":
     unittest.main()

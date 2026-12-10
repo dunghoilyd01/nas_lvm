@@ -1611,3 +1611,93 @@ def fetch_steam_game_dlcs(
         "warnings": warnings,
         "dlcs": rows,
     }
+
+
+def _extract_parent_appid_from_node(appid: str, app_node: dict[str, Any]) -> str | None:
+    common = usl.get_ci(app_node, "common")
+    extended = usl.get_ci(app_node, "extended")
+    dlcfor = str(usl.get_ci(extended, "dlcforappid", "") or "").strip()
+    if _is_positive_int_id(dlcfor) and dlcfor != appid:
+        return dlcfor
+    app_type = str(usl.get_ci(common, "type", "") or "").strip().lower()
+    common_parent = str(usl.get_ci(common, "parent", "") or "").strip()
+    if app_type == "dlc" and _is_positive_int_id(common_parent) and common_parent != appid:
+        return common_parent
+    return None
+
+
+def fetch_steam_game_branches(
+    appid: str,
+    *,
+    timeout_sec: int = 12,
+) -> dict[str, Any]:
+    """
+    Fetch available depot branches and build IDs for a Steam AppID via `api.steamcmd.net`.
+    If `appid` is a DLC with no branches of its own, automatically resolves to its parent AppID.
+    """
+    cleaned_appid = str(appid or "").strip()
+    if not _is_positive_int_id(cleaned_appid):
+        raise ValueError(
+            f"Invalid Steam AppID '{appid}': must be a positive integer."
+        )
+
+    def _fetch_node(target_id: str) -> dict[str, Any]:
+        url = STEAMCMD_NET_INFO_URL.format(appid=target_id)
+        payload = _http_get_json(url, timeout_sec=timeout_sec)
+        data_root = payload.get("data") if isinstance(payload, dict) else None
+        node = data_root.get(target_id) if isinstance(data_root, dict) else None
+        if not isinstance(node, dict):
+            raise SteamStoreError(
+                f"Steam appinfo mirror returned no metadata for AppID {target_id}."
+            )
+        return node
+
+    resolved_appid = cleaned_appid
+    app_node = _fetch_node(cleaned_appid)
+    branches = usl.extract_branches_from_appinfo(app_node)
+    warnings: list[str] = []
+
+    if not branches:
+        parent_id = _extract_parent_appid_from_node(cleaned_appid, app_node)
+        if parent_id:
+            try:
+                parent_node = _fetch_node(parent_id)
+            except SteamStoreError as exc:
+                warnings.append(
+                    f"Parent AppID {parent_id} branch lookup failed: {exc}"
+                )
+            else:
+                resolved_appid = parent_id
+                app_node = parent_node
+                branches = usl.extract_branches_from_appinfo(app_node)
+                warnings.append(
+                    f"AppID {cleaned_appid} is a DLC for parent AppID {parent_id}; "
+                    f"showing branches for {parent_id}."
+                )
+
+    common = usl.get_ci(app_node, "common")
+    game_name = str(usl.get_ci(common, "name", "") or "").strip()
+    if not game_name:
+        parent_details = _fetch_parent_appdetails(resolved_appid, timeout_sec)
+        game_name = parent_details.get("game_name") or ""
+
+    formatted_branches = [
+        {
+            "name": b["name"],
+            "buildid": b.get("buildid"),
+            "description": b.get("description") or "",
+            "timeupdated": b.get("timeupdated"),
+            "updated_utc": usl._format_branch_updated_utc(b.get("timeupdated")),
+            "pwdrequired": bool(b.get("pwdrequired")),
+        }
+        for b in branches
+    ]
+
+    return {
+        "appid": cleaned_appid,
+        "resolved_appid": resolved_appid,
+        "game_name": game_name or f"App {resolved_appid}",
+        "source": "webapi",
+        "branches": formatted_branches,
+        "warnings": warnings,
+    }

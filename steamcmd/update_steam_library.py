@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import codecs
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import errno
 import fcntl
 import json
@@ -126,6 +127,8 @@ class InstalledApp:
     installed_depots: frozenset[str] = frozenset()
     installed_dlc_appids: frozenset[str] = frozenset()
     size_on_disk: int = 0
+    installed_branch: str | None = None
+    beta_password: str = ""
 
 
 @dataclass
@@ -149,6 +152,7 @@ class RemoteAppInfo:
     oslist: tuple[str, ...] = ()
     dlc_depots_by_dlc: dict[str, frozenset[str]] = field(default_factory=dict)
     source: str = ""
+    branches: tuple[dict[str, Any], ...] = ()
 
     @property
     def is_dlc(self) -> bool:
@@ -538,6 +542,7 @@ def parse_manifest_file(acf_path: Path) -> InstalledApp | None:
         installed_depots=frozenset(installed_depots_set),
         installed_dlc_appids=frozenset(installed_dlc_ids_set),
         size_on_disk=size_on_disk,
+        installed_branch=branch,
     )
 
 
@@ -942,11 +947,20 @@ def _detect_login_error(cleaned_output: str) -> str | None:
     return None
 
 
+def _redact_text(text: str, secrets: list[str] | tuple[str, ...]) -> str:
+    cleaned = text
+    for secret in secrets:
+        if secret:
+            cleaned = cleaned.replace(secret, "***")
+    return cleaned
+
+
 def run_steamcmd_pty(
     steamcmd_bin: Path,
     runscript_lines: list[str],
     stream_output: bool = False,
     timeout_sec: int | None = None,
+    redact_patterns: tuple[str, ...] | list[str] = (),
 ) -> tuple[int, str]:
     """
     Execute SteamCMD inside a pseudo-terminal (PTY) using `+runscript`.
@@ -1019,6 +1033,8 @@ def run_steamcmd_pty(
                 if decoder is not None:
                     text = decoder.decode(data, final=False)
                     if text:
+                        if redact_patterns:
+                            text = _redact_text(text, redact_patterns)
                         sys.stdout.write(text)
                         sys.stdout.flush()
             except OSError as exc:
@@ -1030,6 +1046,8 @@ def run_steamcmd_pty(
         if decoder is not None:
             tail = decoder.decode(b"", final=True)
             if tail:
+                if redact_patterns:
+                    tail = _redact_text(tail, redact_patterns)
                 sys.stdout.write(tail)
                 sys.stdout.flush()
 
@@ -1049,6 +1067,8 @@ def run_steamcmd_pty(
         script_path.unlink(missing_ok=True)
 
     output = b"".join(chunks).decode("utf-8", errors="replace")
+    if redact_patterns:
+        output = _redact_text(output, redact_patterns)
     return ret, output
 
 
@@ -1057,14 +1077,59 @@ def run_steamcmd_pty(
 # ---------------------------------------------------------------------------
 
 
+def extract_branches_from_appinfo(app_node: dict[str, Any]) -> list[dict[str, Any]]:
+    """Extract all depot branches and their build metadata from parsed appinfo."""
+    depots = get_ci(app_node, "depots")
+    branches = get_ci(depots, "branches")
+    if not isinstance(branches, dict):
+        return []
+
+    rows: list[dict[str, Any]] = []
+    for raw_name, branch_info in branches.items():
+        name = str(raw_name).strip()
+        if not name or not isinstance(branch_info, dict):
+            continue
+        raw_bid = get_ci(branch_info, "buildid")
+        bid_str = str(raw_bid).strip() if raw_bid is not None else ""
+        buildid = bid_str if bid_str.isdigit() else None
+        desc = str(get_ci(branch_info, "description", "") or "").strip()
+        raw_time = get_ci(branch_info, "timeupdated")
+        time_str = str(raw_time).strip() if raw_time is not None else ""
+        timeupdated = int(time_str) if time_str.isdigit() and int(time_str) > 0 else None
+        pwd_raw = str(get_ci(branch_info, "pwdrequired", "") or "").strip().lower()
+        pwdrequired = pwd_raw in ("1", "true", "yes")
+        rows.append(
+            {
+                "name": name,
+                "buildid": buildid,
+                "description": desc,
+                "timeupdated": timeupdated,
+                "pwdrequired": pwdrequired,
+            }
+        )
+
+    rows.sort(
+        key=lambda b: (
+            0 if b["name"].lower() == "public" else 1,
+            1 if b["pwdrequired"] else 0,
+            -(b["timeupdated"] or 0),
+            b["name"].lower(),
+        )
+    )
+    return rows
+
+
 def extract_branch_buildid_from_appinfo(
-    app_node: dict[str, Any], branch: str
+    app_node: dict[str, Any],
+    branch: str,
+    *,
+    fallback_to_public: bool = True,
 ) -> str | None:
     """Extract depots.branches.<branch>.buildid from parsed appinfo dictionary."""
     depots = get_ci(app_node, "depots")
     branches = get_ci(depots, "branches")
     branch_info = get_ci(branches, branch)
-    if not isinstance(branch_info, dict) and branch.lower() != "public":
+    if not isinstance(branch_info, dict) and fallback_to_public and branch.lower() != "public":
         # Fallback if custom beta branch was removed upstream
         branch_info = get_ci(branches, "public")
     buildid = get_ci(branch_info, "buildid")
@@ -1130,14 +1195,21 @@ def parse_remote_appinfo(
     branch: str,
     platform: str,
     source: str,
+    *,
+    fallback_to_public: bool = True,
 ) -> RemoteAppInfo:
-    """Parse buildid, DLC relationship, optionaldlc flag, and platform depots from appinfo."""
+    """Parse buildid, DLC relationship, optionaldlc flag, branches, and platform depots from appinfo."""
     common = get_ci(app_node, "common")
     extended = get_ci(app_node, "extended")
 
     name = str(get_ci(common, "name", "") or "").strip()
     app_type = str(get_ci(common, "type", "") or "").strip()
-    buildid = extract_branch_buildid_from_appinfo(app_node, branch)
+    branches = tuple(extract_branches_from_appinfo(app_node))
+    buildid = extract_branch_buildid_from_appinfo(
+        app_node,
+        branch,
+        fallback_to_public=fallback_to_public,
+    )
 
     dlcfor = str(get_ci(extended, "dlcforappid", "") or "").strip()
     common_parent = str(get_ci(common, "parent", "") or "").strip()
@@ -1145,7 +1217,7 @@ def parse_remote_appinfo(
     if dlcfor.isdigit() and dlcfor != appid:
         parent_appid = dlcfor
     elif (
-        (app_type.lower() == "dlc" or buildid is None)
+        (app_type.lower() == "dlc" or (buildid is None and not branches))
         and common_parent.isdigit()
         and common_parent != appid
     ):
@@ -1168,6 +1240,7 @@ def parse_remote_appinfo(
         oslist=oslist,
         dlc_depots_by_dlc=dlc_depots_by_dlc,
         source=source,
+        branches=branches,
     )
 
 
@@ -1177,6 +1250,7 @@ def fetch_appinfo_via_steamcmd(
     steam_user: str,
     platform: str,
     timeout_sec: int = 300,
+    fallback_to_public: bool = True,
 ) -> dict[str, RemoteAppInfo]:
     """Batch-query remote appinfo metadata (buildids, DLC info, depots) via SteamCMD."""
     if not apps:
@@ -1233,8 +1307,9 @@ def fetch_appinfo_via_steamcmd(
             branch=branch_by_id[appid],
             platform=platform,
             source="steamcmd",
+            fallback_to_public=fallback_to_public,
         )
-        if info.buildid or info.is_dlc or info.name or info.app_type:
+        if info.buildid or info.is_dlc or info.name or info.app_type or info.branches:
             results[appid] = info
 
     if not results:
@@ -1274,6 +1349,7 @@ def fetch_appinfo_via_webapi(
     branch: str,
     platform: str = "windows",
     timeout_sec: int = 15,
+    fallback_to_public: bool = True,
 ) -> RemoteAppInfo | None:
     """Query api.steamcmd.net/v1/info/<appid> for full appinfo metadata."""
     url = f"https://api.steamcmd.net/v1/info/{appid}"
@@ -1301,6 +1377,7 @@ def fetch_appinfo_via_webapi(
         branch=branch,
         platform=platform,
         source="webapi",
+        fallback_to_public=fallback_to_public,
     )
 
 
@@ -1355,6 +1432,8 @@ def _query_remote_appinfos(
     steam_user: str,
     platform: str,
     label: str = "installed game(s)",
+    fallback_to_public: bool = True,
+    quiet: bool = False,
 ) -> dict[str, RemoteAppInfo]:
     """Query remote RemoteAppInfo for `apps` via SteamCMD and/or api.steamcmd.net."""
     info_map: dict[str, RemoteAppInfo] = {}
@@ -1365,46 +1444,92 @@ def _query_remote_appinfos(
         if steamcmd_bin is None:
             if check_method == "steamcmd":
                 raise RuntimeError("SteamCMD binary is required for check_method=" + check_method)
-            print(
-                "[WARN] SteamCMD binary not found; falling back to api.steamcmd.net for metadata lookup...",
-                file=sys.stderr,
-            )
+            if not quiet:
+                print(
+                    "[WARN] SteamCMD binary not found; falling back to api.steamcmd.net for metadata lookup...",
+                    file=sys.stderr,
+                )
         else:
-            print(f"[INFO] Querying Valve servers via SteamCMD for {len(apps)} {label}...")
+            if not quiet:
+                print(f"[INFO] Querying Valve servers via SteamCMD for {len(apps)} {label}...")
             try:
                 sc_infos = fetch_appinfo_via_steamcmd(
                     steamcmd_bin=steamcmd_bin,
                     apps=apps,
                     steam_user=steam_user,
                     platform=platform,
+                    fallback_to_public=fallback_to_public,
                 )
                 info_map.update(sc_infos)
             except (RuntimeError, TimeoutError) as exc:
                 if check_method == "steamcmd":
                     raise
-                print(
-                    f"[WARN] SteamCMD check failed ({exc}); falling back to api.steamcmd.net...",
-                    file=sys.stderr,
-                )
+                if not quiet:
+                    print(
+                        f"[WARN] SteamCMD check failed ({exc}); falling back to api.steamcmd.net...",
+                        file=sys.stderr,
+                    )
 
     if check_method in ("auto", "webapi"):
         missing = [a for a in apps if a.appid not in info_map]
         if missing:
-            if check_method == "auto":
-                print(
-                    f"[INFO] Falling back to api.steamcmd.net for {len(missing)} app(s) "
-                    "not yet in SteamCMD cache..."
-                )
-            else:
-                print(f"[INFO] Querying api.steamcmd.net for {len(missing)} {label}...")
+            if not quiet:
+                if check_method == "auto":
+                    print(
+                        f"[INFO] Falling back to api.steamcmd.net for {len(missing)} app(s) "
+                        "not yet in SteamCMD cache..."
+                    )
+                else:
+                    print(f"[INFO] Querying api.steamcmd.net for {len(missing)} {label}...")
             for idx, app in enumerate(missing):
                 if idx > 0:
                     time.sleep(0.2)  # Polite pacing
-                info = fetch_appinfo_via_webapi(app.appid, app.branch, platform=platform)
+                info = fetch_appinfo_via_webapi(
+                    app.appid,
+                    app.branch,
+                    platform=platform,
+                    fallback_to_public=fallback_to_public,
+                )
                 if info is not None:
                     info_map[app.appid] = info
 
     return info_map
+
+
+def _validate_and_normalize_requested_branch(
+    app: InstalledApp,
+    info: RemoteAppInfo | None,
+) -> None:
+    """Validate an explicitly targeted non-public branch against appinfo branches if known."""
+    if not app.branch or app.branch.lower() == "public":
+        app.branch = "public"
+        return
+    if info is None or not info.branches:
+        return
+    matched = next(
+        (b for b in info.branches if b["name"].lower() == app.branch.lower()),
+        None,
+    )
+    if matched is None:
+        if app.beta_password:
+            print(
+                f"[WARN] Branch '{app.branch}' for AppID {app.appid} is not listed in appinfo; "
+                "attempting SteamCMD with provided beta password...",
+                file=sys.stderr,
+            )
+            return
+        avail = ", ".join(b["name"] for b in info.branches)
+        raise RuntimeError(
+            f"Steam branch '{app.branch}' was not found for AppID {app.appid} ({app.name}). "
+            f"Available branches: {avail}. Pass --beta-password if this is a private unlisted branch."
+        )
+    app.branch = matched["name"]
+    if matched.get("pwdrequired") and not app.beta_password:
+        print(
+            f"[WARN] Branch '{app.branch}' for AppID {app.appid} ({app.name}) requires a beta password "
+            "(pass --beta-password if not already cached in SteamCMD).",
+            file=sys.stderr,
+        )
 
 
 def resolve_install_targets(
@@ -1416,11 +1541,17 @@ def resolve_install_targets(
     steam_user: str,
     platform: str,
     exclude_appids: set[str] | None = None,
+    *,
+    explicit_branch: bool = False,
+    beta_password: str = "",
 ) -> tuple[list[InstalledApp], dict[str, tuple[DlcInstallRequest, ...]], dict[str, RemoteAppInfo]]:
     """
     Resolve `--install` AppIDs, transparently mapping Steam DLCs (including `optionaldlc`
     such as Dota 2 Vulkan Support 476580) onto their parent app (e.g. 570).
     """
+    cleaned_branch = (default_branch or "public").strip() or "public"
+    apply_branch_override = bool(explicit_branch or cleaned_branch.lower() != "public")
+
     existing = scan_installed_apps(
         steamapps_dir=steamapps_dir,
         include_appids=install_ids,
@@ -1429,12 +1560,20 @@ def resolve_install_targets(
     existing_by_id = {app.appid: app for app in existing}
 
     initial_apps: list[InstalledApp] = []
+    branch_targeted_ids: set[str] = set()
     for aid in sorted(install_ids, key=int):
         if exclude_appids and aid in exclude_appids:
             continue
         if aid in existing_by_id:
-            initial_apps.append(existing_by_id[aid])
+            app = existing_by_id[aid]
+            if apply_branch_override:
+                app.branch = cleaned_branch
+                branch_targeted_ids.add(aid)
+            if beta_password:
+                app.beta_password = beta_password
+            initial_apps.append(app)
         else:
+            branch_targeted_ids.add(aid)
             initial_apps.append(
                 InstalledApp(
                     appid=aid,
@@ -1442,9 +1581,11 @@ def resolve_install_targets(
                     installdir="",
                     local_buildid="0",
                     state_flags="0",
-                    branch=default_branch,
+                    branch=cleaned_branch,
                     manifest_path=steamapps_dir / f"appmanifest_{aid}.acf",
                     had_platform_override=False,
+                    installed_branch=None,
+                    beta_password=beta_password,
                 )
             )
 
@@ -1458,6 +1599,7 @@ def resolve_install_targets(
         steam_user=steam_user,
         platform=platform,
         label="requested app(s)",
+        fallback_to_public=not apply_branch_override,
     )
 
     resolved_by_id: dict[str, InstalledApp] = {}
@@ -1482,6 +1624,8 @@ def resolve_install_targets(
         else:
             if info is not None and info.name and app.name == f"App {app.appid}":
                 app.name = info.name
+            if app.appid in branch_targeted_ids:
+                _validate_and_normalize_requested_branch(app, info)
             resolved_by_id[app.appid] = app
 
     # Ensure every parent app referenced by a DLC is loaded (or queued for fresh install)
@@ -1493,17 +1637,26 @@ def resolve_install_targets(
                 include_appids={parent_id},
             )
             if found_parents:
-                resolved_by_id[parent_id] = found_parents[0]
+                parent_app = found_parents[0]
+                if apply_branch_override and parent_id in install_ids:
+                    parent_app.branch = cleaned_branch
+                    branch_targeted_ids.add(parent_id)
+                if beta_password:
+                    parent_app.beta_password = beta_password
+                resolved_by_id[parent_id] = parent_app
             else:
+                branch_targeted_ids.add(parent_id)
                 resolved_by_id[parent_id] = InstalledApp(
                     appid=parent_id,
                     name=f"App {parent_id}",
                     installdir="",
                     local_buildid="0",
                     state_flags="0",
-                    branch=default_branch,
+                    branch=cleaned_branch,
                     manifest_path=steamapps_dir / f"appmanifest_{parent_id}.acf",
                     had_platform_override=False,
+                    installed_branch=None,
+                    beta_password=beta_password,
                 )
         if parent_id not in info_map:
             missing_parent_apps.append(resolved_by_id[parent_id])
@@ -1516,6 +1669,7 @@ def resolve_install_targets(
             steam_user=steam_user,
             platform=platform,
             label="parent app(s)",
+            fallback_to_public=not apply_branch_override,
         )
         info_map.update(parent_infos)
 
@@ -1525,6 +1679,8 @@ def resolve_install_targets(
         parent_info = info_map.get(parent_id)
         if parent_info is not None and parent_info.name and parent_app.name == f"App {parent_id}":
             parent_app.name = parent_info.name
+        if parent_id in branch_targeted_ids:
+            _validate_and_normalize_requested_branch(parent_app, parent_info)
         if not parent_app.manifest_path.is_file():
             print(
                 f"[INFO] Parent AppID {parent_id} ({parent_app.name}) is not installed yet; "
@@ -1579,14 +1735,19 @@ def evaluate_updates(
 ) -> list[CheckResult]:
     """Compare all installed apps (and any requested DLCs) against remote Steam state."""
     remote_map: dict[str, tuple[str, str]] = {}
+    already_checked_ids: set[str] = set()
 
     if prefetched_info:
         for app in apps:
             info = prefetched_info.get(app.appid)
-            if info is not None and info.buildid:
-                remote_map[app.appid] = (info.buildid, info.source or "steamcmd")
+            if info is not None:
+                already_checked_ids.add(app.appid)
+                if info.buildid:
+                    remote_map[app.appid] = (info.buildid, info.source or "steamcmd")
 
-    unfetched = [a for a in apps if a.appid not in remote_map]
+    unfetched = [
+        a for a in apps if a.appid not in remote_map and a.appid not in already_checked_ids
+    ]
 
     if unfetched and check_method in ("auto", "steamcmd"):
         if steamcmd_bin is None:
@@ -1617,7 +1778,9 @@ def evaluate_updates(
                 )
 
     if check_method in ("auto", "webapi"):
-        missing = [a for a in apps if a.appid not in remote_map]
+        missing = [
+            a for a in apps if a.appid not in remote_map and a.appid not in already_checked_ids
+        ]
         if missing:
             if check_method == "auto":
                 print(
@@ -1637,14 +1800,34 @@ def evaluate_updates(
     for app in apps:
         remote_entry = remote_map.get(app.appid)
         remote_bid = remote_entry[0] if remote_entry else None
-        source = remote_entry[1] if remote_entry else "unavailable"
+        if remote_entry:
+            source = remote_entry[1]
+        elif prefetched_info and app.appid in prefetched_info:
+            source = prefetched_info[app.appid].source or "unavailable"
+        else:
+            source = "unavailable"
         req_dlcs = (requested_dlcs_by_parent or {}).get(app.appid, ())
         missing_dlcs = _missing_requested_dlcs(app, req_dlcs) if req_dlcs else []
+        branch_changed = (
+            app.installed_branch is not None
+            and app.installed_branch.lower() != app.branch.lower()
+        )
 
         # EAppState bitmask: 4 (FullyInstalled) or 68 (SharedOnly | FullyInstalled)
         if not is_clean_installed_state(app.state_flags):
             needs_update = True
             reason = f"StateFlags={app.state_flags} (incomplete/pending update)"
+            if branch_changed:
+                reason = f"switch branch {app.installed_branch} -> {app.branch}; {reason}"
+        elif branch_changed:
+            needs_update = True
+            if remote_bid is not None and app.local_buildid != remote_bid:
+                reason = (
+                    f"switch branch {app.installed_branch} -> {app.branch} "
+                    f"(buildid {app.local_buildid} -> {remote_bid})"
+                )
+            else:
+                reason = f"switch branch {app.installed_branch} -> {app.branch}"
         elif remote_bid is None:
             needs_update = False
             reason = "Remote buildid unavailable (skipped)"
@@ -2041,10 +2224,24 @@ def _build_item_runscript_lines(
             disabled_val = cfg_updates["DisabledDLC"] or '""'
             lines.append(f"app_set_config {item.app.appid} DisabledDLC {disabled_val}")
 
+    branch_changed = (
+        item.app.installed_branch is not None
+        and item.app.installed_branch.lower() != item.app.branch.lower()
+    )
     cmd_parts = ["app_update", item.app.appid]
-    if item.app.branch and item.app.branch.lower() != "public":
+    if item.app.branch and (item.app.branch.lower() != "public" or branch_changed):
         _validate_runscript_arg(item.app.branch, f"branch for AppID {item.app.appid}")
         cmd_parts.extend(["-beta", item.app.branch])
+        if item.app.beta_password and item.app.branch.lower() != "public":
+            pwd = _validate_runscript_arg(
+                item.app.beta_password, f"beta password for AppID {item.app.appid}"
+            )
+            if '"' in pwd:
+                raise ValueError(
+                    f"Invalid beta password for AppID {item.app.appid}: must not contain '\"'"
+                )
+            quoted_pwd = f'"{pwd}"' if any(ch in pwd for ch in (" ", "\t")) else pwd
+            cmd_parts.extend(["-betapassword", quoted_pwd])
     if validate:
         cmd_parts.append("validate")
     lines.append(" ".join(cmd_parts))
@@ -2184,19 +2381,39 @@ def update_outdated_apps(
         return script
 
     pre_patched_appids: set[str] = set()
+    pre_patched_cleared_beta: dict[str, str] = {}
     cleaned_out = ""
     output_lines: list[str] = []
     login_err: str | None = None
     license_states: dict[str, str] = {}
+    redact_patterns: list[str] = []
+    for item in outdated:
+        if item.app.beta_password:
+            pwd = item.app.beta_password
+            redact_patterns.append(f"-betapassword {pwd}")
+            redact_patterns.append(f'-betapassword "{pwd}"')
 
     try:
-        # For existing parent manifests, pre-apply UserConfig DLC changes before SteamCMD starts
-        # so Steam immediately detects UserConfig != MountedConfig on startup.
+        # For existing parent manifests, pre-apply UserConfig DLC changes and public branch
+        # opt-out before SteamCMD starts so Steam immediately detects UserConfig != MountedConfig.
         for item in outdated:
-            if item.requested_dlcs and item.app.manifest_path.is_file():
-                cfg_updates = _compute_dlc_user_config_updates(item.app, item.requested_dlcs)
-                if cfg_updates and patch_manifest_user_config(item.app.manifest_path, cfg_updates):
+            if not item.app.manifest_path.is_file():
+                continue
+            cfg_updates: dict[str, str | None] = {}
+            if item.requested_dlcs:
+                cfg_updates.update(_compute_dlc_user_config_updates(item.app, item.requested_dlcs))
+            branch_switched_to_public = (
+                item.app.installed_branch is not None
+                and item.app.installed_branch.lower() != "public"
+                and item.app.branch.lower() == "public"
+            )
+            if branch_switched_to_public:
+                cfg_updates["BetaKey"] = None
+            if cfg_updates and patch_manifest_user_config(item.app.manifest_path, cfg_updates):
+                if item.requested_dlcs:
                     pre_patched_appids.add(item.app.appid)
+                if branch_switched_to_public and item.app.installed_branch:
+                    pre_patched_cleared_beta[item.app.appid] = item.app.installed_branch
 
         lines = _build_session_script(outdated, use_validate=validate)
         print(f"\n[INFO] Updating {len(outdated)} game(s) via SteamCMD (target platform: {platform})...\n")
@@ -2205,6 +2422,7 @@ def update_outdated_apps(
             runscript_lines=lines,
             stream_output=True,
             timeout_sec=None,
+            redact_patterns=redact_patterns,
         )
 
         cleaned_out = strip_ansi(raw_output)
@@ -2262,6 +2480,7 @@ def update_outdated_apps(
                     runscript_lines=retry_lines,
                     stream_output=True,
                     timeout_sec=None,
+                    redact_patterns=redact_patterns,
                 )
                 retry_cleaned = strip_ansi(retry_raw)
                 output_lines.extend(retry_cleaned.splitlines())
@@ -2299,7 +2518,12 @@ def update_outdated_apps(
             continue
 
         build_matches = _is_post_update_build_ok(item, refreshed.local_buildid)
-        base_ok = is_clean_installed_state(refreshed.state_flags) and build_matches
+        branch_matches = refreshed.branch.lower() == item.app.branch.lower()
+        base_ok = (
+            is_clean_installed_state(refreshed.state_flags)
+            and build_matches
+            and branch_matches
+        )
         missing_dlcs = (
             _missing_requested_dlcs(refreshed, item.requested_dlcs)
             if item.requested_dlcs
@@ -2348,10 +2572,22 @@ def update_outdated_apps(
             if item.app.appid in pre_patched_appids and missing_dlcs:
                 _revert_failed_dlc_user_config(manifest_path, item.app, missing_dlcs)
                 reverted_any = True
+            if item.app.appid in pre_patched_cleared_beta:
+                try:
+                    patch_manifest_user_config(
+                        manifest_path, {"BetaKey": pre_patched_cleared_beta[item.app.appid]}
+                    )
+                    reverted_any = True
+                except (OSError, ValueError):
+                    pass
             detail = (
                 f"Post-update StateFlags={refreshed.state_flags}, "
                 f"buildid={refreshed.local_buildid} (expected {item.remote_buildid or 'StateFlags=4'})"
             )
+            if not branch_matches:
+                detail += (
+                    f", branch={refreshed.branch} (expected {item.app.branch})"
+                )
             lic_state = license_states.get(item.app.appid, "")
             if login_err:
                 detail += f" [Login failed: {login_err}]"
@@ -2365,6 +2601,8 @@ def update_outdated_apps(
                 for line in output_lines
             ):
                 detail += " [No subscription — check --steam-user account ownership]"
+            elif not branch_matches:
+                detail += " [Verify branch name and beta password]"
             failed.append((item, detail))
 
     if reverted_any and hasattr(os, "sync"):
@@ -2408,6 +2646,143 @@ def print_status_table(results: list[CheckResult]) -> None:
     for row in rows:
         print(fmt.format(*row))
     print()
+
+
+def _format_branch_updated_utc(ts: int | None) -> str:
+    if not ts or ts <= 0:
+        return ""
+    try:
+        return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    except (OSError, OverflowError, ValueError):
+        return ""
+
+
+def fetch_app_branches(
+    appid: str,
+    *,
+    check_method: str = "auto",
+    steamcmd_bin: Path | None = None,
+    steam_user: str = "anonymous",
+    platform: str = "windows",
+    quiet: bool = False,
+) -> dict[str, Any]:
+    """Fetch available branches and build IDs for `appid` (resolving DLCs to parent)."""
+    cleaned = str(appid).strip()
+    if not cleaned.isdigit() or int(cleaned) <= 0:
+        raise ValueError(f"Steam AppID must be a positive integer, got: {appid!r}")
+
+    def _query_one(aid: str) -> RemoteAppInfo | None:
+        probe = InstalledApp(
+            appid=aid,
+            name=f"App {aid}",
+            installdir="",
+            local_buildid="0",
+            state_flags="0",
+            branch="public",
+            manifest_path=Path(f"appmanifest_{aid}.acf"),
+            had_platform_override=False,
+        )
+        res = _query_remote_appinfos(
+            apps=[probe],
+            check_method=check_method,
+            steamcmd_bin=steamcmd_bin,
+            steam_user=steam_user,
+            platform=platform,
+            label="app branches",
+            quiet=quiet,
+        )
+        return res.get(aid)
+
+    info = _query_one(cleaned)
+    if info is None:
+        raise RuntimeError(f"Could not retrieve Steam appinfo for AppID {cleaned}.")
+
+    resolved_appid = cleaned
+    warnings: list[str] = []
+    if not info.branches and info.parent_appid:
+        parent_info = _query_one(info.parent_appid)
+        if parent_info is not None:
+            warnings.append(
+                f"AppID {cleaned} is a DLC for parent AppID {info.parent_appid}; "
+                f"showing branches for {info.parent_appid}."
+            )
+            resolved_appid = info.parent_appid
+            info = parent_info
+
+    branches = [
+        {
+            "name": b["name"],
+            "buildid": b.get("buildid"),
+            "description": b.get("description") or "",
+            "timeupdated": b.get("timeupdated"),
+            "updated_utc": _format_branch_updated_utc(b.get("timeupdated")),
+            "pwdrequired": bool(b.get("pwdrequired")),
+        }
+        for b in info.branches
+    ]
+    return {
+        "appid": cleaned,
+        "resolved_appid": resolved_appid,
+        "game_name": info.name or f"App {resolved_appid}",
+        "source": info.source or check_method,
+        "branches": branches,
+        "warnings": warnings,
+    }
+
+
+def print_branches_table(payload: dict[str, Any]) -> None:
+    """Print formatted branches/builds table for a Steam AppID."""
+    print(
+        f"\nAvailable branches/builds for {payload['game_name']} "
+        f"(AppID {payload['resolved_appid']}, source: {payload['source']}):"
+    )
+    for warn in payload.get("warnings") or []:
+        print(f"[WARN] {warn}")
+    branches = payload.get("branches") or []
+    if not branches:
+        print("  (No branches found in appinfo.)\n")
+        return
+
+    headers = ("Branch", "BuildID", "Updated (UTC)", "Password", "Description")
+    rows: list[tuple[str, str, str, str, str]] = []
+    for b in branches:
+        desc = str(b.get("description") or "")
+        if len(desc) > 48:
+            desc = desc[:45] + "..."
+        rows.append(
+            (
+                str(b["name"]),
+                str(b.get("buildid") or "N/A"),
+                str(b.get("updated_utc") or "-"),
+                "Yes" if b.get("pwdrequired") else "No",
+                desc or "-",
+            )
+        )
+    widths = [
+        max(len(headers[col]), *(len(row[col]) for row in rows))
+        for col in range(len(headers))
+    ]
+    fmt = "  ".join(f"{{:<{w}}}" for w in widths)
+    sep = "  ".join("-" * w for w in widths)
+    print(fmt.format(*headers))
+    print(sep)
+    for row in rows:
+        print(fmt.format(*row))
+    print()
+
+
+class _StoreExplicitBranch(argparse.Action):
+    """Store `--branch` value and record that `--branch` was explicitly supplied on CLI."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        setattr(namespace, self.dest, values)
+        setattr(namespace, "branch_explicit", True)
 
 
 def parse_id_csv(raw: str | None) -> set[str] | None:
@@ -2484,7 +2859,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--install",
         dest="install_appids",
         help=(
-            "Comma-separated game or DLC AppIDs to install (or update in-place) into this "
+            "Comma-separated game or DLC AppIDs to install (or update in-place/switch branch) into this "
             "SteamLibrary. DLC AppIDs (including optional DLCs like 476580) are automatically "
             "installed through their parent app."
         ),
@@ -2499,9 +2874,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--list-branches",
+        dest="list_branches_appid",
+        metavar="APPID",
+        help="List available branches and build IDs for a Steam AppID without modifying files.",
+    )
+    parser.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        help="Output machine-readable JSON when used with --list-branches.",
+    )
+    parser.set_defaults(branch_explicit=False)
+    parser.add_argument(
         "--branch",
         default="public",
-        help="Branch name used when installing a new AppID via --install (default: public).",
+        action=_StoreExplicitBranch,
+        help="Branch name used when installing or switching branch via --install (default: public).",
+    )
+    parser.add_argument(
+        "--beta-password",
+        default=None,
+        help="Optional beta access password for password-protected branches (or set STEAM_BETA_PASSWORD).",
     )
     parser.add_argument(
         "--appids",
@@ -2519,9 +2913,86 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _resolve_steamcmd_and_user(
+    args: argparse.Namespace,
+    *,
+    quiet: bool = False,
+) -> tuple[Path | None, Path | None, str]:
+    steamcmd_bin: Path | None = None
+    if args.steamcmd:
+        steamcmd_bin = find_steamcmd_binary(args.steamcmd)
+    elif args.check_method == "steamcmd":
+        steamcmd_bin = find_steamcmd_binary(None)
+    elif args.check_method == "auto":
+        try:
+            steamcmd_bin = find_steamcmd_binary(None)
+        except FileNotFoundError:
+            steamcmd_bin = None
+
+    steamcmd_root_hint: Path | None = None
+    if steamcmd_bin is not None:
+        steamcmd_root_hint = resolve_steamcmd_root(steamcmd_bin, args.steamcmd_root)
+    elif args.steamcmd_root:
+        steamcmd_root_hint = Path(args.steamcmd_root).expanduser().resolve()
+
+    steam_user = args.steam_user
+    if not steam_user or steam_user.strip().lower() == "auto":
+        detected = detect_cached_steam_user(steamcmd_root_hint)
+        if detected is not None:
+            steam_user, cfg_source = detected
+            if not quiet:
+                print(
+                    f"[INFO] Using cached SteamCMD account '{steam_user}' "
+                    f"(detected from {cfg_source})"
+                )
+        else:
+            steam_user = "anonymous"
+            if not quiet:
+                print(
+                    "[INFO] No cached SteamCMD login found; falling back to 'anonymous' "
+                    "(run 'steamcmd +login <user> +quit' once for owned games)."
+                )
+    return steamcmd_bin, steamcmd_root_hint, steam_user
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+
+    list_branches_appid: str | None = None
+    if args.list_branches_appid is not None:
+        list_branches_appid = args.list_branches_appid.strip()
+        if not list_branches_appid.isdigit() or int(list_branches_appid) <= 0:
+            parser.error(
+                f"--list-branches AppID must be a positive integer, got: {args.list_branches_appid!r}"
+            )
+        if args.install_appids or args.uninstall_appid or args.appids:
+            parser.error("Cannot combine --list-branches with --install, --uninstall, or --appids.")
+
+    if list_branches_appid is not None:
+        try:
+            steamcmd_bin, _root_hint, steam_user = _resolve_steamcmd_and_user(
+                args, quiet=bool(args.json_output)
+            )
+            payload = fetch_app_branches(
+                list_branches_appid,
+                check_method=args.check_method,
+                steamcmd_bin=steamcmd_bin,
+                steam_user=steam_user,
+                platform=args.platform,
+                quiet=bool(args.json_output),
+            )
+            if args.json_output:
+                print(json.dumps(payload, indent=2))
+            else:
+                print_branches_table(payload)
+            return EXIT_OK_NO_UPDATES
+        except Exception as exc:
+            if args.json_output:
+                print(json.dumps({"ok": False, "error": str(exc)}))
+            else:
+                print(f"[ERROR] {exc}", file=sys.stderr)
+            return EXIT_ERROR
 
     if not args.library_path:
         parser.error("library_path is required (pass as positional argument or set STEAM_LIBRARY_PATH).")
@@ -2543,6 +3014,12 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("Cannot combine --uninstall with --install.")
         if args.appids:
             parser.error("Cannot combine --uninstall with --appids.")
+
+    beta_password = (
+        args.beta_password
+        if args.beta_password is not None
+        else os.environ.get("STEAM_BETA_PASSWORD", "")
+    )
 
     lock_path = Path(args.lock_file).expanduser()
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2590,38 +3067,7 @@ def main(argv: list[str] | None = None) -> int:
                 print("[INFO] No appmanifest_*.acf files matched in SteamLibrary.")
                 return EXIT_OK_NO_UPDATES
 
-        steamcmd_bin: Path | None = None
-        if args.steamcmd:
-            steamcmd_bin = find_steamcmd_binary(args.steamcmd)
-        elif args.check_method == "steamcmd":
-            steamcmd_bin = find_steamcmd_binary(None)
-        elif args.check_method == "auto":
-            try:
-                steamcmd_bin = find_steamcmd_binary(None)
-            except FileNotFoundError:
-                steamcmd_bin = None
-
-        steamcmd_root_hint: Path | None = None
-        if steamcmd_bin is not None:
-            steamcmd_root_hint = resolve_steamcmd_root(steamcmd_bin, args.steamcmd_root)
-        elif args.steamcmd_root:
-            steamcmd_root_hint = Path(args.steamcmd_root).expanduser().resolve()
-
-        steam_user = args.steam_user
-        if not steam_user or steam_user.strip().lower() == "auto":
-            detected = detect_cached_steam_user(steamcmd_root_hint)
-            if detected is not None:
-                steam_user, cfg_source = detected
-                print(
-                    f"[INFO] Using cached SteamCMD account '{steam_user}' "
-                    f"(detected from {cfg_source})"
-                )
-            else:
-                steam_user = "anonymous"
-                print(
-                    "[INFO] No cached SteamCMD login found; falling back to 'anonymous' "
-                    "(run 'steamcmd +login <user> +quit' once for owned games)."
-                )
+        steamcmd_bin, _steamcmd_root_hint, steam_user = _resolve_steamcmd_and_user(args)
 
         if install_ids is not None:
             apps, dlcs_by_parent, prefetched_info = resolve_install_targets(
@@ -2633,6 +3079,8 @@ def main(argv: list[str] | None = None) -> int:
                 steam_user=steam_user,
                 platform=args.platform,
                 exclude_appids=exclude_ids,
+                explicit_branch=bool(getattr(args, "branch_explicit", False)),
+                beta_password=beta_password,
             )
             if not apps:
                 print("[INFO] No AppIDs left to install after filtering.")

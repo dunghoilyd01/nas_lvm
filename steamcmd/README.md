@@ -51,6 +51,10 @@ Exit with code `10` when updates are available (useful for wrapper scripts decid
 | `--check-only` | Report status table without downloading or modifying files. |
 | `--fail-on-outdated` | With `--check-only`, return exit code `10` if any game needs updating. |
 | `--validate` | Run full file hash verification (`validate`) during `app_update`. |
+| `--install <appids>` | Install or switch branch for comma-separated Steam game or DLC AppIDs. |
+| `--branch <name>` | Branch name for `--install` (switches installed games too, including back to `public`; default: `public`). |
+| `--beta-password <pw>` | Optional beta password for password-protected branches (or `STEAM_BETA_PASSWORD`). |
+| `--list-branches <appid>` | Print available branches and build IDs for `<appid>` (`--json` for JSON output). |
 | `--appids 730,570` | Only check/update specific comma-separated AppIDs. |
 | `--exclude-appids 228980` | Skip specific comma-separated AppIDs. |
 | `--steamcmd /path/to/steamcmd.sh` | Explicit path to `steamcmd` binary/script. |

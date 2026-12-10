@@ -19,6 +19,7 @@
 
     const MAX_CONSOLE_CHARS = 400000;
     const STEAM_DLC_CACHE_TTL_MS = 180000;
+    const STEAM_BRANCH_CACHE_TTL_MS = 180000;
 
     const state = {
         config: Object.assign({}, DEFAULT_CONFIG),
@@ -68,7 +69,17 @@
         steamDlcError: "",
         steamDlcSelectedIds: [],
         steamDlcCache: Object.create(null),
+        steamBranchCache: Object.create(null),
+        steamInstallBranchData: null,
+        steamInstallBranchAppid: "",
+        steamInstallBranchLoading: false,
+        steamInstallBranchError: "",
+        steamInstallBranchReqId: 0,
         steamModifyApp: null,
+        steamModifyBranchData: null,
+        steamModifyBranchLoading: false,
+        steamModifyBranchError: "",
+        steamModifyBranchReqId: 0,
         hoyoGames: [],
         hoyoCatalogLoaded: false,
         hoyoLoadingCatalog: false,
@@ -101,8 +112,11 @@
             "steam-last-scanned", "steam-refresh-clones",
             "btn-steam-scan", "btn-steam-update-all", "steam-status-notice",
             "steam-count-badge", "steam-installed-tbody",
-            "steam-install-appid", "steam-install-branch", "steam-install-validate",
-            "btn-steam-install", "btn-steam-check-dlcs",
+            "steam-install-appid", "btn-steam-load-branches",
+            "steam-install-branch-select", "steam-install-branch-info",
+            "steam-install-custom-branch-row", "steam-install-branch",
+            "steam-install-password-row", "steam-install-beta-password",
+            "steam-install-validate", "btn-steam-install", "btn-steam-check-dlcs",
             "steam-browse-count-badge", "steam-browse-query", "steam-browse-tag",
             "steam-browse-sort", "steam-browse-free-only", "btn-steam-browse",
             "steam-browse-tbody", "steam-browse-page-info",
@@ -113,8 +127,11 @@
             "steam-dlc-list", "steam-dlc-selection-summary",
             "btn-steam-dlc-cancel", "btn-steam-dlc-install",
             "steam-modify-modal", "steam-modify-modal-title", "steam-modify-modal-summary",
-            "steam-modify-branch", "steam-modify-extra-dlcs", "steam-modify-validate",
-            "btn-steam-modify-cancel", "btn-steam-modify-ok",
+            "steam-modify-branch-select", "btn-steam-modify-reload-branches",
+            "steam-modify-branch-info", "steam-modify-custom-branch-row",
+            "steam-modify-branch", "steam-modify-password-row",
+            "steam-modify-beta-password", "steam-modify-extra-dlcs",
+            "steam-modify-validate", "btn-steam-modify-cancel", "btn-steam-modify-ok",
             "hoyo-master-badge", "hoyo-iscsi-badge", "hoyo-toggle-master-expose",
             "hoyo-last-scanned", "hoyo-refresh-clones",
             "btn-hoyo-scan", "btn-hoyo-update-all", "hoyo-status-notice",
@@ -1325,6 +1342,28 @@
                 );
             });
 
+            const btnBranch = document.createElement("button");
+            btnBranch.type = "button";
+            btnBranch.className = "btn btn-sm btn-secondary";
+            btnBranch.textContent = installedApp ? "Modify" : "Branch / Build";
+            btnBranch.disabled = mutatingDisabled;
+            btnBranch.title = installedApp
+                ? `Modify branch, DLCs, or validate ${item.name} (${appid})`
+                : `Select branch/build or options to install ${item.name} (${appid})`;
+            btnBranch.addEventListener("click", () => {
+                if (installedApp) {
+                    openSteamModifyModal(installedApp);
+                } else {
+                    openSteamModifyModal({
+                        appid,
+                        name: item.name,
+                        branch: "public",
+                        local_buildid: null,
+                        installed: false,
+                    });
+                }
+            });
+
             const btnDlcs = document.createElement("button");
             btnDlcs.type = "button";
             btnDlcs.className = "btn btn-sm btn-secondary";
@@ -1345,10 +1384,13 @@
             btnUse.textContent = "Use ID";
             btnUse.addEventListener("click", () => {
                 dom["steam-install-appid"].value = appid;
+                dom["steam-install-branch"].value = installedApp ? (installedApp.branch || "public") : "public";
+                loadDirectInstallBranches({ force: false, quiet: true });
                 dom["steam-install-appid"].focus();
             });
 
             group.appendChild(btnInstall);
+            group.appendChild(btnBranch);
             group.appendChild(btnDlcs);
             group.appendChild(btnUse);
             tdAct.appendChild(group);
@@ -1864,10 +1906,10 @@
                 `Querying Steam Store & SteamCMD metadata for AppID ${state.steamDlcParentAppid}...`;
         } else if (data) {
             dom["steam-dlc-modal-summary"].textContent =
-                `Parent AppID: ${data.appid} · Total DLCs found: ${data.total_dlc_count} · Free confirmed: ${data.free_dlc_count}`;
+                `Parent AppID: ${data.appid} · Branch: ${state.steamDlcBranch || "public"} · Total DLCs found: ${data.total_dlc_count} · Free confirmed: ${data.free_dlc_count}`;
         } else {
             dom["steam-dlc-modal-summary"].textContent =
-                `Parent AppID: ${state.steamDlcParentAppid}`;
+                `Parent AppID: ${state.steamDlcParentAppid} · Branch: ${state.steamDlcBranch || "public"}`;
         }
 
         const warnings = (data && Array.isArray(data.warnings)) ? data.warnings : [];
@@ -2017,21 +2059,232 @@
         runGameManagerAction("Steam DLC Install", args);
     }
 
+    async function fetchSteamBranchesCached(appid, forceRefresh) {
+        const key = String(appid);
+        const cached = state.steamBranchCache[key];
+        if (
+            !forceRefresh &&
+            cached &&
+            (Date.now() - cached.fetchedAtMs) < STEAM_BRANCH_CACHE_TTL_MS
+        ) {
+            return cached.data;
+        }
+        const res = await runApi(["steam-branches", "--appid", key], { requireAdmin: false });
+        state.steamBranchCache[key] = {
+            fetchedAtMs: Date.now(),
+            data: res,
+        };
+        return res;
+    }
+
+    function renderSteamBranchSelector(cfg) {
+        const branches = (cfg.data && Array.isArray(cfg.data.branches)) ? cfg.data.branches : [];
+        const model = H.buildSteamBranchSelectModel(
+            branches,
+            cfg.currentBranch,
+            cfg.selectedBranch
+        );
+
+        const optEls = model.options.map((opt) => {
+            const el = document.createElement("option");
+            el.value = opt.value;
+            el.textContent = opt.label;
+            return el;
+        });
+        cfg.selectEl.replaceChildren(...optEls);
+        cfg.selectEl.value = model.selectValue;
+
+        if (!model.isCustom && model.matchedBranch) {
+            cfg.inputEl.value = model.matchedBranch.name;
+        }
+
+        cfg.customRowEl.hidden = !model.isCustom;
+        const needsPassword = model.isCustom || Boolean(
+            model.matchedBranch && model.matchedBranch.pwdrequired
+        );
+        cfg.passwordRowEl.hidden = !needsPassword;
+        if (!needsPassword) {
+            cfg.passwordInputEl.value = "";
+        }
+
+        const warnings = (cfg.data && Array.isArray(cfg.data.warnings)) ? cfg.data.warnings : [];
+        if (cfg.loading) {
+            cfg.infoEl.textContent = "Loading available branches & build IDs...";
+            return;
+        }
+        if (cfg.error) {
+            cfg.infoEl.textContent = `Could not load branches (${cfg.error}). Using manual/default branch.`;
+            return;
+        }
+        if (model.isCustom) {
+            cfg.infoEl.textContent =
+                "Enter a custom or unlisted branch name (SteamCMD -beta <name>).";
+            return;
+        }
+
+        const parts = [];
+        if (warnings.length > 0) {
+            parts.push(warnings.join(" | "));
+        }
+        if (model.matchedBranch && !model.matchedBranch.synthetic) {
+            parts.push(H.formatSteamBranchSummary(model.matchedBranch));
+            if (branches.length > 0) {
+                parts.push(`${branches.length} branch(es) available`);
+            }
+        } else if (cfg.data && branches.length === 0) {
+            parts.push("No branch list returned by Steam appinfo; using default branch.");
+        } else {
+            parts.push(cfg.idleHint || "Default release branch.");
+        }
+        cfg.infoEl.textContent = parts.filter(Boolean).join(" · ");
+    }
+
+    function renderDirectInstallBranches() {
+        renderSteamBranchSelector({
+            selectEl: dom["steam-install-branch-select"],
+            inputEl: dom["steam-install-branch"],
+            customRowEl: dom["steam-install-custom-branch-row"],
+            passwordRowEl: dom["steam-install-password-row"],
+            passwordInputEl: dom["steam-install-beta-password"],
+            infoEl: dom["steam-install-branch-info"],
+            data: state.steamInstallBranchData,
+            currentBranch: "",
+            selectedBranch: dom["steam-install-branch"].value || "public",
+            loading: state.steamInstallBranchLoading,
+            error: state.steamInstallBranchError,
+            idleHint: "Enter an AppID and click \"Load Branches\" to view available branches & build IDs.",
+        });
+        dom["btn-steam-load-branches"].disabled = state.steamInstallBranchLoading;
+    }
+
+    async function loadDirectInstallBranches(options) {
+        const opts = options || {};
+        const primaryId = H.extractPrimarySteamAppId(dom["steam-install-appid"].value);
+        if (!primaryId) {
+            if (!opts.quiet) {
+                showToast("Enter a valid numeric Steam AppID first to load branches.", "warn");
+            }
+            return;
+        }
+
+        const reqId = ++state.steamInstallBranchReqId;
+        state.steamInstallBranchAppid = primaryId;
+        state.steamInstallBranchLoading = true;
+        state.steamInstallBranchError = "";
+        renderDirectInstallBranches();
+
+        try {
+            const res = await fetchSteamBranchesCached(primaryId, Boolean(opts.force));
+            if (reqId !== state.steamInstallBranchReqId) {
+                return;
+            }
+            state.steamInstallBranchData = res;
+        } catch (err) {
+            if (reqId !== state.steamInstallBranchReqId) {
+                return;
+            }
+            const msg = H.formatCockpitError(err);
+            state.steamInstallBranchError = msg;
+            if (!opts.quiet) {
+                showToast(`Failed to load Steam branches: ${msg}`, "error");
+            }
+        } finally {
+            if (reqId === state.steamInstallBranchReqId) {
+                state.steamInstallBranchLoading = false;
+                renderDirectInstallBranches();
+            }
+        }
+    }
+
+    function renderModifyModalBranches() {
+        const app = state.steamModifyApp;
+        if (!app) {
+            return;
+        }
+        renderSteamBranchSelector({
+            selectEl: dom["steam-modify-branch-select"],
+            inputEl: dom["steam-modify-branch"],
+            customRowEl: dom["steam-modify-custom-branch-row"],
+            passwordRowEl: dom["steam-modify-password-row"],
+            passwordInputEl: dom["steam-modify-beta-password"],
+            infoEl: dom["steam-modify-branch-info"],
+            data: state.steamModifyBranchData,
+            currentBranch: app.installed ? (app.branch || "public") : "",
+            selectedBranch: dom["steam-modify-branch"].value || app.branch || "public",
+            loading: state.steamModifyBranchLoading,
+            error: state.steamModifyBranchError,
+            idleHint: "Select branch or enter a custom branch name.",
+        });
+        dom["btn-steam-modify-reload-branches"].disabled = state.steamModifyBranchLoading;
+    }
+
+    async function loadModifyModalBranches(options) {
+        const opts = options || {};
+        const app = state.steamModifyApp;
+        if (!app) {
+            return;
+        }
+        const reqId = ++state.steamModifyBranchReqId;
+        state.steamModifyBranchLoading = true;
+        state.steamModifyBranchError = "";
+        renderModifyModalBranches();
+
+        try {
+            const res = await fetchSteamBranchesCached(app.appid, Boolean(opts.force));
+            if (reqId !== state.steamModifyBranchReqId || !state.steamModifyApp) {
+                return;
+            }
+            state.steamModifyBranchData = res;
+            if (res && res.game_name && !app.installed && app.name === `App ${app.appid}`) {
+                dom["steam-modify-modal-title"].textContent = `Install Steam Game — ${res.game_name}`;
+            }
+        } catch (err) {
+            if (reqId !== state.steamModifyBranchReqId) {
+                return;
+            }
+            const msg = H.formatCockpitError(err);
+            state.steamModifyBranchError = msg;
+            if (!opts.quiet) {
+                showToast(`Failed to load Steam branches: ${msg}`, "error");
+            }
+        } finally {
+            if (reqId === state.steamModifyBranchReqId) {
+                state.steamModifyBranchLoading = false;
+                renderModifyModalBranches();
+            }
+        }
+    }
+
     function openSteamModifyModal(app) {
-        state.steamModifyApp = app;
-        dom["steam-modify-modal-title"].textContent = `Modify Steam Game — ${app.name || `App ${app.appid}`}`;
-        dom["steam-modify-modal-summary"].textContent =
-            `AppID: ${app.appid} · Branch: ${app.branch || "public"} · Build: ${app.local_buildid || "0"}`;
-        dom["steam-modify-branch"].value = app.branch || "public";
+        const isInstalled = app.installed !== false;
+        const normalizedApp = Object.assign({}, app, { installed: isInstalled });
+        state.steamModifyApp = normalizedApp;
+        state.steamModifyBranchData = null;
+        state.steamModifyBranchError = "";
+        state.steamModifyBranchLoading = false;
+
+        dom["steam-modify-modal-title"].textContent = isInstalled
+            ? `Modify Steam Game — ${normalizedApp.name || `App ${normalizedApp.appid}`}`
+            : `Install Steam Game — ${normalizedApp.name || `App ${normalizedApp.appid}`}`;
+        dom["steam-modify-modal-summary"].textContent = isInstalled
+            ? `AppID: ${normalizedApp.appid} · Current Branch: ${normalizedApp.branch || "public"} · Local Build: ${normalizedApp.local_buildid || "0"}`
+            : `AppID: ${normalizedApp.appid} · Not yet installed · Select branch / build to install`;
+        dom["steam-modify-branch"].value = normalizedApp.branch || "public";
+        dom["steam-modify-beta-password"].value = "";
         dom["steam-modify-extra-dlcs"].value = "";
-        dom["steam-modify-validate"].checked = true;
+        dom["steam-modify-validate"].checked = isInstalled;
+        dom["btn-steam-modify-ok"].textContent = isInstalled ? "Apply Changes" : "Start Install";
         dom["steam-modify-modal"].hidden = false;
-        dom["steam-modify-branch"].focus();
+        renderModifyModalBranches();
+        dom["steam-modify-branch-select"].focus();
+        loadModifyModalBranches({ force: false, quiet: true });
     }
 
     function closeSteamModifyModal() {
         dom["steam-modify-modal"].hidden = true;
         state.steamModifyApp = null;
+        state.steamModifyBranchLoading = false;
+        state.steamModifyBranchReqId += 1;
     }
 
     function submitSteamModifyModal() {
@@ -2042,15 +2295,26 @@
         }
         let appids;
         let branch;
+        let betaPassword = "";
         try {
             appids = H.buildSteamModifyAppIds(app.appid, dom["steam-modify-extra-dlcs"].value);
-            branch = H.validateSteamBranch(dom["steam-modify-branch"].value || "public");
+            const selVal = dom["steam-modify-branch-select"].value;
+            const rawBranch = selVal === H.CUSTOM_STEAM_BRANCH_VALUE
+                ? dom["steam-modify-branch"].value
+                : selVal;
+            branch = H.validateSteamBranch(rawBranch || "public");
+            if (!dom["steam-modify-password-row"].hidden) {
+                betaPassword = H.validateSteamBetaPassword(
+                    dom["steam-modify-beta-password"].value
+                );
+            }
         } catch (err) {
             showToast(err.message, "warn");
             return;
         }
         const validate = dom["steam-modify-validate"].checked;
         const refreshAfter = state.refreshClonesAfterOp;
+        const jobLabel = app.installed ? "Steam Modify" : "Steam Install";
         closeSteamModifyModal();
 
         const args = [
@@ -2061,10 +2325,13 @@
             branch,
             refreshAfter ? "--refresh-clones" : "--no-refresh-clones",
         ];
+        if (betaPassword) {
+            args.push("--beta-password", betaPassword);
+        }
         if (validate) {
             args.push("--validate");
         }
-        runGameManagerAction("Steam Modify", args);
+        runGameManagerAction(jobLabel, args);
     }
 
     function confirmVmPower(action) {
@@ -2182,12 +2449,14 @@
         });
     }
 
-    function confirmInstallSteam(rawAppids, rawBranch, validateFlag, displayLabel) {
+    function confirmInstallSteam(rawAppids, rawBranch, validateFlag, displayLabel, rawBetaPassword) {
         let appids;
         let branch;
+        let betaPassword = "";
         try {
             appids = H.parseSteamAppIds(rawAppids, { single: false });
             branch = H.validateSteamBranch(rawBranch || "public");
+            betaPassword = H.validateSteamBetaPassword(rawBetaPassword || "");
         } catch (err) {
             showToast(err.message, "error");
             return;
@@ -2201,13 +2470,17 @@
             branch,
             refreshAfter ? "--refresh-clones" : "--no-refresh-clones",
         ];
+        if (betaPassword) {
+            args.push("--beta-password", betaPassword);
+        }
         if (validateFlag) {
             args.push("--validate");
         }
         const label = displayLabel ? `${displayLabel} (AppID ${appids.join(",")})` : `AppID ${appids.join(",")}`;
+        const pwLine = betaPassword ? "\nBeta password: Provided" : "";
         openConfirmModal(
             validateFlag ? "Install / Validate Steam AppID" : "Install Steam AppID",
-            `Launch asynchronous SteamCMD job for ${label}?\n\nBranch: ${branch}\nValidate files: ${validateFlag ? "Yes" : "No"}\nRefresh idle clones afterward: ${refreshAfter ? "Yes" : "No"}`,
+            `Launch asynchronous SteamCMD job for ${label}?\n\nBranch: ${branch}${pwLine}\nValidate files: ${validateFlag ? "Yes" : "No"}\nRefresh idle clones afterward: ${refreshAfter ? "Yes" : "No"}`,
             validateFlag ? "Start Validate" : "Start Install",
             () => {
                 runGameManagerAction("Steam Install", args);
@@ -3199,12 +3472,81 @@
             loadVmLog({ quiet: false });
         });
 
-        // Steam Modify modal
+        // Steam Modify / Branch Select modal
         dom["btn-steam-modify-cancel"].addEventListener("click", closeSteamModifyModal);
         dom["btn-steam-modify-ok"].addEventListener("click", submitSteamModifyModal);
+        dom["btn-steam-modify-reload-branches"].addEventListener("click", () => {
+            loadModifyModalBranches({ force: true, quiet: false });
+        });
+        dom["steam-modify-branch-select"].addEventListener("change", () => {
+            const val = dom["steam-modify-branch-select"].value;
+            if (val === H.CUSTOM_STEAM_BRANCH_VALUE) {
+                renderModifyModalBranches();
+                dom["steam-modify-branch"].focus();
+                dom["steam-modify-branch"].select();
+            } else {
+                dom["steam-modify-branch"].value = val;
+                renderModifyModalBranches();
+            }
+        });
+        dom["steam-modify-branch"].addEventListener("input", () => {
+            const typed = dom["steam-modify-branch"].value.trim();
+            const branches = (state.steamModifyBranchData && state.steamModifyBranchData.branches) || [];
+            const match = branches.find((b) => b.name.toLowerCase() === typed.toLowerCase());
+            if (match) {
+                dom["steam-modify-branch-select"].value = match.name;
+            } else if (typed.toLowerCase() === "public") {
+                dom["steam-modify-branch-select"].value = "public";
+            } else {
+                dom["steam-modify-branch-select"].value = H.CUSTOM_STEAM_BRANCH_VALUE;
+            }
+        });
         dom["steam-modify-modal"].addEventListener("click", (ev) => {
             if (ev.target === dom["steam-modify-modal"]) {
                 closeSteamModifyModal();
+            }
+        });
+        dom["btn-steam-load-branches"].addEventListener("click", () => {
+            loadDirectInstallBranches({ force: true, quiet: false });
+        });
+        dom["steam-install-appid"].addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter") {
+                ev.preventDefault();
+                loadDirectInstallBranches({ force: false, quiet: false });
+            }
+        });
+        dom["steam-install-appid"].addEventListener("change", () => {
+            const primaryId = H.extractPrimarySteamAppId(dom["steam-install-appid"].value);
+            if (!primaryId) {
+                state.steamInstallBranchAppid = "";
+                state.steamInstallBranchData = null;
+                state.steamInstallBranchError = "";
+                renderDirectInstallBranches();
+            } else if (primaryId !== state.steamInstallBranchAppid) {
+                loadDirectInstallBranches({ force: false, quiet: true });
+            }
+        });
+        dom["steam-install-branch-select"].addEventListener("change", () => {
+            const val = dom["steam-install-branch-select"].value;
+            if (val === H.CUSTOM_STEAM_BRANCH_VALUE) {
+                renderDirectInstallBranches();
+                dom["steam-install-branch"].focus();
+                dom["steam-install-branch"].select();
+            } else {
+                dom["steam-install-branch"].value = val;
+                renderDirectInstallBranches();
+            }
+        });
+        dom["steam-install-branch"].addEventListener("input", () => {
+            const typed = dom["steam-install-branch"].value.trim();
+            const branches = (state.steamInstallBranchData && state.steamInstallBranchData.branches) || [];
+            const match = branches.find((b) => b.name.toLowerCase() === typed.toLowerCase());
+            if (match) {
+                dom["steam-install-branch-select"].value = match.name;
+            } else if (typed.toLowerCase() === "public") {
+                dom["steam-install-branch-select"].value = "public";
+            } else {
+                dom["steam-install-branch-select"].value = H.CUSTOM_STEAM_BRANCH_VALUE;
             }
         });
         dom["btn-steam-browse"].addEventListener("click", () => {
@@ -3234,17 +3576,29 @@
             browseSteamGamesAction({ start: nextStart, quiet: false });
         });
         dom["btn-steam-install"].addEventListener("click", () => {
+            const selVal = dom["steam-install-branch-select"].value;
+            const rawBranch = selVal === H.CUSTOM_STEAM_BRANCH_VALUE
+                ? dom["steam-install-branch"].value
+                : selVal;
+            const rawPwd = dom["steam-install-password-row"].hidden
+                ? ""
+                : dom["steam-install-beta-password"].value;
             confirmInstallSteam(
                 dom["steam-install-appid"].value,
-                dom["steam-install-branch"].value,
+                rawBranch,
                 dom["steam-install-validate"].checked,
-                null
+                null,
+                rawPwd
             );
         });
         dom["btn-steam-check-dlcs"].addEventListener("click", () => {
+            const selVal = dom["steam-install-branch-select"].value;
+            const rawBranch = selVal === H.CUSTOM_STEAM_BRANCH_VALUE
+                ? dom["steam-install-branch"].value
+                : selVal;
             openSteamDlcModal({
                 appid: dom["steam-install-appid"].value,
-                branch: dom["steam-install-branch"].value,
+                branch: rawBranch,
             });
         });
         dom["steam-dlc-show-paid"].addEventListener("change", () => {

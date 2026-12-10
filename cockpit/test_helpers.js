@@ -186,3 +186,58 @@ test("filterSteamDlcs filters client-side free vs paid DLCs", () => {
     );
     assert.deepEqual(H.filterSteamDlcs(null, false), []);
 });
+
+test("extractPrimarySteamAppId, validateSteamBetaPassword, and buildSteamBranchSelectModel", () => {
+    assert.equal(H.extractPrimarySteamAppId("730"), "730");
+    assert.equal(H.extractPrimarySteamAppId(" 570 , 476580 "), "570");
+    assert.equal(H.extractPrimarySteamAppId(""), null);
+    assert.equal(H.extractPrimarySteamAppId("abc"), null);
+    assert.equal(H.extractPrimarySteamAppId("570,bad"), null);
+
+    assert.equal(H.validateSteamBetaPassword(""), "");
+    assert.equal(H.validateSteamBetaPassword("  secret123  "), "secret123");
+    assert.throws(() => H.validateSteamBetaPassword('bad"pw'), /Invalid Steam beta password/i);
+    assert.throws(() => H.validateSteamBetaPassword("line1\nline2"), /Invalid Steam beta password/i);
+
+    const branches = [
+        {
+            name: "public",
+            buildid: "27217480",
+            description: "",
+            updated_utc: "2026-12-01 00:00 UTC",
+            pwdrequired: false,
+        },
+        {
+            name: "beta",
+            buildid: "27219111",
+            description: "Public Beta",
+            updated_utc: "2026-12-09 00:00 UTC",
+            pwdrequired: true,
+        },
+    ];
+
+    const modelBeta = H.buildSteamBranchSelectModel(branches, "public", "BETA");
+    assert.equal(modelBeta.selectValue, "beta");
+    assert.equal(modelBeta.isCustom, false);
+    assert.equal(modelBeta.matchedBranch.name, "beta");
+    assert.equal(modelBeta.options[0].value, "public");
+    assert.match(modelBeta.options[0].label, /build 27217480.*\[Current\]/);
+    assert.match(modelBeta.options[1].label, /Public Beta.*\[Password\]/);
+    assert.equal(modelBeta.options[2].value, H.CUSTOM_STEAM_BRANCH_VALUE);
+
+    const summary = H.formatSteamBranchSummary(modelBeta.matchedBranch);
+    assert.match(summary, /Branch: beta/);
+    assert.match(summary, /Build: 27219111/);
+    assert.match(summary, /Beta password required/);
+
+    const modelCustom = H.buildSteamBranchSelectModel(branches, "public", "unlisted_branch");
+    assert.equal(modelCustom.selectValue, H.CUSTOM_STEAM_BRANCH_VALUE);
+    assert.equal(modelCustom.isCustom, true);
+    assert.equal(modelCustom.matchedBranch, null);
+
+    // Current custom branch not present in public list is preserved as a selectable option
+    const modelPrivateCurrent = H.buildSteamBranchSelectModel(branches, "private_cur", "private_cur");
+    assert.equal(modelPrivateCurrent.selectValue, "private_cur");
+    assert.equal(modelPrivateCurrent.isCustom, false);
+    assert.match(modelPrivateCurrent.options[2].label, /private_cur.*\[Current\]/);
+});

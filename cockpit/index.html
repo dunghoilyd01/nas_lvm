@@ -336,21 +336,53 @@
             <div class="card-body">
               <div class="form-row">
                 <label for="steam-install-appid" class="form-label">AppID(s) to Install (comma-separated for DLCs)</label>
-                <input
-                  id="steam-install-appid"
-                  type="text"
-                  class="form-control"
-                  placeholder="e.g. 730 or 570,476580"
-                >
+                <div class="inline-input-row">
+                  <input
+                    id="steam-install-appid"
+                    type="text"
+                    class="form-control"
+                    placeholder="e.g. 730 or 570,476580"
+                  >
+                  <button id="btn-steam-load-branches" type="button" class="btn btn-secondary">
+                    Load Branches
+                  </button>
+                </div>
               </div>
 
               <div class="form-row">
-                <label for="steam-install-branch" class="form-label">Branch</label>
+                <label for="steam-install-branch-select" class="form-label">Branch / Build</label>
+                <select
+                  id="steam-install-branch-select"
+                  class="form-control"
+                  aria-label="Select Steam branch or build"
+                >
+                  <option value="public">public — Default release</option>
+                  <option value="__custom__">Custom / unlisted branch...</option>
+                </select>
+                <p id="steam-install-branch-info" class="helper-text">
+                  Enter an AppID and click "Load Branches" to view available branches &amp; build IDs.
+                </p>
+              </div>
+
+              <div id="steam-install-custom-branch-row" class="form-row" hidden>
+                <label for="steam-install-branch" class="form-label">Custom Branch Name</label>
                 <input
                   id="steam-install-branch"
                   type="text"
                   class="form-control"
                   value="public"
+                  placeholder="e.g. beta, legacy_1.0"
+                >
+              </div>
+
+              <div id="steam-install-password-row" class="form-row" hidden>
+                <label for="steam-install-beta-password" class="form-label">Beta Password (optional if cached)</label>
+                <input
+                  id="steam-install-beta-password"
+                  type="password"
+                  class="form-control"
+                  autocomplete="off"
+                  placeholder="Enter beta access password"
                 >
               </div>
 
@@ -1054,7 +1086,7 @@
     </div>
   </div>
 
-  <!-- Steam Modify Game Modal -->
+  <!-- Steam Modify / Branch Select Modal -->
   <div id="steam-modify-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="steam-modify-modal-title" hidden>
     <div class="modal-dialog">
       <div class="modal-header">
@@ -1063,13 +1095,40 @@
       <div class="modal-body">
         <p id="steam-modify-modal-summary"></p>
         <div class="form-row steam-modify-field">
-          <label for="steam-modify-branch" class="form-label">Beta Branch</label>
+          <label for="steam-modify-branch-select" class="form-label">Branch / Build</label>
+          <div class="inline-input-row">
+            <select
+              id="steam-modify-branch-select"
+              class="form-control"
+              aria-label="Select Steam branch or build"
+            >
+              <option value="public">public — Default release</option>
+              <option value="__custom__">Custom / unlisted branch...</option>
+            </select>
+            <button id="btn-steam-modify-reload-branches" type="button" class="btn btn-sm btn-secondary">
+              Refresh
+            </button>
+          </div>
+          <p id="steam-modify-branch-info" class="helper-text"></p>
+        </div>
+        <div id="steam-modify-custom-branch-row" class="form-row steam-modify-field" hidden>
+          <label for="steam-modify-branch" class="form-label">Custom Branch Name</label>
           <input
             id="steam-modify-branch"
             type="text"
             class="form-control"
             value="public"
-            placeholder="public"
+            placeholder="e.g. beta, legacy_1.0"
+          >
+        </div>
+        <div id="steam-modify-password-row" class="form-row steam-modify-field" hidden>
+          <label for="steam-modify-beta-password" class="form-label">Beta Password (optional if cached)</label>
+          <input
+            id="steam-modify-beta-password"
+            type="password"
+            class="form-control"
+            autocomplete="off"
+            placeholder="Enter beta access password"
           >
         </div>
         <div class="form-row steam-modify-field">
