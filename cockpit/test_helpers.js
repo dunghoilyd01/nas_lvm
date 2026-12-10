@@ -53,6 +53,53 @@ test("validateWatcherTiming enforces bounds and clone LV names", () => {
     });
     assert.equal(bad.ok, false);
     assert.equal(bad.errors.length, 5);
+
+    const minsOk = H.validateWatcherTiming({
+        disconnectDelay: "15",
+        disconnectDelayUnit: "min",
+        pollInterval: "0.5",
+        pollIntervalUnit: "min",
+        lockRetry: "1",
+        lockRetryUnit: "min",
+        watchClones: "lv_game_pc1",
+    });
+    assert.equal(minsOk.ok, true);
+    assert.equal(minsOk.normalized.disconnectDelay, 900);
+    assert.equal(minsOk.normalized.pollInterval, 30);
+    assert.equal(minsOk.normalized.lockRetry, 60);
+});
+
+test("watcher duration formatting and unit conversion cover 5s to 15m and custom values", () => {
+    assert.equal(H.formatDurationShort(0), "0s");
+    assert.equal(H.formatDurationShort(5), "5s");
+    assert.equal(H.formatDurationShort(60), "1m");
+    assert.equal(H.formatDurationShort(90), "1m 30s");
+    assert.equal(H.formatDurationShort(900), "15m");
+    assert.equal(H.formatDurationShort(3665), "1h 1m 5s");
+    assert.equal(H.formatDurationShort(-1), "-");
+
+    assert.equal(H.formatDurationWithSeconds(5), "5s");
+    assert.equal(H.formatDurationWithSeconds(90), "1m 30s (90s)");
+    assert.equal(H.formatDurationWithSeconds(900), "15m (900s)");
+
+    assert.equal(H.convertDurationToSeconds("15", "min"), 900);
+    assert.equal(H.convertDurationToSeconds("5", "sec"), 5);
+    assert.ok(Number.isNaN(H.convertDurationToSeconds("   ", "sec")));
+    assert.throws(() => H.convertDurationToSeconds("5", "hours"), /Unsupported duration unit/i);
+
+    assert.deepEqual(H.splitSecondsForUnitInput(5), { value: "5", unit: "sec" });
+    assert.deepEqual(H.splitSecondsForUnitInput(90), { value: "90", unit: "sec" });
+    assert.deepEqual(H.splitSecondsForUnitInput(300), { value: "5", unit: "min" });
+    assert.deepEqual(H.splitSecondsForUnitInput(900), { value: "15", unit: "min" });
+
+    assert.equal(H.convertDurationInputBetweenUnits("900", "sec", "min"), "15");
+    assert.equal(H.convertDurationInputBetweenUnits("15", "min", "sec"), "900");
+    assert.equal(H.convertDurationInputBetweenUnits("1.5", "min", "sec"), "90");
+    assert.equal(H.convertDurationInputBetweenUnits("", "sec", "min"), "");
+
+    assert.equal(H.clampWatcherSliderSec(0), 5);
+    assert.equal(H.clampWatcherSliderSec(300), 300);
+    assert.equal(H.clampWatcherSliderSec(1800), 900);
 });
 
 test("classifyThinpoolPercent thresholds", () => {

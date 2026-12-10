@@ -25,9 +25,141 @@
     ]);
     const VALID_TABS = new Set(["clones", "steam", "hoyo", "vm", "updates", "settings"]);
     const CUSTOM_STEAM_BRANCH_VALUE = "__custom__";
+    const WATCHER_SLIDER_MIN_SEC = 5;
+    const WATCHER_SLIDER_MAX_SEC = 900;
 
     function pad2(num) {
         return String(num).padStart(2, "0");
+    }
+
+    function formatCleanDecimal(num) {
+        const val = Number(num);
+        if (!Number.isFinite(val)) {
+            return "";
+        }
+        const rounded = Math.round(val * 10000) / 10000;
+        return Number.isInteger(rounded) ? String(rounded) : String(rounded);
+    }
+
+    function normalizeDurationUnit(unit) {
+        const cleaned = String(unit === undefined || unit === null ? "sec" : unit)
+            .trim()
+            .toLowerCase();
+        if (cleaned === "" || cleaned === "sec" || cleaned === "s" || cleaned === "second" || cleaned === "seconds") {
+            return "sec";
+        }
+        if (cleaned === "min" || cleaned === "m" || cleaned === "minute" || cleaned === "minutes") {
+            return "min";
+        }
+        throw new Error(`Unsupported duration unit '${unit}'. Expected 'sec' or 'min'.`);
+    }
+
+    function convertDurationToSeconds(rawValue, unit) {
+        const normUnit = normalizeDurationUnit(unit);
+        if (rawValue === "" || rawValue === null || rawValue === undefined) {
+            return NaN;
+        }
+        if (typeof rawValue === "string" && rawValue.trim() === "") {
+            return NaN;
+        }
+        const num = Number(rawValue);
+        if (!Number.isFinite(num)) {
+            return NaN;
+        }
+        if (normUnit === "min") {
+            return Math.round(num * 60 * 10000) / 10000;
+        }
+        return num;
+    }
+
+    function splitSecondsForUnitInput(seconds) {
+        const sec = Number(seconds);
+        if (!Number.isFinite(sec) || sec < 0) {
+            return { value: "", unit: "sec" };
+        }
+        if (sec >= 60 && Math.abs(sec % 60) < 1e-6) {
+            return { value: String(Math.round(sec / 60)), unit: "min" };
+        }
+        return { value: formatCleanDecimal(sec), unit: "sec" };
+    }
+
+    function convertDurationInputBetweenUnits(rawValue, fromUnit, toUnit) {
+        const srcUnit = normalizeDurationUnit(fromUnit);
+        const dstUnit = normalizeDurationUnit(toUnit);
+        const cleaned = String(rawValue === undefined || rawValue === null ? "" : rawValue).trim();
+        if (srcUnit === dstUnit || cleaned === "") {
+            return cleaned;
+        }
+        const sec = convertDurationToSeconds(cleaned, srcUnit);
+        if (!Number.isFinite(sec)) {
+            return cleaned;
+        }
+        if (dstUnit === "min") {
+            return formatCleanDecimal(sec / 60);
+        }
+        return formatCleanDecimal(sec);
+    }
+
+    function clampWatcherSliderSec(seconds) {
+        const sec = Number(seconds);
+        if (!Number.isFinite(sec)) {
+            return WATCHER_SLIDER_MIN_SEC;
+        }
+        return Math.min(WATCHER_SLIDER_MAX_SEC, Math.max(WATCHER_SLIDER_MIN_SEC, sec));
+    }
+
+    function formatDurationShort(seconds) {
+        const sec = Number(seconds);
+        if (seconds === "" || seconds === null || seconds === undefined || !Number.isFinite(sec) || sec < 0) {
+            return "-";
+        }
+        if (sec === 0) {
+            return "0s";
+        }
+        if (sec < 60) {
+            return `${formatCleanDecimal(sec)}s`;
+        }
+        if (sec < 3600) {
+            let mins = Math.floor(sec / 60);
+            let rem = Math.round((sec - mins * 60) * 1000) / 1000;
+            if (rem >= 60) {
+                mins += 1;
+                rem = 0;
+            }
+            return rem > 0 ? `${mins}m ${formatCleanDecimal(rem)}s` : `${mins}m`;
+        }
+        let hours = Math.floor(sec / 3600);
+        const afterH = Math.round((sec - hours * 3600) * 1000) / 1000;
+        let mins = Math.floor(afterH / 60);
+        let rem = Math.round((afterH - mins * 60) * 1000) / 1000;
+        if (rem >= 60) {
+            mins += 1;
+            rem = 0;
+        }
+        if (mins >= 60) {
+            hours += 1;
+            mins = 0;
+        }
+        const parts = [`${hours}h`];
+        if (mins > 0) {
+            parts.push(`${mins}m`);
+        }
+        if (rem > 0) {
+            parts.push(`${formatCleanDecimal(rem)}s`);
+        }
+        return parts.join(" ");
+    }
+
+    function formatDurationWithSeconds(seconds) {
+        const shortLabel = formatDurationShort(seconds);
+        if (shortLabel === "-") {
+            return "-";
+        }
+        const sec = Number(seconds);
+        if (sec < 60) {
+            return shortLabel;
+        }
+        return `${shortLabel} (${formatCleanDecimal(sec)}s)`;
     }
 
     function parseSingleTime(token) {
@@ -127,40 +259,25 @@
     function validateWatcherTiming(input) {
         const errors = [];
         const rawDelay = input && input.disconnectDelay;
+        const delayUnit = (input && input.disconnectDelayUnit) || "sec";
         const rawPoll = input && input.pollInterval;
+        const pollUnit = (input && input.pollIntervalUnit) || "sec";
         const rawRetry = input && input.lockRetry;
+        const retryUnit = (input && input.lockRetryUnit) || "sec";
         const rawClones = input && input.watchClones;
 
-        const disconnectDelay = Number(rawDelay);
-        if (
-            rawDelay === "" ||
-            rawDelay === null ||
-            rawDelay === undefined ||
-            !Number.isFinite(disconnectDelay) ||
-            disconnectDelay < 0
-        ) {
+        const disconnectDelay = convertDurationToSeconds(rawDelay, delayUnit);
+        if (!Number.isFinite(disconnectDelay) || disconnectDelay < 0) {
             errors.push("Disconnect delay must be a number >= 0 seconds.");
         }
 
-        const pollInterval = Number(rawPoll);
-        if (
-            rawPoll === "" ||
-            rawPoll === null ||
-            rawPoll === undefined ||
-            !Number.isFinite(pollInterval) ||
-            pollInterval <= 0
-        ) {
+        const pollInterval = convertDurationToSeconds(rawPoll, pollUnit);
+        if (!Number.isFinite(pollInterval) || pollInterval <= 0) {
             errors.push("Poll interval must be a number > 0 seconds.");
         }
 
-        const lockRetry = Number(rawRetry);
-        if (
-            rawRetry === "" ||
-            rawRetry === null ||
-            rawRetry === undefined ||
-            !Number.isFinite(lockRetry) ||
-            lockRetry <= 0
-        ) {
+        const lockRetry = convertDurationToSeconds(rawRetry, retryUnit);
+        if (!Number.isFinite(lockRetry) || lockRetry <= 0) {
             errors.push("Lock retry interval must be a number > 0 seconds.");
         }
 
@@ -603,8 +720,17 @@
     }
 
     return {
+        WATCHER_SLIDER_MIN_SEC,
+        WATCHER_SLIDER_MAX_SEC,
         parseScheduleTimes,
         formatSystemdOnCalendar,
+        normalizeDurationUnit,
+        convertDurationToSeconds,
+        splitSecondsForUnitInput,
+        convertDurationInputBetweenUnits,
+        clampWatcherSliderSec,
+        formatDurationShort,
+        formatDurationWithSeconds,
         validateWatcherTiming,
         classifyThinpoolPercent,
         formatRelativeTime,

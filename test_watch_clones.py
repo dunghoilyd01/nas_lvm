@@ -206,6 +206,41 @@ class WatcherStateMachineTests(unittest.TestCase):
         watcher.step()
         self.assertEqual(len(attempts), 1)
 
+    def test_fifteen_minute_disconnect_delay_and_duration_formatting(self):
+        self.assertEqual(wc.format_duration_sec(5.0), "5.0s")
+        self.assertEqual(wc.format_duration_sec(90.0), "90.0s (1m 30s)")
+        self.assertEqual(wc.format_duration_sec(900.0), "900.0s (15m)")
+
+        clock = FakeClock()
+        cfg = self._make_cfg(clones=("lv_game_pc1",), debounce=900.0)
+        current = {"lv_game_pc1": ["iqn.pc1/tpg1 (dynamic:iqn.win1)"]}
+        refreshes: list[str] = []
+        logs: list[str] = []
+
+        watcher = wc.CloneDisconnectWatcher(
+            cfg,
+            query_fn=lambda _c: dict(current),
+            refresh_fn=lambda _c, lv: (refreshes.append(lv) or "OK"),
+            clock_fn=clock,
+            logger_fn=logs.append,
+        )
+
+        watcher.step()
+        current["lv_game_pc1"] = []
+        clock.advance(2.0)
+        watcher.step()
+        self.assertTrue(any("900.0s (15m)" in msg for msg in logs))
+
+        # Still waiting at 14m 59s (899s elapsed)
+        clock.advance(899.0)
+        self.assertEqual(watcher.step(), [])
+        self.assertEqual(refreshes, [])
+
+        # Refresh fires once 15m (900s) has elapsed
+        clock.advance(1.0)
+        self.assertEqual(watcher.step(), [("lv_game_pc1", "OK")])
+        self.assertEqual(refreshes, ["lv_game_pc1"])
+
 
 class SessionQueryAndLockTests(unittest.TestCase):
     def test_query_clone_sessions_lio_detects_active_tpg(self):

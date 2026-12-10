@@ -214,6 +214,64 @@
                   <dd id="watcher-card-retry">-</dd>
                 </div>
               </dl>
+              <div class="watcher-quick-adjust">
+                <div class="watcher-slider-header">
+                  <label for="watcher-card-delay-range" class="form-label">
+                    Refresh Delay (5s &ndash; 15m)
+                  </label>
+                  <div class="pill-group">
+                    <span id="watcher-card-dirty-badge" class="pill pill-warn" hidden>Unsaved</span>
+                    <span id="watcher-card-slider-value" class="pill pill-info">5s</span>
+                  </div>
+                </div>
+                <input
+                  id="watcher-card-delay-range"
+                  type="range"
+                  min="5"
+                  max="900"
+                  step="5"
+                  value="5"
+                  class="range-slider"
+                  aria-label="Disconnect delay slider from 5 seconds to 15 minutes"
+                >
+                <div class="range-scale" aria-hidden="true">
+                  <span>5s</span>
+                  <span>5m</span>
+                  <span>10m</span>
+                  <span>15m</span>
+                </div>
+                <div class="watcher-presets" role="group" aria-label="Quick disconnect delay presets">
+                  <button type="button" class="btn btn-preset" data-watcher-card-preset="5">5s</button>
+                  <button type="button" class="btn btn-preset" data-watcher-card-preset="30">30s</button>
+                  <button type="button" class="btn btn-preset" data-watcher-card-preset="60">1m</button>
+                  <button type="button" class="btn btn-preset" data-watcher-card-preset="300">5m</button>
+                  <button type="button" class="btn btn-preset" data-watcher-card-preset="600">10m</button>
+                  <button type="button" class="btn btn-preset" data-watcher-card-preset="900">15m</button>
+                </div>
+                <div class="watcher-card-custom-row">
+                  <input
+                    id="watcher-card-delay-input"
+                    type="number"
+                    min="0"
+                    step="any"
+                    class="form-control form-control-sm"
+                    value="5"
+                    aria-label="Quick disconnect delay value"
+                  >
+                  <select
+                    id="watcher-card-delay-unit"
+                    class="form-control form-control-sm"
+                    aria-label="Quick disconnect delay unit"
+                  >
+                    <option value="sec">sec</option>
+                    <option value="min">min</option>
+                  </select>
+                  <button id="btn-watcher-card-apply" type="button" class="btn btn-sm btn-primary" disabled>
+                    Apply
+                  </button>
+                </div>
+                <p id="watcher-card-validation-msg" class="validation-msg watcher-card-validation"></p>
+              </div>
               <div class="btn-row">
                 <button id="btn-watcher-card-primary" type="button" class="btn btn-sm btn-secondary">
                   Start
@@ -924,27 +982,76 @@
             </div>
             <div class="card-body">
               <div class="form-row">
-                <label for="watch-disconnect-delay" class="form-label">
-                  Disconnect Delay (<code>DISCONNECT_DELAY_SEC</code>, seconds &ge; 0)
-                </label>
-                <input id="watch-disconnect-delay" type="number" min="0" step="0.5" class="form-control" value="5">
-                <p class="helper-text">Wait duration after an iSCSI client logs out before refreshing its clone.</p>
+                <div class="watcher-slider-header">
+                  <label for="watch-disconnect-delay" class="form-label">
+                    Disconnect Delay (<code>DISCONNECT_DELAY_SEC</code>, 5s &ndash; 15m presets or custom &ge; 0)
+                  </label>
+                  <span id="watch-delay-badge" class="pill pill-info">5s</span>
+                </div>
+                <div class="watcher-presets" role="group" aria-label="Disconnect delay presets">
+                  <button type="button" class="btn btn-preset" data-watch-preset="5">5s</button>
+                  <button type="button" class="btn btn-preset" data-watch-preset="15">15s</button>
+                  <button type="button" class="btn btn-preset" data-watch-preset="30">30s</button>
+                  <button type="button" class="btn btn-preset" data-watch-preset="60">1m</button>
+                  <button type="button" class="btn btn-preset" data-watch-preset="180">3m</button>
+                  <button type="button" class="btn btn-preset" data-watch-preset="300">5m</button>
+                  <button type="button" class="btn btn-preset" data-watch-preset="600">10m</button>
+                  <button type="button" class="btn btn-preset" data-watch-preset="900">15m</button>
+                </div>
+                <input
+                  id="watch-disconnect-delay-range"
+                  type="range"
+                  min="5"
+                  max="900"
+                  step="5"
+                  value="5"
+                  class="range-slider"
+                  aria-label="Disconnect delay slider from 5 seconds to 15 minutes"
+                >
+                <div class="range-scale" aria-hidden="true">
+                  <span>5s</span>
+                  <span>5m</span>
+                  <span>10m</span>
+                  <span>15m</span>
+                </div>
+                <div class="inline-input-row">
+                  <input id="watch-disconnect-delay" type="number" min="0" step="any" class="form-control" value="5">
+                  <select id="watch-disconnect-delay-unit" class="form-control form-control-sm" aria-label="Disconnect delay unit">
+                    <option value="sec">seconds</option>
+                    <option value="min">minutes</option>
+                  </select>
+                </div>
+                <p id="watch-disconnect-delay-preview" class="helper-text">
+                  Wait duration after an iSCSI client logs out before refreshing its clone (effective: 5s).
+                </p>
               </div>
 
               <div class="form-row">
                 <label for="watch-poll-interval" class="form-label">
-                  Poll Interval (<code>POLL_INTERVAL_SEC</code>, seconds &gt; 0)
+                  Poll Interval (<code>POLL_INTERVAL_SEC</code>, &gt; 0)
                 </label>
-                <input id="watch-poll-interval" type="number" min="0.5" step="0.5" class="form-control" value="2">
-                <p class="helper-text">How frequently iSCSI session states are polled.</p>
+                <div class="inline-input-row">
+                  <input id="watch-poll-interval" type="number" min="0.5" step="any" class="form-control" value="2">
+                  <select id="watch-poll-interval-unit" class="form-control form-control-sm" aria-label="Poll interval unit">
+                    <option value="sec">seconds</option>
+                    <option value="min">minutes</option>
+                  </select>
+                </div>
+                <p id="watch-poll-interval-preview" class="helper-text">How frequently iSCSI session states are polled.</p>
               </div>
 
               <div class="form-row">
                 <label for="watch-lock-retry" class="form-label">
-                  Lock Retry Interval (<code>LOCK_RETRY_SEC</code>, seconds &gt; 0)
+                  Lock Retry Interval (<code>LOCK_RETRY_SEC</code>, &gt; 0)
                 </label>
-                <input id="watch-lock-retry" type="number" min="1" step="1" class="form-control" value="15">
-                <p class="helper-text">Retry delay when a game update holds the shared lock.</p>
+                <div class="inline-input-row">
+                  <input id="watch-lock-retry" type="number" min="0.5" step="any" class="form-control" value="15">
+                  <select id="watch-lock-retry-unit" class="form-control form-control-sm" aria-label="Lock retry interval unit">
+                    <option value="sec">seconds</option>
+                    <option value="min">minutes</option>
+                  </select>
+                </div>
+                <p id="watch-lock-retry-preview" class="helper-text">Retry delay when a game update holds the shared lock.</p>
               </div>
 
               <div class="form-row">

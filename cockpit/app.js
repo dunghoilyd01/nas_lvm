@@ -35,6 +35,11 @@
         scheduleFormAutoRefresh: true,
 
         watcherDirty: false,
+        watcherCardDirty: false,
+        watcherCardDelayUnit: "sec",
+        watchDelayUnit: "sec",
+        watchPollUnit: "sec",
+        watchRetryUnit: "sec",
 
         logFiles: [],
         journalStream: null,
@@ -155,6 +160,9 @@
             "pool-meta-text", "pool-meta-progress", "pool-limit-note",
             "watcher-card-active-badge", "watcher-card-enabled-badge",
             "watcher-card-delay", "watcher-card-poll", "watcher-card-retry",
+            "watcher-card-dirty-badge", "watcher-card-slider-value",
+            "watcher-card-delay-range", "watcher-card-delay-input", "watcher-card-delay-unit",
+            "btn-watcher-card-apply", "watcher-card-validation-msg",
             "btn-watcher-card-primary", "btn-watcher-card-restart", "btn-watcher-card-settings",
             "btn-clones-force-refresh", "btn-clones-dry-refresh", "clones-tbody",
             "phase-hoyo", "phase-steam", "phase-fco", "opt-clone-refresh-mode",
@@ -170,8 +178,11 @@
             "btn-sched-default-times", "sched-validation-msg", "sched-oncalendar-preview",
             "sched-tz-note", "sched-auto-refresh", "btn-sched-save",
             "btn-sched-install", "btn-sched-toggle-enable", "btn-sched-reset",
-            "watcher-dirty-badge", "watch-disconnect-delay", "watch-poll-interval",
-            "watch-lock-retry", "watch-clones-input", "watch-validation-msg",
+            "watcher-dirty-badge", "watch-delay-badge", "watch-disconnect-delay-range",
+            "watch-disconnect-delay", "watch-disconnect-delay-unit", "watch-disconnect-delay-preview",
+            "watch-poll-interval", "watch-poll-interval-unit", "watch-poll-interval-preview",
+            "watch-lock-retry", "watch-lock-retry-unit", "watch-lock-retry-preview",
+            "watch-clones-input", "watch-validation-msg",
             "btn-watch-save", "btn-watch-install", "btn-watch-start", "btn-watch-stop",
             "btn-watch-restart", "btn-watch-toggle-enable", "btn-watch-defaults", "btn-watch-reset",
             "sys-paths-grid",
@@ -444,6 +455,9 @@
                 if (!state.watcherDirty) {
                     syncWatcherFormFromStatus();
                 }
+                if (!state.watcherCardDirty) {
+                    syncWatcherCardFromStatus();
+                }
                 renderAll();
                 if (state.activeTab === "updates" && dom["log-source-select"].value === "active") {
                     syncActiveLogFollowState();
@@ -600,9 +614,10 @@
             setPill(dom["watcher-card-active-badge"], "not installed", "neutral");
             setPill(dom["watcher-card-enabled-badge"], "disabled", "neutral");
         }
-        dom["watcher-card-delay"].textContent = `${w.disconnect_delay_sec}s`;
-        dom["watcher-card-poll"].textContent = `${w.poll_interval_sec}s`;
-        dom["watcher-card-retry"].textContent = `${w.lock_retry_sec}s`;
+        dom["watcher-card-delay"].textContent = H.formatDurationWithSeconds(w.disconnect_delay_sec);
+        dom["watcher-card-poll"].textContent = H.formatDurationWithSeconds(w.poll_interval_sec);
+        dom["watcher-card-retry"].textContent = H.formatDurationWithSeconds(w.lock_retry_sec);
+        renderWatcherCardQuickControls(st, canEdit);
 
         const primaryBtn = dom["btn-watcher-card-primary"];
         if (!watcherUnit.installed) {
@@ -2898,14 +2913,99 @@
         }
     }
 
+    function applySecondsToDurationInputs(inputEl, unitEl, seconds) {
+        const split = H.splitSecondsForUnitInput(seconds);
+        inputEl.value = split.value;
+        unitEl.value = split.unit;
+        return split.unit;
+    }
+
+    function syncPresetButtons(attrName, currentSec, isValid) {
+        const buttons = document.querySelectorAll(`[${attrName}]`);
+        for (const btn of buttons) {
+            const targetSec = Number(btn.getAttribute(attrName));
+            const active =
+                isValid && Number.isFinite(targetSec) && Math.abs(targetSec - currentSec) < 1e-6;
+            btn.classList.toggle("is-active", active);
+        }
+    }
+
+    function syncWatcherCardFromStatus() {
+        if (!state.status || !state.status.watcher) {
+            return;
+        }
+        const sec = Number(state.status.watcher.disconnect_delay_sec);
+        state.watcherCardDelayUnit = applySecondsToDurationInputs(
+            dom["watcher-card-delay-input"],
+            dom["watcher-card-delay-unit"],
+            sec
+        );
+    }
+
+    function readWatcherCardDelayState() {
+        const rawVal = dom["watcher-card-delay-input"].value;
+        const unit = dom["watcher-card-delay-unit"].value || "sec";
+        const sec = H.convertDurationToSeconds(rawVal, unit);
+        const valid = Number.isFinite(sec) && sec >= 0;
+        const savedSec =
+            state.status && state.status.watcher
+                ? Number(state.status.watcher.disconnect_delay_sec)
+                : null;
+        const changed = valid && savedSec !== null && Math.abs(sec - savedSec) > 1e-6;
+        return { rawVal, unit, sec, valid, changed };
+    }
+
+    function renderWatcherCardQuickControls(_st, canEdit) {
+        const info = readWatcherCardDelayState();
+        dom["watcher-card-delay-range"].value = String(
+            H.clampWatcherSliderSec(info.valid ? info.sec : 5)
+        );
+        setPill(
+            dom["watcher-card-slider-value"],
+            info.valid ? H.formatDurationWithSeconds(info.sec) : "Invalid",
+            info.valid ? "info" : "danger"
+        );
+        syncPresetButtons("data-watcher-card-preset", info.sec, info.valid);
+
+        const showDirty = info.changed || (state.watcherCardDirty && !info.valid);
+        dom["watcher-card-dirty-badge"].hidden = !showDirty;
+
+        const msgEl = dom["watcher-card-validation-msg"];
+        if (!info.valid) {
+            msgEl.textContent = "Disconnect delay must be >= 0 seconds.";
+            msgEl.className = "validation-msg watcher-card-validation is-error";
+        } else if (info.sec < H.WATCHER_SLIDER_MIN_SEC || info.sec > H.WATCHER_SLIDER_MAX_SEC) {
+            msgEl.textContent = `Custom delay: ${H.formatDurationWithSeconds(info.sec)}`;
+            msgEl.className = "validation-msg watcher-card-validation is-ok";
+        } else {
+            msgEl.textContent = "";
+            msgEl.className = "validation-msg watcher-card-validation";
+        }
+
+        dom["btn-watcher-card-apply"].disabled =
+            !canEdit || state.busyAction || !info.valid || !info.changed;
+    }
+
     function syncWatcherFormFromStatus() {
         if (!state.status || !state.status.watcher) {
             return;
         }
         const w = state.status.watcher;
-        dom["watch-disconnect-delay"].value = String(w.disconnect_delay_sec);
-        dom["watch-poll-interval"].value = String(w.poll_interval_sec);
-        dom["watch-lock-retry"].value = String(w.lock_retry_sec);
+        state.watchDelayUnit = applySecondsToDurationInputs(
+            dom["watch-disconnect-delay"],
+            dom["watch-disconnect-delay-unit"],
+            w.disconnect_delay_sec
+        );
+        state.watchPollUnit = applySecondsToDurationInputs(
+            dom["watch-poll-interval"],
+            dom["watch-poll-interval-unit"],
+            w.poll_interval_sec
+        );
+        state.watchRetryUnit = applySecondsToDurationInputs(
+            dom["watch-lock-retry"],
+            dom["watch-lock-retry-unit"],
+            w.lock_retry_sec
+        );
         dom["watch-clones-input"].value = w.watch_clones_csv || "lv_game_pc1,lv_game_pc2,lv_game_pc3";
         validateWatcherEditor();
     }
@@ -2913,17 +3013,48 @@
     function getWatcherFormValues() {
         return {
             disconnectDelay: dom["watch-disconnect-delay"].value,
+            disconnectDelayUnit: dom["watch-disconnect-delay-unit"].value,
             pollInterval: dom["watch-poll-interval"].value,
+            pollIntervalUnit: dom["watch-poll-interval-unit"].value,
             lockRetry: dom["watch-lock-retry"].value,
+            lockRetryUnit: dom["watch-lock-retry-unit"].value,
             watchClones: dom["watch-clones-input"].value,
         };
     }
 
     function validateWatcherEditor() {
         const res = H.validateWatcherTiming(getWatcherFormValues());
+        const delaySec = res.normalized.disconnectDelay;
+        const delayValid = Number.isFinite(delaySec) && delaySec >= 0;
+        dom["watch-disconnect-delay-range"].value = String(
+            H.clampWatcherSliderSec(delayValid ? delaySec : 5)
+        );
+        setPill(
+            dom["watch-delay-badge"],
+            delayValid ? H.formatDurationWithSeconds(delaySec) : "Invalid",
+            delayValid ? "info" : "danger"
+        );
+        syncPresetButtons("data-watch-preset", delaySec, delayValid);
+
+        dom["watch-disconnect-delay-preview"].textContent = delayValid
+            ? `Wait duration after an iSCSI client logs out before refreshing its clone (effective: ${H.formatDurationWithSeconds(delaySec)}).`
+            : "Wait duration after an iSCSI client logs out before refreshing its clone (invalid value).";
+
+        const pollSec = res.normalized.pollInterval;
+        dom["watch-poll-interval-preview"].textContent =
+            Number.isFinite(pollSec) && pollSec > 0
+                ? `How frequently iSCSI session states are polled (effective: ${H.formatDurationWithSeconds(pollSec)}).`
+                : "How frequently iSCSI session states are polled (invalid value).";
+
+        const retrySec = res.normalized.lockRetry;
+        dom["watch-lock-retry-preview"].textContent =
+            Number.isFinite(retrySec) && retrySec > 0
+                ? `Retry delay when a game update holds the shared lock (effective: ${H.formatDurationWithSeconds(retrySec)}).`
+                : "Retry delay when a game update holds the shared lock (invalid value).";
+
         const msgEl = dom["watch-validation-msg"];
         if (res.ok) {
-            msgEl.textContent = `Valid (${res.normalized.watchClones.length} clone(s) watched)`;
+            msgEl.textContent = `Valid (Delay: ${H.formatDurationWithSeconds(delaySec)}, Poll: ${H.formatDurationShort(pollSec)}, Retry: ${H.formatDurationShort(retrySec)}, ${res.normalized.watchClones.length} clone(s) watched)`;
             msgEl.className = "validation-msg is-ok";
         } else {
             msgEl.textContent = res.errors.join(" ");
@@ -3117,9 +3248,39 @@
         await execute();
     }
 
-    async function handleSaveWatcher(action) {
+    async function handleApplyWatcherCardDelay() {
+        const info = readWatcherCardDelayState();
+        if (!info.valid) {
+            if (state.status) {
+                renderTabClones(state.status);
+            }
+            showToast("Disconnect delay must be >= 0 seconds.", "error");
+            return;
+        }
+        await runMutatingAction(
+            "Watcher Delay",
+            ["save-watcher", "--action", "save", "--disconnect-delay", String(info.sec)],
+            (payload) => {
+                state.watcherCardDirty = false;
+                const durText = H.formatDurationWithSeconds(info.sec);
+                if (payload && payload.restarted) {
+                    showToast(`Disconnect delay updated to ${durText} and watcher restarted.`, "ok");
+                } else {
+                    showToast(`Disconnect delay saved (${durText}).`, "ok");
+                }
+            }
+        );
+    }
+
+    async function handleSaveWatcher(action, options) {
+        const opts = options || {};
         const vals = getWatcherFormValues();
-        if (action === "save" || action === "install") {
+        const shouldSendConfig =
+            action === "save" ||
+            action === "install" ||
+            (Boolean(opts.applySettingsIfDirty) && state.watcherDirty);
+
+        if (shouldSendConfig) {
             const check = H.validateWatcherTiming(vals);
             if (!check.ok) {
                 validateWatcherEditor();
@@ -3128,8 +3289,10 @@
             }
         }
         const args = ["save-watcher", "--action", action];
-        if (action === "save" || action === "install") {
+        let savedDelaySec = null;
+        if (shouldSendConfig) {
             const check = H.validateWatcherTiming(vals);
+            savedDelaySec = check.normalized.disconnectDelay;
             args.push(
                 "--disconnect-delay",
                 String(check.normalized.disconnectDelay),
@@ -3143,11 +3306,21 @@
         }
 
         const execute = () =>
-            runMutatingAction(`Watcher (${action})`, args, () => {
-                if (action === "save" || action === "install") {
+            runMutatingAction(`Watcher (${action})`, args, (payload) => {
+                if (shouldSendConfig) {
                     state.watcherDirty = false;
+                    state.watcherCardDirty = false;
                 }
-                showToast(`Clone watcher action '${action}' completed.`, "ok");
+                if (action === "save" && savedDelaySec !== null) {
+                    const durText = H.formatDurationWithSeconds(savedDelaySec);
+                    if (payload && payload.restarted) {
+                        showToast(`Saved watcher timing (${durText}) and restarted watcher.`, "ok");
+                    } else {
+                        showToast(`Saved watcher timing (${durText}).`, "ok");
+                    }
+                } else {
+                    showToast(`Clone watcher action '${action}' completed.`, "ok");
+                }
             });
 
         if (action === "stop" || action === "disable" || action === "remove") {
@@ -3706,8 +3879,77 @@
         dom["btn-clones-dry-refresh"].addEventListener("click", () => {
             confirmForceRefresh(null, true);
         });
+        dom["watcher-card-delay-range"].addEventListener("input", () => {
+            const sec = Number(dom["watcher-card-delay-range"].value);
+            state.watcherCardDelayUnit = applySecondsToDurationInputs(
+                dom["watcher-card-delay-input"],
+                dom["watcher-card-delay-unit"],
+                sec
+            );
+            state.watcherCardDirty = readWatcherCardDelayState().changed;
+            if (state.status) {
+                renderWatcherCardQuickControls(state.status, hasAdminAccess());
+            }
+        });
+        dom["watcher-card-delay-input"].addEventListener("input", () => {
+            const info = readWatcherCardDelayState();
+            state.watcherCardDirty = info.changed || !info.valid;
+            if (state.status) {
+                renderWatcherCardQuickControls(state.status, hasAdminAccess());
+            }
+        });
+        dom["watcher-card-delay-unit"].addEventListener("change", () => {
+            const nextUnit = dom["watcher-card-delay-unit"].value || "sec";
+            dom["watcher-card-delay-input"].value = H.convertDurationInputBetweenUnits(
+                dom["watcher-card-delay-input"].value,
+                state.watcherCardDelayUnit,
+                nextUnit
+            );
+            state.watcherCardDelayUnit = nextUnit;
+            const info = readWatcherCardDelayState();
+            state.watcherCardDirty = info.changed || !info.valid;
+            if (state.status) {
+                renderWatcherCardQuickControls(state.status, hasAdminAccess());
+            }
+        });
+        for (const presetBtn of document.querySelectorAll("[data-watcher-card-preset]")) {
+            presetBtn.addEventListener("click", () => {
+                const sec = Number(presetBtn.getAttribute("data-watcher-card-preset"));
+                state.watcherCardDelayUnit = applySecondsToDurationInputs(
+                    dom["watcher-card-delay-input"],
+                    dom["watcher-card-delay-unit"],
+                    sec
+                );
+                state.watcherCardDirty = readWatcherCardDelayState().changed;
+                if (state.status) {
+                    renderWatcherCardQuickControls(state.status, hasAdminAccess());
+                }
+            });
+        }
+        dom["btn-watcher-card-apply"].addEventListener("click", () => {
+            handleApplyWatcherCardDelay();
+        });
         dom["btn-watcher-card-primary"].addEventListener("click", () => {
             const action = dom["btn-watcher-card-primary"].dataset.action || "start";
+            if (action === "install" && state.watcherCardDirty) {
+                const info = readWatcherCardDelayState();
+                if (!info.valid) {
+                    showToast("Disconnect delay must be >= 0 seconds.", "error");
+                    return;
+                }
+                runMutatingAction(
+                    "Watcher (install)",
+                    ["save-watcher", "--action", "install", "--disconnect-delay", String(info.sec)],
+                    () => {
+                        state.watcherCardDirty = false;
+                        showToast(
+                            `Installed & enabled watcher (disconnect delay: ${H.formatDurationWithSeconds(info.sec)}).`,
+                            "ok"
+                        );
+                    }
+                );
+                return;
+            }
             handleSaveWatcher(action);
         });
         dom["btn-watcher-card-restart"].addEventListener("click", () => {
@@ -3833,20 +4075,58 @@
         });
 
         // Tab 3 watcher controls
+        function refreshWatcherSettingsView() {
+            state.watcherDirty = true;
+            if (state.status) {
+                renderTabSettings(state.status);
+            } else {
+                validateWatcherEditor();
+            }
+        }
+
+        dom["watch-disconnect-delay-range"].addEventListener("input", () => {
+            const sec = Number(dom["watch-disconnect-delay-range"].value);
+            state.watchDelayUnit = applySecondsToDurationInputs(
+                dom["watch-disconnect-delay"],
+                dom["watch-disconnect-delay-unit"],
+                sec
+            );
+            refreshWatcherSettingsView();
+        });
+        for (const presetBtn of document.querySelectorAll("[data-watch-preset]")) {
+            presetBtn.addEventListener("click", () => {
+                const sec = Number(presetBtn.getAttribute("data-watch-preset"));
+                state.watchDelayUnit = applySecondsToDurationInputs(
+                    dom["watch-disconnect-delay"],
+                    dom["watch-disconnect-delay-unit"],
+                    sec
+                );
+                refreshWatcherSettingsView();
+            });
+        }
+        for (const [inputId, unitId, stateKey] of [
+            ["watch-disconnect-delay", "watch-disconnect-delay-unit", "watchDelayUnit"],
+            ["watch-poll-interval", "watch-poll-interval-unit", "watchPollUnit"],
+            ["watch-lock-retry", "watch-lock-retry-unit", "watchRetryUnit"],
+        ]) {
+            dom[unitId].addEventListener("change", () => {
+                const nextUnit = dom[unitId].value || "sec";
+                dom[inputId].value = H.convertDurationInputBetweenUnits(
+                    dom[inputId].value,
+                    state[stateKey],
+                    nextUnit
+                );
+                state[stateKey] = nextUnit;
+                refreshWatcherSettingsView();
+            });
+        }
         for (const inputId of [
             "watch-disconnect-delay",
             "watch-poll-interval",
             "watch-lock-retry",
             "watch-clones-input",
         ]) {
-            dom[inputId].addEventListener("input", () => {
-                state.watcherDirty = true;
-                if (state.status) {
-                    renderTabSettings(state.status);
-                } else {
-                    validateWatcherEditor();
-                }
-            });
+            dom[inputId].addEventListener("input", refreshWatcherSettingsView);
         }
         dom["btn-watch-save"].addEventListener("click", () => {
             handleSaveWatcher("save");
@@ -3855,28 +4135,36 @@
             handleSaveWatcher("install");
         });
         dom["btn-watch-start"].addEventListener("click", () => {
-            handleSaveWatcher("start");
+            handleSaveWatcher("start", { applySettingsIfDirty: true });
         });
         dom["btn-watch-stop"].addEventListener("click", () => {
             handleSaveWatcher("stop");
         });
         dom["btn-watch-restart"].addEventListener("click", () => {
-            handleSaveWatcher("restart");
+            handleSaveWatcher("restart", { applySettingsIfDirty: true });
         });
         dom["btn-watch-toggle-enable"].addEventListener("click", () => {
-            handleSaveWatcher(dom["btn-watch-toggle-enable"].dataset.action || "enable");
+            const action = dom["btn-watch-toggle-enable"].dataset.action || "enable";
+            handleSaveWatcher(action, { applySettingsIfDirty: action === "enable" });
         });
         dom["btn-watch-defaults"].addEventListener("click", () => {
-            dom["watch-disconnect-delay"].value = "5";
-            dom["watch-poll-interval"].value = "2";
-            dom["watch-lock-retry"].value = "15";
+            state.watchDelayUnit = applySecondsToDurationInputs(
+                dom["watch-disconnect-delay"],
+                dom["watch-disconnect-delay-unit"],
+                5
+            );
+            state.watchPollUnit = applySecondsToDurationInputs(
+                dom["watch-poll-interval"],
+                dom["watch-poll-interval-unit"],
+                2
+            );
+            state.watchRetryUnit = applySecondsToDurationInputs(
+                dom["watch-lock-retry"],
+                dom["watch-lock-retry-unit"],
+                15
+            );
             dom["watch-clones-input"].value = "lv_game_pc1,lv_game_pc2,lv_game_pc3";
-            state.watcherDirty = true;
-            if (state.status) {
-                renderTabSettings(state.status);
-            } else {
-                validateWatcherEditor();
-            }
+            refreshWatcherSettingsView();
         });
         dom["btn-watch-reset"].addEventListener("click", () => {
             state.watcherDirty = false;

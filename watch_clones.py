@@ -98,6 +98,24 @@ def log_msg(message: str) -> None:
         print(f"[{stamp}] {line}", flush=True)
 
 
+def format_duration_sec(seconds: float) -> str:
+    """Format seconds concisely, adding a minutes/hours breakdown for delays >= 60s."""
+    base = f"{seconds:.1f}s"
+    if seconds < 60:
+        return base
+    total_sec = int(round(seconds))
+    hours, rem = divmod(total_sec, 3600)
+    mins, secs = divmod(rem, 60)
+    parts: list[str] = []
+    if hours:
+        parts.append(f"{hours}h")
+    if mins:
+        parts.append(f"{mins}m")
+    if secs or not parts:
+        parts.append(f"{secs}s")
+    return f"{base} ({' '.join(parts)})"
+
+
 def query_all_clone_sessions(cfg: WatcherConfig) -> dict[str, list[str]]:
     """Query active iSCSI sessions for all configured clones via `clone_serving`."""
     return cs.query_all_clone_sessions(cfg.vg, cfg.clones)
@@ -251,8 +269,8 @@ class CloneDisconnectWatcher:
                 st.disconnected_at = now
                 st.next_retry_at = None
                 self.log(
-                    f"[WATCH] {clone_lv} disconnected; waiting {self.cfg.debounce_sec:.1f}s "
-                    "before refreshing."
+                    f"[WATCH] {clone_lv} disconnected; waiting "
+                    f"{format_duration_sec(self.cfg.debounce_sec)} before refreshing."
                 )
             elif st.state == "DISCONNECTING":
                 assert st.disconnected_at is not None
@@ -449,7 +467,8 @@ def main(argv: list[str] | None = None) -> int:
     log_msg(
         f"[WATCH] Starting NAS clone disconnect watcher "
         f"(vg={cfg.vg}, clones={','.join(cfg.clones)}, "
-        f"poll={cfg.poll_interval}s, disconnect_delay={cfg.debounce_sec}s, dry_run={cfg.dry_run})"
+        f"poll={cfg.poll_interval}s, disconnect_delay={format_duration_sec(cfg.debounce_sec)}, "
+        f"dry_run={cfg.dry_run})"
     )
 
     watcher = CloneDisconnectWatcher(cfg)

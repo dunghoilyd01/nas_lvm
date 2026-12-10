@@ -1070,6 +1070,85 @@ select:focus-visible {
   margin-top: 12px;
 }
 
+.inline-input-row .form-control-sm {
+  flex: 0 0 auto;
+  width: auto;
+}
+
+.watcher-quick-adjust {
+  padding-top: 10px;
+  border-top: 1px solid var(--border-color);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.watcher-slider-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.range-slider {
+  width: 100%;
+  accent-color: var(--accent);
+  cursor: pointer;
+  margin: 2px 0 0;
+}
+
+.range-scale {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--fg-secondary);
+  margin-top: -2px;
+}
+
+.watcher-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.btn-preset {
+  padding: 2px 8px;
+  font-size: 12px;
+  border-radius: 999px;
+  background-color: var(--bg-subtle);
+  border-color: var(--border-color);
+  color: var(--fg-secondary);
+}
+
+.btn-preset:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--fg-primary);
+}
+
+.btn-preset.is-active {
+  background-color: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--info-fg);
+  font-weight: 600;
+}
+
+.watcher-card-custom-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.watcher-card-custom-row input {
+  width: 88px;
+  flex: 1 1 70px;
+}
+
+.watcher-card-validation {
+  min-height: 0;
+}
+
 @media (max-width: 1024px) {
   .cards-grid-3 {
     grid-template-columns: 1fr;

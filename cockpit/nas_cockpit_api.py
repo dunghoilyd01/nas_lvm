@@ -1165,24 +1165,42 @@ def cmd_save_watcher(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any
             flags.extend(["--clones", ",".join(clones_tuple)])
         return flags
 
+    flags = _watcher_flag_args()
     output = ""
     if action == "save":
         output = _run_helper_command(
-            ["bash", str(script), "--config-only", *_watcher_flag_args()],
+            ["bash", str(script), "--config-only", *flags],
             env=env,
         )
     elif action == "install":
         output = _run_helper_command(
-            ["bash", str(script), *_watcher_flag_args()],
+            ["bash", str(script), *flags],
             env=env,
         )
     elif action == "remove":
         output = _run_helper_command(["bash", str(script), "--remove"], env=env)
     elif action in {"start", "stop", "restart"}:
-        output = _run_helper_command(
-            ["systemctl", action, WATCHER_SERVICE_UNIT],
-            env=env,
-        )
+        if action in {"start", "restart"} and flags:
+            cfg_out = _run_helper_command(
+                ["bash", str(script), "--config-only", *flags],
+                env=env,
+            )
+            already_restarted = (
+                action == "restart" and f"Restarted {WATCHER_SERVICE_UNIT}" in cfg_out
+            )
+            if already_restarted:
+                output = cfg_out
+            else:
+                svc_out = _run_helper_command(
+                    ["systemctl", action, WATCHER_SERVICE_UNIT],
+                    env=env,
+                )
+                output = "\n".join(part for part in (cfg_out, svc_out) if part)
+        else:
+            output = _run_helper_command(
+                ["systemctl", action, WATCHER_SERVICE_UNIT],
+                env=env,
+            )
     elif action == "disable":
         output = _run_helper_command(
             ["systemctl", "disable", "--now", WATCHER_SERVICE_UNIT],
@@ -1190,19 +1208,28 @@ def cmd_save_watcher(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any
         )
     elif action == "enable":
         if service_exists:
-            output = _run_helper_command(
+            cfg_out = ""
+            if flags:
+                cfg_out = _run_helper_command(
+                    ["bash", str(script), "--config-only", *flags],
+                    env=env,
+                )
+            svc_out = _run_helper_command(
                 ["systemctl", "enable", "--now", WATCHER_SERVICE_UNIT],
                 env=env,
             )
+            output = "\n".join(part for part in (cfg_out, svc_out) if part)
         else:
             output = _run_helper_command(
-                ["bash", str(script), *_watcher_flag_args()],
+                ["bash", str(script), *flags],
                 env=env,
             )
 
+    restarted = f"Restarted {WATCHER_SERVICE_UNIT}" in output or action == "restart"
     return {
         "ok": True,
         "action": action,
+        "restarted": restarted,
         "output": output,
     }
 

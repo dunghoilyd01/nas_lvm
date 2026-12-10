@@ -451,6 +451,50 @@ class TestCockpitApi(unittest.TestCase):
             self.assertFalse(bad_payload["ok"])
             self.assertEqual(bad_payload["code"], "VALIDATION_ERROR")
 
+        # Adjusting disconnect delay to 900s (15m) with restart/enable saves config cleanly
+        recorded.clear()
+        (self.systemd_dir / "nas-clone-watcher.service").write_text("[Service]\n", encoding="utf-8")
+
+        def fake_run_active(cmd: list[str], env=None, timeout=None):
+            recorded.append(list(cmd))
+            if len(cmd) >= 3 and cmd[0] == "bash" and "--config-only" in cmd:
+                return _cp(
+                    0,
+                    stdout="[+] Updated /etc/default/nas-clone-watcher.\n[+] Restarted nas-clone-watcher.service so updated settings take effect immediately.",
+                )
+            return _cp(0, stdout="ok")
+
+        with patch.object(nc, "run_capture", side_effect=fake_run_active):
+            rc_save_15m, p_save_15m = self._run_cli(
+                ["save-watcher", "--action", "save", "--disconnect-delay", "900"]
+            )
+            rc_rst_15m, p_rst_15m = self._run_cli(
+                ["save-watcher", "--action", "restart", "--disconnect-delay", "900"]
+            )
+            rc_en_15m, p_en_15m = self._run_cli(
+                ["save-watcher", "--action", "enable", "--disconnect-delay", "300"]
+            )
+
+        self.assertEqual(rc_save_15m, 0)
+        self.assertTrue(p_save_15m["restarted"])
+        self.assertEqual(rc_rst_15m, 0)
+        self.assertTrue(p_rst_15m["restarted"])
+        self.assertEqual(rc_en_15m, 0)
+        self.assertEqual(
+            recorded[0],
+            ["bash", str(REPO_DIR / "install_watcher.sh"), "--config-only", "--disconnect-delay", "900"],
+        )
+        # Active restart already happened during --config-only -> no duplicate systemctl restart
+        self.assertEqual(
+            recorded[1],
+            ["bash", str(REPO_DIR / "install_watcher.sh"), "--config-only", "--disconnect-delay", "900"],
+        )
+        self.assertEqual(
+            recorded[2],
+            ["bash", str(REPO_DIR / "install_watcher.sh"), "--config-only", "--disconnect-delay", "300"],
+        )
+        self.assertEqual(recorded[3], ["systemctl", "enable", "--now", "nas-clone-watcher.service"])
+
     def test_force_update_and_force_refresh_behaviors(self) -> None:
         recorded: list[list[str]] = []
 
