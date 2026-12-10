@@ -248,6 +248,14 @@ class _PooledHTTPSConnection(http.client.HTTPSConnection):
         raise OSError(f"Failed to connect to {self.host}:{self.port}")
 
 
+def _create_https_ssl_context() -> ssl.SSLContext:
+    ctx = ssl.create_default_context()
+    # Steam Store / Akamai edges can stall TLS handshakes that omit ALPN.
+    if getattr(ssl, "HAS_ALPN", False):
+        ctx.set_alpn_protocols(["http/1.1"])
+    return ctx
+
+
 class _HttpConnectionPool:
     """Thread-safe pool of reusable HTTP/HTTPS keep-alive connections."""
 
@@ -258,7 +266,7 @@ class _HttpConnectionPool:
         self._idle: dict[
             tuple[str, str, int], list[tuple[http.client.HTTPConnection, float]]
         ] = {}
-        self._ssl_ctx = ssl.create_default_context()
+        self._ssl_ctx = _create_https_ssl_context()
 
     def acquire(
         self,
@@ -365,7 +373,9 @@ def _http_get_json_via_urllib(url: str, timeout_sec: int) -> Any:
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        with urllib.request.urlopen(
+            req, timeout=timeout_sec, context=_HTTP_POOL._ssl_ctx
+        ) as resp:
             raw_bytes = resp.read()
             encoding = resp.headers.get("Content-Encoding", "")
     except urllib.error.HTTPError as exc:

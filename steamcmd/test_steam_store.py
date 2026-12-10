@@ -631,6 +631,13 @@ class TestSteamStore(unittest.TestCase):
             with self.assertRaises(ssl.SSLCertVerificationError):
                 conn2.connect()
 
+    def test_create_https_ssl_context_sets_alpn_http11(self) -> None:
+        with patch.object(ss.ssl, "create_default_context", return_value=MagicMock()) as mock_mk:
+            with patch.object(ss.ssl, "HAS_ALPN", True, create=True):
+                ctx = ss._create_https_ssl_context()
+        mock_mk.assert_called_once()
+        ctx.set_alpn_protocols.assert_called_once_with(["http/1.1"])
+
 
 if __name__ == "__main__":
     unittest.main()
