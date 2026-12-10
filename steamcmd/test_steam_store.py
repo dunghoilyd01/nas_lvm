@@ -613,7 +613,10 @@ class TestSteamStore(unittest.TestCase):
 
         self.assertIs(conn.sock, mock_v4_sock)
         self.assertEqual(attempts[0], (socket.AF_INET6, 2.0))
-        self.assertEqual(attempts[1], (socket.AF_INET, 12.0))
+        self.assertEqual(attempts[1][0], socket.AF_INET)
+        self.assertGreater(attempts[1][1], 0.0)
+        self.assertLessEqual(attempts[1][1], 4.0)
+        mock_v4_sock.settimeout.assert_called_with(12)
 
         # Real certificate verification error must not be swallowed for IPv4 fallback.
         conn2 = ss._PooledHTTPSConnection("store.steampowered.com", 443, timeout=12)

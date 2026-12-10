@@ -197,21 +197,40 @@ class _PooledHTTPSConnection(http.client.HTTPSConnection):
         if not infos:
             raise OSError(f"getaddrinfo returned no addresses for {self.host}:{self.port}")
 
+        has_timeout = isinstance(self.timeout, (int, float)) and self.timeout > 0
+        read_timeout = float(self.timeout) if has_timeout else 12.0
+        handshake_timeout = min(4.0, read_timeout)
+
         v6_infos = [info for info in infos if info[0] == socket.AF_INET6]
         v4_infos = [info for info in infos if info[0] == socket.AF_INET]
         if infos[0][0] == socket.AF_INET6 and v6_infos and v4_infos:
             # Probe TCP + TLS handshake together over IPv6 with a short cap so
             # broken IPv6 PMTU / blackholed handshakes fall back quickly to IPv4.
-            probe_timeout = (
-                min(2.0, float(self.timeout))
-                if isinstance(self.timeout, (int, float)) and self.timeout > 0
-                else 2.0
-            )
-            last_exc: OSError | None = None
+            ordered_attempts: list[tuple[tuple[Any, ...], float]] = [
+                (v6_infos[0], min(2.0, read_timeout)),
+                *((info, handshake_timeout) for info in v4_infos),
+                *((info, handshake_timeout) for info in v6_infos[1:]),
+            ]
+        else:
+            ordered_attempts = [(info, handshake_timeout) for info in infos]
+
+        # Bound total connect+TLS attempts across multiple DNS records so a
+        # blocked/blackholed host fails quickly instead of stacking N * timeout.
+        deadline = time.monotonic() + min(6.0, read_timeout)
+        last_exc: OSError | None = None
+        for idx, (info, per_try_timeout) in enumerate(ordered_attempts):
+            if idx > 0:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.25:
+                    break
+                attempt_timeout = min(per_try_timeout, remaining)
+            else:
+                attempt_timeout = per_try_timeout
+
             try:
                 sock = _connect_and_wrap_tls(
-                    v6_infos[0],
-                    probe_timeout,
+                    info,
+                    attempt_timeout,
                     self.source_address,
                     self._context,
                     self.host,
@@ -224,25 +243,9 @@ class _PooledHTTPSConnection(http.client.HTTPSConnection):
             except OSError as exc:
                 last_exc = exc
 
-            for info in v4_infos + v6_infos[1:]:
-                try:
-                    self.sock = _connect_and_wrap_tls(
-                        info,
-                        self.timeout,
-                        self.source_address,
-                        self._context,
-                        self.host,
-                    )
-                    return
-                except ssl.SSLCertVerificationError:
-                    raise
-                except OSError as exc:
-                    last_exc = exc
-
-            if last_exc is not None:
-                raise last_exc
-
-        super().connect()
+        if last_exc is not None:
+            raise last_exc
+        raise OSError(f"Failed to connect to {self.host}:{self.port}")
 
 
 class _HttpConnectionPool:
