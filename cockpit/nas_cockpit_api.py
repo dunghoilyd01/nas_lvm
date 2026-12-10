@@ -137,6 +137,7 @@ class ApiPaths:
     mount_dir: Path
     run_as_user: str
     python_bin: str
+    master_lio_backup: Path = cs.DEFAULT_MASTER_LIO_BACKUP_FILE
 
     @classmethod
     def from_env(cls) -> ApiPaths:
@@ -164,6 +165,12 @@ class ApiPaths:
             ),
             run_as_user=nc.resolve_default_run_as(),
             python_bin=sys.executable or "/usr/bin/python3",
+            master_lio_backup=Path(
+                nc.resolve_env_value(
+                    "NAS_MASTER_LIO_BACKUP",
+                    str(cs.DEFAULT_MASTER_LIO_BACKUP_FILE),
+                )
+            ),
         )
 
 
@@ -773,12 +780,66 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
         run_as_user=paths.run_as_user,
     )
     try:
+        master_iscsi = cs.get_master_iscsi_status(
+            paths.vg,
+            paths.master_lv,
+            backup_file=paths.master_lio_backup,
+        )
+    except Exception as exc:
+        config_warnings.append(f"Unable to query master LIO status: {exc}")
+        master_iscsi = {
+            "exposed": False,
+            "state": "UNEXPOSED",
+            "backstores": [],
+            "targets": [],
+            "active_sessions": [],
+            "has_saved_backup": False,
+            "saved_backstores": [],
+            "saved_targets": [],
+            "backup_file": str(paths.master_lio_backup),
+            "can_expose": False,
+            "can_unexpose": False,
+        }
+
+    try:
         cs.verify_master_quiescent(serving_cfg)
         master_quiescent = True
         master_detail = f"VM '{paths.vm_name}' is STOPPED and {paths.vg}/{paths.master_lv} is closed."
     except nc.SafetyAbortError as exc:
         master_quiescent = False
         master_detail = str(exc)
+        if master_iscsi["exposed"] and master_iscsi["active_sessions"]:
+            master_detail = (
+                "Master LV has active iSCSI session(s): "
+                f"{'; '.join(master_iscsi['active_sessions'])}. "
+                "Disconnect client before mounting, updating, or unexposing."
+            )
+        elif (
+            master_iscsi["exposed"]
+            and not master_iscsi["active_sessions"]
+            and vm_state == "STOPPED"
+            and not host_mounted
+            and not mounted_children
+        ):
+            try:
+                holders = cs.inspect_lv_holders(paths.vg, paths.master_lv)
+            except (OSError, subprocess.TimeoutExpired):
+                holders = None
+            if (
+                holders is not None
+                and bool(holders.lio_backstores)
+                and not holders.mounts
+                and not holders.dm_holders
+                and not holders.loop_devs
+                and not holders.tgt_luns
+                and not holders.processes
+            ):
+                master_quiescent = True
+                master_detail = (
+                    f"VM '{paths.vm_name}' is STOPPED. Master LV is exposed via LIO "
+                    f"({', '.join(master_iscsi['backstores'])}, idle — "
+                    "auto-detached during scans/updates/refreshes)."
+                )
     except (OSError, subprocess.TimeoutExpired) as exc:
         master_quiescent = False
         master_detail = f"Unable to verify master quiescence: {exc}"
@@ -808,6 +869,7 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
             "log_dir": str(paths.log_dir),
             "systemd_dir": str(paths.systemd_dir),
             "python_bin": paths.python_bin,
+            "master_lio_backup": str(paths.master_lio_backup),
         },
         "lock": {
             "path": str(paths.lock_file),
@@ -841,6 +903,7 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
             ],
             "quiescent": master_quiescent,
             "detail": master_detail,
+            "iscsi": master_iscsi,
         },
         "clones": [
             (
@@ -1767,6 +1830,70 @@ def cmd_uninstall_hoyo(paths: ApiPaths, args: argparse.Namespace) -> dict[str, A
     )
 
 
+def cmd_set_master_expose(paths: ApiPaths, expose_raw: str) -> dict[str, Any]:
+    try:
+        want_expose = nc.parse_bool_flag(expose_raw, name="expose")
+    except ValueError as exc:
+        raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+
+    require_privileged("change master LV iSCSI exposure")
+
+    units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+    _check_busy_or_raise(paths, units)
+
+    lock = nc.ExclusiveLock(paths.lock_file)
+    if not lock.acquire():
+        raise ApiError(
+            "LOCK_BUSY",
+            f"Updater lock {lock.active_path or paths.lock_file} is currently busy.",
+            "Wait for the running operation to finish.",
+        )
+
+    try:
+        clones = _configured_clones(paths)
+        cfg = cs.ServingConfig(
+            vg=paths.vg,
+            master_lv=paths.master_lv,
+            clones=clones,
+            mount_dir=paths.mount_dir,
+            vm_name=paths.vm_name,
+            run_as_user=paths.run_as_user,
+        )
+        silent_logger = _NullLogger(paths.log_dir)
+        try:
+            if want_expose:
+                res = cs.expose_master_lio(
+                    cfg,
+                    silent_logger,
+                    backup_file=paths.master_lio_backup,
+                )
+            else:
+                res = cs.unexpose_master_lio(
+                    cfg,
+                    silent_logger,
+                    backup_file=paths.master_lio_backup,
+                )
+        except nc.SafetyAbortError as exc:
+            raise ApiError("MASTER_BUSY", str(exc)) from exc
+        except (RuntimeError, OSError, ValueError) as exc:
+            raise ApiError("ISCSI_ERROR", str(exc)) from exc
+
+        iscsi_status = cs.get_master_iscsi_status(
+            paths.vg,
+            paths.master_lv,
+            backup_file=paths.master_lio_backup,
+        )
+        return {
+            "ok": True,
+            "exposed": bool(res.get("exposed", want_expose)),
+            "changed": bool(res.get("changed", False)),
+            "detail": str(res.get("detail") or ""),
+            "iscsi": iscsi_status,
+        }
+    finally:
+        lock.release()
+
+
 def _classify_log_kind(filename: str) -> str:
     if filename.startswith("update-"):
         return "update"
@@ -2053,6 +2180,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_uninst_hoyo.add_argument("--regions", default="OSREL", help="Comma-separated HoYo regions (default: OSREL)")
     _add_refresh_toggle(p_uninst_hoyo)
 
+    p_master_exp = subparsers.add_parser(
+        "set-master-expose",
+        help="Expose or unexpose lv_game_master via LIO iSCSI (preserving metadata backup)",
+    )
+    p_master_exp.add_argument(
+        "--expose",
+        required=True,
+        help="true to expose saved LIO target for lv_game_master, false to unexpose",
+    )
+
     return parser
 
 
@@ -2090,6 +2227,8 @@ def dispatch(args: argparse.Namespace, paths: ApiPaths) -> dict[str, Any]:
         return cmd_install_hoyo(paths, args)
     if cmd == "uninstall-hoyo":
         return cmd_uninstall_hoyo(paths, args)
+    if cmd == "set-master-expose":
+        return cmd_set_master_expose(paths, args.expose)
     raise ApiError("UNKNOWN_COMMAND", f"Unsupported command: {cmd}", exit_code=2)
 
 

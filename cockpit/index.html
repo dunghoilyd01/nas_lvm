@@ -128,7 +128,19 @@
                   <dt>Host Mount</dt>
                   <dd id="master-mount-status">-</dd>
                 </div>
+                <div class="kv-row">
+                  <dt>iSCSI Export</dt>
+                  <dd><span id="master-iscsi-badge" class="pill pill-neutral">-</span></dd>
+                </div>
               </dl>
+              <div class="master-expose-row">
+                <label class="toggle-switch">
+                  <input id="toggle-master-expose" type="checkbox">
+                  <span class="toggle-slider" aria-hidden="true"></span>
+                  <span>Expose <code>game_master</code> via iSCSI</span>
+                </label>
+                <div id="master-iscsi-target" class="helper-text">-</div>
+              </div>
               <p id="master-detail" class="helper-text">-</p>
             </div>
           </article>
@@ -239,6 +251,12 @@
           <div class="card-body games-toolbar">
             <div class="games-toolbar-left">
               <span id="games-master-badge" class="pill pill-neutral">-</span>
+              <span id="games-iscsi-badge" class="pill pill-neutral">-</span>
+              <label class="toggle-switch toggle-switch-sm">
+                <input id="games-toggle-master-expose" type="checkbox">
+                <span class="toggle-slider" aria-hidden="true"></span>
+                <span>Expose <code>game_master</code></span>
+              </label>
               <span class="muted">Last scan: <strong id="games-last-scanned">Not scanned yet</strong></span>
               <label class="check-label">
                 <input id="games-refresh-clones" type="checkbox" checked>

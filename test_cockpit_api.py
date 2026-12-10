@@ -952,6 +952,139 @@ class TestCockpitApi(unittest.TestCase):
         self.assertEqual(rc_j, 0)
         self.assertIn("manager log", j_payload["content"])
 
+    def test_status_idle_master_lio_quiescent_and_set_master_expose(self) -> None:
+        # 1. Idle LIO backstore on lv_game_master with tiny10 STOPPED -> master.quiescent = True
+        idle_iscsi = {
+            "exposed": True,
+            "state": "EXPOSED",
+            "backstores": ["block/game-master"],
+            "targets": ["iqn.2026-11.lan.nas:game-master/tpg1"],
+            "active_sessions": [],
+            "has_saved_backup": True,
+            "saved_backstores": ["block/game-master"],
+            "saved_targets": ["iqn.2026-11.lan.nas:game-master/tpg1"],
+            "backup_file": str(self.tmp_path / "master_lio_backup.json"),
+            "can_expose": False,
+            "can_unexpose": True,
+        }
+        only_lio_holders = nc.OpenLvHolders(
+            lio_backstores=[("iblock_3/game-master", "/dev/vg_raid0/lv_game_master")]
+        )
+
+        with (
+            patch.object(api.shutil, "which", return_value=None),
+            patch.object(nc, "get_lv_info", return_value=None),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(nc, "is_mountpoint", return_value=False),
+            patch.object(nc, "find_mounted_children", return_value=[]),
+            patch.object(cs, "get_master_iscsi_status", return_value=idle_iscsi),
+            patch.object(
+                cs,
+                "verify_master_quiescent",
+                side_effect=nc.SafetyAbortError("Master LV is open via LIO"),
+            ),
+            patch.object(cs, "inspect_lv_holders", return_value=only_lio_holders),
+            patch.object(cs, "get_clone_serving_statuses", return_value={}),
+        ):
+            rc_idle, st_idle = self._run_cli(["status"])
+
+        self.assertEqual(rc_idle, 0)
+        self.assertTrue(st_idle["master"]["quiescent"])
+        self.assertEqual(st_idle["master"]["iscsi"]["state"], "EXPOSED")
+        self.assertIn("auto-detached", st_idle["master"]["detail"])
+
+        # 2. Active iSCSI session on lv_game_master -> master.quiescent = False
+        active_iscsi = dict(idle_iscsi)
+        active_iscsi["state"] = "ACTIVE"
+        active_iscsi["active_sessions"] = ["iqn.2026-11.lan.nas:game-master/tpg1 (dynamic:admin)"]
+        active_iscsi["can_unexpose"] = False
+
+        with (
+            patch.object(api.shutil, "which", return_value=None),
+            patch.object(nc, "get_lv_info", return_value=None),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(nc, "is_mountpoint", return_value=False),
+            patch.object(nc, "find_mounted_children", return_value=[]),
+            patch.object(cs, "get_master_iscsi_status", return_value=active_iscsi),
+            patch.object(
+                cs,
+                "verify_master_quiescent",
+                side_effect=nc.SafetyAbortError("Master LV is open via LIO"),
+            ),
+            patch.object(cs, "get_clone_serving_statuses", return_value={}),
+        ):
+            rc_act, st_act = self._run_cli(["status"])
+
+        self.assertEqual(rc_act, 0)
+        self.assertFalse(st_act["master"]["quiescent"])
+        self.assertEqual(st_act["master"]["iscsi"]["state"], "ACTIVE")
+        self.assertIn("active iSCSI session", st_act["master"]["detail"])
+
+        # 3. set-master-expose delegates under ExclusiveLock and handles errors cleanly
+        unexp_iscsi = dict(idle_iscsi, exposed=False, state="UNEXPOSED", can_expose=True, can_unexpose=False)
+        with (
+            patch.object(api.shutil, "which", return_value=None),
+            patch.object(
+                cs,
+                "unexpose_master_lio",
+                return_value={"changed": True, "exposed": False, "detail": "Unexposed cleanly"},
+            ) as mock_unexp,
+            patch.object(cs, "get_master_iscsi_status", return_value=unexp_iscsi),
+        ):
+            rc_u, p_u = self._run_cli(["set-master-expose", "--expose", "false"])
+        self.assertEqual(rc_u, 0)
+        self.assertTrue(p_u["ok"])
+        self.assertFalse(p_u["exposed"])
+        mock_unexp.assert_called_once()
+
+        with (
+            patch.object(api.shutil, "which", return_value=None),
+            patch.object(
+                cs,
+                "expose_master_lio",
+                return_value={"changed": True, "exposed": True, "detail": "Exposed cleanly"},
+            ) as mock_exp,
+            patch.object(cs, "get_master_iscsi_status", return_value=idle_iscsi),
+        ):
+            rc_e, p_e = self._run_cli(["set-master-expose", "--expose", "true"])
+        self.assertEqual(rc_e, 0)
+        self.assertTrue(p_e["ok"])
+        self.assertTrue(p_e["exposed"])
+        mock_exp.assert_called_once()
+
+        # SafetyAbortError -> MASTER_BUSY
+        with (
+            patch.object(api.shutil, "which", return_value=None),
+            patch.object(
+                cs,
+                "expose_master_lio",
+                side_effect=nc.SafetyAbortError("No saved LIO target backup found"),
+            ),
+        ):
+            rc_mb, p_mb = self._run_cli(["--cockpit", "set-master-expose", "--expose", "true"])
+        self.assertEqual(rc_mb, 0)
+        self.assertEqual(p_mb["code"], "MASTER_BUSY")
+
+        # Held lock -> LOCK_BUSY
+        lock = nc.ExclusiveLock(self.lock_file)
+        self.assertTrue(lock.acquire())
+        try:
+            with patch.object(api.shutil, "which", return_value=None):
+                rc_lk, p_lk = self._run_cli(["--cockpit", "set-master-expose", "--expose", "false"])
+        finally:
+            lock.release()
+        self.assertEqual(rc_lk, 0)
+        self.assertEqual(p_lk["code"], "LOCK_BUSY")
+
+        # Permission denied when non-root without NAS_ALLOW_NONROOT_TEST
+        if os.geteuid() != 0:
+            rc_perm, p_perm = self._run_cli(
+                ["--cockpit", "set-master-expose", "--expose", "false"],
+                allow_nonroot=False,
+            )
+            self.assertEqual(rc_perm, 0)
+            self.assertEqual(p_perm["code"], "PERMISSION_DENIED")
+
 
 if __name__ == "__main__":
     unittest.main()

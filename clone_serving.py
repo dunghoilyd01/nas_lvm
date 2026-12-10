@@ -22,7 +22,9 @@ iSCSI targets; it does not modify LVM thin snapshots or update game files.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import inspect
 import json
 import os
@@ -30,6 +32,7 @@ from pathlib import Path
 import re
 import shutil
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -47,6 +50,7 @@ CLONE_STATE_IDLE = "IDLE"
 CLONE_STATE_ACTIVE = "ACTIVE"
 
 DEFAULT_CONFIGFS_ROOT = Path("/sys/kernel/config/target")
+DEFAULT_MASTER_LIO_BACKUP_FILE = Path("/var/lib/nas-game-updater/master_lio_backup.json")
 
 
 @dataclass
@@ -1410,6 +1414,363 @@ class CloneServingQuiesce:
 
 
 # ---------------------------------------------------------------------------
+# Master LIO Exposure Backup, Status & Toggle Primitives
+# ---------------------------------------------------------------------------
+
+
+def lio_backup_to_dict(spec: LioStorageBackup) -> dict[str, Any]:
+    """Serialize a `LioStorageBackup` descriptor into JSON-safe primitives."""
+    return {
+        "plugin": spec.plugin,
+        "name": spec.name,
+        "dev": spec.dev,
+        "wwn": spec.wwn,
+        "readonly": bool(spec.readonly),
+        "write_back": bool(spec.write_back),
+        "attributes": {str(k): v for k, v in spec.attributes.items()},
+        "luns": [
+            {
+                "target_wwn": lun.target_wwn,
+                "fabric": lun.fabric,
+                "tpg_tag": int(lun.tpg_tag),
+                "lun_index": int(lun.lun_index),
+                "mapped_luns": [
+                    {
+                        "initiator_wwn": ml.initiator_wwn,
+                        "mapped_lun": int(ml.mapped_lun),
+                        "write_protect": bool(ml.write_protect),
+                    }
+                    for ml in lun.mapped_luns
+                ],
+            }
+            for lun in spec.luns
+        ],
+    }
+
+
+def lio_backup_from_dict(data: Mapping[str, Any]) -> LioStorageBackup:
+    """Deserialize a JSON dictionary back into a `LioStorageBackup`."""
+    raw_luns = data.get("luns") or []
+    luns: list[LioLunSpec] = []
+    for raw_lun in raw_luns:
+        if not isinstance(raw_lun, Mapping):
+            continue
+        mapped_luns: list[LioMappedLunSpec] = []
+        for raw_ml in raw_lun.get("mapped_luns") or []:
+            if not isinstance(raw_ml, Mapping):
+                continue
+            mapped_luns.append(
+                LioMappedLunSpec(
+                    initiator_wwn=str(raw_ml["initiator_wwn"]),
+                    mapped_lun=int(raw_ml["mapped_lun"]),
+                    write_protect=bool(raw_ml.get("write_protect", False)),
+                )
+            )
+        luns.append(
+            LioLunSpec(
+                target_wwn=str(raw_lun["target_wwn"]),
+                fabric=str(raw_lun.get("fabric") or "iscsi"),
+                tpg_tag=int(raw_lun["tpg_tag"]),
+                lun_index=int(raw_lun["lun_index"]),
+                mapped_luns=mapped_luns,
+            )
+        )
+    attrs_raw = data.get("attributes")
+    attrs = dict(attrs_raw) if isinstance(attrs_raw, Mapping) else {}
+    wwn_raw = data.get("wwn")
+    return LioStorageBackup(
+        plugin=str(data.get("plugin") or "block"),
+        name=str(data["name"]),
+        dev=str(data["dev"]),
+        wwn=str(wwn_raw) if wwn_raw else None,
+        readonly=bool(data.get("readonly", False)),
+        write_back=bool(data.get("write_back", False)),
+        attributes=attrs,
+        luns=luns,
+    )
+
+
+def save_lio_backup_file(
+    path: Path,
+    vg: str,
+    lv: str,
+    specs: Sequence[LioStorageBackup],
+) -> None:
+    """Atomically persist master LIO backstore/LUN/ACL descriptors to disk."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "version": 1,
+        "vg": vg,
+        "lv": lv,
+        "saved_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "specs": [lio_backup_to_dict(s) for s in specs],
+    }
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            json.dump(payload, fp, indent=2)
+            fp.write("\n")
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def load_lio_backup_file(
+    path: Path,
+    expected_vg: str | None = None,
+    expected_lv: str | None = None,
+) -> list[LioStorageBackup]:
+    """Load saved LIO backup specs from disk, returning [] if absent."""
+    if not path.is_file():
+        return []
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, Mapping):
+        raise ValueError(f"Invalid LIO backup format in {path}: expected JSON object.")
+    if expected_vg and raw.get("vg") and str(raw.get("vg")) != expected_vg:
+        raise ValueError(
+            f"LIO backup {path} belongs to VG {raw.get('vg')!r}, expected {expected_vg!r}."
+        )
+    if expected_lv and raw.get("lv") and str(raw.get("lv")) != expected_lv:
+        raise ValueError(
+            f"LIO backup {path} belongs to LV {raw.get('lv')!r}, expected {expected_lv!r}."
+        )
+    raw_specs = raw.get("specs")
+    if not isinstance(raw_specs, list):
+        raise ValueError(f"Invalid LIO backup format in {path}: 'specs' must be a list.")
+    return [lio_backup_from_dict(item) for item in raw_specs if isinstance(item, Mapping)]
+
+
+def _collect_target_labels(specs: Sequence[LioStorageBackup]) -> list[str]:
+    labels: list[str] = []
+    for spec in specs:
+        for lun in spec.luns:
+            lbl = f"{lun.target_wwn}/tpg{lun.tpg_tag}"
+            if lbl not in labels:
+                labels.append(lbl)
+    return labels
+
+
+def get_master_iscsi_status(
+    vg: str,
+    master_lv: str,
+    *,
+    backup_file: Path = DEFAULT_MASTER_LIO_BACKUP_FILE,
+    rtslib_mod: Any | None = None,
+    configfs_root: Path = DEFAULT_CONFIGFS_ROOT,
+) -> dict[str, Any]:
+    """Inspect live LIO exposure + saved backup status for `vg/master_lv`."""
+    effective_rtslib = rtslib_mod if rtslib_mod is not None else _import_rtslib()
+    backstores: list[str] = []
+    targets: list[str] = []
+    active_sessions: list[str] = []
+
+    if effective_rtslib is not None and (rtslib_mod is not None or configfs_root.is_dir()):
+        backups, active_reasons = collect_lio_backups_for_lv(
+            vg,
+            master_lv,
+            effective_rtslib,
+            configfs_root=configfs_root,
+        )
+        specs = [spec for _, _, spec in backups]
+        exposed = bool(specs)
+        backstores = [f"{spec.plugin}/{spec.name}" for spec in specs]
+        targets = _collect_target_labels(specs)
+        active_sessions = list(active_reasons)
+    else:
+        holders = find_lio_backstore_holders(vg, master_lv, configfs_root=configfs_root)
+        exposed = bool(holders)
+        backstores = [name for name, _dev in holders]
+
+    saved_specs: list[LioStorageBackup] = []
+    try:
+        saved_specs = load_lio_backup_file(backup_file, expected_vg=vg, expected_lv=master_lv)
+    except Exception:
+        saved_specs = []
+
+    saved_backstores = [f"{spec.plugin}/{spec.name}" for spec in saved_specs]
+    saved_targets = _collect_target_labels(saved_specs)
+
+    state = "ACTIVE" if active_sessions else ("EXPOSED" if exposed else "UNEXPOSED")
+    return {
+        "exposed": exposed,
+        "state": state,
+        "backstores": backstores,
+        "targets": targets,
+        "active_sessions": active_sessions,
+        "has_saved_backup": bool(saved_specs),
+        "saved_backstores": saved_backstores,
+        "saved_targets": saved_targets,
+        "backup_file": str(backup_file),
+        "can_expose": (not exposed) and bool(saved_specs),
+        "can_unexpose": exposed and not bool(active_sessions),
+    }
+
+
+def unexpose_master_lio(
+    cfg: Any,
+    logger: nc.RunLogger,
+    *,
+    backup_file: Path = DEFAULT_MASTER_LIO_BACKUP_FILE,
+    rtslib_mod: Any | None = None,
+    configfs_root: Path = DEFAULT_CONFIGFS_ROOT,
+) -> dict[str, Any]:
+    """
+    Save current LIO backstore/LUN/ACL config for `cfg.vg/cfg.master_lv`,
+    detach it from LIO (if idle), and persist `saveconfig.json`.
+    """
+    effective_rtslib = rtslib_mod if rtslib_mod is not None else _import_rtslib()
+    if effective_rtslib is None or (rtslib_mod is None and not configfs_root.is_dir()):
+        raise RuntimeError(
+            "LIO iSCSI subsystem (rtslib_fb / configfs) is not available on this host."
+        )
+
+    backups, active_reasons = collect_lio_backups_for_lv(
+        cfg.vg,
+        cfg.master_lv,
+        effective_rtslib,
+        configfs_root=configfs_root,
+    )
+    if not backups:
+        return {
+            "changed": False,
+            "exposed": False,
+            "backstores": [],
+            "targets": [],
+            "backup_file": str(backup_file),
+            "detail": f"{cfg.vg}/{cfg.master_lv} is already unexposed in LIO.",
+        }
+
+    if active_reasons:
+        detail = "; ".join(active_reasons)
+        raise nc.SafetyAbortError(
+            f"Master LV {cfg.vg}/{cfg.master_lv} has active LIO iSCSI session(s): {detail}. "
+            "Disconnect the iSCSI client before unexposing."
+        )
+
+    specs = [spec for _, _, spec in backups]
+    save_lio_backup_file(backup_file, cfg.vg, cfg.master_lv, specs)
+    so_names = ", ".join(spec.name for spec in specs)
+    logger.log(
+        f"[ISCSI] Saved LIO target metadata for {cfg.vg}/{cfg.master_lv} to {backup_file}."
+    )
+
+    detached_specs: list[LioStorageBackup] = []
+    try:
+        for so, lun_objs, spec in backups:
+            for lun in lun_objs:
+                lun.delete()
+            so.delete()
+            detached_specs.append(spec)
+    except BaseException:
+        for spec in detached_specs:
+            try:
+                restore_lio_storage_object(
+                    effective_rtslib, spec, logger, log_prefix="[ISCSI]"
+                )
+            except Exception:
+                pass
+        raise
+
+    nc.udev_settle()
+    for _ in range(20):
+        lv_info = nc.get_lv_info(cfg.vg, cfg.master_lv)
+        if lv_info is None or not lv_info.is_open:
+            break
+        time.sleep(0.25)
+
+    try:
+        effective_rtslib.RTSRoot().save_to_file()
+    except Exception as save_exc:
+        logger.log(f"[WARN] Could not persist LIO saveconfig.json: {save_exc}")
+
+    logger.log(
+        f"[ISCSI] Unexposed LIO backstore(s) [{so_names}] for {cfg.vg}/{cfg.master_lv}."
+    )
+    return {
+        "changed": True,
+        "exposed": False,
+        "backstores": [f"{spec.plugin}/{spec.name}" for spec in specs],
+        "targets": _collect_target_labels(specs),
+        "backup_file": str(backup_file),
+        "detail": f"Unexposed LIO backstore(s) [{so_names}] and saved target config.",
+    }
+
+
+def expose_master_lio(
+    cfg: Any,
+    logger: nc.RunLogger,
+    *,
+    backup_file: Path = DEFAULT_MASTER_LIO_BACKUP_FILE,
+    rtslib_mod: Any | None = None,
+    configfs_root: Path = DEFAULT_CONFIGFS_ROOT,
+) -> dict[str, Any]:
+    """
+    Verify master quiescence and restore previously saved LIO backstore/LUN/ACL
+    configuration for `cfg.vg/cfg.master_lv`, then persist `saveconfig.json`.
+    """
+    effective_rtslib = rtslib_mod if rtslib_mod is not None else _import_rtslib()
+    if effective_rtslib is None or (rtslib_mod is None and not configfs_root.is_dir()):
+        raise RuntimeError(
+            "LIO iSCSI subsystem (rtslib_fb / configfs) is not available on this host."
+        )
+
+    backups, _active = collect_lio_backups_for_lv(
+        cfg.vg,
+        cfg.master_lv,
+        effective_rtslib,
+        configfs_root=configfs_root,
+    )
+    if backups:
+        specs = [spec for _, _, spec in backups]
+        return {
+            "changed": False,
+            "exposed": True,
+            "backstores": [f"{spec.plugin}/{spec.name}" for spec in specs],
+            "targets": _collect_target_labels(specs),
+            "backup_file": str(backup_file),
+            "detail": f"{cfg.vg}/{cfg.master_lv} is already exposed in LIO.",
+        }
+
+    saved_specs = load_lio_backup_file(
+        backup_file,
+        expected_vg=cfg.vg,
+        expected_lv=cfg.master_lv,
+    )
+    if not saved_specs:
+        raise nc.SafetyAbortError(
+            f"No saved LIO target backup found at {backup_file}. "
+            f"Configure an LIO target for {cfg.vg}/{cfg.master_lv} in targetcli first."
+        )
+
+    verify_master_quiescent(cfg)
+
+    for spec in saved_specs:
+        spec.dev = normalize_clone_backing_dev(spec.dev, cfg.vg, cfg.master_lv)
+        restore_lio_storage_object(effective_rtslib, spec, logger, log_prefix="[ISCSI]")
+
+    try:
+        effective_rtslib.RTSRoot().save_to_file()
+    except Exception as save_exc:
+        logger.log(f"[WARN] Could not persist LIO saveconfig.json: {save_exc}")
+
+    so_names = ", ".join(spec.name for spec in saved_specs)
+    logger.log(
+        f"[ISCSI] Exposed LIO backstore(s) [{so_names}] for {cfg.vg}/{cfg.master_lv}."
+    )
+    return {
+        "changed": True,
+        "exposed": True,
+        "backstores": [f"{spec.plugin}/{spec.name}" for spec in saved_specs],
+        "targets": _collect_target_labels(saved_specs),
+        "backup_file": str(backup_file),
+        "detail": f"Exposed LIO backstore(s) [{so_names}] for {cfg.vg}/{cfg.master_lv}.",
+    }
+
+
+# ---------------------------------------------------------------------------
 # Standalone CLI
 # ---------------------------------------------------------------------------
 
@@ -1447,6 +1808,11 @@ def _add_common_serving_flags(parser: argparse.ArgumentParser, *, is_subparser: 
         "--run-as",
         default=_default(nc.resolve_default_run_as()),
         help="Non-root user used for Incus queries (default: from .env NAS_RUN_AS_USER / auto-detected)",
+    )
+    parser.add_argument(
+        "--master-lio-backup",
+        default=_default(str(DEFAULT_MASTER_LIO_BACKUP_FILE)),
+        help=f"Master LIO metadata backup file (default: {DEFAULT_MASTER_LIO_BACKUP_FILE})",
     )
 
 
@@ -1506,6 +1872,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         parents=[common_parent],
         help="Verify lv_game_master is unmounted, closed, and tiny10 is STOPPED (exit 0 if quiescent)",
     )
+    subparsers.add_parser(
+        "expose-master",
+        parents=[common_parent],
+        help="Verify master quiescence and restore saved LIO iSCSI export for lv_game_master",
+    )
+    subparsers.add_parser(
+        "unexpose-master",
+        parents=[common_parent],
+        help="Save LIO metadata and detach idle LIO iSCSI export for lv_game_master",
+    )
     return parser
 
 
@@ -1529,6 +1905,11 @@ def _cmd_status(args: argparse.Namespace, clones: tuple[str, ...]) -> int:
             master_payload = {"quiescent": True, "detail": "STOPPED and closed"}
         except nc.SafetyAbortError as exc:
             master_payload = {"quiescent": False, "detail": str(exc)}
+        master_payload["iscsi"] = get_master_iscsi_status(
+            args.vg,
+            args.master_lv,
+            backup_file=Path(args.master_lio_backup),
+        )
 
     if as_json:
         payload: dict[str, Any] = {
@@ -1592,6 +1973,55 @@ def _cmd_check_master(args: argparse.Namespace, clones: tuple[str, ...]) -> int:
     return 0
 
 
+def _cmd_toggle_master(
+    args: argparse.Namespace,
+    clones: tuple[str, ...],
+    *,
+    expose: bool,
+) -> int:
+    if os.geteuid() != 0:
+        print(
+            "[ERROR] Must run as root (via sudo) to modify LIO iSCSI target exposure.",
+            file=sys.stderr,
+        )
+        return 1
+
+    lock = nc.ExclusiveLock(Path(nc.DEFAULT_LOCK_FILE))
+    if not lock.acquire():
+        print(
+            f"[ERROR] Another updater/refresh process holds {lock.active_path}.",
+            file=sys.stderr,
+        )
+        return 1
+
+    cfg = ServingConfig(
+        vg=args.vg,
+        master_lv=args.master_lv,
+        clones=clones,
+        mount_dir=Path(args.mount_dir),
+        vm_name=args.vm_name,
+        run_as_user=args.run_as,
+    )
+    logger = nc.RunLogger(SCRIPT_DIR / "logs", file_prefix="serving")
+    backup_file = Path(args.master_lio_backup)
+    try:
+        if expose:
+            res = expose_master_lio(cfg, logger, backup_file=backup_file)
+        else:
+            res = unexpose_master_lio(cfg, logger, backup_file=backup_file)
+        print(res["detail"])
+        return 0
+    except nc.SafetyAbortError as exc:
+        print(f"[BUSY] {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
+    finally:
+        logger.close()
+        lock.release()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
@@ -1606,6 +2036,10 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_check_clone(args)
     if cmd == "check-master":
         return _cmd_check_master(args, clones)
+    if cmd == "expose-master":
+        return _cmd_toggle_master(args, clones, expose=True)
+    if cmd == "unexpose-master":
+        return _cmd_toggle_master(args, clones, expose=False)
     parser.error(f"Unknown command: {cmd}")
     return 2
 

@@ -612,6 +612,170 @@ Target 2: iqn.2026-01.lan.nas-host:game-pc2
             with redirect_stderr(io.StringIO()):
                 self.assertEqual(cs.main(["check-master"]), 1)
 
+    def test_master_lio_backup_roundtrip_and_unexpose_expose_lifecycle(self) -> None:
+        cfgfs = self.tmp_path / "cfgfs_master"
+        backup_file = self.tmp_path / "state" / "master_lio_backup.json"
+        storage_objects: list[FakeBlockSO] = []
+        targets: list[FakeTarget] = []
+
+        so = FakeBlockSO(
+            name="game-master",
+            dev="/dev/dm-12",
+            wwn="aaaa1111-2222-3333-4444-555566667777",
+            readonly=False,
+            attributes={"emulate_tpu": "1"},
+            registry=storage_objects,
+        )
+        tgt = FakeTarget("iqn.2026-11.lan.nas:game-master")
+        tpg = FakeTPG(tgt, tag=1)
+        lun = FakeLUN(tpg, so, lun=0)
+        acl = FakeNodeACL("iqn.1991-05.com.microsoft:admin-pc")
+        FakeMappedLUN(acl, mapped_lun=0, tpg_lun=lun, write_protect=False)
+        tpg.node_acls.append(acl)
+        targets.append(tgt)
+        (cfgfs / "iscsi" / tgt.wwn / "tpgt_1").mkdir(parents=True)
+
+        fake_rtslib = make_fake_rtslib(storage_objects, targets)
+        cfg = cs.ServingConfig(vg="vg_raid0", master_lv="lv_game_master", vm_name="tiny10")
+        closed_lv = nc.LvInfo("vg_raid0", "lv_game_master", "Vwi-a-tz--", "", "thinpool_game")
+
+        # 1. Inspect exposed idle state
+        with patch.object(
+            nc,
+            "clone_dev_identities",
+            return_value={"/dev/vg_raid0/lv_game_master", "/dev/dm-12"},
+        ):
+            st_exposed = cs.get_master_iscsi_status(
+                "vg_raid0",
+                "lv_game_master",
+                backup_file=backup_file,
+                rtslib_mod=fake_rtslib,
+                configfs_root=cfgfs,
+            )
+            self.assertTrue(st_exposed["exposed"])
+            self.assertEqual(st_exposed["state"], "EXPOSED")
+            self.assertEqual(st_exposed["backstores"], ["block/game-master"])
+            self.assertEqual(st_exposed["targets"], ["iqn.2026-11.lan.nas:game-master/tpg1"])
+            self.assertTrue(st_exposed["can_unexpose"])
+            self.assertFalse(st_exposed["can_expose"])
+
+            # 2. Active session prevents unexpose without touching backup or LIO
+            (cfgfs / "iscsi" / tgt.wwn / "tpgt_1" / "dynamic_sessions").write_text(
+                "iqn.1991-05.com.microsoft:admin-pc\n", encoding="utf-8"
+            )
+            st_active = cs.get_master_iscsi_status(
+                "vg_raid0",
+                "lv_game_master",
+                backup_file=backup_file,
+                rtslib_mod=fake_rtslib,
+                configfs_root=cfgfs,
+            )
+            self.assertEqual(st_active["state"], "ACTIVE")
+            self.assertFalse(st_active["can_unexpose"])
+            with self.assertRaises(nc.SafetyAbortError):
+                cs.unexpose_master_lio(
+                    cfg,
+                    self.logger,
+                    backup_file=backup_file,
+                    rtslib_mod=fake_rtslib,
+                    configfs_root=cfgfs,
+                )
+            self.assertEqual(len(storage_objects), 1)
+            (cfgfs / "iscsi" / tgt.wwn / "tpgt_1" / "dynamic_sessions").write_text("", encoding="utf-8")
+
+            # 3. Idle unexpose saves backup metadata, detaches LUN+SO, and calls saveconfig
+            with (
+                patch.object(nc, "udev_settle"),
+                patch.object(nc, "get_lv_info", return_value=closed_lv),
+            ):
+                res_unexp = cs.unexpose_master_lio(
+                    cfg,
+                    self.logger,
+                    backup_file=backup_file,
+                    rtslib_mod=fake_rtslib,
+                    configfs_root=cfgfs,
+                )
+            self.assertTrue(res_unexp["changed"])
+            self.assertFalse(res_unexp["exposed"])
+            self.assertTrue(backup_file.is_file())
+            self.assertEqual(len(storage_objects), 0)
+            self.assertEqual(len(tpg.luns), 0)
+            self.assertEqual(fake_rtslib.saved_count, 1)
+
+            loaded_specs = cs.load_lio_backup_file(backup_file, "vg_raid0", "lv_game_master")
+            self.assertEqual(len(loaded_specs), 1)
+            self.assertEqual(loaded_specs[0].wwn, "aaaa1111-2222-3333-4444-555566667777")
+            self.assertEqual(loaded_specs[0].attributes, {"emulate_tpu": "1"})
+            self.assertEqual(
+                loaded_specs[0].luns[0].mapped_luns[0].initiator_wwn,
+                "iqn.1991-05.com.microsoft:admin-pc",
+            )
+
+            # Already unexposed is a clean no-op
+            res_noop = cs.unexpose_master_lio(
+                cfg,
+                self.logger,
+                backup_file=backup_file,
+                rtslib_mod=fake_rtslib,
+                configfs_root=cfgfs,
+            )
+            self.assertFalse(res_noop["changed"])
+
+            st_unexp = cs.get_master_iscsi_status(
+                "vg_raid0",
+                "lv_game_master",
+                backup_file=backup_file,
+                rtslib_mod=fake_rtslib,
+                configfs_root=cfgfs,
+            )
+            self.assertFalse(st_unexp["exposed"])
+            self.assertEqual(st_unexp["state"], "UNEXPOSED")
+            self.assertTrue(st_unexp["can_expose"])
+            self.assertEqual(st_unexp["saved_targets"], ["iqn.2026-11.lan.nas:game-master/tpg1"])
+
+            # 4. Refuse expose if tiny10 is RUNNING or backup is missing
+            with patch.object(
+                cs,
+                "verify_master_quiescent",
+                side_effect=nc.SafetyAbortError("VM 'tiny10' is RUNNING"),
+            ):
+                with self.assertRaises(nc.SafetyAbortError):
+                    cs.expose_master_lio(
+                        cfg,
+                        self.logger,
+                        backup_file=backup_file,
+                        rtslib_mod=fake_rtslib,
+                        configfs_root=cfgfs,
+                    )
+            with self.assertRaises(nc.SafetyAbortError):
+                cs.expose_master_lio(
+                    cfg,
+                    self.logger,
+                    backup_file=self.tmp_path / "missing_backup.json",
+                    rtslib_mod=fake_rtslib,
+                    configfs_root=cfgfs,
+                )
+
+            # 5. Quiescent expose restores normalized /dev/vg_raid0/lv_game_master, WWN, attrs, LUN & ACLs
+            with patch.object(cs, "verify_master_quiescent"):
+                res_exp = cs.expose_master_lio(
+                    cfg,
+                    self.logger,
+                    backup_file=backup_file,
+                    rtslib_mod=fake_rtslib,
+                    configfs_root=cfgfs,
+                )
+            self.assertTrue(res_exp["changed"])
+            self.assertTrue(res_exp["exposed"])
+            self.assertEqual(len(storage_objects), 1)
+            restored_so = storage_objects[0]
+            self.assertEqual(restored_so.udev_path, "/dev/vg_raid0/lv_game_master")
+            self.assertEqual(restored_so.wwn, "aaaa1111-2222-3333-4444-555566667777")
+            self.assertEqual(restored_so.attributes, {"emulate_tpu": "1"})
+            self.assertEqual(len(tpg.luns), 1)
+            self.assertEqual(len(acl.mapped_luns), 1)
+            self.assertEqual(fake_rtslib.saved_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

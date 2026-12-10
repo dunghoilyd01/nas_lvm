@@ -71,7 +71,8 @@
             "banner-active-job", "banner-active-job-text", "btn-jump-logs",
             "tab-clones", "tab-games", "tab-updates", "tab-settings",
             "panel-clones", "panel-games", "panel-updates", "panel-settings",
-            "games-master-badge", "games-last-scanned", "games-refresh-clones",
+            "games-master-badge", "games-iscsi-badge", "games-toggle-master-expose",
+            "games-last-scanned", "games-refresh-clones",
             "btn-games-scan", "games-status-notice",
             "steam-count-badge", "steam-installed-tbody",
             "steam-search-input", "btn-steam-search", "steam-search-results",
@@ -85,6 +86,7 @@
             "btn-hoyo-modal-cancel", "btn-hoyo-modal-ok",
             "master-quiescent-badge", "master-lv-name", "master-lv-attr",
             "master-vm-badge", "master-mount-status", "master-detail",
+            "master-iscsi-badge", "master-iscsi-target", "toggle-master-expose",
             "pool-name", "pool-data-text", "pool-data-progress",
             "pool-meta-text", "pool-meta-progress", "pool-limit-note",
             "watcher-card-active-badge", "watcher-card-enabled-badge",
@@ -472,6 +474,7 @@
             dom["master-mount-status"].textContent = "Unmounted";
         }
         dom["master-detail"].textContent = m.detail || "";
+        renderMasterIscsiControls(st);
 
         // Thinpool card
         const tp = st.thinpool;
@@ -700,6 +703,79 @@
         renderSteamInstalledTable(canEdit, busy);
         renderSteamSearchResults();
         renderHoyoGamesTable(canEdit, busy);
+    }
+
+    function renderMasterIscsiControls(st) {
+        const m = st.master || {};
+        const iscsi = m.iscsi || {};
+        const canEdit = hasAdminAccess();
+        const busy = state.busyAction || isJobRunning() || state.gamesScanning;
+        const exposed = Boolean(iscsi.exposed);
+        const activeSessions = Array.isArray(iscsi.active_sessions) ? iscsi.active_sessions : [];
+        const liveTargets = Array.isArray(iscsi.targets) ? iscsi.targets : [];
+        const savedTargets = Array.isArray(iscsi.saved_targets) ? iscsi.saved_targets : [];
+        const liveBackstores = Array.isArray(iscsi.backstores) ? iscsi.backstores : [];
+        const savedBackstores = Array.isArray(iscsi.saved_backstores) ? iscsi.saved_backstores : [];
+
+        let badgeText = "Unexposed";
+        let badgeVariant = "ok";
+        if (exposed && activeSessions.length > 0) {
+            badgeText = "Exposed (ACTIVE)";
+            badgeVariant = "warn";
+        } else if (exposed) {
+            badgeText = "Exposed (Idle)";
+            badgeVariant = "info";
+        }
+        setPill(dom["master-iscsi-badge"], badgeText, badgeVariant);
+        setPill(dom["games-iscsi-badge"], `iSCSI: ${badgeText}`, badgeVariant);
+
+        if (exposed) {
+            const targetDesc = liveTargets.length
+                ? liveTargets.join(", ")
+                : (liveBackstores.join(", ") || "LIO backstore active");
+            dom["master-iscsi-target"].textContent = activeSessions.length
+                ? `Target: ${targetDesc} · Session: ${activeSessions.join("; ")}`
+                : `Target: ${targetDesc}`;
+        } else if (iscsi.has_saved_backup) {
+            const savedDesc = savedTargets.length
+                ? savedTargets.join(", ")
+                : (savedBackstores.join(", ") || "Saved backup ready");
+            dom["master-iscsi-target"].textContent = `Saved target: ${savedDesc}`;
+        } else {
+            dom["master-iscsi-target"].textContent = "No saved LIO target backup";
+        }
+
+        let disabled = false;
+        let reason = "";
+        if (!canEdit) {
+            disabled = true;
+            reason = "Enable Administrative Access in Cockpit to change iSCSI export";
+        } else if (busy) {
+            disabled = true;
+            reason = "Wait for the current operation to finish";
+        } else if (exposed && !iscsi.can_unexpose) {
+            disabled = true;
+            reason = "Disconnect active iSCSI client session before unexposing";
+        } else if (!exposed && !iscsi.can_expose) {
+            disabled = true;
+            reason = "No saved LIO target backup found (configure targetcli for lv_game_master first)";
+        } else if (!exposed && !m.quiescent) {
+            disabled = true;
+            reason = m.detail || "Master volume must be quiescent before exposing";
+        } else {
+            reason = exposed
+                ? "Unexpose lv_game_master from LIO iSCSI (saves config for quick re-expose)"
+                : "Re-expose saved LIO iSCSI target for lv_game_master";
+        }
+
+        for (const toggleEl of [dom["toggle-master-expose"], dom["games-toggle-master-expose"]]) {
+            toggleEl.checked = exposed;
+            toggleEl.disabled = disabled;
+            toggleEl.title = reason;
+            if (toggleEl.parentElement) {
+                toggleEl.parentElement.title = reason;
+            }
+        }
     }
 
     function renderSteamInstalledTable(canEdit, busy) {
@@ -1294,6 +1370,39 @@
         );
     }
 
+    function handleMasterExposeToggle(cb) {
+        const wantExpose = Boolean(cb.checked);
+        cb.checked = !wantExpose;
+        const m = (state.status && state.status.master) || {};
+        const iscsi = m.iscsi || {};
+        const targetLabel = wantExpose
+            ? (iscsi.saved_targets && iscsi.saved_targets.length ? iscsi.saved_targets.join(", ") : (iscsi.saved_backstores || []).join(", "))
+            : (iscsi.targets && iscsi.targets.length ? iscsi.targets.join(", ") : (iscsi.backstores || []).join(", "));
+
+        const title = wantExpose
+            ? "Expose game_master via iSCSI"
+            : "Unexpose game_master from iSCSI";
+        const body = wantExpose
+            ? `Verify ${m.vm_name || "tiny10"} is STOPPED and unmounted, restore LIO target (${targetLabel || "saved backup"}), and run saveconfig?`
+            : `Save LIO target metadata (${targetLabel || "current LIO export"}) to ${iscsi.backup_file || "backup"} and detach lv_game_master from LIO?`;
+
+        openConfirmModal(
+            title,
+            body,
+            wantExpose ? "Expose" : "Unexpose",
+            () => {
+                runMutatingAction(
+                    "Master iSCSI Export",
+                    ["set-master-expose", "--expose", wantExpose ? "true" : "false"],
+                    (payload) => {
+                        showToast(payload.detail || (wantExpose ? "Master LV exposed via iSCSI." : "Master LV unexposed from iSCSI."), "ok");
+                    }
+                );
+            },
+            !wantExpose
+        );
+    }
+
     function renderTabUpdates(st) {
         const canEdit = hasAdminAccess();
         const busy = state.busyAction || isJobRunning();
@@ -1427,6 +1536,7 @@
             ["Thin Pool", `${st.thinpool.vg}/${st.thinpool.lv}`],
             ["Updater VM", st.master.vm_name],
             ["Master Mountpoint", st.master.mount_dir],
+            ["Master LIO Backup", st.system.master_lio_backup],
             ["Host Timezone", st.system.timezone],
         ];
         const nodes = pathEntries.map(([label, val]) => {
@@ -2025,6 +2135,13 @@
         ]) {
             tabBtn.addEventListener("click", () => {
                 switchTab(tabBtn.dataset.tab, true);
+            });
+        }
+
+        // Master iSCSI export toggles
+        for (const toggleEl of [dom["toggle-master-expose"], dom["games-toggle-master-expose"]]) {
+            toggleEl.addEventListener("change", () => {
+                handleMasterExposeToggle(toggleEl);
             });
         }
 
