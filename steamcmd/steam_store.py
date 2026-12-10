@@ -10,17 +10,26 @@ and discovering Free DLCs for any Steam application, shared by both
 
 from __future__ import annotations
 
+import atexit
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
+import errno
 from html.parser import HTMLParser
 import html
+import http.client
 import json
 from pathlib import Path
 import re
+import socket
+import ssl
 import sys
+import threading
+import time
 from typing import Any
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
@@ -63,18 +72,299 @@ class SteamStoreError(RuntimeError):
     """Raised when querying a Steam Store / metadata web endpoint fails."""
 
 
-def _http_get_json(url: str, timeout_sec: int = 12) -> Any:
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_RETRYABLE_REUSED_ERRORS = (
+    http.client.HTTPException,
+    BrokenPipeError,
+    ConnectionResetError,
+    ConnectionAbortedError,
+    EOFError,
+    ssl.SSLEOFError,
+)
+
+
+def _close_quietly(conn: Any) -> None:
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def _restore_socket_timeout(sock: socket.socket, timeout: Any) -> None:
+    if timeout is socket._GLOBAL_DEFAULT_TIMEOUT:
+        sock.settimeout(socket.getdefaulttimeout())
+    else:
+        sock.settimeout(timeout)
+
+
+def _connect_addrinfo(
+    info: tuple[Any, ...],
+    timeout: Any,
+    source_address: tuple[str, int] | None,
+) -> socket.socket:
+    af, socktype, proto, _canonname, sa = info
+    sock: socket.socket | None = None
+    try:
+        sock = socket.socket(af, socktype, proto)
+        if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+            sock.settimeout(timeout)
+        if source_address:
+            sock.bind(source_address)
+        sock.connect(sa)
+        return sock
+    except OSError:
+        if sock is not None:
+            _close_quietly(sock)
+        raise
+
+
+def _connect_fast(
+    address: tuple[str, int],
+    timeout: Any = socket._GLOBAL_DEFAULT_TIMEOUT,
+    source_address: tuple[str, int] | None = None,
+) -> socket.socket:
+    """Connect with a short IPv6 probe before falling back to IPv4 on dual-stack hosts."""
+    host, port = address
+    infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+    if not infos:
+        raise OSError(f"getaddrinfo returned no addresses for {host}:{port}")
+
+    v6_infos = [info for info in infos if info[0] == socket.AF_INET6]
+    v4_infos = [info for info in infos if info[0] == socket.AF_INET]
+    if infos[0][0] == socket.AF_INET6 and v6_infos and v4_infos:
+        probe_timeout = (
+            min(1.0, float(timeout))
+            if isinstance(timeout, (int, float)) and timeout > 0
+            else 1.0
+        )
+        last_exc: OSError | None = None
+        try:
+            sock = _connect_addrinfo(v6_infos[0], probe_timeout, source_address)
+            _restore_socket_timeout(sock, timeout)
+            return sock
+        except OSError as exc:
+            last_exc = exc
+        for info in v4_infos:
+            try:
+                return _connect_addrinfo(info, timeout, source_address)
+            except OSError as exc:
+                last_exc = exc
+        for info in v6_infos[1:]:
+            try:
+                return _connect_addrinfo(info, timeout, source_address)
+            except OSError as exc:
+                last_exc = exc
+        if last_exc is not None:
+            raise last_exc
+
+    return socket.create_connection(address, timeout, source_address)
+
+
+def _connect_and_wrap_tls(
+    info: tuple[Any, ...],
+    timeout: Any,
+    source_address: tuple[str, int] | None,
+    ssl_ctx: ssl.SSLContext,
+    server_hostname: str,
+) -> socket.socket:
+    sock = _connect_addrinfo(info, timeout, source_address)
+    try:
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError as exc:
+            if exc.errno != errno.ENOPROTOOPT:
+                raise
+        return ssl_ctx.wrap_socket(sock, server_hostname=server_hostname)
+    except BaseException:
+        _close_quietly(sock)
+        raise
+
+
+class _PooledHTTPConnection(http.client.HTTPConnection):
+    _create_connection = staticmethod(_connect_fast)
+
+
+class _PooledHTTPSConnection(http.client.HTTPSConnection):
+    _create_connection = staticmethod(_connect_fast)
+
+    def connect(self) -> None:
+        if self._tunnel_host:
+            super().connect()
+            return
+
+        sys.audit("http.client.connect", self, self.host, self.port)
+        infos = socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM)
+        if not infos:
+            raise OSError(f"getaddrinfo returned no addresses for {self.host}:{self.port}")
+
+        v6_infos = [info for info in infos if info[0] == socket.AF_INET6]
+        v4_infos = [info for info in infos if info[0] == socket.AF_INET]
+        if infos[0][0] == socket.AF_INET6 and v6_infos and v4_infos:
+            # Probe TCP + TLS handshake together over IPv6 with a short cap so
+            # broken IPv6 PMTU / blackholed handshakes fall back quickly to IPv4.
+            probe_timeout = (
+                min(2.0, float(self.timeout))
+                if isinstance(self.timeout, (int, float)) and self.timeout > 0
+                else 2.0
+            )
+            last_exc: OSError | None = None
+            try:
+                sock = _connect_and_wrap_tls(
+                    v6_infos[0],
+                    probe_timeout,
+                    self.source_address,
+                    self._context,
+                    self.host,
+                )
+                _restore_socket_timeout(sock, self.timeout)
+                self.sock = sock
+                return
+            except ssl.SSLCertVerificationError:
+                raise
+            except OSError as exc:
+                last_exc = exc
+
+            for info in v4_infos + v6_infos[1:]:
+                try:
+                    self.sock = _connect_and_wrap_tls(
+                        info,
+                        self.timeout,
+                        self.source_address,
+                        self._context,
+                        self.host,
+                    )
+                    return
+                except ssl.SSLCertVerificationError:
+                    raise
+                except OSError as exc:
+                    last_exc = exc
+
+            if last_exc is not None:
+                raise last_exc
+
+        super().connect()
+
+
+class _HttpConnectionPool:
+    """Thread-safe pool of reusable HTTP/HTTPS keep-alive connections."""
+
+    def __init__(self, max_per_host: int = 8, max_idle_sec: float = 45.0) -> None:
+        self._lock = threading.Lock()
+        self._max_per_host = max_per_host
+        self._max_idle_sec = max_idle_sec
+        self._idle: dict[
+            tuple[str, str, int], list[tuple[http.client.HTTPConnection, float]]
+        ] = {}
+        self._ssl_ctx = ssl.create_default_context()
+
+    def acquire(
+        self,
+        scheme: str,
+        host: str,
+        port: int,
+        timeout_sec: float,
+    ) -> tuple[http.client.HTTPConnection, bool]:
+        key = (scheme, host, port)
+        now = time.monotonic()
+        stale: list[http.client.HTTPConnection] = []
+        chosen: http.client.HTTPConnection | None = None
+
+        with self._lock:
+            bucket = self._idle.get(key)
+            while bucket:
+                conn, last_used = bucket.pop()
+                if now - last_used > self._max_idle_sec or conn.sock is None:
+                    stale.append(conn)
+                    continue
+                chosen = conn
+                break
+            if bucket is not None and not bucket:
+                self._idle.pop(key, None)
+
+        for conn in stale:
+            _close_quietly(conn)
+
+        if chosen is not None:
+            chosen.timeout = timeout_sec
+            try:
+                if chosen.sock is not None:
+                    chosen.sock.settimeout(timeout_sec)
+                return chosen, True
+            except OSError:
+                _close_quietly(chosen)
+
+        if scheme == "https":
+            return (
+                _PooledHTTPSConnection(
+                    host, port, timeout=timeout_sec, context=self._ssl_ctx
+                ),
+                False,
+            )
+        return _PooledHTTPConnection(host, port, timeout=timeout_sec), False
+
+    def release(
+        self,
+        scheme: str,
+        host: str,
+        port: int,
+        conn: http.client.HTTPConnection,
+    ) -> None:
+        if conn.sock is None:
+            _close_quietly(conn)
+            return
+        key = (scheme, host, port)
+        evict = False
+        with self._lock:
+            bucket = self._idle.setdefault(key, [])
+            if len(bucket) < self._max_per_host:
+                bucket.append((conn, time.monotonic()))
+            else:
+                evict = True
+        if evict:
+            _close_quietly(conn)
+
+    def close_all(self) -> None:
+        with self._lock:
+            conns = [
+                conn
+                for bucket in self._idle.values()
+                for conn, _last_used in bucket
+            ]
+            self._idle.clear()
+        for conn in conns:
+            _close_quietly(conn)
+
+
+_HTTP_POOL = _HttpConnectionPool()
+atexit.register(_HTTP_POOL.close_all)
+
+
+def _decode_http_body(raw_bytes: bytes, content_encoding: str) -> str:
+    enc = content_encoding.strip().lower()
+    if enc == "gzip":
+        raw_bytes = zlib.decompress(raw_bytes, zlib.MAX_WBITS | 16)
+    elif enc == "deflate":
+        try:
+            raw_bytes = zlib.decompress(raw_bytes)
+        except zlib.error:
+            raw_bytes = zlib.decompress(raw_bytes, -zlib.MAX_WBITS)
+    return raw_bytes.decode("utf-8", errors="replace")
+
+
+def _http_get_json_via_urllib(url: str, timeout_sec: int) -> Any:
     req = urllib.request.Request(
         url,
         headers={
             "User-Agent": USER_AGENT,
             "Accept": "application/json",
             "Accept-Language": "en-US,en;q=0.9",
+            "Accept-Encoding": "gzip, deflate",
         },
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
+            raw_bytes = resp.read()
+            encoding = resp.headers.get("Content-Encoding", "")
     except urllib.error.HTTPError as exc:
         if exc.code == 429:
             raise SteamStoreError(
@@ -83,13 +373,110 @@ def _http_get_json(url: str, timeout_sec: int = 12) -> Any:
         raise SteamStoreError(
             f"Steam Store returned HTTP {exc.code} while requesting catalog data."
         ) from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, TimeoutError, zlib.error, OSError) as exc:
         raise SteamStoreError(f"Steam Store request failed: {exc}") from exc
 
+    raw = _decode_http_body(raw_bytes, encoding)
     try:
         return json.loads(raw)
     except json.JSONDecodeError as exc:
         raise SteamStoreError(f"Invalid JSON returned by Steam Store: {exc}") from exc
+
+
+def _http_get_json(url: str, timeout_sec: int = 12) -> Any:
+    current_url = url
+    proxies = urllib.request.getproxies()
+
+    for _redirect_hop in range(5):
+        parsed = urllib.parse.urlsplit(current_url)
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname or ""
+        if scheme not in ("http", "https") or not host:
+            raise SteamStoreError(f"Steam Store request failed: unsupported URL '{current_url}'")
+
+        if proxies.get(scheme) and not urllib.request.proxy_bypass(host):
+            return _http_get_json_via_urllib(current_url, timeout_sec=timeout_sec)
+
+        port = parsed.port or (443 if scheme == "https" else 80)
+        request_target = parsed.path or "/"
+        if parsed.query:
+            request_target = f"{request_target}?{parsed.query}"
+        headers = {
+            "Host": parsed.netloc,
+            "User-Agent": USER_AGENT,
+            "Accept": "application/json",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Accept-Encoding": "gzip, deflate",
+            "Connection": "keep-alive",
+        }
+
+        body_bytes: bytes | None = None
+        content_encoding = ""
+        redirect_target: str | None = None
+
+        for attempt in range(2):
+            conn, reused = _HTTP_POOL.acquire(scheme, host, port, timeout_sec)
+            try:
+                conn.request("GET", request_target, headers=headers)
+                resp = conn.getresponse()
+                status = resp.status
+                if status in _REDIRECT_STATUSES:
+                    loc = resp.getheader("Location")
+                    if loc:
+                        resp.read()
+                        if resp.will_close or (resp.getheader("Connection") or "").lower() == "close":
+                            _close_quietly(conn)
+                        else:
+                            _HTTP_POOL.release(scheme, host, port, conn)
+                        redirect_target = urllib.parse.urljoin(current_url, loc)
+                        break
+                if status == 429:
+                    _close_quietly(conn)
+                    raise SteamStoreError(
+                        "Steam Store rate-limited the request (HTTP 429); wait a moment and try again."
+                    )
+                if status >= 400:
+                    _close_quietly(conn)
+                    raise SteamStoreError(
+                        f"Steam Store returned HTTP {status} while requesting catalog data."
+                    )
+
+                body_bytes = resp.read()
+                content_encoding = resp.getheader("Content-Encoding") or ""
+                if resp.will_close or (resp.getheader("Connection") or "").lower() == "close":
+                    _close_quietly(conn)
+                else:
+                    _HTTP_POOL.release(scheme, host, port, conn)
+                break
+            except SteamStoreError:
+                raise
+            except _RETRYABLE_REUSED_ERRORS as exc:
+                _close_quietly(conn)
+                if reused and attempt == 0:
+                    continue
+                raise SteamStoreError(f"Steam Store request failed: {exc}") from exc
+            except (TimeoutError, OSError, zlib.error) as exc:
+                _close_quietly(conn)
+                raise SteamStoreError(f"Steam Store request failed: {exc}") from exc
+
+        if redirect_target is not None:
+            current_url = redirect_target
+            continue
+
+        if body_bytes is None:
+            raise SteamStoreError("Steam Store request failed: empty response state.")
+
+        try:
+            raw = _decode_http_body(body_bytes, content_encoding)
+        except zlib.error as exc:
+            raise SteamStoreError(f"Steam Store request failed: {exc}") from exc
+
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise SteamStoreError(f"Invalid JSON returned by Steam Store: {exc}") from exc
+
+    raise SteamStoreError("Steam Store request failed: too many redirects.")
 
 
 def _normalize_ws(text: str) -> str:
@@ -647,6 +1034,35 @@ def _merge_dlc_candidate(
     return cand
 
 
+def _apply_batch_price_payload(
+    candidates: dict[str, dict[str, Any]],
+    chunk: list[str],
+    payload: Any,
+) -> None:
+    if not isinstance(payload, dict):
+        return
+    for dlc_id in chunk:
+        cand = candidates[dlc_id]
+        entry = payload.get(dlc_id)
+        if not isinstance(entry, dict) or not entry.get("success"):
+            cand["store_missing"] = True
+            continue
+        data = entry.get("data")
+        pov = data.get("price_overview") if isinstance(data, dict) else None
+        if isinstance(pov, dict) and pov.get("final") is not None:
+            final_cents = int(pov["final"])
+            if final_cents > 0:
+                cand["is_free"] = False
+                formatted = str(pov.get("final_formatted") or "").strip()
+                currency = str(pov.get("currency") or "").strip()
+                cand["price"] = formatted or f"{final_cents / 100:.2f} {currency}".strip()
+            else:
+                cand["is_free"] = True
+                cand["price"] = "Free"
+        else:
+            cand["needs_basic"] = True
+
+
 def _resolve_dlc_batch_prices(
     candidates: dict[str, dict[str, Any]],
     warnings: list[str],
@@ -656,39 +1072,137 @@ def _resolve_dlc_batch_prices(
         (cid for cid, c in candidates.items() if c["is_free"] is None),
         key=int,
     )
-    for offset in range(0, len(unresolved_ids), 50):
-        chunk = unresolved_ids[offset : offset + 50]
+    if not unresolved_ids:
+        return
+
+    chunks = [
+        unresolved_ids[offset : offset + 50]
+        for offset in range(0, len(unresolved_ids), 50)
+    ]
+    stop_event = threading.Event()
+
+    def _fetch_chunk(chunk: list[str]) -> tuple[Any, SteamStoreError | None]:
+        if stop_event.is_set():
+            return None, None
         url = (
             f"{STEAM_STORE_APPDETAILS_URL}?appids={','.join(chunk)}"
             "&filters=price_overview&cc=us"
         )
         try:
-            payload = _http_get_json(url, timeout_sec=timeout_sec)
+            return _http_get_json(url, timeout_sec=timeout_sec), None
         except SteamStoreError as exc:
-            warnings.append(f"DLC price batch check incomplete: {exc}")
-            break
-        if not isinstance(payload, dict):
+            stop_event.set()
+            return None, exc
+
+    if len(chunks) == 1:
+        results = [_fetch_chunk(chunks[0])]
+    else:
+        with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as pool:
+            results = list(pool.map(_fetch_chunk, chunks))
+
+    failed_batch = False
+    for chunk, (payload, err) in zip(chunks, results):
+        if err is not None and not failed_batch:
+            warnings.append(f"DLC price batch check incomplete: {err}")
+            failed_batch = True
+        if failed_batch:
+            for dlc_id in chunk:
+                if candidates[dlc_id]["is_free"] is None:
+                    candidates[dlc_id]["store_missing"] = True
             continue
-        for dlc_id in chunk:
-            cand = candidates[dlc_id]
-            entry = payload.get(dlc_id)
-            if not isinstance(entry, dict) or not entry.get("success"):
-                cand["store_missing"] = True
-                continue
+        _apply_batch_price_payload(candidates, chunk, payload)
+
+
+def _lookup_single_dlc_detail(
+    dlc_id: str,
+    store_missing: bool,
+    has_windows_depot: bool | None,
+    current_name: str,
+    current_is_free: bool | None,
+    target_os: str,
+    timeout_sec: int,
+    store_stop_event: threading.Event,
+    store_sem: threading.Semaphore,
+) -> tuple[dict[str, Any], SteamStoreError | None, SteamStoreError | None]:
+    updates: dict[str, Any] = {}
+    store_err: SteamStoreError | None = None
+    steamcmd_err: SteamStoreError | None = None
+
+    if not store_missing:
+        if store_stop_event.is_set():
+            return updates, None, None
+        basic_url = (
+            f"{STEAM_STORE_APPDETAILS_URL}?appids={dlc_id}&filters=basic&cc=us&l=english"
+        )
+        with store_sem:
+            if store_stop_event.is_set():
+                return updates, None, None
+            try:
+                payload = _http_get_json(basic_url, timeout_sec=timeout_sec)
+            except SteamStoreError as exc:
+                store_stop_event.set()
+                return updates, exc, None
+
+        entry = payload.get(dlc_id) if isinstance(payload, dict) else None
+        if isinstance(entry, dict) and entry.get("success"):
             data = entry.get("data")
-            pov = data.get("price_overview") if isinstance(data, dict) else None
-            if isinstance(pov, dict) and pov.get("final") is not None:
-                final_cents = int(pov["final"])
-                if final_cents > 0:
-                    cand["is_free"] = False
-                    formatted = str(pov.get("final_formatted") or "").strip()
-                    currency = str(pov.get("currency") or "").strip()
-                    cand["price"] = formatted or f"{final_cents / 100:.2f} {currency}".strip()
-                else:
-                    cand["is_free"] = True
-                    cand["price"] = "Free"
+            if isinstance(data, dict):
+                nm = str(data.get("name") or "").strip()
+                if nm and not current_name:
+                    updates["name"] = nm
+                platforms = data.get("platforms")
+                if isinstance(platforms, dict) and "windows" in platforms:
+                    updates["windows_supported"] = bool(platforms["windows"])
+                if current_is_free is None:
+                    if bool(data.get("is_free", False)):
+                        updates["is_free"] = True
+                        updates["price"] = "Free"
+                    else:
+                        updates["is_free"] = False
+                        updates["price"] = "Paid / Bundle only"
+            return updates, None, None
+
+        store_missing = True
+        updates["store_missing"] = True
+
+    if store_missing and has_windows_depot is True:
+        info_url = STEAMCMD_NET_INFO_URL.format(appid=dlc_id)
+        try:
+            payload = _http_get_json(info_url, timeout_sec=timeout_sec)
+        except SteamStoreError as exc:
+            return updates, None, exc
+        data_root = payload.get("data") if isinstance(payload, dict) else None
+        app_node = data_root.get(dlc_id) if isinstance(data_root, dict) else None
+        if not isinstance(app_node, dict):
+            return updates, None, None
+        common = usl.get_ci(app_node, "common")
+        extended = usl.get_ci(app_node, "extended")
+        nm = str(usl.get_ci(common, "name", "") or "").strip()
+        if nm and not current_name and not updates.get("name"):
+            updates["name"] = nm
+        is_opt = str(usl.get_ci(extended, "optionaldlc", "") or "").strip() == "1"
+        updates["is_optional_dlc"] = is_opt
+        oslist_raw = str(usl.get_ci(common, "oslist", "") or "").strip().lower()
+        if oslist_raw:
+            os_tokens = {tok.strip() for tok in oslist_raw.split(",") if tok.strip()}
+            updates["windows_supported"] = target_os in os_tokens
+        is_free_flag = (
+            str(
+                usl.get_ci(common, "isfreeapp", "")
+                or usl.get_ci(extended, "isfreeapp", "")
+                or ""
+            ).strip()
+            == "1"
+        )
+        if current_is_free is None and updates.get("is_free") is None:
+            if is_opt or is_free_flag:
+                updates["is_free"] = True
+                updates["price"] = "Free"
             else:
-                cand["needs_basic"] = True
+                updates["is_free"] = False
+                updates["price"] = "Paid / Bundle only"
+
+    return updates, store_err, steamcmd_err
 
 
 def _resolve_single_dlc_details(
@@ -720,76 +1234,46 @@ def _resolve_single_dlc_details(
             f"Detailed metadata lookup capped at {max_detail_lookups} DLC(s); "
             f"{len(queue) - max_detail_lookups} additional item(s) could not be checked."
         )
-    target_OS = platform.strip().lower()
+    target_queue = queue[:max_detail_lookups]
+    if not target_queue:
+        return truncated_lookups
 
-    for dlc_id in queue[:max_detail_lookups]:
+    target_os = platform.strip().lower()
+    store_stop_event = threading.Event()
+    # Cap concurrent Steam Store appdetails requests to avoid burst 429 throttling.
+    store_sem = threading.Semaphore(4)
+
+    def _run_item(dlc_id: str) -> tuple[dict[str, Any], SteamStoreError | None, SteamStoreError | None]:
         cand = candidates[dlc_id]
-        if not cand["store_missing"]:
-            basic_url = (
-                f"{STEAM_STORE_APPDETAILS_URL}?appids={dlc_id}&filters=basic&cc=us&l=english"
-            )
-            try:
-                payload = _http_get_json(basic_url, timeout_sec=timeout_sec)
-            except SteamStoreError as exc:
-                warnings.append(f"DLC metadata lookup stopped early: {exc}")
-                break
-            entry = payload.get(dlc_id) if isinstance(payload, dict) else None
-            if isinstance(entry, dict) and entry.get("success"):
-                data = entry.get("data")
-                if isinstance(data, dict):
-                    nm = str(data.get("name") or "").strip()
-                    if nm and not cand["name"]:
-                        cand["name"] = nm
-                    platforms = data.get("platforms")
-                    if isinstance(platforms, dict) and "windows" in platforms:
-                        cand["windows_supported"] = bool(platforms["windows"])
-                    if cand["is_free"] is None:
-                        if bool(data.get("is_free", False)):
-                            cand["is_free"] = True
-                            cand["price"] = "Free"
-                        else:
-                            cand["is_free"] = False
-                            cand["price"] = "Paid / Bundle only"
-                continue
-            cand["store_missing"] = True
+        return _lookup_single_dlc_detail(
+            dlc_id,
+            bool(cand["store_missing"]),
+            cand["has_windows_depot"],
+            str(cand["name"]),
+            cand["is_free"],
+            target_os,
+            timeout_sec,
+            store_stop_event,
+            store_sem,
+        )
 
-        if cand["store_missing"] and cand["has_windows_depot"] is True:
-            info_url = STEAMCMD_NET_INFO_URL.format(appid=dlc_id)
-            try:
-                payload = _http_get_json(info_url, timeout_sec=timeout_sec)
-            except SteamStoreError as exc:
-                warnings.append(f"SteamCMD metadata fallback failed for DLC {dlc_id}: {exc}")
-                continue
-            data_root = payload.get("data") if isinstance(payload, dict) else None
-            app_node = data_root.get(dlc_id) if isinstance(data_root, dict) else None
-            if not isinstance(app_node, dict):
-                continue
-            common = usl.get_ci(app_node, "common")
-            extended = usl.get_ci(app_node, "extended")
-            nm = str(usl.get_ci(common, "name", "") or "").strip()
-            if nm and not cand["name"]:
-                cand["name"] = nm
-            is_opt = str(usl.get_ci(extended, "optionaldlc", "") or "").strip() == "1"
-            cand["is_optional_dlc"] = is_opt
-            oslist_raw = str(usl.get_ci(common, "oslist", "") or "").strip().lower()
-            if oslist_raw:
-                os_tokens = {tok.strip() for tok in oslist_raw.split(",") if tok.strip()}
-                cand["windows_supported"] = target_OS in os_tokens
-            is_free_flag = (
-                str(
-                    usl.get_ci(common, "isfreeapp", "")
-                    or usl.get_ci(extended, "isfreeapp", "")
-                    or ""
-                ).strip()
-                == "1"
+    if len(target_queue) == 1:
+        results = [_run_item(target_queue[0])]
+    else:
+        with ThreadPoolExecutor(max_workers=min(6, len(target_queue))) as pool:
+            results = list(pool.map(_run_item, target_queue))
+
+    reported_store_stop = False
+    for dlc_id, (updates, store_err, steamcmd_err) in zip(target_queue, results):
+        if updates:
+            candidates[dlc_id].update(updates)
+        if store_err is not None and not reported_store_stop:
+            warnings.append(f"DLC metadata lookup stopped early: {store_err}")
+            reported_store_stop = True
+        if steamcmd_err is not None:
+            warnings.append(
+                f"SteamCMD metadata fallback failed for DLC {dlc_id}: {steamcmd_err}"
             )
-            if cand["is_free"] is None:
-                if is_opt or is_free_flag:
-                    cand["is_free"] = True
-                    cand["price"] = "Free"
-                else:
-                    cand["is_free"] = False
-                    cand["price"] = "Paid / Bundle only"
 
     return truncated_lookups
 
@@ -809,6 +1293,163 @@ def _dlc_sort_key(item: dict[str, Any]) -> tuple[int, str, int]:
     else:
         bucket = 4
     return (bucket, item["name"].lower(), int(item["appid"]))
+
+
+def _fetch_parent_appdetails(cleaned_appid: str, timeout_sec: int) -> dict[str, Any]:
+    parent_url = f"{STEAM_STORE_APPDETAILS_URL}?appids={cleaned_appid}&l=english&cc=us"
+    game_name = ""
+    dlc_ids: list[str] = []
+    try:
+        parent_payload = _http_get_json(parent_url, timeout_sec=timeout_sec)
+        entry = parent_payload.get(cleaned_appid) if isinstance(parent_payload, dict) else None
+        if isinstance(entry, dict) and entry.get("success"):
+            pdata = entry.get("data")
+            if isinstance(pdata, dict):
+                game_name = str(pdata.get("name") or "").strip()
+                raw_dlcs = pdata.get("dlc")
+                if isinstance(raw_dlcs, list):
+                    for raw_id in raw_dlcs:
+                        sid = str(raw_id).strip()
+                        if _is_positive_int_id(sid):
+                            dlc_ids.append(sid)
+        return {"game_name": game_name, "dlc_ids": dlc_ids, "error": None}
+    except SteamStoreError as exc:
+        return {"game_name": "", "dlc_ids": [], "error": str(exc)}
+
+
+def _fetch_parent_steamcmd_info(
+    cleaned_appid: str, platform: str, timeout_sec: int
+) -> dict[str, Any]:
+    info_url = STEAMCMD_NET_INFO_URL.format(appid=cleaned_appid)
+    try:
+        info_payload = _http_get_json(info_url, timeout_sec=timeout_sec)
+        data_root = info_payload.get("data") if isinstance(info_payload, dict) else None
+        app_node = data_root.get(cleaned_appid) if isinstance(data_root, dict) else None
+        if not isinstance(app_node, dict):
+            return {
+                "depots_known": False,
+                "game_name": "",
+                "dlc_ids": [],
+                "dlc_depots": {},
+                "error": None,
+            }
+        common = usl.get_ci(app_node, "common")
+        extended = usl.get_ci(app_node, "extended")
+        game_name = str(usl.get_ci(common, "name", "") or "").strip()
+        listofdlc_raw = str(usl.get_ci(extended, "listofdlc", "") or "")
+        dlc_ids = list(usl._parse_appid_csv_tuple(listofdlc_raw))
+        dlc_depots = usl.extract_dlc_depots_from_appinfo(
+            app_node, branch="public", platform=platform
+        )
+        for dlc_id, depot_ids in dlc_depots.items():
+            if depot_ids:
+                dlc_ids.append(dlc_id)
+        return {
+            "depots_known": True,
+            "game_name": game_name,
+            "dlc_ids": dlc_ids,
+            "dlc_depots": dlc_depots,
+            "error": None,
+        }
+    except SteamStoreError as exc:
+        return {
+            "depots_known": False,
+            "game_name": "",
+            "dlc_ids": [],
+            "dlc_depots": {},
+            "error": str(exc),
+        }
+
+
+def _fetch_store_dlc_ajax_page(
+    ajax_base: str, start_offset: int, timeout_sec: int
+) -> tuple[dict[str, dict[str, Any]], int, bool]:
+    ajax_params = urllib.parse.urlencode(
+        {
+            "query": "",
+            "start": str(start_offset),
+            "count": "100",
+            "dynamic_data": "",
+            "sort": "newreleases",
+            "cc": "us",
+            "l": "english",
+        }
+    )
+    ajax_payload = _http_get_json(
+        f"{ajax_base}?{ajax_params}", timeout_sec=timeout_sec
+    )
+    if not isinstance(ajax_payload, dict):
+        return {}, 0, False
+    raw_html = ajax_payload.get("results_html") or ""
+    parser = _SteamDlcAjaxParser()
+    parser.feed(str(raw_html))
+    parser.close()
+    try:
+        ajax_total = int(ajax_payload.get("total_count") or 0)
+    except (TypeError, ValueError):
+        ajax_total = 0
+    return parser.items, ajax_total, True
+
+
+def _fetch_store_dlc_ajax(cleaned_appid: str, timeout_sec: int) -> dict[str, Any]:
+    ajax_base = STEAM_STORE_DLC_AJAX_URL.format(appid=cleaned_appid)
+    page_items: list[dict[str, dict[str, Any]]] = []
+    warnings: list[str] = []
+
+    try:
+        items0, ajax_total, valid0 = _fetch_store_dlc_ajax_page(ajax_base, 0, timeout_sec)
+    except SteamStoreError as exc:
+        return {
+            "page_items": [],
+            "warnings": [f"Steam Store DLC catalog unavailable: {exc}"],
+            "source_error": str(exc),
+        }
+
+    if not valid0:
+        return {"page_items": [], "warnings": [], "source_error": None}
+    page_items.append(items0)
+
+    if not items0 or (ajax_total and 100 >= ajax_total):
+        return {"page_items": page_items, "warnings": warnings, "source_error": None}
+
+    if ajax_total > 200:
+        def _safe_page(offset: int) -> tuple[dict[str, dict[str, Any]], bool, SteamStoreError | None]:
+            try:
+                items_n, _tot, valid_n = _fetch_store_dlc_ajax_page(ajax_base, offset, timeout_sec)
+                return items_n, valid_n, None
+            except SteamStoreError as exc:
+                return {}, False, exc
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            rem_pages = list(pool.map(_safe_page, (100, 200)))
+        for items_n, valid_n, err_n in rem_pages:
+            if err_n is not None:
+                warnings.append(f"Steam Store DLC catalog unavailable: {err_n}")
+                break
+            if not valid_n:
+                break
+            page_items.append(items_n)
+            if not items_n:
+                break
+        return {"page_items": page_items, "warnings": warnings, "source_error": None}
+
+    for page_idx in (1, 2):
+        start_offset = page_idx * 100
+        try:
+            items_n, total_n, valid_n = _fetch_store_dlc_ajax_page(
+                ajax_base, start_offset, timeout_sec
+            )
+        except SteamStoreError as exc:
+            warnings.append(f"Steam Store DLC catalog unavailable: {exc}")
+            break
+        if not valid_n:
+            break
+        page_items.append(items_n)
+        effective_total = total_n or ajax_total
+        if not items_n or (effective_total and start_offset + 100 >= effective_total):
+            break
+
+    return {"page_items": page_items, "warnings": warnings, "source_error": None}
 
 
 def fetch_steam_game_dlcs(
@@ -840,85 +1481,43 @@ def fetch_steam_game_dlcs(
     candidates: dict[str, dict[str, Any]] = {}
     warnings: list[str] = []
     source_errors: list[str] = []
-    game_name = ""
-    depots_known = False
-    dlc_depots: dict[str, frozenset[str]] = {}
 
-    # Source 1: Steam Store appdetails for parent app
-    parent_url = f"{STEAM_STORE_APPDETAILS_URL}?appids={cleaned_appid}&l=english&cc=us"
-    try:
-        parent_payload = _http_get_json(parent_url, timeout_sec=timeout_sec)
-        entry = parent_payload.get(cleaned_appid) if isinstance(parent_payload, dict) else None
-        if isinstance(entry, dict) and entry.get("success"):
-            pdata = entry.get("data")
-            if isinstance(pdata, dict):
-                game_name = str(pdata.get("name") or "").strip()
-                raw_dlcs = pdata.get("dlc")
-                if isinstance(raw_dlcs, list):
-                    for raw_id in raw_dlcs:
-                        sid = str(raw_id).strip()
-                        if _is_positive_int_id(sid):
-                            _ensure_dlc_candidate(candidates, sid)
-    except SteamStoreError as exc:
-        source_errors.append(str(exc))
-        warnings.append(f"Steam Store appdetails unavailable: {exc}")
-
-    # Source 2: api.steamcmd.net for extended listofdlc + platform DLC depots
-    info_url = STEAMCMD_NET_INFO_URL.format(appid=cleaned_appid)
-    try:
-        info_payload = _http_get_json(info_url, timeout_sec=timeout_sec)
-        data_root = info_payload.get("data") if isinstance(info_payload, dict) else None
-        app_node = data_root.get(cleaned_appid) if isinstance(data_root, dict) else None
-        if isinstance(app_node, dict):
-            depots_known = True
-            common = usl.get_ci(app_node, "common")
-            extended = usl.get_ci(app_node, "extended")
-            if not game_name:
-                game_name = str(usl.get_ci(common, "name", "") or "").strip()
-            listofdlc_raw = str(usl.get_ci(extended, "listofdlc", "") or "")
-            for dlc_id in usl._parse_appid_csv_tuple(listofdlc_raw):
-                _ensure_dlc_candidate(candidates, dlc_id)
-            dlc_depots = usl.extract_dlc_depots_from_appinfo(
-                app_node, branch="public", platform=platform
-            )
-            for dlc_id, depot_ids in dlc_depots.items():
-                if depot_ids:
-                    _ensure_dlc_candidate(candidates, dlc_id)
-    except SteamStoreError as exc:
-        source_errors.append(str(exc))
-        warnings.append(f"SteamCMD appinfo mirror unavailable: {exc}")
-
-    # Source 3: Store DLC AJAX endpoint (up to 3 pages of 100) for fast names + prices
-    ajax_base = STEAM_STORE_DLC_AJAX_URL.format(appid=cleaned_appid)
-    for page_idx in range(3):
-        start_offset = page_idx * 100
-        ajax_params = urllib.parse.urlencode(
-            {
-                "query": "",
-                "start": str(start_offset),
-                "count": "100",
-                "dynamic_data": "",
-                "sort": "newreleases",
-                "cc": "us",
-                "l": "english",
-            }
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        fut_parent = pool.submit(_fetch_parent_appdetails, cleaned_appid, timeout_sec)
+        fut_steamcmd = pool.submit(
+            _fetch_parent_steamcmd_info, cleaned_appid, platform, timeout_sec
         )
-        try:
-            ajax_payload = _http_get_json(
-                f"{ajax_base}?{ajax_params}", timeout_sec=timeout_sec
-            )
-        except SteamStoreError as exc:
-            if page_idx == 0:
-                source_errors.append(str(exc))
-            warnings.append(f"Steam Store DLC catalog unavailable: {exc}")
-            break
-        if not isinstance(ajax_payload, dict):
-            break
-        raw_html = ajax_payload.get("results_html") or ""
-        parser = _SteamDlcAjaxParser()
-        parser.feed(str(raw_html))
-        parser.close()
-        for dlc_id, parsed_dlc in parser.items.items():
+        fut_ajax = pool.submit(_fetch_store_dlc_ajax, cleaned_appid, timeout_sec)
+
+        src_parent = fut_parent.result()
+        src_steamcmd = fut_steamcmd.result()
+        src_ajax = fut_ajax.result()
+
+    # Merge Source 1: Steam Store appdetails for parent app
+    game_name = src_parent["game_name"]
+    for sid in src_parent["dlc_ids"]:
+        _ensure_dlc_candidate(candidates, sid)
+    if src_parent["error"] is not None:
+        source_errors.append(src_parent["error"])
+        warnings.append(f"Steam Store appdetails unavailable: {src_parent['error']}")
+
+    # Merge Source 2: api.steamcmd.net for extended listofdlc + platform DLC depots
+    depots_known = bool(src_steamcmd["depots_known"])
+    dlc_depots: dict[str, frozenset[str]] = src_steamcmd["dlc_depots"]
+    if not game_name:
+        game_name = src_steamcmd["game_name"]
+    for dlc_id in src_steamcmd["dlc_ids"]:
+        _ensure_dlc_candidate(candidates, dlc_id)
+    if src_steamcmd["error"] is not None:
+        source_errors.append(src_steamcmd["error"])
+        warnings.append(f"SteamCMD appinfo mirror unavailable: {src_steamcmd['error']}")
+
+    # Merge Source 3: Store DLC AJAX endpoint
+    if src_ajax["source_error"] is not None:
+        source_errors.append(src_ajax["source_error"])
+    warnings.extend(src_ajax["warnings"])
+    for items_map in src_ajax["page_items"]:
+        for dlc_id, parsed_dlc in items_map.items():
             _merge_dlc_candidate(
                 candidates,
                 dlc_id,
@@ -926,12 +1525,6 @@ def fetch_steam_game_dlcs(
                 price=parsed_dlc["price"],
                 is_free=parsed_dlc["is_free"],
             )
-        try:
-            ajax_total = int(ajax_payload.get("total_count") or 0)
-        except (TypeError, ValueError):
-            ajax_total = 0
-        if not parser.items or (ajax_total and start_offset + 100 >= ajax_total):
-            break
 
     if len(source_errors) == 3:
         raise SteamStoreError(
@@ -942,8 +1535,15 @@ def fetch_steam_game_dlcs(
         for dlc_id, cand in candidates.items():
             cand["has_windows_depot"] = bool(dlc_depots.get(dlc_id))
 
+    store_host_down = bool(src_parent["error"] and src_ajax["source_error"])
+
     if candidates:
-        _resolve_dlc_batch_prices(candidates, warnings, timeout_sec)
+        if store_host_down:
+            for cand in candidates.values():
+                if cand["is_free"] is None:
+                    cand["store_missing"] = True
+        else:
+            _resolve_dlc_batch_prices(candidates, warnings, timeout_sec)
         truncated_lookups = _resolve_single_dlc_details(
             candidates,
             platform=platform,

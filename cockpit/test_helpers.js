@@ -169,3 +169,20 @@ test("buildSteamModifyAppIds combines base app and optional DLCs", () => {
     assert.throws(() => H.buildSteamModifyAppIds("abc", ""), /Invalid Steam AppID/i);
     assert.throws(() => H.buildSteamModifyAppIds("570", "476580,bad"), /Invalid Steam AppID/i);
 });
+
+test("filterSteamDlcs filters client-side free vs paid DLCs", () => {
+    const sample = [
+        { appid: "476580", name: "Vulkan", is_free: true },
+        { appid: "1001", name: "Paid Pack", is_free: false },
+        { appid: "1002", name: "Unknown Price", is_free: null },
+    ];
+    assert.deepEqual(
+        H.filterSteamDlcs(sample, false).map((d) => d.appid),
+        ["476580"]
+    );
+    assert.deepEqual(
+        H.filterSteamDlcs(sample, true).map((d) => d.appid),
+        ["476580", "1001", "1002"]
+    );
+    assert.deepEqual(H.filterSteamDlcs(null, false), []);
+});

@@ -450,6 +450,14 @@
         return buildSteamDlcInstallAppIds(base, extraIds, false);
     }
 
+    function filterSteamDlcs(dlcs, showPaid) {
+        const list = Array.isArray(dlcs) ? dlcs : [];
+        if (showPaid) {
+            return list;
+        }
+        return list.filter((d) => Boolean(d && d.is_free === true));
+    }
+
     return {
         parseScheduleTimes,
         formatSystemdOnCalendar,
@@ -465,5 +473,6 @@
         buildSteamDlcInstallAppIds,
         validateSteamBrowseOptions,
         buildSteamModifyAppIds,
+        filterSteamDlcs,
     };
 }));

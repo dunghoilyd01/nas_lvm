@@ -3,10 +3,16 @@
 
 from __future__ import annotations
 
+import gzip
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 from pathlib import Path
+import socket
+import ssl
 import sys
+import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 STEAMCMD_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(STEAMCMD_DIR))
@@ -292,6 +298,335 @@ class TestSteamStore(unittest.TestCase):
         self.assertTrue(res["truncated_lookups"])
         self.assertEqual(len(res["dlcs"]), 1)
         self.assertEqual(res["dlcs"][0]["appid"], "10")
+
+    def test_fetch_steam_game_dlcs_parallel_and_store_early_stop(self) -> None:
+        active_lock = threading.Lock()
+        active_now = 0
+        max_concurrent = 0
+        basic_calls: list[str] = []
+
+        def fake_parallel(url: str, timeout_sec: int = 12):
+            nonlocal active_now, max_concurrent
+            with active_lock:
+                active_now += 1
+                max_concurrent = max(max_concurrent, active_now)
+            try:
+                # Hold briefly so concurrent calls overlap across threads.
+                threading.Event().wait(0.03)
+                if "appids=900&l=english" in url:
+                    return {
+                        "900": {
+                            "success": True,
+                            "data": {"name": "Big Game", "dlc": list(range(1, 61))},
+                        }
+                    }
+                if "api.steamcmd.net/v1/info/900" in url:
+                    return {
+                        "data": {
+                            "900": {
+                                "common": {"name": "Big Game"},
+                                "extended": {"listofdlc": "1,2,3,999"},
+                                "depots": {
+                                    "9991": {
+                                        "dlcappid": "999",
+                                        "config": {"oslist": "windows"},
+                                        "manifests": {"public": {"gid": "1"}},
+                                    }
+                                },
+                            }
+                        }
+                    }
+                if "ajaxgetfilteredrecommendations" in url:
+                    if "start=0" in url:
+                        return {
+                            "success": 1,
+                            "total_count": 210,
+                            "results_html": (
+                                '<div class="recommendation" data-ds-appid="1">'
+                                '<span class="recommendation_title">AJAX DLC 1</span>'
+                                '<div class="price" data-price-final="0">Free</div></div>'
+                            ),
+                        }
+                    if "start=100" in url:
+                        return {
+                            "success": 1,
+                            "total_count": 210,
+                            "results_html": (
+                                '<div class="recommendation" data-ds-appid="2">'
+                                '<span class="recommendation_title">AJAX DLC 2</span>'
+                                '<div class="price" data-price-final="499">$4.99</div></div>'
+                            ),
+                        }
+                    if "start=200" in url:
+                        return {
+                            "success": 1,
+                            "total_count": 210,
+                            "results_html": (
+                                '<div class="recommendation" data-ds-appid="3">'
+                                '<span class="recommendation_title">AJAX DLC 3</span>'
+                                '<div class="price" data-price-final="0">Free</div></div>'
+                            ),
+                        }
+                if "filters=price_overview" in url:
+                    appids_csv = url.split("appids=")[1].split("&")[0]
+                    out = {}
+                    for aid in appids_csv.split(","):
+                        if aid == "999":
+                            out[aid] = {"success": False}
+                        elif int(aid) <= 6:
+                            out[aid] = {"success": True, "data": {}}
+                        else:
+                            out[aid] = {
+                                "success": True,
+                                "data": {
+                                    "price_overview": {
+                                        "currency": "USD",
+                                        "final": 199,
+                                        "final_formatted": "$1.99",
+                                    }
+                                },
+                            }
+                    return out
+                if "filters=basic" in url:
+                    aid = url.split("appids=")[1].split("&")[0]
+                    with active_lock:
+                        basic_calls.append(aid)
+                    if aid == "4":
+                        raise ss.SteamStoreError(
+                            "Steam Store rate-limited the request (HTTP 429); wait a moment and try again."
+                        )
+                    return {
+                        aid: {
+                            "success": True,
+                            "data": {
+                                "name": f"Basic DLC {aid}",
+                                "is_free": True,
+                                "platforms": {"windows": True},
+                            },
+                        }
+                    }
+                if "api.steamcmd.net/v1/info/999" in url:
+                    return {
+                        "data": {
+                            "999": {
+                                "common": {"name": "Hidden Depot DLC", "oslist": "windows"},
+                                "extended": {"optionaldlc": "1"},
+                            }
+                        }
+                    }
+                raise AssertionError(f"Unexpected URL: {url}")
+            finally:
+                with active_lock:
+                    active_now -= 1
+
+        with patch.object(ss, "_http_get_json", side_effect=fake_parallel):
+            res = ss.fetch_steam_game_dlcs("900", free_only=False)
+
+        self.assertGreaterEqual(max_concurrent, 2)
+        self.assertEqual(res["total_dlc_count"], 61)
+        by_id = {d["appid"]: d for d in res["dlcs"]}
+        self.assertEqual(by_id["1"]["name"], "AJAX DLC 1")
+        self.assertEqual(by_id["2"]["price"], "$4.99")
+        self.assertEqual(by_id["3"]["name"], "AJAX DLC 3")
+        # Even though Steam Store returned HTTP 429 on 4, store_missing SteamCMD item 999 still resolved.
+        self.assertEqual(by_id["999"]["name"], "Hidden Depot DLC")
+        self.assertTrue(by_id["999"]["is_free"])
+        early_stop_warnings = [w for w in res["warnings"] if "stopped early" in w]
+        self.assertEqual(len(early_stop_warnings), 1)
+        self.assertIn("4", basic_calls)
+
+    def test_http_get_json_keepalive_gzip_redirect_stale_retry_and_errors(self) -> None:
+        ss._HTTP_POOL.close_all()
+        self.addCleanup(ss._HTTP_POOL.close_all)
+
+        req_lock = threading.Lock()
+        state = {
+            "accepted_sockets": set(),
+            "stale_once_dropped": False,
+        }
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                with req_lock:
+                    state["accepted_sockets"].add(self.connection.fileno())
+                if self.path == "/gzip":
+                    payload = gzip.compress(json.dumps({"ok": True, "kind": "gzip"}).encode("utf-8"))
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Encoding", "gzip")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                if self.path == "/redirect":
+                    self.send_response(302)
+                    self.send_header("Location", "/target")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if self.path == "/target":
+                    payload = json.dumps({"redirected": True}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                if self.path == "/drop-next":
+                    with req_lock:
+                        if not state["stale_once_dropped"]:
+                            state["stale_once_dropped"] = True
+                            # Close connection silently without sending HTTP response to simulate idle server drop.
+                            self.close_connection = True
+                            return
+                    payload = json.dumps({"recovered": True}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                if self.path == "/rate-limit":
+                    self.send_response(429)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(500)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        base = f"http://127.0.0.1:{server.server_port}"
+        with patch.object(ss.urllib.request, "getproxies", return_value={}):
+            r1 = ss._http_get_json(f"{base}/gzip", timeout_sec=5)
+            r2 = ss._http_get_json(f"{base}/redirect", timeout_sec=5)
+            self.assertEqual(r1, {"ok": True, "kind": "gzip"})
+            self.assertEqual(r2, {"redirected": True})
+            # All 3 HTTP requests (/gzip, /redirect, /target) reused the single pooled socket.
+            self.assertEqual(len(state["accepted_sockets"]), 1)
+
+            # Server drops the pooled socket on first /drop-next; pool retries once transparently.
+            r3 = ss._http_get_json(f"{base}/drop-next", timeout_sec=5)
+            self.assertEqual(r3, {"recovered": True})
+
+            with self.assertRaises(ss.SteamStoreError) as ctx_429:
+                ss._http_get_json(f"{base}/rate-limit", timeout_sec=5)
+            self.assertIn("429", str(ctx_429.exception))
+
+            with self.assertRaises(ss.SteamStoreError) as ctx_500:
+                ss._http_get_json(f"{base}/err", timeout_sec=5)
+            self.assertIn("500", str(ctx_500.exception))
+
+    def test_fetch_steam_game_dlcs_falls_back_to_steamcmd_when_store_times_out(self) -> None:
+        batch_called = False
+
+        def fake_store_down(url: str, timeout_sec: int = 12):
+            nonlocal batch_called
+            if "store.steampowered.com" in url:
+                if "filters=price_overview" in url:
+                    batch_called = True
+                raise ss.SteamStoreError(
+                    "Steam Store request failed: The handshake operation timed out"
+                )
+            if "api.steamcmd.net/v1/info/570" in url:
+                return {
+                    "data": {
+                        "570": {
+                            "common": {"name": "Dota 2"},
+                            "extended": {"listofdlc": "476580,9999"},
+                            "depots": {
+                                "476581": {
+                                    "dlcappid": "476580",
+                                    "config": {"oslist": "windows"},
+                                    "manifests": {"public": {"gid": "1"}},
+                                }
+                            },
+                        }
+                    }
+                }
+            if "api.steamcmd.net/v1/info/476580" in url:
+                return {
+                    "data": {
+                        "476580": {
+                            "common": {"name": "Dota 2 - Vulkan support", "oslist": "windows"},
+                            "extended": {"optionaldlc": "1"},
+                        }
+                    }
+                }
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with patch.object(ss, "_http_get_json", side_effect=fake_store_down):
+            res = ss.fetch_steam_game_dlcs("570", free_only=True)
+
+        self.assertFalse(batch_called)
+        self.assertEqual(res["game_name"], "Dota 2")
+        self.assertEqual([d["appid"] for d in res["dlcs"]], ["476580"])
+        self.assertTrue(res["dlcs"][0]["is_free"])
+        self.assertEqual(len(res["warnings"]), 2)
+
+        # Also verify fallback if only batch price_overview fails after partial discovery.
+        def fake_batch_fails(url: str, timeout_sec: int = 12):
+            if "appids=570&l=english" in url:
+                raise ss.SteamStoreError("timeout")
+            if "ajaxgetfilteredrecommendations" in url:
+                return {"success": 1, "total_count": 0, "results_html": ""}
+            if "filters=price_overview" in url:
+                raise ss.SteamStoreError("timeout")
+            return fake_store_down(url, timeout_sec=timeout_sec)
+
+        with patch.object(ss, "_http_get_json", side_effect=fake_batch_fails):
+            res2 = ss.fetch_steam_game_dlcs("570", free_only=True)
+
+        self.assertEqual([d["appid"] for d in res2["dlcs"]], ["476580"])
+        self.assertTrue(any("batch check incomplete" in w for w in res2["warnings"]))
+
+    def test_pooled_https_connection_falls_back_to_ipv4_on_tls_handshake_timeout(self) -> None:
+        fake_addrs = [
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", 443, 0, 0)),
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443)),
+        ]
+        attempts: list[tuple[int, float]] = []
+        mock_v4_sock = MagicMock()
+
+        def fake_wrap(info, timeout, _src, _ctx, _host):
+            attempts.append((info[0], float(timeout)))
+            if info[0] == socket.AF_INET6:
+                raise TimeoutError("_ssl.c:1109: The handshake operation timed out")
+            return mock_v4_sock
+
+        conn = ss._PooledHTTPSConnection("store.steampowered.com", 443, timeout=12)
+        with (
+            patch.object(ss.socket, "getaddrinfo", return_value=fake_addrs),
+            patch.object(ss, "_connect_and_wrap_tls", side_effect=fake_wrap),
+        ):
+            conn.connect()
+
+        self.assertIs(conn.sock, mock_v4_sock)
+        self.assertEqual(attempts[0], (socket.AF_INET6, 2.0))
+        self.assertEqual(attempts[1], (socket.AF_INET, 12.0))
+
+        # Real certificate verification error must not be swallowed for IPv4 fallback.
+        conn2 = ss._PooledHTTPSConnection("store.steampowered.com", 443, timeout=12)
+        with (
+            patch.object(ss.socket, "getaddrinfo", return_value=fake_addrs),
+            patch.object(
+                ss,
+                "_connect_and_wrap_tls",
+                side_effect=ssl.SSLCertVerificationError("bad cert"),
+            ),
+        ):
+            with self.assertRaises(ssl.SSLCertVerificationError):
+                conn2.connect()
 
 
 if __name__ == "__main__":

@@ -18,6 +18,7 @@
     ];
 
     const MAX_CONSOLE_CHARS = 400000;
+    const STEAM_DLC_CACHE_TTL_MS = 180000;
 
     const state = {
         config: Object.assign({}, DEFAULT_CONFIG),
@@ -66,6 +67,7 @@
         steamDlcData: null,
         steamDlcError: "",
         steamDlcSelectedIds: [],
+        steamDlcCache: Object.create(null),
         steamModifyApp: null,
         hoyoGames: [],
         hoyoCatalogLoaded: false,
@@ -386,6 +388,7 @@
                 );
                 if (state.prevManagerRunning && !mgrRunning) {
                     state.gamesStale = true;
+                    state.steamDlcCache = Object.create(null);
                     if (mgrUnit && (mgrUnit.result === "success" || mgrUnit.exec_main_status === 0)) {
                         showToast("Game install/remove operation completed.", "ok");
                     } else if (mgrUnit) {
@@ -410,6 +413,7 @@
                 );
                 if (state.prevUpdaterRunning && !updRunning) {
                     state.gamesStale = true;
+                    state.steamDlcCache = Object.create(null);
                     if (state.activeTab === "vm") {
                         loadVmLog({ quiet: true });
                     }
@@ -1582,6 +1586,7 @@
             state.gamesCatalogWarning = res.catalog_warning || "";
             state.gamesScannedOnce = true;
             state.gamesStale = false;
+            state.steamDlcCache = Object.create(null);
             state.hoyoCatalogLoaded = true;
             if (!opts.quiet) {
                 showToast(
@@ -1766,22 +1771,51 @@
         state.steamDlcReqId += 1;
     }
 
+    function applyLoadedSteamDlcData(res) {
+        state.steamDlcData = res;
+        if (res && res.game_name) {
+            state.steamDlcParentName = res.game_name;
+        }
+        const showPaid = Boolean(dom["steam-dlc-show-paid"].checked);
+        const visibleDlcs = H.filterSteamDlcs(res && res.dlcs, showPaid);
+        const validIds = new Set(
+            visibleDlcs
+                .filter((d) => !d.installed)
+                .map((d) => String(d.appid))
+        );
+        state.steamDlcSelectedIds = state.steamDlcSelectedIds.filter((id) => validIds.has(id));
+    }
+
     async function loadSteamDlcsForModal() {
         if (!state.steamDlcParentAppid) {
             return;
         }
+        const appidKey = String(state.steamDlcParentAppid);
+        const installedKey = state.steamDlcInstalledIds.slice().sort().join(",");
+        const cached = state.steamDlcCache[appidKey];
+        if (
+            cached &&
+            cached.installedKey === installedKey &&
+            (Date.now() - cached.fetchedAtMs) < STEAM_DLC_CACHE_TTL_MS
+        ) {
+            state.steamDlcLoading = false;
+            state.steamDlcError = "";
+            applyLoadedSteamDlcData(cached.data);
+            renderSteamDlcModal();
+            return;
+        }
+
         const reqId = ++state.steamDlcReqId;
         state.steamDlcLoading = true;
         state.steamDlcError = "";
         renderSteamDlcModal();
 
-        const showPaid = dom["steam-dlc-show-paid"].checked;
         const args = [
             "steam-dlcs",
             "--appid",
             state.steamDlcParentAppid,
             "--free-only",
-            showPaid ? "false" : "true",
+            "false",
         ];
         if (state.steamDlcInstalledIds.length > 0) {
             args.push("--installed-dlcs", state.steamDlcInstalledIds.join(","));
@@ -1792,16 +1826,14 @@
             if (reqId !== state.steamDlcReqId) {
                 return;
             }
-            state.steamDlcData = res;
-            if (res.game_name) {
-                state.steamDlcParentName = res.game_name;
+            if (!Array.isArray(res.warnings) || res.warnings.length === 0) {
+                state.steamDlcCache[appidKey] = {
+                    fetchedAtMs: Date.now(),
+                    installedKey,
+                    data: res,
+                };
             }
-            const validIds = new Set(
-                (Array.isArray(res.dlcs) ? res.dlcs : [])
-                    .filter((d) => !d.installed)
-                    .map((d) => String(d.appid))
-            );
-            state.steamDlcSelectedIds = state.steamDlcSelectedIds.filter((id) => validIds.has(id));
+            applyLoadedSteamDlcData(res);
         } catch (err) {
             if (reqId !== state.steamDlcReqId) {
                 return;
@@ -1822,7 +1854,8 @@
         const canEdit = hasAdminAccess();
         const busy = state.busyAction || isJobRunning() || state.gamesScanning;
         const data = state.steamDlcData;
-        const dlcs = (data && Array.isArray(data.dlcs)) ? data.dlcs : [];
+        const showPaid = Boolean(dom["steam-dlc-show-paid"].checked);
+        const dlcs = H.filterSteamDlcs(data && data.dlcs, showPaid);
         const selectedSet = new Set(state.steamDlcSelectedIds);
 
         dom["steam-dlc-modal-title"].textContent = `Free DLCs — ${state.steamDlcParentName}`;
@@ -2140,6 +2173,7 @@
     function runGameManagerAction(label, args) {
         return runMutatingAction(label, args, (payload) => {
             state.gamesStale = true;
+            state.steamDlcCache = Object.create(null);
             state.prevManagerRunning = true;
             showToast(
                 payload.message || `Started ${payload.unit || "game manager"} asynchronously.`,
@@ -3214,7 +3248,12 @@
             });
         });
         dom["steam-dlc-show-paid"].addEventListener("change", () => {
-            loadSteamDlcsForModal();
+            if (state.steamDlcData && !state.steamDlcLoading) {
+                applyLoadedSteamDlcData(state.steamDlcData);
+                renderSteamDlcModal();
+            } else if (!state.steamDlcLoading) {
+                loadSteamDlcsForModal();
+            }
         });
         dom["btn-steam-dlc-select-all"].addEventListener("click", () => {
             const dlcs = (state.steamDlcData && Array.isArray(state.steamDlcData.dlcs))
