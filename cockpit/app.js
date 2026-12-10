@@ -12,6 +12,7 @@
     const JOURNAL_UNITS = [
         "nas-game-updater.service",
         "nas-game-updater-manual.service",
+        "nas-game-manager-manual.service",
         "nas-clone-refresh-manual.service",
         "nas-clone-watcher.service",
     ];
@@ -37,6 +38,23 @@
         journalStream: null,
         streamUnit: null,
         confirmCallback: null,
+
+        gamesScanning: false,
+        gamesScannedOnce: false,
+        gamesStale: false,
+        gamesLastScannedIso: null,
+        gamesCatalogWarning: "",
+        steamGames: [],
+        steamSearchResults: [],
+        steamSearching: false,
+        hoyoGames: [],
+        hoyoCatalogLoaded: false,
+        hoyoLoadingCatalog: false,
+        hoyoModalBiz: null,
+        hoyoModalName: "",
+        hoyoModalSupportsVoice: true,
+        hoyoModalInstalled: false,
+        prevManagerRunning: false,
     };
 
     const dom = {};
@@ -51,8 +69,20 @@
             "btn-hdr-force-update", "btn-hdr-force-refresh", "btn-hdr-reload",
             "banner-admin", "banner-warnings", "banner-warnings-text",
             "banner-active-job", "banner-active-job-text", "btn-jump-logs",
-            "tab-clones", "tab-updates", "tab-settings",
-            "panel-clones", "panel-updates", "panel-settings",
+            "tab-clones", "tab-games", "tab-updates", "tab-settings",
+            "panel-clones", "panel-games", "panel-updates", "panel-settings",
+            "games-master-badge", "games-last-scanned", "games-refresh-clones",
+            "btn-games-scan", "games-status-notice",
+            "steam-count-badge", "steam-installed-tbody",
+            "steam-search-input", "btn-steam-search", "steam-search-results",
+            "steam-install-appid", "steam-install-branch", "steam-install-validate",
+            "btn-steam-install",
+            "hoyo-region-select", "btn-hoyo-reload-catalog", "hoyo-games-tbody",
+            "hoyo-direct-biz", "btn-hoyo-direct-install",
+            "hoyo-install-modal", "hoyo-modal-title", "hoyo-modal-summary",
+            "hoyo-voice-fieldset", "hoyo-voice-ja-jp", "hoyo-voice-en-us",
+            "hoyo-voice-zh-cn", "hoyo-voice-ko-kr",
+            "btn-hoyo-modal-cancel", "btn-hoyo-modal-ok",
             "master-quiescent-badge", "master-lv-name", "master-lv-attr",
             "master-vm-badge", "master-mount-status", "master-detail",
             "pool-name", "pool-data-text", "pool-data-progress",
@@ -248,6 +278,7 @@
 
         const tabs = [
             ["clones", dom["tab-clones"], dom["panel-clones"]],
+            ["games", dom["tab-games"], dom["panel-games"]],
             ["updates", dom["tab-updates"], dom["panel-updates"]],
             ["settings", dom["tab-settings"], dom["panel-settings"]],
         ];
@@ -262,7 +293,9 @@
             cockpit.location.go([resolved]);
         }
 
-        if (resolved === "updates") {
+        if (resolved === "games") {
+            onGamesTabActivated();
+        } else if (resolved === "updates") {
             refreshLogViewIfNeeded();
         }
     }
@@ -293,6 +326,29 @@
         state.statusInFlight = (async () => {
             try {
                 const data = await runApi(["status"], { requireAdmin: false });
+                const mgrUnit = data.units && data.units["nas-game-manager-manual.service"];
+                const mgrRunning = Boolean(
+                    mgrUnit &&
+                        ["active", "activating", "deactivating"].includes(mgrUnit.active_state)
+                );
+                if (state.prevManagerRunning && !mgrRunning) {
+                    state.gamesStale = true;
+                    if (mgrUnit && (mgrUnit.result === "success" || mgrUnit.exec_main_status === 0)) {
+                        showToast("Game install/remove operation completed.", "ok");
+                    } else if (mgrUnit) {
+                        const exitDesc =
+                            mgrUnit.exec_main_status !== null &&
+                            mgrUnit.exec_main_status !== undefined
+                                ? ` (exit ${mgrUnit.exec_main_status})`
+                                : "";
+                        showToast(
+                            `Game manager finished: ${mgrUnit.result || "failed"}${exitDesc}`,
+                            "error"
+                        );
+                    }
+                }
+                state.prevManagerRunning = mgrRunning;
+
                 state.status = data;
                 if (!state.scheduleDirty) {
                     syncScheduleFormFromStatus();
@@ -303,6 +359,17 @@
                 renderAll();
                 if (state.activeTab === "updates" && dom["log-source-select"].value === "active") {
                     syncActiveLogFollowState();
+                }
+                if (
+                    state.activeTab === "games" &&
+                    state.gamesStale &&
+                    hasAdminAccess() &&
+                    !isJobRunning() &&
+                    !state.gamesScanning &&
+                    data.master &&
+                    data.master.quiescent
+                ) {
+                    scanGames({ quiet: true });
                 }
             } catch (err) {
                 if (!opts.quiet) {
@@ -323,6 +390,7 @@
         }
         renderHeaderAndBanners(st);
         renderTabClones(st);
+        renderTabGames(st);
         renderTabUpdates(st);
         renderTabSettings(st);
     }
@@ -580,6 +648,650 @@
         });
 
         tbody.replaceChildren(...rows);
+    }
+
+    // -----------------------------------------------------------------------
+    // Tab 2: Games (HoYoPlay & Steam)
+    // -----------------------------------------------------------------------
+
+    function renderTabGames(st) {
+        if (!st) {
+            return;
+        }
+        const canEdit = hasAdminAccess();
+        const busy = state.busyAction || isJobRunning();
+        const mutatingDisabled = !canEdit || busy || state.gamesScanning;
+        const m = st.master || {};
+
+        setPill(
+            dom["games-master-badge"],
+            m.quiescent ? "Master: QUIESCENT" : `Master: BUSY (${m.vm_state || "open"})`,
+            m.quiescent ? "ok" : "warn"
+        );
+        dom["games-last-scanned"].textContent = state.gamesScanning
+            ? "Scanning..."
+            : (state.gamesLastScannedIso || "Not scanned yet");
+
+        const notices = [];
+        if (!m.quiescent && m.detail) {
+            notices.push(m.detail);
+        }
+        if (state.gamesCatalogWarning) {
+            notices.push(state.gamesCatalogWarning);
+        }
+        if (isJobRunning()) {
+            const job = st.active_job || {};
+            notices.push(
+                job.unit
+                    ? `Waiting for ${job.unit} to finish before scanning or starting another game task.`
+                    : "Another task holds the updater lock."
+            );
+        }
+        dom["games-status-notice"].textContent = notices.join(" | ");
+        dom["games-status-notice"].hidden = notices.length === 0;
+
+        dom["btn-games-scan"].disabled = !canEdit || busy || state.gamesScanning || !m.quiescent;
+        dom["btn-games-scan"].textContent = state.gamesScanning ? "Scanning..." : "Scan Installed Games";
+        dom["btn-steam-search"].disabled = state.steamSearching;
+        dom["btn-hoyo-reload-catalog"].disabled = state.hoyoLoadingCatalog || state.gamesScanning;
+        dom["btn-steam-install"].disabled = mutatingDisabled;
+        dom["btn-hoyo-direct-install"].disabled = mutatingDisabled;
+
+        renderSteamInstalledTable(canEdit, busy);
+        renderSteamSearchResults();
+        renderHoyoGamesTable(canEdit, busy);
+    }
+
+    function renderSteamInstalledTable(canEdit, busy) {
+        const tbody = dom["steam-installed-tbody"];
+        const apps = state.steamGames || [];
+        dom["steam-count-badge"].textContent = `${apps.length} game${apps.length === 1 ? "" : "s"}`;
+
+        if (!state.gamesScannedOnce) {
+            const tr = document.createElement("tr");
+            const td = document.createElement("td");
+            td.colSpan = 5;
+            td.className = "empty-cell";
+            td.textContent = state.gamesScanning
+                ? "Scanning SteamLibrary on master volume..."
+                : "Click \"Scan Installed Games\" to inspect SteamLibrary.";
+            tr.replaceChildren(td);
+            tbody.replaceChildren(tr);
+            return;
+        }
+
+        if (!apps.length) {
+            const tr = document.createElement("tr");
+            const td = document.createElement("td");
+            td.colSpan = 5;
+            td.className = "empty-cell";
+            td.textContent = "No Steam games installed in SteamLibrary.";
+            tr.replaceChildren(td);
+            tbody.replaceChildren(tr);
+            return;
+        }
+
+        const mutatingDisabled = !canEdit || busy || state.gamesScanning;
+        const rows = apps.map((app) => {
+            const tr = document.createElement("tr");
+
+            const tdId = document.createElement("td");
+            const codeId = document.createElement("code");
+            codeId.textContent = app.appid;
+            tdId.appendChild(codeId);
+            tr.appendChild(tdId);
+
+            const tdName = document.createElement("td");
+            const nameStrong = document.createElement("strong");
+            nameStrong.textContent = app.name || `App ${app.appid}`;
+            tdName.appendChild(nameStrong);
+            if (app.installdir) {
+                const folderDiv = document.createElement("div");
+                folderDiv.className = "helper-text";
+                folderDiv.textContent = `common/${app.installdir}`;
+                tdName.appendChild(folderDiv);
+            }
+            if (!app.clean_state) {
+                tdName.appendChild(createPill(`StateFlags=${app.state_flags}`, "warn"));
+            }
+            tr.appendChild(tdName);
+
+            const tdBuild = document.createElement("td");
+            const branchLine = document.createElement("div");
+            branchLine.textContent = `${app.branch || "public"} · build ${app.local_buildid || "0"}`;
+            tdBuild.appendChild(branchLine);
+            if (Array.isArray(app.dlcs) && app.dlcs.length > 0) {
+                const dlcDiv = document.createElement("div");
+                dlcDiv.className = "helper-text";
+                dlcDiv.textContent = `DLCs: ${app.dlcs.join(", ")}`;
+                tdBuild.appendChild(dlcDiv);
+            }
+            tr.appendChild(tdBuild);
+
+            const tdSize = document.createElement("td");
+            tdSize.textContent = app.size_on_disk > 0 ? H.formatBytes(app.size_on_disk) : "-";
+            tr.appendChild(tdSize);
+
+            const tdAct = document.createElement("td");
+            tdAct.className = "col-actions";
+            const group = document.createElement("div");
+            group.className = "action-group";
+
+            const btnValidate = document.createElement("button");
+            btnValidate.type = "button";
+            btnValidate.className = "btn btn-sm btn-secondary";
+            btnValidate.textContent = "Validate";
+            btnValidate.disabled = mutatingDisabled;
+            btnValidate.title = `Verify files for ${app.name} (${app.appid})`;
+            btnValidate.addEventListener("click", () => {
+                confirmInstallSteam(app.appid, app.branch || "public", true, app.name);
+            });
+
+            const btnRemove = document.createElement("button");
+            btnRemove.type = "button";
+            btnRemove.className = "btn btn-sm btn-danger";
+            btnRemove.textContent = "Remove";
+            btnRemove.disabled = mutatingDisabled;
+            btnRemove.title = `Uninstall ${app.name} (${app.appid})`;
+            btnRemove.addEventListener("click", () => {
+                confirmUninstallSteam(app);
+            });
+
+            group.appendChild(btnValidate);
+            group.appendChild(btnRemove);
+            tdAct.appendChild(group);
+            tr.appendChild(tdAct);
+            return tr;
+        });
+
+        tbody.replaceChildren(...rows);
+    }
+
+    function renderSteamSearchResults() {
+        const container = dom["steam-search-results"];
+        const items = state.steamSearchResults || [];
+        if (!items.length) {
+            container.hidden = true;
+            container.replaceChildren();
+            return;
+        }
+        container.hidden = false;
+        const nodes = items.map((item) => {
+            const row = document.createElement("div");
+            row.className = "steam-search-item";
+
+            const info = document.createElement("div");
+            info.className = "steam-search-info";
+            const title = document.createElement("span");
+            title.className = "steam-search-title";
+            title.textContent = item.name;
+            const meta = document.createElement("span");
+            meta.className = "steam-search-meta";
+            meta.textContent = `AppID: ${item.appid} · ${item.price || "Unknown"}`;
+            info.appendChild(title);
+            info.appendChild(meta);
+
+            const pickBtn = document.createElement("button");
+            pickBtn.type = "button";
+            pickBtn.className = "btn btn-sm btn-secondary";
+            pickBtn.textContent = "Select";
+            pickBtn.addEventListener("click", () => {
+                dom["steam-install-appid"].value = String(item.appid);
+                dom["steam-install-appid"].focus();
+            });
+
+            row.appendChild(info);
+            row.appendChild(pickBtn);
+            return row;
+        });
+        container.replaceChildren(...nodes);
+    }
+
+    function formatHoyoActionBadge(game) {
+        if (!game.installed) {
+            return createPill("Available", "neutral");
+        }
+        const act = game.action || "UP_TO_DATE";
+        if (act === "UP_TO_DATE") {
+            return createPill("Installed (Up to date)", "ok");
+        }
+        if (act === "UPDATE_AVAILABLE" || act === "EXTRACT_PREDOWNLOAD") {
+            return createPill("Update Available", "warn");
+        }
+        if (act === "PREDOWNLOAD_AVAIL" || act === "PREDOWNLOAD_READY") {
+            return createPill("Predownload", "info");
+        }
+        return createPill("Installed", "ok");
+    }
+
+    function renderHoyoGamesTable(canEdit, busy) {
+        const tbody = dom["hoyo-games-tbody"];
+        const games = state.hoyoGames || [];
+        if (!games.length) {
+            const tr = document.createElement("tr");
+            const td = document.createElement("td");
+            td.colSpan = 5;
+            td.className = "empty-cell";
+            td.textContent = state.hoyoLoadingCatalog || state.gamesScanning
+                ? "Loading HoYoPlay catalog..."
+                : "Click \"Load Catalog\" or \"Scan Installed Games\" to view HoYoPlay titles.";
+            tr.replaceChildren(td);
+            tbody.replaceChildren(tr);
+            return;
+        }
+
+        const mutatingDisabled = !canEdit || busy || state.gamesScanning;
+        const rows = games.map((game) => {
+            const tr = document.createElement("tr");
+
+            const tdName = document.createElement("td");
+            const strong = document.createElement("strong");
+            strong.textContent = game.name || game.biz;
+            tdName.appendChild(strong);
+            const sub = document.createElement("div");
+            sub.className = "helper-text";
+            const bizCode = document.createElement("code");
+            bizCode.textContent = game.biz;
+            sub.appendChild(bizCode);
+            const regionSpan = document.createElement("span");
+            regionSpan.textContent = ` · ${game.region || "OSREL"}`;
+            if (game.install_folder) {
+                regionSpan.textContent += ` · ${game.install_folder}`;
+            }
+            sub.appendChild(regionSpan);
+            tdName.appendChild(sub);
+            tr.appendChild(tdName);
+
+            const tdStatus = document.createElement("td");
+            tdStatus.appendChild(formatHoyoActionBadge(game));
+            tr.appendChild(tdStatus);
+
+            const tdVer = document.createElement("td");
+            const loc = game.local_version || "-";
+            const live = game.live_version || "-";
+            tdVer.textContent = `${loc} / ${live}`;
+            if (game.predownload_version) {
+                const preDiv = document.createElement("div");
+                preDiv.className = "helper-text";
+                preDiv.textContent = `Pre-DL: ${game.predownload_version}`;
+                tdVer.appendChild(preDiv);
+            }
+            tr.appendChild(tdVer);
+
+            const tdVoices = document.createElement("td");
+            if (!game.supports_voice_packs) {
+                tdVoices.textContent = "Bundled";
+                tdVoices.className = "muted";
+            } else if (Array.isArray(game.audio_langs) && game.audio_langs.length > 0) {
+                const pills = game.audio_langs.map((code) => createPill(code, "info"));
+                const wrap = document.createElement("div");
+                wrap.className = "pill-group";
+                wrap.replaceChildren(...pills);
+                tdVoices.appendChild(wrap);
+            } else {
+                tdVoices.textContent = "-";
+                tdVoices.className = "muted";
+            }
+            tr.appendChild(tdVoices);
+
+            const tdAct = document.createElement("td");
+            tdAct.className = "col-actions";
+            const group = document.createElement("div");
+            group.className = "action-group";
+
+            if (game.installed) {
+                if (game.supports_voice_packs) {
+                    const btnVoice = document.createElement("button");
+                    btnVoice.type = "button";
+                    btnVoice.className = "btn btn-sm btn-secondary";
+                    btnVoice.textContent = "Voice Packs";
+                    btnVoice.disabled = mutatingDisabled;
+                    btnVoice.addEventListener("click", () => {
+                        openHoyoInstallModal({
+                            biz: game.biz,
+                            name: game.name,
+                            supportsVoicePacks: Boolean(game.supports_voice_packs),
+                            installed: true,
+                            existingLangs: game.audio_langs || [],
+                        });
+                    });
+                    group.appendChild(btnVoice);
+                }
+
+                const btnRemove = document.createElement("button");
+                btnRemove.type = "button";
+                btnRemove.className = "btn btn-sm btn-danger";
+                btnRemove.textContent = "Remove";
+                btnRemove.disabled = mutatingDisabled;
+                btnRemove.addEventListener("click", () => {
+                    confirmUninstallHoyo(game);
+                });
+                group.appendChild(btnRemove);
+            } else {
+                const btnInst = document.createElement("button");
+                btnInst.type = "button";
+                btnInst.className = "btn btn-sm btn-primary";
+                btnInst.textContent = "Install";
+                btnInst.disabled = mutatingDisabled;
+                btnInst.addEventListener("click", () => {
+                    openHoyoInstallModal({
+                        biz: game.biz,
+                        name: game.name,
+                        supportsVoicePacks: Boolean(game.supports_voice_packs),
+                        installed: false,
+                        existingLangs: [],
+                    });
+                });
+                group.appendChild(btnInst);
+            }
+
+            tdAct.appendChild(group);
+            tr.appendChild(tdAct);
+            return tr;
+        });
+
+        tbody.replaceChildren(...rows);
+    }
+
+    async function loadHoyoCatalog(options) {
+        const opts = options || {};
+        if (state.hoyoLoadingCatalog) {
+            return;
+        }
+        state.hoyoLoadingCatalog = true;
+        if (state.status) {
+            renderTabGames(state.status);
+        }
+        const regions = dom["hoyo-region-select"].value || "OSREL";
+        try {
+            const res = await runApi(["hoyo-catalog", "--regions", regions], {
+                requireAdmin: false,
+            });
+            const installedByBiz = new Map();
+            for (const g of state.hoyoGames || []) {
+                if (g.installed) {
+                    installedByBiz.set(g.biz, g);
+                }
+            }
+            state.hoyoGames = (res.games || []).map((entry) => {
+                const prev = installedByBiz.get(entry.biz);
+                if (prev) {
+                    return Object.assign({}, entry, {
+                        installed: true,
+                        local_version: prev.local_version,
+                        audio_langs: prev.audio_langs,
+                        action: prev.local_version === entry.live_version ? "UP_TO_DATE" : "UPDATE_AVAILABLE",
+                        install_folder: prev.install_folder,
+                    });
+                }
+                return Object.assign({}, entry, {
+                    installed: false,
+                    local_version: null,
+                    action: "NOT_INSTALLED",
+                    audio_langs: [],
+                    install_folder: entry.default_install_dir,
+                });
+            });
+            state.hoyoCatalogLoaded = true;
+            state.gamesCatalogWarning = "";
+        } catch (err) {
+            if (!opts.quiet) {
+                showToast(`Failed to load HoYo catalog: ${H.formatCockpitError(err)}`, "error");
+            }
+        } finally {
+            state.hoyoLoadingCatalog = false;
+            if (state.status) {
+                renderTabGames(state.status);
+            }
+        }
+    }
+
+    async function scanGames(options) {
+        const opts = options || {};
+        if (state.gamesScanning) {
+            return;
+        }
+        state.gamesScanning = true;
+        if (state.status) {
+            renderTabGames(state.status);
+        }
+        const regions = dom["hoyo-region-select"].value || "OSREL";
+        try {
+            const res = await runApi(["scan-games", "--regions", regions], {
+                requireAdmin: true,
+            });
+            state.steamGames = Array.isArray(res.steam) ? res.steam : [];
+            state.hoyoGames = Array.isArray(res.hoyo) ? res.hoyo : [];
+            state.gamesLastScannedIso = res.scanned_at_iso || new Date().toISOString();
+            state.gamesCatalogWarning = res.catalog_warning || "";
+            state.gamesScannedOnce = true;
+            state.gamesStale = false;
+            state.hoyoCatalogLoaded = true;
+            if (!opts.quiet) {
+                showToast(
+                    `Scanned ${state.steamGames.length} Steam game(s) and ${state.hoyoGames.filter((g) => g.installed).length} installed HoYo game(s).`,
+                    "ok"
+                );
+            }
+        } catch (err) {
+            if (!opts.quiet) {
+                showToast(`Game scan failed: ${H.formatCockpitError(err)}`, "error");
+            }
+        } finally {
+            state.gamesScanning = false;
+            if (state.status) {
+                renderTabGames(state.status);
+            }
+        }
+    }
+
+    function onGamesTabActivated() {
+        const canEdit = hasAdminAccess();
+        const m = state.status && state.status.master;
+        if (
+            canEdit &&
+            !isJobRunning() &&
+            m &&
+            m.quiescent &&
+            (!state.gamesScannedOnce || state.gamesStale)
+        ) {
+            scanGames({ quiet: true });
+        } else if (!state.hoyoCatalogLoaded) {
+            loadHoyoCatalog({ quiet: true });
+        }
+    }
+
+    async function searchSteamStoreAction() {
+        const query = dom["steam-search-input"].value.trim();
+        if (!query) {
+            showToast("Enter a game name to search on Steam Store.", "warn");
+            return;
+        }
+        state.steamSearching = true;
+        if (state.status) {
+            renderTabGames(state.status);
+        }
+        try {
+            const res = await runApi(["search-steam", "--query", query], {
+                requireAdmin: false,
+            });
+            state.steamSearchResults = Array.isArray(res.items) ? res.items : [];
+            if (!state.steamSearchResults.length) {
+                showToast(`No Steam Store matches found for '${query}'.`, "warn");
+            }
+        } catch (err) {
+            showToast(`Steam Store search failed: ${H.formatCockpitError(err)}`, "error");
+        } finally {
+            state.steamSearching = false;
+            if (state.status) {
+                renderTabGames(state.status);
+            }
+        }
+    }
+
+    function runGameManagerAction(label, args) {
+        return runMutatingAction(label, args, (payload) => {
+            state.gamesStale = true;
+            state.prevManagerRunning = true;
+            showToast(
+                payload.message || `Started ${payload.unit || "game manager"} asynchronously.`,
+                "ok"
+            );
+        });
+    }
+
+    function confirmInstallSteam(rawAppids, rawBranch, validateFlag, displayLabel) {
+        let appids;
+        let branch;
+        try {
+            appids = H.parseSteamAppIds(rawAppids, { single: false });
+            branch = H.validateSteamBranch(rawBranch || "public");
+        } catch (err) {
+            showToast(err.message, "error");
+            return;
+        }
+        const refreshAfter = dom["games-refresh-clones"].checked;
+        const args = [
+            "install-steam",
+            "--appid",
+            appids.join(","),
+            "--branch",
+            branch,
+            refreshAfter ? "--refresh-clones" : "--no-refresh-clones",
+        ];
+        if (validateFlag) {
+            args.push("--validate");
+        }
+        const label = displayLabel ? `${displayLabel} (AppID ${appids.join(",")})` : `AppID ${appids.join(",")}`;
+        openConfirmModal(
+            validateFlag ? "Install / Validate Steam AppID" : "Install Steam AppID",
+            `Launch asynchronous SteamCMD job for ${label}?\n\nBranch: ${branch}\nValidate files: ${validateFlag ? "Yes" : "No"}\nRefresh idle clones afterward: ${refreshAfter ? "Yes" : "No"}`,
+            validateFlag ? "Start Validate" : "Start Install",
+            () => {
+                runGameManagerAction("Steam Install", args);
+            },
+            false
+        );
+    }
+
+    function confirmUninstallSteam(app) {
+        try {
+            H.parseSteamAppIds(app.appid, { single: true, forbidSharedRedist: true });
+        } catch (err) {
+            showToast(err.message, "error");
+            return;
+        }
+        const refreshAfter = dom["games-refresh-clones"].checked;
+        const args = [
+            "uninstall-steam",
+            "--appid",
+            app.appid,
+            refreshAfter ? "--refresh-clones" : "--no-refresh-clones",
+        ];
+        openConfirmModal(
+            "Remove Steam Game",
+            `Permanently uninstall "${app.name}" (AppID ${app.appid}) from SteamLibrary?\n\nDeletes appmanifest_${app.appid}.acf and unshared common/${app.installdir || "(none)"} on master LV.\nRefresh idle clones afterward: ${refreshAfter ? "Yes" : "No"}`,
+            "Uninstall Game",
+            () => {
+                runGameManagerAction("Steam Uninstall", args);
+            },
+            true
+        );
+    }
+
+    function openHoyoInstallModal(opts) {
+        state.hoyoModalBiz = opts.biz;
+        state.hoyoModalName = opts.name || opts.biz;
+        state.hoyoModalSupportsVoice = Boolean(opts.supportsVoicePacks);
+        state.hoyoModalInstalled = Boolean(opts.installed);
+
+        dom["hoyo-modal-title"].textContent = opts.installed
+            ? `Manage Voice Packs — ${state.hoyoModalName}`
+            : `Install ${state.hoyoModalName}`;
+        dom["hoyo-modal-summary"].textContent = opts.installed
+            ? `Game ID: ${opts.biz}. Selected voice packs will be downloaded and merged with existing packs.`
+            : `Game ID: ${opts.biz}. Select voiceover pack(s) to download into hoyo/.`;
+
+        dom["hoyo-voice-fieldset"].hidden = !state.hoyoModalSupportsVoice;
+        const existingSet = new Set(opts.existingLangs || []);
+        const checkboxes = [
+            dom["hoyo-voice-ja-jp"],
+            dom["hoyo-voice-en-us"],
+            dom["hoyo-voice-zh-cn"],
+            dom["hoyo-voice-ko-kr"],
+        ];
+        for (const cb of checkboxes) {
+            cb.checked = existingSet.size > 0 ? existingSet.has(cb.value) : cb.value === "ja-jp";
+        }
+        dom["btn-hoyo-modal-ok"].textContent = opts.installed ? "Download Voice Packs" : "Start Install";
+        dom["hoyo-install-modal"].hidden = false;
+        dom["btn-hoyo-modal-ok"].focus();
+    }
+
+    function closeHoyoInstallModal() {
+        dom["hoyo-install-modal"].hidden = true;
+        state.hoyoModalBiz = null;
+    }
+
+    function submitHoyoInstallModal() {
+        const biz = state.hoyoModalBiz;
+        if (!biz) {
+            closeHoyoInstallModal();
+            return;
+        }
+        let audioList = ["ja-jp"];
+        if (state.hoyoModalSupportsVoice) {
+            const chosen = [
+                dom["hoyo-voice-ja-jp"],
+                dom["hoyo-voice-en-us"],
+                dom["hoyo-voice-zh-cn"],
+                dom["hoyo-voice-ko-kr"],
+            ]
+                .filter((cb) => cb.checked)
+                .map((cb) => cb.value);
+            if (!chosen.length) {
+                showToast("Select at least one voice pack.", "warn");
+                return;
+            }
+            audioList = chosen;
+        }
+        const regions = dom["hoyo-region-select"].value || "OSREL";
+        const refreshAfter = dom["games-refresh-clones"].checked;
+        closeHoyoInstallModal();
+
+        const args = [
+            "install-hoyo",
+            "--biz",
+            biz,
+            "--audio",
+            audioList.join(","),
+            "--regions",
+            regions,
+            refreshAfter ? "--refresh-clones" : "--no-refresh-clones",
+        ];
+        runGameManagerAction("HoYoPlay Install", args);
+    }
+
+    function confirmUninstallHoyo(game) {
+        const regions = dom["hoyo-region-select"].value || "OSREL";
+        const refreshAfter = dom["games-refresh-clones"].checked;
+        const args = [
+            "uninstall-hoyo",
+            "--biz",
+            game.biz,
+            "--regions",
+            regions,
+            refreshAfter ? "--refresh-clones" : "--no-refresh-clones",
+        ];
+        openConfirmModal(
+            "Remove HoYoPlay Game",
+            `Permanently delete "${game.name}" (${game.biz}) from ${game.install_folder || "hoyo/"} and clear its Sophon cache?\n\nRefresh idle clones afterward: ${refreshAfter ? "Yes" : "No"}`,
+            "Uninstall Game",
+            () => {
+                runGameManagerAction("HoYoPlay Uninstall", args);
+            },
+            true
+        );
     }
 
     function renderTabUpdates(st) {
@@ -1127,6 +1839,7 @@
             return st.active_job.unit;
         }
         const candidates = [
+            "nas-game-manager-manual.service",
             "nas-game-updater-manual.service",
             "nas-clone-refresh-manual.service",
             "nas-game-updater.service",
@@ -1304,11 +2017,74 @@
 
     function bindEvents() {
         // Tabs
-        for (const tabBtn of [dom["tab-clones"], dom["tab-updates"], dom["tab-settings"]]) {
+        for (const tabBtn of [
+            dom["tab-clones"],
+            dom["tab-games"],
+            dom["tab-updates"],
+            dom["tab-settings"],
+        ]) {
             tabBtn.addEventListener("click", () => {
                 switchTab(tabBtn.dataset.tab, true);
             });
         }
+
+        // Tab 2 (Games) actions
+        dom["btn-games-scan"].addEventListener("click", () => {
+            scanGames({ quiet: false });
+        });
+        dom["btn-steam-search"].addEventListener("click", searchSteamStoreAction);
+        dom["steam-search-input"].addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter") {
+                ev.preventDefault();
+                searchSteamStoreAction();
+            }
+        });
+        dom["btn-steam-install"].addEventListener("click", () => {
+            confirmInstallSteam(
+                dom["steam-install-appid"].value,
+                dom["steam-install-branch"].value,
+                dom["steam-install-validate"].checked,
+                null
+            );
+        });
+        dom["btn-hoyo-reload-catalog"].addEventListener("click", () => {
+            loadHoyoCatalog({ quiet: false });
+        });
+        dom["hoyo-region-select"].addEventListener("change", () => {
+            state.hoyoCatalogLoaded = false;
+            if (state.gamesScannedOnce && hasAdminAccess() && !isJobRunning() && state.status && state.status.master && state.status.master.quiescent) {
+                scanGames({ quiet: true });
+            } else {
+                loadHoyoCatalog({ quiet: true });
+            }
+        });
+        dom["btn-hoyo-direct-install"].addEventListener("click", () => {
+            let biz;
+            try {
+                biz = H.validateHoyoBiz(dom["hoyo-direct-biz"].value);
+            } catch (err) {
+                showToast(err.message, "error");
+                return;
+            }
+            const match = (state.hoyoGames || []).find(
+                (g) => g.biz.toLowerCase() === biz.toLowerCase() || (g.short_id && g.short_id.toLowerCase() === biz.toLowerCase())
+            );
+            openHoyoInstallModal({
+                biz: match ? match.biz : biz,
+                name: match ? match.name : biz,
+                supportsVoicePacks: match ? Boolean(match.supports_voice_packs) : !biz.toLowerCase().startsWith("bh3"),
+                installed: Boolean(match && match.installed),
+                existingLangs: match ? (match.audio_langs || []) : [],
+            });
+        });
+
+        dom["btn-hoyo-modal-cancel"].addEventListener("click", closeHoyoInstallModal);
+        dom["btn-hoyo-modal-ok"].addEventListener("click", submitHoyoInstallModal);
+        dom["hoyo-install-modal"].addEventListener("click", (ev) => {
+            if (ev.target === dom["hoyo-install-modal"]) {
+                closeHoyoInstallModal();
+            }
+        });
 
         // Header actions
         dom["btn-hdr-reload"].addEventListener("click", () => {
@@ -1534,8 +2310,12 @@
             }
         });
         document.addEventListener("keydown", (ev) => {
-            if (ev.key === "Escape" && !dom["confirm-modal"].hidden) {
-                closeConfirmModal();
+            if (ev.key === "Escape") {
+                if (!dom["confirm-modal"].hidden) {
+                    closeConfirmModal();
+                } else if (!dom["hoyo-install-modal"].hidden) {
+                    closeHoyoInstallModal();
+                }
             }
         });
 
@@ -1587,6 +2367,9 @@
             });
 
             await refreshStatus({ quiet: false });
+            if (state.activeTab === "games") {
+                onGamesTabActivated();
+            }
         });
     }
 

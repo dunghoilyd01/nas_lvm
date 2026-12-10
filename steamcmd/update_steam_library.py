@@ -125,6 +125,7 @@ class InstalledApp:
     disabled_dlcs: tuple[str, ...] = ()
     installed_depots: frozenset[str] = frozenset()
     installed_dlc_appids: frozenset[str] = frozenset()
+    size_on_disk: int = 0
 
 
 @dataclass
@@ -484,6 +485,8 @@ def parse_manifest_file(acf_path: Path) -> InstalledApp | None:
     installdir = _as_str(get_ci(app_state, "installdir"))
     buildid = _as_str(get_ci(app_state, "buildid")) or "0"
     state_flags = _as_str(get_ci(app_state, "StateFlags")) or "0"
+    raw_size = _as_str(get_ci(app_state, "SizeOnDisk"))
+    size_on_disk = int(raw_size) if raw_size.isdigit() else 0
 
     user_cfg = get_ci(app_state, "UserConfig", {})
     mounted_cfg = get_ci(app_state, "MountedConfig", {})
@@ -534,6 +537,7 @@ def parse_manifest_file(acf_path: Path) -> InstalledApp | None:
         disabled_dlcs=disabled_dlcs,
         installed_depots=frozenset(installed_depots_set),
         installed_dlc_appids=frozenset(installed_dlc_ids_set),
+        size_on_disk=size_on_disk,
     )
 
 
@@ -565,6 +569,148 @@ def scan_installed_apps(
 
     apps.sort(key=lambda a: int(a.appid))
     return apps
+
+
+def _find_child_ci(parent: Path, name: str) -> Path | None:
+    """Locate a direct child of `parent` matching `name` (exact first, then case-insensitive)."""
+    direct = parent / name
+    if direct.exists() or direct.is_symlink():
+        return direct
+    target = name.lower()
+    try:
+        for entry in sorted(parent.iterdir(), key=lambda p: p.name):
+            if entry.name.lower() == target:
+                return entry
+    except OSError:
+        pass
+    return None
+
+
+def _safe_remove_inside(root: Path, target: Path, removed_paths: list[str]) -> bool:
+    """Remove a file or directory only if it is not a symlink and resolves strictly inside `root`."""
+    if target.is_symlink() or not target.exists():
+        return False
+    root_resolved = root.resolve()
+    target_resolved = target.resolve()
+    if target_resolved == root_resolved or root_resolved not in target_resolved.parents:
+        raise ValueError(f"Refusing to remove path outside {root_resolved}: {target_resolved}")
+    if target.is_dir():
+        shutil.rmtree(target)
+    else:
+        target.unlink()
+    removed_paths.append(str(target))
+    return True
+
+
+def uninstall_app(
+    steamapps_dir: Path,
+    appid: str,
+    *,
+    allow_shared_redist: bool = False,
+) -> dict[str, Any]:
+    """
+    Safely uninstall an installed Steam AppID from `steamapps_dir`.
+
+    Deletes `appmanifest_<appid>.acf` first, removes `common/<installdir>` only when
+    not shared by another installed app, and cleans up per-AppID staging/workshop cache.
+    """
+    cleaned_id = str(appid).strip()
+    if not cleaned_id.isdigit():
+        raise ValueError(f"Steam AppID must be numeric, got: {appid!r}")
+    if cleaned_id in SHARED_REDIST_APPIDS and not allow_shared_redist:
+        raise ValueError(
+            f"Refusing to uninstall Steamworks Common Redistributables (AppID {cleaned_id})."
+        )
+
+    manifest_path = _find_child_ci(steamapps_dir, f"appmanifest_{cleaned_id}.acf")
+    if manifest_path is None or not manifest_path.is_file():
+        raise FileNotFoundError(
+            f"Steam AppID {cleaned_id} is not installed in {steamapps_dir}."
+        )
+    if manifest_path.is_symlink():
+        raise ValueError(f"Refusing to remove symlinked manifest: {manifest_path}")
+
+    parsed = parse_manifest_file(manifest_path)
+    name = parsed.name if parsed else f"App {cleaned_id}"
+    installdir = parsed.installdir.strip() if parsed else ""
+
+    if installdir:
+        if (
+            "/" in installdir
+            or "\\" in installdir
+            or installdir in {".", ".."}
+            or ".." in Path(installdir).parts
+        ):
+            raise ValueError(
+                f"Refusing unsafe installdir {installdir!r} in {manifest_path.name}."
+            )
+
+    manifest_resolved = manifest_path.resolve()
+    shared_installdir = False
+    if installdir:
+        target_dir_lower = installdir.lower()
+        for entry in sorted(steamapps_dir.iterdir(), key=lambda p: p.name):
+            if not entry.is_file() or not re.match(r"^appmanifest_\d+\.acf$", entry.name, re.IGNORECASE):
+                continue
+            if entry.resolve() == manifest_resolved:
+                continue
+            other = parse_manifest_file(entry)
+            if other and other.installdir.strip().lower() == target_dir_lower:
+                shared_installdir = True
+                break
+
+    removed_paths: list[str] = []
+    manifest_path.unlink()
+    removed_paths.append(str(manifest_path))
+
+    removed_game_dir = False
+    if installdir and not shared_installdir:
+        common_dir = _find_child_ci(steamapps_dir, "common")
+        if common_dir is not None and common_dir.is_dir() and not common_dir.is_symlink():
+            game_dir = _find_child_ci(common_dir, installdir)
+            if game_dir is not None:
+                if game_dir.is_symlink():
+                    raise ValueError(f"Refusing to remove symlinked game directory: {game_dir}")
+                if game_dir.is_dir():
+                    removed_game_dir = _safe_remove_inside(common_dir, game_dir, removed_paths)
+
+    # Clean per-AppID staging / temp / shadercache / workshop artifacts inside steamapps_dir
+    downloading_dir = _find_child_ci(steamapps_dir, "downloading")
+    if downloading_dir is not None and downloading_dir.is_dir() and not downloading_dir.is_symlink():
+        app_dl = downloading_dir / cleaned_id
+        if app_dl.is_dir():
+            _safe_remove_inside(steamapps_dir, app_dl, removed_paths)
+        patch_re = re.compile(rf"^state_{re.escape(cleaned_id)}_.*\.patch$", re.IGNORECASE)
+        for child in list(downloading_dir.iterdir()):
+            if child.is_file() and patch_re.match(child.name):
+                _safe_remove_inside(steamapps_dir, child, removed_paths)
+
+    for folder_name in ("temp", "shadercache"):
+        sub_dir = _find_child_ci(steamapps_dir, folder_name)
+        if sub_dir is not None and sub_dir.is_dir() and not sub_dir.is_symlink():
+            target = sub_dir / cleaned_id
+            if target.is_dir():
+                _safe_remove_inside(steamapps_dir, target, removed_paths)
+
+    workshop_dir = _find_child_ci(steamapps_dir, "workshop")
+    if workshop_dir is not None and workshop_dir.is_dir() and not workshop_dir.is_symlink():
+        content_dir = _find_child_ci(workshop_dir, "content")
+        if content_dir is not None and content_dir.is_dir() and not content_dir.is_symlink():
+            ws_app = content_dir / cleaned_id
+            if ws_app.is_dir():
+                _safe_remove_inside(steamapps_dir, ws_app, removed_paths)
+        ws_acf = _find_child_ci(workshop_dir, f"appworkshop_{cleaned_id}.acf")
+        if ws_acf is not None and ws_acf.is_file():
+            _safe_remove_inside(steamapps_dir, ws_acf, removed_paths)
+
+    return {
+        "appid": cleaned_id,
+        "name": name,
+        "installdir": installdir,
+        "removed_game_dir": removed_game_dir,
+        "shared_installdir": shared_installdir,
+        "removed_paths": removed_paths,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -2344,6 +2490,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--uninstall",
+        dest="uninstall_appid",
+        metavar="APPID",
+        help=(
+            "Safely uninstall an installed Steam AppID from this SteamLibrary "
+            "(deletes appmanifest_<appid>.acf, unshared common/<installdir>, and staging data)."
+        ),
+    )
+    parser.add_argument(
         "--branch",
         default="public",
         help="Branch name used when installing a new AppID via --install (default: public).",
@@ -2379,6 +2534,16 @@ def main(argv: list[str] | None = None) -> int:
         if args.appids:
             parser.error("Cannot combine --install with --appids.")
 
+    uninstall_appid: str | None = None
+    if args.uninstall_appid is not None:
+        uninstall_appid = args.uninstall_appid.strip()
+        if not uninstall_appid.isdigit():
+            parser.error(f"--uninstall AppID must be numeric, got: {args.uninstall_appid!r}")
+        if install_ids is not None:
+            parser.error("Cannot combine --uninstall with --install.")
+        if args.appids:
+            parser.error("Cannot combine --uninstall with --appids.")
+
     lock_path = Path(args.lock_file).expanduser()
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     lock_fp = lock_path.open("a+")
@@ -2395,6 +2560,20 @@ def main(argv: list[str] | None = None) -> int:
             create_if_missing=(install_ids is not None),
         )
         print(f"[INFO] Scanning SteamLibrary manifests in: {steamapps_dir}")
+
+        if uninstall_appid is not None:
+            summary = uninstall_app(steamapps_dir, uninstall_appid)
+            print(
+                f"[INFO] Uninstalled Steam game '{summary['name']}' (AppID {summary['appid']})."
+            )
+            if summary["shared_installdir"]:
+                print(
+                    f"[INFO] Kept shared game directory '{summary['installdir']}' "
+                    "(referenced by another installed Steam app)."
+                )
+            elif summary["removed_game_dir"]:
+                print(f"[INFO] Removed game directory '{summary['installdir']}'.")
+            return EXIT_OK_UPDATED
 
         exclude_ids = parse_id_csv(args.exclude_appids)
         apps: list[InstalledApp] = []

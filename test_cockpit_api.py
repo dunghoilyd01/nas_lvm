@@ -679,6 +679,279 @@ class TestCockpitApi(unittest.TestCase):
         checker.close()
         self.assertEqual(checker.violations, [])
 
+    def test_search_steam_and_hoyo_catalog(self) -> None:
+        fake_store = [{"appid": "730", "name": "Counter-Strike 2", "price": "Free"}]
+        with patch.object(api.mg, "search_steam_store", return_value=fake_store):
+            rc, payload = self._run_cli(["search-steam", "--query", "Counter-Strike"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(payload["items"], fake_store)
+
+        rc_empty, empty_payload = self._run_cli(["--cockpit", "search-steam", "--query", "   "])
+        self.assertEqual(rc_empty, 0)
+        self.assertFalse(empty_payload["ok"])
+        self.assertEqual(empty_payload["code"], "VALIDATION_ERROR")
+
+        from hoyo_nas.api import BranchInfo, RemoteGameCatalogEntry
+
+        fake_entry = RemoteGameCatalogEntry(
+            region="OSREL",
+            game_id="g1",
+            biz="nap_global",
+            name="Zenless Zone Zero",
+            exe_file_name="ZenlessZoneZero.exe",
+            default_install_dir="ZenlessZoneZero Game",
+            audio_pkg_scan_dir="",
+            main_branch=BranchInfo("main", "p1", "pw", "1.7.0"),
+            pre_download_branch=None,
+        )
+        with patch.object(api.HoyoApiClient, "fetch_catalog", return_value=[fake_entry]):
+            rc_cat, cat_payload = self._run_cli(["hoyo-catalog", "--regions", "osrel"])
+        self.assertEqual(rc_cat, 0)
+        self.assertEqual(cat_payload["regions"], ["OSREL"])
+        self.assertEqual(cat_payload["games"][0]["biz"], "nap_global")
+        self.assertEqual(cat_payload["games"][0]["live_version"], "1.7.0")
+
+    def test_scan_games_readonly_mount_and_offline_fallback(self) -> None:
+        mnt = self.tmp_path / "mnt_scan"
+        steamapps = mnt / "SteamLibrary" / "steamapps"
+        steamapps.mkdir(parents=True)
+        (steamapps / "appmanifest_730.acf").write_text(
+            '"AppState"\n{\n\t"appid"\t\t"730"\n\t"name"\t\t"Counter-Strike 2"\n'
+            '\t"installdir"\t\t"CS2"\n\t"StateFlags"\t\t"4"\n\t"buildid"\t\t"100"\n'
+            '\t"SizeOnDisk"\t\t"1073741824"\n}\n',
+            encoding="utf-8",
+        )
+        hoyo_game = mnt / "hoyo" / "ZenlessZoneZero Game"
+        hoyo_game.mkdir(parents=True)
+        (hoyo_game / "config.ini").write_text(
+            "[General]\r\ngame_version=1.6.0\r\n", encoding="utf-8"
+        )
+        (hoyo_game / ".hoyo_nas_meta.json").write_text(
+            json.dumps(
+                {
+                    "biz": "nap_global",
+                    "region": "OSREL",
+                    "game_id": "g1",
+                    "name": "Zenless Zone Zero",
+                    "audio_langs": ["ja-jp", "en-us"],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        mount_modes: list[bool] = []
+
+        class FakeMasterIscsi:
+            def __init__(self, _cfg, _logger) -> None:
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args) -> None:
+                pass
+
+        class FakeReadOnlyMount:
+            def __init__(self, _cfg, _logger, *, read_only: bool = False) -> None:
+                mount_modes.append(read_only)
+
+            def __enter__(self) -> Path:
+                return mnt
+
+            def __exit__(self, *_args) -> None:
+                pass
+
+        from hoyo_nas.api import BranchInfo, HoyoApiError, RemoteGameCatalogEntry
+
+        fake_entry = RemoteGameCatalogEntry(
+            region="OSREL",
+            game_id="g1",
+            biz="nap_global",
+            name="Zenless Zone Zero",
+            exe_file_name="ZenlessZoneZero.exe",
+            default_install_dir="ZenlessZoneZero Game",
+            audio_pkg_scan_dir="",
+            main_branch=BranchInfo("main", "p1", "pw", "1.7.0"),
+            pre_download_branch=None,
+        )
+
+        with (
+            patch.object(nc, "run_capture", return_value=_cp(0, stdout="")),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(api.HoyoApiClient, "fetch_catalog", return_value=[fake_entry]),
+            patch.object(cs, "MasterIscsiQuiesce", FakeMasterIscsi),
+            patch.object(api.uag, "MasterVolumeMount", FakeReadOnlyMount),
+        ):
+            rc, payload = self._run_cli(["scan-games", "--regions", "OSREL"])
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(mount_modes, [True])
+        self.assertEqual(payload["steam"][0]["appid"], "730")
+        self.assertEqual(payload["steam"][0]["size_on_disk"], 1073741824)
+        self.assertTrue(payload["hoyo"][0]["installed"])
+        self.assertEqual(payload["hoyo"][0]["local_version"], "1.6.0")
+        self.assertEqual(payload["hoyo"][0]["live_version"], "1.7.0")
+        self.assertEqual(payload["hoyo"][0]["action"], "UPDATE_AVAILABLE")
+        self.assertEqual(payload["hoyo"][0]["audio_langs"], ["en-us", "ja-jp"])
+
+        # Offline catalog failure still returns local Steam & HoYo games with catalog_warning
+        with (
+            patch.object(nc, "run_capture", return_value=_cp(0, stdout="")),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(
+                api.HoyoApiClient, "fetch_catalog", side_effect=HoyoApiError("offline")
+            ),
+            patch.object(cs, "MasterIscsiQuiesce", FakeMasterIscsi),
+            patch.object(api.uag, "MasterVolumeMount", FakeReadOnlyMount),
+        ):
+            rc_off, off_payload = self._run_cli(["scan-games"])
+
+        self.assertEqual(rc_off, 0)
+        self.assertIn("offline", off_payload["catalog_warning"])
+        self.assertEqual(len(off_payload["steam"]), 1)
+        self.assertEqual(off_payload["hoyo"][0]["biz"], "nap_global")
+        self.assertEqual(off_payload["hoyo"][0]["action"], "OFFLINE")
+
+        # Rejects scan when tiny10 is RUNNING
+        with (
+            patch.object(nc, "run_capture", return_value=_cp(0, stdout="")),
+            patch.object(nc, "get_incus_vm_state", return_value="RUNNING"),
+        ):
+            rc_busy, busy_payload = self._run_cli(["--cockpit", "scan-games"])
+        self.assertEqual(rc_busy, 0)
+        self.assertFalse(busy_payload["ok"])
+        self.assertEqual(busy_payload["code"], "MASTER_BUSY")
+
+    def test_game_install_uninstall_async_launchers_and_status(self) -> None:
+        recorded: list[list[str]] = []
+
+        def fake_run(cmd: list[str], env=None, timeout=None):
+            recorded.append(list(cmd))
+            if cmd[:2] == ["systemctl", "show"]:
+                return _cp(
+                    0,
+                    stdout=(
+                        "Id=nas-game-manager-manual.service\n"
+                        "LoadState=loaded\n"
+                        "ActiveState=inactive\n"
+                        "SubState=dead\n"
+                    ),
+                )
+            return _cp(0, stdout="")
+
+        with (
+            patch.object(api.shutil, "which", return_value="/usr/bin/systemd-run"),
+            patch.object(nc, "run_capture", side_effect=fake_run),
+        ):
+            rc_is, p_is = self._run_cli(
+                [
+                    "install-steam",
+                    "--appid",
+                    "570,476580",
+                    "--branch",
+                    "public",
+                    "--validate",
+                    "--refresh-clones",
+                ]
+            )
+            rc_us, p_us = self._run_cli(
+                ["uninstall-steam", "--appid", "730", "--no-refresh-clones"]
+            )
+            rc_ih, p_ih = self._run_cli(
+                [
+                    "install-hoyo",
+                    "--biz",
+                    "nap_global",
+                    "--audio",
+                    "jp,en",
+                    "--regions",
+                    "OSREL",
+                    "--no-refresh-clones",
+                ]
+            )
+            rc_uh, p_uh = self._run_cli(
+                [
+                    "uninstall-hoyo",
+                    "--biz",
+                    "nap_global",
+                    "--regions",
+                    "OSREL",
+                    "--refresh-clones",
+                ]
+            )
+
+        self.assertEqual((rc_is, rc_us, rc_ih, rc_uh), (0, 0, 0, 0))
+        self.assertEqual(p_is["unit"], "nas-game-manager-manual.service")
+        self.assertEqual(p_us["appid"], "730")
+        self.assertEqual(p_ih["audio"], ["en-us", "ja-jp"])
+        self.assertEqual(p_uh["biz"], "nap_global")
+
+        run_cmds = [c for c in recorded if c[0] == "systemd-run"]
+        self.assertEqual(len(run_cmds), 4)
+        self.assertIn("--install-steam", run_cmds[0])
+        self.assertIn("570,476580", run_cmds[0])
+        self.assertIn("--validate", run_cmds[0])
+        self.assertIn("--refresh-clones", run_cmds[0])
+
+        self.assertIn("--uninstall-steam", run_cmds[1])
+        self.assertIn("730", run_cmds[1])
+        self.assertIn("--no-refresh-clones", run_cmds[1])
+
+        self.assertIn("--install-hoyo", run_cmds[2])
+        self.assertIn("en-us,ja-jp", run_cmds[2])
+
+        self.assertIn("--uninstall-hoyo", run_cmds[3])
+        self.assertIn("nap_global", run_cmds[3])
+
+        # Reject uninstalling 228980
+        rc_bad, p_bad = self._run_cli(
+            ["--cockpit", "uninstall-steam", "--appid", "228980"]
+        )
+        self.assertEqual(rc_bad, 0)
+        self.assertEqual(p_bad["code"], "VALIDATION_ERROR")
+
+        # Active nas-game-manager-manual.service blocks new installs and shows in status
+        def active_mgr_run(cmd: list[str], env=None, timeout=None):
+            if cmd[:2] == ["systemctl", "show"]:
+                return _cp(
+                    0,
+                    stdout=(
+                        "Id=nas-game-manager-manual.service\n"
+                        "LoadState=loaded\n"
+                        "ActiveState=activating\n"
+                        "SubState=start\n"
+                        "MainPID=5555\n"
+                    ),
+                )
+            return _cp(0, stdout="Dec 10 manager log\n")
+
+        with (
+            patch.object(api.shutil, "which", return_value="/usr/bin/systemctl"),
+            patch.object(nc, "run_capture", side_effect=active_mgr_run),
+            patch.object(nc, "get_lv_info", return_value=None),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(nc, "is_mountpoint", return_value=False),
+            patch.object(nc, "find_mounted_children", return_value=[]),
+            patch.object(cs, "verify_master_quiescent"),
+            patch.object(cs, "get_clone_serving_statuses", return_value={}),
+        ):
+            rc_st, st_payload = self._run_cli(["status"])
+            rc_busy, busy_payload = self._run_cli(
+                ["--cockpit", "install-steam", "--appid", "730"]
+            )
+            rc_j, j_payload = self._run_cli(
+                ["journal", "--unit", "nas-game-manager-manual.service", "--lines", "20"]
+            )
+
+        self.assertEqual(rc_st, 0)
+        self.assertTrue(st_payload["active_job"]["running"])
+        self.assertEqual(st_payload["active_job"]["unit"], "nas-game-manager-manual.service")
+        self.assertEqual(st_payload["active_job"]["kind"], "manage")
+        self.assertEqual(rc_busy, 0)
+        self.assertEqual(busy_payload["code"], "LOCK_BUSY")
+        self.assertEqual(rc_j, 0)
+        self.assertIn("manager log", j_payload["content"])
+
 
 if __name__ == "__main__":
     unittest.main()

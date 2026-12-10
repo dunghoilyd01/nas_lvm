@@ -414,6 +414,97 @@ class TestManageGames(unittest.TestCase):
         idx = captured[0].index("--install")
         self.assertEqual(captured[0][idx + 1], "570,476580")
 
+    def test_non_interactive_uninstall_steam_and_hoyo_and_thinpool_bypass(self) -> None:
+        mnt = self.tmp_path / "mnt_uninst"
+        (mnt / "SteamLibrary" / "steamapps").mkdir(parents=True)
+        (mnt / "hoyo").mkdir(parents=True)
+        cfg = uag.OrchestratorConfig(mount_dir=mnt, log_dir=self.tmp_path / "logs")
+
+        class FakeMount:
+            def __init__(self, _cfg, _logger) -> None:
+                pass
+
+            def __enter__(self) -> Path:
+                return mnt
+
+            def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                pass
+
+        # High thinpool (97% >= 95%) must abort install, but warn & proceed for uninstall
+        full_pool = nc.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 97.0, 40.0)
+        captured: list[list[str]] = []
+
+        args_inst = mg.build_arg_parser().parse_args(["--install-steam", "730", "--no-refresh-clones"])
+        with (
+            patch.object(mg.os, "geteuid", return_value=0),
+            patch.object(nc, "get_lv_info", return_value=full_pool),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(uag, "MasterVolumeMount", FakeMount),
+        ):
+            rc_inst = mg.run_manager(cfg, args_inst, self.logger)
+        self.assertEqual(rc_inst, 1)
+
+        refreshed: list[bool] = []
+        args_uninst_steam = mg.build_arg_parser().parse_args(
+            ["--uninstall-steam", "730", "--refresh-clones"]
+        )
+        with (
+            patch.object(mg.os, "geteuid", return_value=0),
+            patch.object(nc, "get_lv_info", return_value=full_pool),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(uag, "MasterVolumeMount", FakeMount),
+            patch.object(cs, "verify_master_quiescent"),
+            patch.object(
+                rc_mod,
+                "refresh_all_clones",
+                side_effect=lambda _c, _l: (refreshed.append(True), [nc.StepResult("lv_game_pc1", "OK", "ok")])[1],
+            ),
+            patch.object(
+                mg,
+                "run_user_interactive",
+                side_effect=lambda cmd, **_kw: (captured.append(list(cmd)), 0)[1],
+            ),
+        ):
+            rc_uninst = mg.run_manager(cfg, args_uninst_steam, self.logger)
+        self.assertEqual(rc_uninst, 0)
+        self.assertEqual(refreshed, [True])
+        self.assertIn("--uninstall", captured[0])
+        self.assertIn("730", captured[0])
+
+        # HoYo uninstall passes --uninstall <biz> --yes --regions ...
+        captured.clear()
+        args_uninst_hoyo = mg.build_arg_parser().parse_args(
+            ["--uninstall-hoyo", "nap_global", "--hoyo-regions", "OSREL,CNREL", "--no-refresh-clones"]
+        )
+        with (
+            patch.object(mg.os, "geteuid", return_value=0),
+            patch.object(nc, "get_lv_info", return_value=full_pool),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(uag, "MasterVolumeMount", FakeMount),
+            patch.object(cs, "verify_master_quiescent"),
+            patch.object(
+                mg,
+                "run_user_interactive",
+                side_effect=lambda cmd, **_kw: (captured.append(list(cmd)), 0)[1],
+            ),
+        ):
+            rc_hoyo = mg.run_manager(cfg, args_uninst_hoyo, self.logger)
+        self.assertEqual(rc_hoyo, 0)
+        self.assertIn("--uninstall", captured[0])
+        self.assertIn("nap_global", captured[0])
+        self.assertIn("--yes", captured[0])
+        self.assertIn("--regions", captured[0])
+        self.assertIn("OSREL,CNREL", captured[0])
+
+        # Reject uninstalling 228980
+        args_redist = mg.build_arg_parser().parse_args(["--uninstall-steam", "228980"])
+        with (
+            patch.object(mg.os, "geteuid", return_value=0),
+            patch.object(nc, "get_lv_info", return_value=full_pool),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+        ):
+            self.assertEqual(mg.run_manager(cfg, args_redist, self.logger), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

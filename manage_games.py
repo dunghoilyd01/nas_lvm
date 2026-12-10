@@ -55,16 +55,28 @@ STEAM_STORE_SEARCH_URL = (
 # ---------------------------------------------------------------------------
 
 
+_ACTIVE_STREAM_LOGGER: nc.RunLogger | None = None
+
+
 def run_user_interactive(
     cmd: list[str],
     run_as_user: str,
     extra_env: dict[str, str] | None = None,
 ) -> int:
     """
-    Run `cmd` as `run_as_user` inheriting the live TTY (stdin/stdout/stderr)
-    so curses TUIs and progress bars render properly.
+    Run `cmd` as `run_as_user`, streaming to `_ACTIVE_STREAM_LOGGER` when running
+    non-interactively or inheriting the live TTY for curses TUIs and prompts.
     """
-    wrapped_cmd, env = nc.build_user_command(cmd, run_as_user=run_as_user, extra_env=extra_env)
+    merged_extra = dict(extra_env or {})
+    if _ACTIVE_STREAM_LOGGER is not None and not sys.stdout.isatty():
+        merged_extra.setdefault("PYTHONUNBUFFERED", "1")
+        wrapped_cmd, env = nc.build_user_command(
+            cmd, run_as_user=run_as_user, extra_env=merged_extra
+        )
+        return nc.run_streaming(wrapped_cmd, _ACTIVE_STREAM_LOGGER, env=env)
+    wrapped_cmd, env = nc.build_user_command(
+        cmd, run_as_user=run_as_user, extra_env=merged_extra or None
+    )
     proc = subprocess.run(wrapped_cmd, env=env, check=False)
     return proc.returncode
 
@@ -354,17 +366,49 @@ def steam_menu(cfg: uag.OrchestratorConfig, mnt: Path) -> bool:
             print("Unknown option.")
 
 
+def run_steam_uninstall_cli(
+    cfg: uag.OrchestratorConfig,
+    steam_dir: Path,
+    appid: str,
+) -> int:
+    updater = cfg.repo_dir / "steamcmd" / "update_steam_library.py"
+    cmd = [
+        cfg.python_bin,
+        str(updater),
+        str(steam_dir),
+        "--uninstall",
+        appid,
+    ]
+    return run_user_interactive(cmd, run_as_user=cfg.run_as_user)
+
+
 def run_hoyo_install_cli(
     cfg: uag.OrchestratorConfig,
     hoyo_dir: Path,
     biz_or_id: str,
     audio_langs: str | None = None,
+    regions: str | None = None,
 ) -> int:
     updater = cfg.repo_dir / "hoyo_sophon" / "hoyo_nas_updater.py"
     ensure_user_writable_dir(hoyo_dir, cfg.run_as_user)
     cmd = [cfg.python_bin, str(updater), str(hoyo_dir), "--install", biz_or_id]
     if audio_langs:
         cmd.extend(["--audio", audio_langs])
+    if regions:
+        cmd.extend(["--regions", regions])
+    return run_user_interactive(cmd, run_as_user=cfg.run_as_user)
+
+
+def run_hoyo_uninstall_cli(
+    cfg: uag.OrchestratorConfig,
+    hoyo_dir: Path,
+    biz_or_id: str,
+    regions: str | None = None,
+) -> int:
+    updater = cfg.repo_dir / "hoyo_sophon" / "hoyo_nas_updater.py"
+    cmd = [cfg.python_bin, str(updater), str(hoyo_dir), "--uninstall", biz_or_id, "--yes"]
+    if regions:
+        cmd.extend(["--regions", regions])
     return run_user_interactive(cmd, run_as_user=cfg.run_as_user)
 
 
@@ -579,9 +623,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Non-interactively install Steam game or DLC AppID(s) into SteamLibrary, then safely unmount",
     )
     mode_group.add_argument(
+        "--uninstall-steam",
+        metavar="APPID",
+        help="Non-interactively uninstall a Steam AppID from SteamLibrary, then safely unmount",
+    )
+    mode_group.add_argument(
         "--install-hoyo",
         metavar="BIZ_OR_ID",
         help="Non-interactively install HoYo game (e.g. nap_global), then safely unmount",
+    )
+    mode_group.add_argument(
+        "--uninstall-hoyo",
+        metavar="BIZ_OR_ID",
+        help="Non-interactively uninstall a HoYo game (e.g. nap_global), then safely unmount",
     )
 
     parser.add_argument(
@@ -598,6 +652,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--audio",
         default="ja-jp",
         help="Voice pack(s) used with --install-hoyo (default: ja-jp)",
+    )
+    parser.add_argument(
+        "--hoyo-regions",
+        default=None,
+        help="Comma-separated HoYoPlay regions (e.g. OSREL, CNREL, OSREL,CNREL)",
     )
     refresh_group = parser.add_mutually_exclusive_group()
     refresh_group.add_argument(
@@ -630,8 +689,19 @@ def run_manager(
         )
         return 1
 
+    uninstall_steam_arg = getattr(args, "uninstall_steam", None)
+    uninstall_hoyo_arg = getattr(args, "uninstall_hoyo", None)
+    hoyo_regions = getattr(args, "hoyo_regions", None)
+    is_uninstall = bool(uninstall_steam_arg or uninstall_hoyo_arg)
+
     try:
-        nc.check_thinpool_headroom(cfg, logger)
+        try:
+            nc.check_thinpool_headroom(cfg, logger)
+        except nc.SafetyAbortError as exc:
+            if is_uninstall:
+                logger.log(f"[WARN] {exc} Proceeding because an uninstall was requested.")
+            else:
+                raise
         vm_state = nc.get_incus_vm_state(cfg.vm_name, cfg.run_as_user)
         logger.log(f"[PREFLIGHT] Incus VM '{cfg.vm_name}' state: {vm_state}")
         if vm_state != "STOPPED":
@@ -652,6 +722,31 @@ def run_manager(
             )
             return 1
 
+    normalized_uninstall_steam: str | None = None
+    if uninstall_steam_arg:
+        raw_uninst = str(uninstall_steam_arg).strip()
+        if not raw_uninst.isdigit():
+            logger.log(
+                f"[ERROR] --uninstall-steam AppID must be a single numeric AppID, got '{uninstall_steam_arg}'."
+            )
+            return 1
+        if raw_uninst in usl.SHARED_REDIST_APPIDS:
+            logger.log(
+                f"[ERROR] Refusing to uninstall Steamworks Common Redistributables (AppID {raw_uninst})."
+            )
+            return 1
+        normalized_uninstall_steam = raw_uninst
+
+    normalized_install_hoyo = str(args.install_hoyo).strip() if args.install_hoyo else None
+    if args.install_hoyo and not normalized_install_hoyo:
+        logger.log("[ERROR] --install-hoyo game ID must not be empty.")
+        return 1
+
+    normalized_uninstall_hoyo = str(uninstall_hoyo_arg).strip() if uninstall_hoyo_arg else None
+    if uninstall_hoyo_arg and not normalized_uninstall_hoyo:
+        logger.log("[ERROR] --uninstall-hoyo game ID must not be empty.")
+        return 1
+
     prev_sigterm = signal.getsignal(signal.SIGTERM)
     has_sighup = hasattr(signal, "SIGHUP")
     prev_sighup = signal.getsignal(signal.SIGHUP) if has_sighup else None
@@ -663,6 +758,10 @@ def run_manager(
     signal.signal(signal.SIGTERM, _handle_term_signal)
     if install_sighup:
         signal.signal(signal.SIGHUP, _handle_term_signal)
+
+    global _ACTIVE_STREAM_LOGGER
+    prev_stream_logger = _ACTIVE_STREAM_LOGGER
+    _ACTIVE_STREAM_LOGGER = logger
 
     rc = 0
     changed = False
@@ -680,13 +779,31 @@ def run_manager(
                             validate=args.validate,
                         )
                         changed = rc == 0
-                    elif args.install_hoyo:
+                    elif normalized_uninstall_steam:
+                        steam_dir = uag.resolve_case_insensitive_subdir(mnt, cfg.steam_subdir)
+                        rc = run_steam_uninstall_cli(
+                            cfg,
+                            steam_dir,
+                            normalized_uninstall_steam,
+                        )
+                        changed = rc == 0
+                    elif normalized_install_hoyo:
                         hoyo_dir = uag.resolve_case_insensitive_subdir(mnt, cfg.hoyo_subdir)
                         rc = run_hoyo_install_cli(
                             cfg,
                             hoyo_dir,
-                            str(args.install_hoyo).strip(),
+                            normalized_install_hoyo,
                             audio_langs=args.audio,
+                            regions=hoyo_regions,
+                        )
+                        changed = rc == 0
+                    elif normalized_uninstall_hoyo:
+                        hoyo_dir = uag.resolve_case_insensitive_subdir(mnt, cfg.hoyo_subdir)
+                        rc = run_hoyo_uninstall_cli(
+                            cfg,
+                            hoyo_dir,
+                            normalized_uninstall_hoyo,
+                            regions=hoyo_regions,
                         )
                         changed = rc == 0
                     else:
@@ -738,6 +855,7 @@ def run_manager(
         logger.log(f"[ERROR] {exc}")
         return 1
     finally:
+        _ACTIVE_STREAM_LOGGER = prev_stream_logger
         signal.signal(signal.SIGTERM, prev_sigterm)
         if install_sighup and prev_sighup is not None:
             signal.signal(signal.SIGHUP, prev_sighup)

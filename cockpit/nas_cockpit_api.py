@@ -30,22 +30,31 @@ if os.geteuid() == 0:
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_DIR = SCRIPT_DIR.parent
-if str(REPO_DIR) not in sys.path:
-    sys.path.insert(0, str(REPO_DIR))
+for _p in (REPO_DIR, REPO_DIR / "steamcmd", REPO_DIR / "hoyo_sophon"):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 import clone_serving as cs
+from hoyo_nas.api import REGIONS as HOYO_REGIONS, HoyoApiClient, HoyoApiError
+from hoyo_nas.engine import HoyoNasEngine
+from hoyo_nas import scanner as hoyo_scanner
+import manage_games as mg
 import nas_common as nc
+import update_all_games as uag
+import update_steam_library as usl
 
 UPDATER_TIMER_UNIT = "nas-game-updater.timer"
 UPDATER_SERVICE_UNIT = "nas-game-updater.service"
 UPDATER_MANUAL_UNIT = "nas-game-updater-manual.service"
 REFRESH_MANUAL_UNIT = "nas-clone-refresh-manual.service"
+MANAGER_MANUAL_UNIT = "nas-game-manager-manual.service"
 WATCHER_SERVICE_UNIT = "nas-clone-watcher.service"
 
 ALLOWED_JOURNAL_UNITS = (
     UPDATER_SERVICE_UNIT,
     UPDATER_MANUAL_UNIT,
     REFRESH_MANUAL_UNIT,
+    MANAGER_MANUAL_UNIT,
     WATCHER_SERVICE_UNIT,
 )
 
@@ -54,6 +63,7 @@ ALL_STATUS_UNITS = (
     UPDATER_SERVICE_UNIT,
     UPDATER_MANUAL_UNIT,
     REFRESH_MANUAL_UNIT,
+    MANAGER_MANUAL_UNIT,
     WATCHER_SERVICE_UNIT,
 )
 
@@ -79,6 +89,9 @@ DEFAULT_LOG_MAX_BYTES = 256 * 1024
 DEFAULT_LOG_LIST_LIMIT = 50
 
 _CLONE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+_STEAM_BRANCH_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
+_HOYO_BIZ_RE = re.compile(r"^[A-Za-z0-9_+-]{2,64}$")
+_HOYO_AUDIO_RE = re.compile(r"^[a-z]{2,3}-[a-z]{2,4}$")
 _ENV_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
 
 
@@ -245,6 +258,103 @@ def validate_float_setting(
             exit_code=2,
         )
     return val
+
+
+def validate_steam_appids(raw: str, *, single: bool = False) -> tuple[str, ...]:
+    if not isinstance(raw, str):
+        raise ApiError("VALIDATION_ERROR", "Steam AppID must be a string.", exit_code=2)
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if not parts:
+        raise ApiError("VALIDATION_ERROR", "At least one Steam AppID is required.", exit_code=2)
+    if single and len(parts) != 1:
+        raise ApiError(
+            "VALIDATION_ERROR",
+            f"Expected a single Steam AppID, got: {raw!r}.",
+            exit_code=2,
+        )
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for part in parts:
+        if not part.isdigit() or int(part) <= 0:
+            raise ApiError(
+                "VALIDATION_ERROR",
+                f"Invalid Steam AppID {part!r}: must be a positive integer.",
+                exit_code=2,
+            )
+        if single and part in usl.SHARED_REDIST_APPIDS:
+            raise ApiError(
+                "VALIDATION_ERROR",
+                f"Refusing to uninstall Steamworks Common Redistributables (AppID {part}).",
+                exit_code=2,
+            )
+        if part not in seen:
+            seen.add(part)
+            deduped.append(part)
+    return tuple(deduped)
+
+
+def validate_steam_branch(raw: str) -> str:
+    cleaned = (raw or "").strip()
+    if not _STEAM_BRANCH_RE.match(cleaned):
+        raise ApiError(
+            "VALIDATION_ERROR",
+            f"Invalid Steam branch {raw!r}. Use 1-64 characters matching [A-Za-z0-9._+-].",
+            exit_code=2,
+        )
+    return cleaned
+
+
+def validate_hoyo_biz(raw: str) -> str:
+    cleaned = (raw or "").strip()
+    if not _HOYO_BIZ_RE.match(cleaned):
+        raise ApiError(
+            "VALIDATION_ERROR",
+            f"Invalid HoYoPlay game ID {raw!r} (e.g. nap_global, hk4e_global, hkrpg_global).",
+            exit_code=2,
+        )
+    return cleaned
+
+
+def validate_hoyo_regions(raw: str) -> tuple[str, ...]:
+    parts = [p.strip().upper() for p in (raw or "").split(",") if p.strip()]
+    if not parts:
+        raise ApiError(
+            "VALIDATION_ERROR",
+            "At least one HoYoPlay region is required (OSREL, CNREL).",
+            exit_code=2,
+        )
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for reg in parts:
+        if reg not in HOYO_REGIONS:
+            raise ApiError(
+                "VALIDATION_ERROR",
+                f"Unknown HoYoPlay region {reg!r}. Valid: {', '.join(sorted(HOYO_REGIONS))}.",
+                exit_code=2,
+            )
+        if reg not in seen:
+            seen.add(reg)
+            deduped.append(reg)
+    return tuple(deduped)
+
+
+def validate_hoyo_audio(raw: str) -> tuple[str, ...]:
+    parts = [p.strip() for p in (raw or "").split(",") if p.strip()]
+    normalized = hoyo_scanner.normalize_audio_langs(parts)
+    if not normalized:
+        raise ApiError(
+            "VALIDATION_ERROR",
+            "Specify at least one HoYo voice pack (e.g. ja-jp, en-us, zh-cn, ko-kr).",
+            exit_code=2,
+        )
+    for code in normalized:
+        if not _HOYO_AUDIO_RE.match(code):
+            raise ApiError(
+                "VALIDATION_ERROR",
+                f"Invalid HoYo voice pack code {code!r} (expected e.g. ja-jp, en-us, zh-cn, ko-kr).",
+                exit_code=2,
+            )
+    return tuple(normalized)
 
 
 def format_float_clean(val: float) -> str:
@@ -489,6 +599,7 @@ def detect_active_job(
         (UPDATER_SERVICE_UNIT, "update"),
         (UPDATER_MANUAL_UNIT, "update"),
         (REFRESH_MANUAL_UNIT, "refresh"),
+        (MANAGER_MANUAL_UNIT, "manage"),
     )
     for unit_name, kind in candidates:
         info = units.get(unit_name, {})
@@ -1214,6 +1325,448 @@ def cmd_force_refresh(paths: ApiPaths, args: argparse.Namespace) -> dict[str, An
     }
 
 
+# ---------------------------------------------------------------------------
+# Game Search, Catalog, Read-Only Library Scan & Async Install/Uninstall
+# ---------------------------------------------------------------------------
+
+
+class _NullLogger(nc.RunLogger):
+    """In-memory silent RunLogger used for read-only master inspection."""
+
+    def __init__(self, log_dir: Path) -> None:
+        super().__init__(log_dir, file_prefix="scan")
+
+    def log(self, message: str) -> None:
+        return None
+
+
+class _CachedHoyoApi:
+    """Adapter exposing a pre-fetched HoYoPlay catalog without re-querying the network."""
+
+    def __init__(self, entries: list[Any]) -> None:
+        self._entries = entries
+
+    def fetch_catalog(self, regions: list[str] | None = None, language: str = "en-us") -> list[Any]:
+        return list(self._entries)
+
+
+def _configured_clones(paths: ApiPaths) -> tuple[str, ...]:
+    watch_env = read_env_file(paths.watcher_config)
+    raw_clones = watch_env.get("WATCH_CLONES") or watch_env.get("CLONES") or ""
+    if raw_clones:
+        try:
+            return validate_clone_names(raw_clones)
+        except ApiError:
+            pass
+    return nc.DEFAULT_CLONES
+
+
+def cmd_search_steam(query: str) -> dict[str, Any]:
+    cleaned = (query or "").strip()
+    if not cleaned or len(cleaned) > 120:
+        raise ApiError(
+            "VALIDATION_ERROR",
+            "Search query must be between 1 and 120 characters.",
+            exit_code=2,
+        )
+    items = mg.search_steam_store(cleaned)
+    return {
+        "ok": True,
+        "query": cleaned,
+        "items": items,
+    }
+
+
+def cmd_hoyo_catalog(raw_regions: str) -> dict[str, Any]:
+    regions = validate_hoyo_regions(raw_regions)
+    client = HoyoApiClient()
+    try:
+        entries = client.fetch_catalog(list(regions))
+    except (HoyoApiError, ValueError, OSError) as exc:
+        raise ApiError("CATALOG_ERROR", f"Failed to fetch HoYoPlay catalog: {exc}") from exc
+
+    games = [
+        {
+            "biz": entry.biz,
+            "game_id": entry.game_id,
+            "short_id": entry.short_id,
+            "region": entry.region,
+            "name": entry.name,
+            "live_version": entry.main_branch.tag if entry.main_branch else None,
+            "predownload_version": (
+                entry.pre_download_branch.tag if entry.pre_download_branch else None
+            ),
+            "supports_voice_packs": entry.supports_voice_packs,
+            "default_install_dir": entry.default_install_dir,
+        }
+        for entry in entries
+    ]
+    return {
+        "ok": True,
+        "regions": list(regions),
+        "games": games,
+    }
+
+
+def _scan_steam_games_mounted(mnt: Path, steam_subdir: str) -> list[dict[str, Any]]:
+    steam_dir = uag.resolve_case_insensitive_subdir(mnt, steam_subdir)
+    if not steam_dir.is_dir():
+        return []
+    try:
+        steamapps = usl.resolve_steamapps_dir(steam_dir, create_if_missing=False)
+    except FileNotFoundError:
+        return []
+
+    rows: list[dict[str, Any]] = []
+    for app in usl.scan_installed_apps(steamapps):
+        dlcs = sorted(
+            set(app.mounted_optional_dlcs)
+            | set(app.user_optional_dlcs)
+            | set(app.installed_dlc_appids),
+            key=int,
+        )
+        rows.append(
+            {
+                "appid": app.appid,
+                "name": app.name,
+                "installdir": app.installdir,
+                "local_buildid": app.local_buildid,
+                "state_flags": app.state_flags,
+                "clean_state": usl.is_clean_installed_state(app.state_flags),
+                "branch": app.branch,
+                "size_on_disk": app.size_on_disk,
+                "dlcs": dlcs,
+            }
+        )
+    return rows
+
+
+def _scan_hoyo_games_mounted(
+    mnt: Path,
+    hoyo_subdir: str,
+    regions: tuple[str, ...],
+    catalog: list[Any] | None,
+) -> list[dict[str, Any]]:
+    hoyo_dir = uag.resolve_case_insensitive_subdir(mnt, hoyo_subdir)
+    if catalog is not None:
+        engine = HoyoNasEngine(
+            games_root=hoyo_dir,
+            api=_CachedHoyoApi(catalog),  # type: ignore[arg-type]
+            regions=list(regions),
+        )
+        plans = engine.build_status_plans()
+        return [
+            {
+                "biz": plan.catalog.biz,
+                "game_id": plan.catalog.game_id,
+                "short_id": plan.catalog.short_id,
+                "region": plan.catalog.region,
+                "name": plan.catalog.name,
+                "installed": plan.installed is not None,
+                "local_version": plan.installed.local_version if plan.installed else None,
+                "live_version": plan.catalog.main_branch.tag if plan.catalog.main_branch else None,
+                "predownload_version": (
+                    plan.catalog.pre_download_branch.tag
+                    if plan.catalog.pre_download_branch
+                    else None
+                ),
+                "action": plan.action.value,
+                "detail": plan.detail,
+                "audio_langs": list(plan.installed.audio_langs) if plan.installed else [],
+                "supports_voice_packs": plan.catalog.supports_voice_packs,
+                "install_folder": (
+                    plan.installed.install_path.name
+                    if plan.installed
+                    else plan.catalog.default_install_dir
+                ),
+            }
+            for plan in plans
+        ]
+
+    # Offline fallback: inspect local HoYo game directories without remote catalog
+    if not hoyo_dir.is_dir():
+        return []
+    rows: list[dict[str, Any]] = []
+    for cand in hoyo_scanner._candidate_game_dirs(hoyo_dir):
+        cfg_path = cand / "config.ini"
+        ini_data = hoyo_scanner.parse_ini_simple(cfg_path) if cfg_path.is_file() else {}
+        meta = hoyo_scanner.read_game_meta(cand)
+        general = ini_data.get("general") or ini_data.get("") or {}
+        local_ver = general.get("game_version") or str(meta.get("game_version") or "")
+        if not local_ver:
+            continue
+        biz = str(meta.get("biz") or general.get("game_biz") or general.get("biz") or cand.name).strip()
+        name = str(meta.get("name") or cand.name).strip()
+        region = str(meta.get("region") or ("CNREL" if "_cn" in biz.lower() else "OSREL")).strip()
+        supports_voice = not biz.lower().startswith("bh3")
+        audio_langs = hoyo_scanner.detect_audio_packs(cand) if supports_voice else []
+        rows.append(
+            {
+                "biz": biz,
+                "game_id": str(meta.get("game_id") or ""),
+                "short_id": biz.split("_", 1)[0],
+                "region": region,
+                "name": name,
+                "installed": True,
+                "local_version": local_ver,
+                "live_version": None,
+                "predownload_version": None,
+                "action": "OFFLINE",
+                "detail": f"Installed v{local_ver} (catalog unavailable)",
+                "audio_langs": audio_langs,
+                "supports_voice_packs": supports_voice,
+                "install_folder": cand.name,
+            }
+        )
+    return rows
+
+
+def cmd_scan_games(paths: ApiPaths, raw_regions: str) -> dict[str, Any]:
+    regions = validate_hoyo_regions(raw_regions)
+    require_privileged("scan installed games on the master volume")
+
+    units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+    _check_busy_or_raise(paths, units)
+
+    lock = nc.ExclusiveLock(paths.lock_file)
+    if not lock.acquire():
+        raise ApiError(
+            "LOCK_BUSY",
+            f"Updater lock {lock.active_path or paths.lock_file} is currently busy.",
+            "Wait for the running operation to finish.",
+        )
+
+    try:
+        vm_state = nc.get_incus_vm_state(paths.vm_name, paths.run_as_user)
+        if vm_state != "STOPPED":
+            raise ApiError(
+                "MASTER_BUSY",
+                f"VM '{paths.vm_name}' is in state '{vm_state}' (expected 'STOPPED').",
+                "Stop tiny10 before scanning the master volume.",
+            )
+
+        catalog: list[Any] | None = None
+        catalog_warning = ""
+        try:
+            catalog = HoyoApiClient().fetch_catalog(list(regions))
+        except (HoyoApiError, ValueError, OSError) as exc:
+            catalog_warning = f"HoYoPlay online catalog unavailable: {exc}"
+
+        clones = _configured_clones(paths)
+        cfg = uag.OrchestratorConfig(
+            repo_dir=paths.repo_dir,
+            vg=paths.vg,
+            master_lv=paths.master_lv,
+            thinpool_lv=paths.thinpool_lv,
+            clones=clones,
+            mount_dir=paths.mount_dir,
+            vm_name=paths.vm_name,
+            run_as_user=paths.run_as_user,
+            lock_file=paths.lock_file,
+            log_dir=paths.log_dir,
+            run_fstrim=False,
+        )
+        silent_logger = _NullLogger(paths.log_dir)
+
+        try:
+            with cs.MasterIscsiQuiesce(cfg, silent_logger):
+                with uag.MasterVolumeMount(cfg, silent_logger, read_only=True) as mnt:
+                    steam_rows = _scan_steam_games_mounted(mnt, cfg.steam_subdir)
+                    hoyo_rows = _scan_hoyo_games_mounted(
+                        mnt, cfg.hoyo_subdir, regions, catalog
+                    )
+        except nc.SafetyAbortError as exc:
+            raise ApiError("MASTER_BUSY", str(exc)) from exc
+        except ApiError:
+            raise
+        except Exception as exc:
+            raise ApiError("SCAN_FAILED", f"Failed to scan master game volume: {exc}") from exc
+
+        return {
+            "ok": True,
+            "scanned_at_iso": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "regions": list(regions),
+            "catalog_warning": catalog_warning,
+            "steam": steam_rows,
+            "hoyo": hoyo_rows,
+        }
+    finally:
+        lock.release()
+
+
+def _launch_manage_games(
+    paths: ApiPaths,
+    extra_args: list[str],
+    description: str,
+    summary_fields: dict[str, Any],
+    *,
+    action_label: str,
+) -> dict[str, Any]:
+    require_privileged(action_label)
+
+    units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+    _check_busy_or_raise(paths, units)
+
+    if not shutil.which("systemd-run"):
+        raise ApiError(
+            "SYSTEMD_RUN_MISSING",
+            "'systemd-run' command is not available on this host.",
+        )
+
+    manager = paths.repo_dir / "manage_games.py"
+    if not manager.is_file():
+        raise ApiError("SCRIPT_MISSING", f"Required script not found: {manager}")
+
+    nc.run_capture(["systemctl", "reset-failed", MANAGER_MANUAL_UNIT], timeout=10)
+
+    unit_base = MANAGER_MANUAL_UNIT[:-8]
+    clones = _configured_clones(paths)
+    cmd = [
+        "systemd-run",
+        f"--unit={unit_base}",
+        f"--description={description}",
+        "--service-type=oneshot",
+        "--no-block",
+        f"--working-directory={paths.repo_dir}",
+        "--setenv=PYTHONDONTWRITEBYTECODE=1",
+        "--setenv=PYTHONUNBUFFERED=1",
+        f"--setenv=PATH={nc.ENRICHED_PATH}",
+        "--property=TimeoutStartSec=0",
+        "--property=StandardOutput=journal",
+        "--property=StandardError=journal",
+        paths.python_bin,
+        str(manager),
+        "--run-as",
+        paths.run_as_user,
+        "--lock-file",
+        str(paths.lock_file),
+        "--vg",
+        paths.vg,
+        "--master-lv",
+        paths.master_lv,
+        "--thinpool",
+        paths.thinpool_lv,
+        "--clones",
+        ",".join(clones),
+        "--vm-name",
+        paths.vm_name,
+        "--mount-dir",
+        str(paths.mount_dir),
+        *extra_args,
+    ]
+    _run_helper_command(cmd, env=nc.build_base_env({"PYTHONDONTWRITEBYTECODE": "1"}))
+    payload = {
+        "ok": True,
+        "unit": MANAGER_MANUAL_UNIT,
+        "message": f"Started {MANAGER_MANUAL_UNIT} asynchronously.",
+    }
+    payload.update(summary_fields)
+    return payload
+
+
+def cmd_install_steam(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    appids = validate_steam_appids(args.appid, single=False)
+    branch = validate_steam_branch(args.branch)
+    refresh_flag = "--refresh-clones" if args.refresh_clones is True else "--no-refresh-clones"
+    extra = [
+        "--install-steam",
+        ",".join(appids),
+        "--branch",
+        branch,
+        refresh_flag,
+    ]
+    if args.validate:
+        extra.append("--validate")
+
+    return _launch_manage_games(
+        paths,
+        extra,
+        f"NAS Game Manager (Install Steam AppID {','.join(appids)})",
+        {
+            "action": "install-steam",
+            "appids": list(appids),
+            "branch": branch,
+            "validate": bool(args.validate),
+            "refresh_clones": bool(args.refresh_clones is True),
+        },
+        action_label="install Steam games",
+    )
+
+
+def cmd_uninstall_steam(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    (appid,) = validate_steam_appids(args.appid, single=True)
+    refresh_flag = "--refresh-clones" if args.refresh_clones is True else "--no-refresh-clones"
+    extra = ["--uninstall-steam", appid, refresh_flag]
+
+    return _launch_manage_games(
+        paths,
+        extra,
+        f"NAS Game Manager (Uninstall Steam AppID {appid})",
+        {
+            "action": "uninstall-steam",
+            "appid": appid,
+            "refresh_clones": bool(args.refresh_clones is True),
+        },
+        action_label="uninstall a Steam game",
+    )
+
+
+def cmd_install_hoyo(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    biz = validate_hoyo_biz(args.biz)
+    audio_langs = validate_hoyo_audio(args.audio)
+    regions = validate_hoyo_regions(args.regions)
+    refresh_flag = "--refresh-clones" if args.refresh_clones is True else "--no-refresh-clones"
+    extra = [
+        "--install-hoyo",
+        biz,
+        "--audio",
+        ",".join(audio_langs),
+        "--hoyo-regions",
+        ",".join(regions),
+        refresh_flag,
+    ]
+
+    return _launch_manage_games(
+        paths,
+        extra,
+        f"NAS Game Manager (Install HoYo {biz})",
+        {
+            "action": "install-hoyo",
+            "biz": biz,
+            "audio": list(audio_langs),
+            "regions": list(regions),
+            "refresh_clones": bool(args.refresh_clones is True),
+        },
+        action_label="install HoYoPlay games",
+    )
+
+
+def cmd_uninstall_hoyo(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    biz = validate_hoyo_biz(args.biz)
+    regions = validate_hoyo_regions(args.regions)
+    refresh_flag = "--refresh-clones" if args.refresh_clones is True else "--no-refresh-clones"
+    extra = [
+        "--uninstall-hoyo",
+        biz,
+        "--hoyo-regions",
+        ",".join(regions),
+        refresh_flag,
+    ]
+
+    return _launch_manage_games(
+        paths,
+        extra,
+        f"NAS Game Manager (Uninstall HoYo {biz})",
+        {
+            "action": "uninstall-hoyo",
+            "biz": biz,
+            "regions": list(regions),
+            "refresh_clones": bool(args.refresh_clones is True),
+        },
+        action_label="uninstall a HoYoPlay game",
+    )
+
+
 def _classify_log_kind(filename: str) -> str:
     if filename.startswith("update-"):
         return "update"
@@ -1452,6 +2005,54 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_journal.add_argument("--unit", required=True, help="Systemd unit name")
     p_journal.add_argument("--lines", type=int, default=200, help="Number of trailing journal lines (default: 200)")
 
+    p_search = subparsers.add_parser("search-steam", help="Search the Steam Store catalog by keyword")
+    p_search.add_argument("--query", required=True, help="Game or DLC search string")
+
+    p_hoyo_cat = subparsers.add_parser("hoyo-catalog", help="Fetch the live HoYoPlay catalog")
+    p_hoyo_cat.add_argument("--regions", default="OSREL", help="Comma-separated HoYo regions (default: OSREL)")
+
+    p_scan = subparsers.add_parser("scan-games", help="Read-only scan of installed Steam & HoYo games on master LV")
+    p_scan.add_argument("--regions", default="OSREL", help="Comma-separated HoYo regions (default: OSREL)")
+
+    def _add_refresh_toggle(p: argparse.ArgumentParser) -> None:
+        grp = p.add_mutually_exclusive_group()
+        grp.add_argument(
+            "--refresh-clones",
+            dest="refresh_clones",
+            action="store_const",
+            const=True,
+            default=None,
+            help="Refresh idle PC clones after completion",
+        )
+        grp.add_argument(
+            "--no-refresh-clones",
+            dest="refresh_clones",
+            action="store_const",
+            const=False,
+            help="Do not refresh PC clones after completion",
+        )
+
+    p_inst_steam = subparsers.add_parser("install-steam", help="Install Steam AppID(s) asynchronously")
+    p_inst_steam.add_argument("--appid", required=True, help="Steam AppID or comma-separated AppIDs")
+    p_inst_steam.add_argument("--branch", default="public", help="Steam branch (default: public)")
+    p_inst_steam.add_argument("--validate", action="store_true", help="Verify existing files during install")
+    _add_refresh_toggle(p_inst_steam)
+
+    p_uninst_steam = subparsers.add_parser("uninstall-steam", help="Uninstall a Steam AppID asynchronously")
+    p_uninst_steam.add_argument("--appid", required=True, help="Single Steam AppID to uninstall")
+    _add_refresh_toggle(p_uninst_steam)
+
+    p_inst_hoyo = subparsers.add_parser("install-hoyo", help="Install a HoYoPlay game or voice packs asynchronously")
+    p_inst_hoyo.add_argument("--biz", required=True, help="HoYoPlay biz/short ID (e.g. nap_global)")
+    p_inst_hoyo.add_argument("--audio", default="ja-jp", help="Comma-separated voice packs (default: ja-jp)")
+    p_inst_hoyo.add_argument("--regions", default="OSREL", help="Comma-separated HoYo regions (default: OSREL)")
+    _add_refresh_toggle(p_inst_hoyo)
+
+    p_uninst_hoyo = subparsers.add_parser("uninstall-hoyo", help="Uninstall a HoYoPlay game asynchronously")
+    p_uninst_hoyo.add_argument("--biz", required=True, help="HoYoPlay biz/short ID (e.g. nap_global)")
+    p_uninst_hoyo.add_argument("--regions", default="OSREL", help="Comma-separated HoYo regions (default: OSREL)")
+    _add_refresh_toggle(p_uninst_hoyo)
+
     return parser
 
 
@@ -1475,6 +2076,20 @@ def dispatch(args: argparse.Namespace, paths: ApiPaths) -> dict[str, Any]:
         return cmd_read_log(paths, args.name, args.tail)
     if cmd == "journal":
         return cmd_journal(args.unit, args.lines)
+    if cmd == "search-steam":
+        return cmd_search_steam(args.query)
+    if cmd == "hoyo-catalog":
+        return cmd_hoyo_catalog(args.regions)
+    if cmd == "scan-games":
+        return cmd_scan_games(paths, args.regions)
+    if cmd == "install-steam":
+        return cmd_install_steam(paths, args)
+    if cmd == "uninstall-steam":
+        return cmd_uninstall_steam(paths, args)
+    if cmd == "install-hoyo":
+        return cmd_install_hoyo(paths, args)
+    if cmd == "uninstall-hoyo":
+        return cmd_uninstall_hoyo(paths, args)
     raise ApiError("UNKNOWN_COMMAND", f"Unsupported command: {cmd}", exit_code=2)
 
 

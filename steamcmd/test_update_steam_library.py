@@ -1095,6 +1095,92 @@ class TestSteamLibraryUpdater(unittest.TestCase):
                 args_none = usl.build_arg_parser().parse_args(["/tmp/lib"])
                 self.assertEqual(args_none.steam_user, "auto")
 
+    def test_size_on_disk_and_safe_uninstall_app(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib_dir = root / "SteamLibrary"
+            steamapps = lib_dir / "steamapps"
+            common = steamapps / "common"
+            (common / "CS2").mkdir(parents=True)
+            (common / "CS2" / "cs2.exe").write_text("exe", encoding="utf-8")
+            (common / "KeepGame").mkdir(parents=True)
+            (common / "SharedGame").mkdir(parents=True)
+
+            # Staging / workshop artifacts for 730
+            (steamapps / "downloading" / "730").mkdir(parents=True)
+            (steamapps / "downloading" / "state_730_1.patch").write_text("p", encoding="utf-8")
+            (steamapps / "temp" / "730").mkdir(parents=True)
+            (steamapps / "shadercache" / "730").mkdir(parents=True)
+            (steamapps / "workshop" / "content" / "730").mkdir(parents=True)
+            (steamapps / "workshop" / "appworkshop_730.acf").write_text("ws", encoding="utf-8")
+
+            acf_730 = steamapps / "appmanifest_730.acf"
+            acf_730.write_text(
+                '"AppState"\n{\n\t"appid"\t\t"730"\n\t"name"\t\t"Counter-Strike 2"\n'
+                '\t"installdir"\t\t"CS2"\n\t"StateFlags"\t\t"4"\n\t"buildid"\t\t"100"\n'
+                '\t"SizeOnDisk"\t\t"38654705664"\n}\n',
+                encoding="utf-8",
+            )
+            (steamapps / "appmanifest_570.acf").write_text(
+                '"AppState"\n{\n\t"appid"\t\t"570"\n\t"name"\t\t"Keep Game"\n'
+                '\t"installdir"\t\t"KeepGame"\n\t"StateFlags"\t\t"4"\n\t"buildid"\t\t"200"\n}\n',
+                encoding="utf-8",
+            )
+            (steamapps / "appmanifest_101.acf").write_text(
+                '"AppState"\n{\n\t"appid"\t\t"101"\n\t"name"\t\t"Shared One"\n'
+                '\t"installdir"\t\t"SharedGame"\n\t"StateFlags"\t\t"4"\n\t"buildid"\t\t"1"\n}\n',
+                encoding="utf-8",
+            )
+            (steamapps / "appmanifest_102.acf").write_text(
+                '"AppState"\n{\n\t"appid"\t\t"102"\n\t"name"\t\t"Shared Two"\n'
+                '\t"installdir"\t\t"SharedGame"\n\t"StateFlags"\t\t"4"\n\t"buildid"\t\t"1"\n}\n',
+                encoding="utf-8",
+            )
+            (steamapps / "appmanifest_228980.acf").write_text(
+                '"AppState"\n{\n\t"appid"\t\t"228980"\n\t"name"\t\t"Steamworks Common Redistributables"\n'
+                '\t"installdir"\t\t"Steamworks Shared"\n\t"StateFlags"\t\t"4"\n}\n',
+                encoding="utf-8",
+            )
+
+            parsed_730 = usl.parse_manifest_file(acf_730)
+            assert parsed_730 is not None
+            self.assertEqual(parsed_730.size_on_disk, 38654705664)
+
+            # 1. Shared installdir preserved when uninstalling 101
+            shared_res = usl.uninstall_app(steamapps, "101")
+            self.assertTrue(shared_res["shared_installdir"])
+            self.assertFalse(shared_res["removed_game_dir"])
+            self.assertFalse((steamapps / "appmanifest_101.acf").exists())
+            self.assertTrue((common / "SharedGame").is_dir())
+
+            # 2. Normal uninstall via CLI removes manifest, unshared game dir, and staging
+            rc = usl.main(
+                [str(lib_dir), "--uninstall", "730", "--lock-file", str(root / "u.lock")]
+            )
+            self.assertEqual(rc, usl.EXIT_OK_UPDATED)
+            self.assertFalse(acf_730.exists())
+            self.assertFalse((common / "CS2").exists())
+            self.assertFalse((steamapps / "downloading" / "730").exists())
+            self.assertFalse((steamapps / "downloading" / "state_730_1.patch").exists())
+            self.assertFalse((steamapps / "temp" / "730").exists())
+            self.assertFalse((steamapps / "shadercache" / "730").exists())
+            self.assertFalse((steamapps / "workshop" / "content" / "730").exists())
+            self.assertFalse((steamapps / "workshop" / "appworkshop_730.acf").exists())
+            self.assertTrue((common / "KeepGame").is_dir())
+
+            # 3. Refuses Steamworks Common Redistributables (228980) and unsafe paths
+            with self.assertRaises(ValueError):
+                usl.uninstall_app(steamapps, "228980")
+
+            (steamapps / "appmanifest_999.acf").write_text(
+                '"AppState"\n{\n\t"appid"\t\t"999"\n\t"name"\t\t"Bad"\n'
+                '\t"installdir"\t\t"../outside"\n\t"StateFlags"\t\t"4"\n}\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                usl.uninstall_app(steamapps, "999")
+            self.assertTrue((steamapps / "appmanifest_999.acf").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

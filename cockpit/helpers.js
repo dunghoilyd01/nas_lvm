@@ -10,7 +10,9 @@
     const TIME_12H_RE = /^(\d{1,2})(?::(\d{2}))?\s*([aApP][mM])$/;
     const TIME_24H_RE = /^(\d{1,2})(?::(\d{2}))?$/;
     const CLONE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._+-]*$/;
-    const VALID_TABS = new Set(["clones", "updates", "settings"]);
+    const STEAM_BRANCH_RE = /^[A-Za-z0-9._+-]{1,64}$/;
+    const HOYO_BIZ_RE = /^[A-Za-z0-9_+-]{2,64}$/;
+    const VALID_TABS = new Set(["clones", "games", "updates", "settings"]);
 
     function pad2(num) {
         return String(num).padStart(2, "0");
@@ -298,6 +300,57 @@
         return String(err);
     }
 
+    function parseSteamAppIds(raw, options) {
+        const opts = options || {};
+        const parts = String(raw || "")
+            .split(",")
+            .map((p) => p.trim())
+            .filter(Boolean);
+        if (parts.length === 0) {
+            throw new Error("Enter at least one numeric Steam AppID.");
+        }
+        if (opts.single && parts.length !== 1) {
+            throw new Error("Expected a single numeric Steam AppID.");
+        }
+        const deduped = [];
+        const seen = new Set();
+        for (const part of parts) {
+            if (!/^\d+$/.test(part) || Number(part) <= 0) {
+                throw new Error(`Invalid Steam AppID '${part}': must be a positive integer.`);
+            }
+            if (opts.forbidSharedRedist && part === "228980") {
+                throw new Error(
+                    "Refusing to uninstall Steamworks Common Redistributables (AppID 228980)."
+                );
+            }
+            if (!seen.has(part)) {
+                seen.add(part);
+                deduped.push(part);
+            }
+        }
+        return deduped;
+    }
+
+    function validateSteamBranch(raw) {
+        const cleaned = String(raw || "").trim();
+        if (!STEAM_BRANCH_RE.test(cleaned)) {
+            throw new Error(
+                `Invalid Steam branch '${raw}'. Use 1-64 characters (letters, digits, '.', '_', '+', '-').`
+            );
+        }
+        return cleaned;
+    }
+
+    function validateHoyoBiz(raw) {
+        const cleaned = String(raw || "").trim();
+        if (!HOYO_BIZ_RE.test(cleaned)) {
+            throw new Error(
+                `Invalid HoYoPlay game ID '${raw}' (e.g. nap_global, hk4e_global, hkrpg_global).`
+            );
+        }
+        return cleaned;
+    }
+
     return {
         parseScheduleTimes,
         formatSystemdOnCalendar,
@@ -307,5 +360,8 @@
         formatBytes,
         resolveTabFromLocation,
         formatCockpitError,
+        parseSteamAppIds,
+        validateSteamBranch,
+        validateHoyoBiz,
     };
 }));

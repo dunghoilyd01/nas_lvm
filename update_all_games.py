@@ -194,9 +194,16 @@ class MasterVolumeMount:
     guarantees clean fstrim + sync + umount + partition teardown on exit.
     """
 
-    def __init__(self, cfg: OrchestratorConfig, logger: nc.RunLogger) -> None:
+    def __init__(
+        self,
+        cfg: OrchestratorConfig,
+        logger: nc.RunLogger,
+        *,
+        read_only: bool = False,
+    ) -> None:
         self.cfg = cfg
         self.logger = logger
+        self.read_only = read_only
         self.mounted = False
         self.mapper_mode: str = "none"  # "direct" | "kpartx" | "losetup" | "none"
         self.loop_dev: str | None = None
@@ -241,7 +248,8 @@ class MasterVolumeMount:
             self.cfg.mount_dir.mkdir(parents=True, exist_ok=True)
             uid, gid, _home = nc.lookup_user_info(self.cfg.run_as_user)
             fs_driver, extra_opt = detect_ntfs_driver()
-            opts = f"rw,uid={uid},gid={gid},dmask=002,fmask=113"
+            access_mode = "ro" if self.read_only else "rw"
+            opts = f"{access_mode},uid={uid},gid={gid},dmask=002,fmask=113"
             if extra_opt:
                 opts = f"{opts},{extra_opt}"
 
@@ -337,19 +345,20 @@ class MasterVolumeMount:
         errors: list[str] = []
 
         if self.mounted:
-            if do_fstrim and self.cfg.run_fstrim and shutil.which("fstrim"):
-                self.logger.log(f"[MOUNT] Trimming freed blocks on {self.cfg.mount_dir}...")
-                trim_res = nc.run_capture(["fstrim", "-v", str(self.cfg.mount_dir)], timeout=300)
-                if trim_res.returncode == 0:
-                    out = trim_res.stdout.strip()
-                    if out:
-                        self.logger.log(f"[MOUNT] fstrim: {out}")
-                else:
-                    self.logger.log(
-                        f"[MOUNT] fstrim skipped/unsupported: {(trim_res.stderr or trim_res.stdout).strip()}"
-                    )
+            if not self.read_only:
+                if do_fstrim and self.cfg.run_fstrim and shutil.which("fstrim"):
+                    self.logger.log(f"[MOUNT] Trimming freed blocks on {self.cfg.mount_dir}...")
+                    trim_res = nc.run_capture(["fstrim", "-v", str(self.cfg.mount_dir)], timeout=300)
+                    if trim_res.returncode == 0:
+                        out = trim_res.stdout.strip()
+                        if out:
+                            self.logger.log(f"[MOUNT] fstrim: {out}")
+                    else:
+                        self.logger.log(
+                            f"[MOUNT] fstrim skipped/unsupported: {(trim_res.stderr or trim_res.stdout).strip()}"
+                        )
 
-            nc.run_capture(["sync"], timeout=120)
+                nc.run_capture(["sync"], timeout=120)
 
             unmounted = False
             last_umount_err = ""

@@ -81,12 +81,36 @@ test("formatRelativeTime and formatBytes", () => {
 
 test("resolveTabFromLocation and formatCockpitError", () => {
     assert.equal(H.resolveTabFromLocation([]), "clones");
+    assert.equal(H.resolveTabFromLocation(["games"]), "games");
     assert.equal(H.resolveTabFromLocation(["updates"]), "updates");
     assert.equal(H.resolveTabFromLocation(["settings"]), "settings");
     assert.equal(H.resolveTabFromLocation(["unknown"]), "clones");
+    assert.equal(H.resolveTabFromLocation("#/games"), "games");
     assert.equal(H.resolveTabFromLocation("#/settings"), "settings");
 
     assert.match(H.formatCockpitError({ problem: "access-denied" }), /Administrative privileges/);
     assert.match(H.formatCockpitError({ problem: "not-found" }), /not found/);
     assert.equal(H.formatCockpitError({ error: "Busy", detail: "Locked" }), "Busy (Locked)");
+});
+
+test("parseSteamAppIds, validateSteamBranch, and validateHoyoBiz", () => {
+    assert.deepEqual(H.parseSteamAppIds("570, 476580, 570"), ["570", "476580"]);
+    assert.deepEqual(H.parseSteamAppIds("730", { single: true, forbidSharedRedist: true }), ["730"]);
+
+    assert.throws(() => H.parseSteamAppIds(""), /at least one/i);
+    assert.throws(() => H.parseSteamAppIds("abc"), /Invalid Steam AppID/i);
+    assert.throws(() => H.parseSteamAppIds("570,476580", { single: true }), /single/i);
+    assert.throws(
+        () => H.parseSteamAppIds("228980", { single: true, forbidSharedRedist: true }),
+        /228980/
+    );
+
+    assert.equal(H.validateSteamBranch(" public "), "public");
+    assert.equal(H.validateSteamBranch("beta_1.2"), "beta_1.2");
+    assert.throws(() => H.validateSteamBranch(""), /Invalid Steam branch/i);
+    assert.throws(() => H.validateSteamBranch("bad branch"), /Invalid Steam branch/i);
+
+    assert.equal(H.validateHoyoBiz(" nap_global "), "nap_global");
+    assert.throws(() => H.validateHoyoBiz(""), /Invalid HoYoPlay/i);
+    assert.throws(() => H.validateHoyoBiz("nap/global"), /Invalid HoYoPlay/i);
 });

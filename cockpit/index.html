@@ -71,6 +71,17 @@
         Clones &amp; Serving
       </button>
       <button
+        id="tab-games"
+        class="tab-btn"
+        type="button"
+        role="tab"
+        aria-selected="false"
+        aria-controls="panel-games"
+        data-tab="games"
+      >
+        Games
+      </button>
+      <button
         id="tab-updates"
         class="tab-btn"
         type="button"
@@ -222,7 +233,170 @@
         </article>
       </section>
 
-      <!-- TAB 2: Updates & Logs -->
+      <!-- TAB 2: Games (HoYoPlay & Steam) -->
+      <section id="panel-games" class="tab-panel" role="tabpanel" aria-labelledby="tab-games" hidden>
+        <article class="card card-full">
+          <div class="card-body games-toolbar">
+            <div class="games-toolbar-left">
+              <span id="games-master-badge" class="pill pill-neutral">-</span>
+              <span class="muted">Last scan: <strong id="games-last-scanned">Not scanned yet</strong></span>
+              <label class="check-label">
+                <input id="games-refresh-clones" type="checkbox" checked>
+                <span>Refresh idle PC clones after install/remove</span>
+              </label>
+            </div>
+            <div class="games-toolbar-right">
+              <button id="btn-games-scan" type="button" class="btn btn-primary">
+                Scan Installed Games
+              </button>
+            </div>
+          </div>
+          <div id="games-status-notice" class="log-status-bar muted" hidden></div>
+        </article>
+
+        <div class="cards-grid cards-grid-2">
+          <article class="card">
+            <div class="card-header">
+              <div>
+                <h2>Installed Steam Games</h2>
+                <p class="helper-text">Scanned from <code>SteamLibrary/steamapps</code> on master volume.</p>
+              </div>
+              <span id="steam-count-badge" class="pill pill-neutral">0 games</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>AppID</th>
+                    <th>Game &amp; Folder</th>
+                    <th>Branch &amp; Build</th>
+                    <th>Size</th>
+                    <th class="col-actions">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="steam-installed-tbody">
+                  <tr>
+                    <td colspan="5" class="empty-cell">Click "Scan Installed Games" to inspect SteamLibrary.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+
+          <article class="card">
+            <div class="card-header">
+              <div>
+                <h2>Install Steam Game / DLC</h2>
+                <p class="helper-text">Search Steam Store or install directly by numeric AppID.</p>
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="form-row">
+                <label for="steam-search-input" class="form-label">Search Steam Store</label>
+                <div class="inline-input-row">
+                  <input
+                    id="steam-search-input"
+                    type="text"
+                    class="form-control"
+                    placeholder="Search game name (e.g. Counter-Strike, Dota 2)"
+                  >
+                  <button id="btn-steam-search" type="button" class="btn btn-secondary">
+                    Search
+                  </button>
+                </div>
+              </div>
+
+              <div id="steam-search-results" class="steam-search-list" hidden></div>
+
+              <hr class="section-divider">
+
+              <div class="form-row">
+                <label for="steam-install-appid" class="form-label">AppID(s) to Install (comma-separated for DLCs)</label>
+                <input
+                  id="steam-install-appid"
+                  type="text"
+                  class="form-control"
+                  placeholder="e.g. 730 or 570,476580"
+                >
+              </div>
+
+              <div class="form-row">
+                <label for="steam-install-branch" class="form-label">Branch</label>
+                <input
+                  id="steam-install-branch"
+                  type="text"
+                  class="form-control"
+                  value="public"
+                >
+              </div>
+
+              <label class="check-label">
+                <input id="steam-install-validate" type="checkbox">
+                <span>Verify files (<code>--validate</code>)</span>
+              </label>
+
+              <div class="btn-row">
+                <button id="btn-steam-install" type="button" class="btn btn-primary">
+                  Install Steam AppID
+                </button>
+              </div>
+            </div>
+          </article>
+        </div>
+
+        <article class="card card-full">
+          <div class="card-header">
+            <div>
+              <h2>HoYoPlay Games</h2>
+              <p class="helper-text">Manage HoYoPlay titles and voice packs in <code>hoyo/</code> via Sophon.</p>
+            </div>
+            <div class="btn-row">
+              <select id="hoyo-region-select" class="form-control form-control-sm" aria-label="HoYoPlay Region">
+                <option value="OSREL">Global (OSREL)</option>
+                <option value="CNREL">China (CNREL)</option>
+                <option value="OSREL,CNREL">Global + China (OSREL,CNREL)</option>
+              </select>
+              <button id="btn-hoyo-reload-catalog" type="button" class="btn btn-sm btn-secondary">
+                Load Catalog
+              </button>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Game &amp; Biz</th>
+                  <th>Status</th>
+                  <th>Version (Local / Live)</th>
+                  <th>Voice Packs</th>
+                  <th class="col-actions">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="hoyo-games-tbody">
+                <tr>
+                  <td colspan="5" class="empty-cell">Click "Load Catalog" or "Scan Installed Games" to view HoYoPlay titles.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="direct-install-bar">
+            <label for="hoyo-direct-biz" class="form-label">Direct Install by Biz / Short ID:</label>
+            <input
+              id="hoyo-direct-biz"
+              type="text"
+              class="form-control form-control-sm"
+              placeholder="e.g. nap_global, hk4e_global, hkrpg_global"
+            >
+            <button id="btn-hoyo-direct-install" type="button" class="btn btn-sm btn-secondary">
+              Install HoYo Game...
+            </button>
+          </div>
+        </article>
+      </section>
+
+      <!-- TAB 3: Updates & Logs -->
       <section id="panel-updates" class="tab-panel" role="tabpanel" aria-labelledby="tab-updates" hidden>
         <div class="cards-grid cards-grid-2">
           <article class="card">
@@ -331,6 +505,7 @@
                 <option value="active">Active / Live Job</option>
                 <option value="journal:nas-game-updater.service">Updater Service (nas-game-updater.service)</option>
                 <option value="journal:nas-game-updater-manual.service">Manual Update (nas-game-updater-manual.service)</option>
+                <option value="journal:nas-game-manager-manual.service">Game Manager (nas-game-manager-manual.service)</option>
                 <option value="journal:nas-clone-refresh-manual.service">Manual Refresh (nas-clone-refresh-manual.service)</option>
                 <option value="journal:nas-clone-watcher.service">Clone Watcher (nas-clone-watcher.service)</option>
                 <option value="file">Log Files</option>
@@ -538,6 +713,43 @@
       <div class="modal-footer">
         <button id="btn-confirm-cancel" type="button" class="btn btn-ghost">Cancel</button>
         <button id="btn-confirm-ok" type="button" class="btn btn-primary">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- HoYoPlay Install / Voice Pack Modal -->
+  <div id="hoyo-install-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="hoyo-modal-title" hidden>
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="hoyo-modal-title">Install HoYoPlay Game</h3>
+      </div>
+      <div class="modal-body">
+        <p id="hoyo-modal-summary"></p>
+        <fieldset id="hoyo-voice-fieldset" class="form-fieldset modal-fieldset">
+          <legend>Voice Packs</legend>
+          <div class="voice-packs-grid">
+            <label class="check-label">
+              <input id="hoyo-voice-ja-jp" type="checkbox" value="ja-jp" checked>
+              <span>Japanese (<code>ja-jp</code>)</span>
+            </label>
+            <label class="check-label">
+              <input id="hoyo-voice-en-us" type="checkbox" value="en-us">
+              <span>English (<code>en-us</code>)</span>
+            </label>
+            <label class="check-label">
+              <input id="hoyo-voice-zh-cn" type="checkbox" value="zh-cn">
+              <span>Chinese (<code>zh-cn</code>)</span>
+            </label>
+            <label class="check-label">
+              <input id="hoyo-voice-ko-kr" type="checkbox" value="ko-kr">
+              <span>Korean (<code>ko-kr</code>)</span>
+            </label>
+          </div>
+        </fieldset>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-hoyo-modal-cancel" type="button" class="btn btn-ghost">Cancel</button>
+        <button id="btn-hoyo-modal-ok" type="button" class="btn btn-primary">Start Install</button>
       </div>
     </div>
   </div>
