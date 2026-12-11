@@ -917,7 +917,7 @@
             ? targetId.split(",").map((s) => s.trim()).filter(Boolean)
             : [];
         const targetName = String((prog && prog.target_name) || "");
-        const unit = String((prog && prog.unit) || job.unit || "");
+        const unit = String(job.unit || (prog && prog.unit) || "");
 
         const rawPct = prog && prog.percent;
         const determinate = typeof rawPct === "number" && Number.isFinite(rawPct);

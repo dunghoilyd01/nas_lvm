@@ -327,6 +327,7 @@ test("validateSteamLanguage, buildJobProgressModel, and row state classification
         cancellable: true,
     };
     const prog = {
+        unit: "nas-game-updater.service",
         action: "install-steam",
         target_type: "steam",
         target_id: "4125930",
@@ -346,6 +347,8 @@ test("validateSteamLanguage, buildJobProgressModel, and row state classification
     assert.equal(model.title, "Installing: Punishing: Gray Raven");
     assert.equal(model.elapsedText, "1m 15s");
     assert.equal(model.cancellable, true);
+    // The active systemd unit wins over a stale unit name in progress.json.
+    assert.equal(model.unit, "nas-game-manager-manual.service");
     assert.equal(
         H.classifySteamRowState({ appid: "4125930", clean_state: true, incomplete: false }, model),
         "installing"

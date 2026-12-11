@@ -764,6 +764,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def detect_systemd_unit() -> str:
+    """Return the systemd service unit that launched this process, if known.
+
+    Split schedules run through ``nas-game-updater-{vm,steam,hoyo}.service`` (or
+    the transient manual unit), so the progress file must advertise the actual
+    unit. Cockpit forwards that value to ``cancel-job --unit`` and rejects a
+    mismatch with the unit systemd reports as active.
+    """
+    env_unit = os.environ.get("NAS_GAME_UPDATER_UNIT", "").strip()
+    if env_unit.endswith(".service"):
+        return env_unit
+    try:
+        cgroup = Path("/proc/self/cgroup").read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    for line in cgroup.splitlines():
+        path = line.rsplit(":", 1)[-1].strip()
+        name = path.rstrip("/").rsplit("/", 1)[-1]
+        if name.endswith(".service"):
+            return name
+    return ""
+
+
 def orchestrate(cfg: OrchestratorConfig, logger: nc.RunLogger) -> int:
     """Execute the serialized game update workflow and delegate idle-clone refresh."""
     start_ts = time.monotonic()
@@ -777,7 +800,7 @@ def orchestrate(cfg: OrchestratorConfig, logger: nc.RunLogger) -> int:
             target_type="clones" if is_refresh_only else "all",
             target_id="clones" if is_refresh_only else "all",
             target_name="Refresh Idle Clones" if is_refresh_only else "Auto Update",
-            unit="nas-game-updater.service",
+            unit=detect_systemd_unit(),
         )
         logger.set_progress_tracker(tracker)
         tracker.start("Starting clone refresh..." if is_refresh_only else "Starting NAS game update...")

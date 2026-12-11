@@ -80,6 +80,26 @@ class TestUpdateAllGames(unittest.TestCase):
             uag.resolve_case_insensitive_subdir(mnt, "SteamLibrary"), mnt / "steamlibrary"
         )
 
+    def test_detect_systemd_unit_from_env_and_cgroup(self) -> None:
+        with patch.dict(os.environ, {"NAS_GAME_UPDATER_UNIT": "nas-game-updater-steam.service"}):
+            self.assertEqual(uag.detect_systemd_unit(), "nas-game-updater-steam.service")
+
+        with (
+            patch.dict(os.environ, {"NAS_GAME_UPDATER_UNIT": ""}),
+            patch.object(
+                Path,
+                "read_text",
+                return_value="0::/system.slice/nas-game-updater-hoyo.service\n",
+            ),
+        ):
+            self.assertEqual(uag.detect_systemd_unit(), "nas-game-updater-hoyo.service")
+
+        with (
+            patch.dict(os.environ, {"NAS_GAME_UPDATER_UNIT": ""}),
+            patch.object(Path, "read_text", side_effect=OSError),
+        ):
+            self.assertEqual(uag.detect_systemd_unit(), "")
+
     def test_master_mount_kpartx_lifecycle_and_teardown(self) -> None:
         cfg = uag.OrchestratorConfig(mount_dir=self.tmp_path / "game_master")
         calls: list[list[str]] = []

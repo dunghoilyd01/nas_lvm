@@ -1815,6 +1815,53 @@ class TestCockpitApi(unittest.TestCase):
         self.assertTrue(hoyo_rows[0]["incomplete"])
         self.assertEqual(hoyo_rows[0]["action"], "INCOMPLETE")
 
+    def test_status_progress_unit_prefers_active_systemd_unit(self) -> None:
+        nc.write_progress_file(
+            self.paths.resolved_progress_file(),
+            {
+                "unit": api.LEGACY_SERVICE_UNIT,
+                "action": "force-update",
+                "target_type": "all",
+                "target_id": "570",
+                "target_name": "Auto Update",
+                "state": "running",
+                "phase": "steam",
+                "stage": "downloading",
+                "message": "Downloading...",
+                "percent": 12.5,
+                "started_at": time.time() - 5,
+                "cancellable": True,
+            },
+        )
+
+        def fake_active_run(cmd: list[str], env=None, timeout=None):
+            if cmd[:2] == ["systemctl", "show"]:
+                return _cp(
+                    0,
+                    stdout=(
+                        "Id=nas-game-updater-steam.service\n"
+                        "LoadState=loaded\n"
+                        "ActiveState=active\n"
+                        "SubState=running\n"
+                        "MainPID=4242\n"
+                    ),
+                )
+            return _cp(0, stdout="")
+
+        with (
+            patch.object(api.shutil, "which", return_value="/usr/bin/systemctl"),
+            patch.object(nc, "run_capture", side_effect=fake_active_run),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(nc, "is_lock_busy", return_value=True),
+        ):
+            payload = api.cmd_status(self.paths)
+
+        self.assertEqual(payload["active_job"]["unit"], api.TARGET_SERVICE_UNITS["steam"])
+        self.assertIsNotNone(payload["job_progress"])
+        # The progress file's stale legacy unit must not be forwarded to cancel-job.
+        self.assertEqual(payload["job_progress"]["unit"], api.TARGET_SERVICE_UNITS["steam"])
+        self.assertEqual(payload["job_progress"]["percent"], 12.5)
+
 
 if __name__ == "__main__":
     unittest.main()

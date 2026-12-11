@@ -875,6 +875,11 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
                 "cancellable": not is_deactivating,
                 "error": None,
             }
+        if active_job.get("unit"):
+            # The systemd unit detected as active is authoritative. Progress files
+            # from older scheduled runs hard-coded the legacy unit name, which made
+            # `cancel-job --unit` fail with UNIT_MISMATCH.
+            job_progress["unit"] = active_job["unit"]
         started_at = job_progress.get("started_at")
         if isinstance(started_at, (int, float)) and started_at > 0:
             job_progress["elapsed_sec"] = max(0, int(now_epoch - float(started_at)))
