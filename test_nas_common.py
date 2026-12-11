@@ -4,11 +4,14 @@
 from __future__ import annotations
 
 from contextlib import redirect_stderr, redirect_stdout
+import fcntl
 import io
 import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -179,6 +182,86 @@ class TestNasCommon(unittest.TestCase):
             rc_bad = nc.main(["--normalize-times", "13PM"])
         self.assertEqual(rc_bad, 2)
         self.assertIn("Invalid", err.getvalue())
+
+    def test_parse_interval_minutes_and_renderers(self) -> None:
+        self.assertEqual(nc.parse_interval_minutes(10), 10)
+        self.assertEqual(nc.parse_interval_minutes("10"), 10)
+        self.assertEqual(nc.parse_interval_minutes(" 15m "), 15)
+        self.assertEqual(nc.parse_interval_minutes("30min"), 30)
+        self.assertEqual(nc.parse_interval_minutes("1h"), 60)
+        self.assertEqual(nc.parse_interval_minutes("2H"), 120)
+        self.assertEqual(nc.parse_interval_minutes("24h"), 1440)
+
+        for bad in ("", "  ", "0", "7", "45", "10s", "-5", "1.5h", "abc", True):
+            with self.assertRaises(ValueError, msg=f"expected ValueError for {bad!r}"):
+                nc.parse_interval_minutes(bad)
+
+        self.assertEqual(nc.format_systemd_interval_calendar(5), "*-*-* *:00/05:00")
+        self.assertEqual(nc.format_systemd_interval_calendar(10), "*-*-* *:00/10:00")
+        self.assertEqual(nc.format_systemd_interval_calendar(60), "*-*-* 00/01:00:00")
+        self.assertEqual(nc.format_systemd_interval_calendar(120), "*-*-* 00/02:00:00")
+        self.assertEqual(nc.format_systemd_interval_calendar(1440), "*-*-* 00:00:00")
+
+        self.assertEqual(nc.format_cron_interval(10), "*/10 * * * *")
+        self.assertEqual(nc.format_cron_interval(60), "0 */1 * * *")
+        self.assertEqual(nc.format_cron_interval(120), "0 */2 * * *")
+        self.assertEqual(nc.format_cron_interval(1440), "0 0 * * *")
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = nc.main(["--normalize-interval", "1h"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(buf.getvalue().strip(), "60")
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = nc.main(["--systemd-interval-calendar", "120"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(buf.getvalue().strip(), "*-*-* 00/02:00:00")
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = nc.main(["--cron-interval", "10m"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(buf.getvalue().strip(), "*/10 * * * *")
+
+        err = io.StringIO()
+        with redirect_stderr(err):
+            rc_bad = nc.main(["--normalize-interval", "7"])
+        self.assertEqual(rc_bad, 2)
+        self.assertIn("Allowed values", err.getvalue())
+
+    def test_exclusive_lock_timeout_and_release(self) -> None:
+        lock_file = self.tmp_path / "wait.lock"
+        holder_fp = lock_file.open("a+")
+        fcntl.flock(holder_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        try:
+            lock_timeout = nc.ExclusiveLock(lock_file)
+            self.assertFalse(lock_timeout.acquire(timeout=0.08, poll_interval=0.02))
+            self.assertEqual(lock_timeout.active_path, lock_file)
+
+            def release_soon() -> None:
+                time.sleep(0.08)
+                fcntl.flock(holder_fp.fileno(), fcntl.LOCK_UN)
+                holder_fp.close()
+
+            t = threading.Thread(target=release_soon, daemon=True)
+            t.start()
+            lock_waiter = nc.ExclusiveLock(lock_file)
+            try:
+                self.assertTrue(lock_waiter.acquire(timeout=1.0, poll_interval=0.02))
+                self.assertEqual(lock_waiter.active_path, lock_file)
+            finally:
+                lock_waiter.release()
+                t.join(timeout=1.0)
+        finally:
+            if not holder_fp.closed:
+                try:
+                    fcntl.flock(holder_fp.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                holder_fp.close()
 
     def test_dotenv_parsing_and_resolve_default_run_as(self) -> None:
         dot_env = self.tmp_path / ".env"

@@ -10,11 +10,14 @@
     };
 
     const JOURNAL_UNITS = [
-        "nas-game-updater.service",
+        "nas-game-updater-vm.service",
+        "nas-game-updater-steam.service",
+        "nas-game-updater-hoyo.service",
         "nas-game-updater-manual.service",
         "nas-game-manager-manual.service",
         "nas-clone-refresh-manual.service",
         "nas-clone-watcher.service",
+        "nas-game-updater.service",
     ];
 
     const MAX_CONSOLE_CHARS = 400000;
@@ -30,8 +33,17 @@
         pollTimer: null,
         busyAction: false,
 
-        scheduleDirty: false,
+        scheduleDirty: {
+            vm: false,
+            steam: false,
+            hoyo: false,
+            options: false,
+        },
         scheduleFormTimes: ["04:00", "06:00", "08:00"],
+        scheduleFormIntervals: {
+            steam: 10,
+            hoyo: 10,
+        },
         scheduleFormAutoRefresh: true,
 
         watcherDirty: false,
@@ -167,17 +179,27 @@
             "btn-clones-force-refresh", "btn-clones-dry-refresh", "clones-tbody",
             "phase-hoyo", "phase-steam", "phase-fco", "opt-clone-refresh-mode",
             "opt-dry-run", "opt-no-fstrim", "btn-force-update-now", "btn-dry-run-update",
-            "sched-sum-active-badge", "sched-sum-enabled-badge", "sched-sum-times",
-            "sched-sum-next", "sched-sum-last", "sched-sum-service-result",
-            "sched-sum-autorefresh-badge", "btn-sched-sum-toggle", "btn-sched-sum-edit",
+            "sched-sum-tbody", "sched-sum-autorefresh-badge", "btn-sched-sum-edit",
             "log-source-select", "log-file-wrap", "log-file-select",
             "log-follow-toggle", "log-autoscroll-toggle", "btn-log-reload",
             "btn-log-clear", "log-meta-text", "log-live-badge", "log-output",
-            "sched-dirty-badge", "sched-chips", "sched-time-picker",
+            "steam-sched-dirty-badge", "steam-sched-active-badge", "steam-sched-enabled-badge",
+            "steam-sched-interval", "steam-sched-oncalendar", "steam-sched-next",
+            "steam-sched-last", "steam-sched-result", "btn-steam-sched-save",
+            "btn-steam-sched-install", "btn-steam-sched-toggle", "btn-steam-sched-reset",
+            "hoyo-sched-dirty-badge", "hoyo-sched-active-badge", "hoyo-sched-enabled-badge",
+            "hoyo-sched-interval", "hoyo-sched-oncalendar", "hoyo-sched-next",
+            "hoyo-sched-last", "hoyo-sched-result", "btn-hoyo-sched-save",
+            "btn-hoyo-sched-install", "btn-hoyo-sched-toggle", "btn-hoyo-sched-reset",
+            "sched-dirty-badge", "vm-sched-active-badge", "vm-sched-enabled-badge",
+            "vm-sched-next", "vm-sched-last", "vm-sched-result",
+            "sched-chips", "sched-time-picker",
             "btn-sched-add-time", "sched-times-input", "btn-sched-apply-input",
             "btn-sched-default-times", "sched-validation-msg", "sched-oncalendar-preview",
-            "sched-tz-note", "sched-auto-refresh", "btn-sched-save",
+            "sched-tz-note", "btn-sched-save",
             "btn-sched-install", "btn-sched-toggle-enable", "btn-sched-reset",
+            "sched-options-dirty-badge", "sched-legacy-warning", "sched-overview-tbody",
+            "sched-auto-refresh", "btn-sched-options-save", "btn-sched-options-reset",
             "watcher-dirty-badge", "watch-delay-badge", "watch-disconnect-delay-range",
             "watch-disconnect-delay", "watch-disconnect-delay-unit", "watch-disconnect-delay-preview",
             "watch-poll-interval", "watch-poll-interval-unit", "watch-poll-interval-preview",
@@ -434,10 +456,13 @@
                 state.prevManagerRunning = mgrRunning;
 
                 const updManual = data.units && data.units["nas-game-updater-manual.service"];
-                const updSched = data.units && data.units["nas-game-updater.service"];
+                const updVm = data.units && data.units["nas-game-updater-vm.service"];
+                const updLegacy = data.units && data.units["nas-game-updater.service"];
+                const activeStates = ["active", "activating", "deactivating"];
                 const updRunning = Boolean(
-                    (updManual && ["active", "activating", "deactivating"].includes(updManual.active_state)) ||
-                    (updSched && ["active", "activating", "deactivating"].includes(updSched.active_state))
+                    (updManual && activeStates.includes(updManual.active_state)) ||
+                    (updVm && activeStates.includes(updVm.active_state)) ||
+                    (updLegacy && activeStates.includes(updLegacy.active_state))
                 );
                 if (state.prevUpdaterRunning && !updRunning) {
                     state.gamesStale = true;
@@ -449,8 +474,17 @@
                 state.prevUpdaterRunning = updRunning;
 
                 state.status = data;
-                if (!state.scheduleDirty) {
-                    syncScheduleFormFromStatus();
+                if (!state.scheduleDirty.vm) {
+                    syncVmScheduleFormFromStatus();
+                }
+                if (!state.scheduleDirty.steam) {
+                    syncIntervalScheduleFormFromStatus("steam");
+                }
+                if (!state.scheduleDirty.hoyo) {
+                    syncIntervalScheduleFormFromStatus("hoyo");
+                }
+                if (!state.scheduleDirty.options) {
+                    syncScheduleOptionsFromStatus();
                 }
                 if (!state.watcherDirty) {
                     syncWatcherFormFromStatus();
@@ -837,6 +871,7 @@
         dom["btn-steam-browse"].disabled = state.steamBrowsing;
         dom["btn-steam-install"].disabled = mutatingDisabled;
 
+        renderIntervalScheduleCard(st, "steam");
         renderSteamInstalledTable(canEdit, busy);
         renderSteamBrowseTable(canEdit, busy);
         if (state.steamDlcModalOpen) {
@@ -860,6 +895,7 @@
         dom["btn-hoyo-reload-catalog"].disabled = state.hoyoLoadingCatalog || state.gamesScanning;
         dom["btn-hoyo-direct-install"].disabled = mutatingDisabled;
 
+        renderIntervalScheduleCard(st, "hoyo");
         renderHoyoGamesTable(canEdit, busy);
     }
 
@@ -1016,6 +1052,7 @@
         dom["btn-vm-update-all"].disabled = !canEdit || busy;
         dom["btn-vm-dry-run"].disabled = !canEdit || busy;
 
+        renderVmScheduleCard(st);
         renderVmGamesTable(st, canEdit, busy);
 
         const logs = Array.isArray(vm.logs) ? vm.logs : [];
@@ -2657,95 +2694,162 @@
         );
     }
 
-    function renderTabUpdates(st) {
-        const canEdit = hasAdminAccess();
-        const busy = state.busyAction || isJobRunning();
+    function getScheduleTargetInfo(st, target) {
+        const sched = (st && st.schedule) || {};
+        const targets = sched.targets || {};
+        if (targets[target]) {
+            return targets[target];
+        }
+        if (target === "vm") {
+            const times = Array.isArray(sched.update_times)
+                ? sched.update_times
+                : ["04:00", "06:00", "08:00"];
+            return {
+                mode: "times",
+                times,
+                times_csv: times.join(","),
+                timer_unit: "nas-game-updater-vm.timer",
+                service_unit: "nas-game-updater-vm.service",
+                timer_installed: false,
+                service_installed: false,
+                clone_refresh: "follow",
+            };
+        }
+        return {
+            mode: "interval",
+            interval_min: 10,
+            timer_unit: `nas-game-updater-${target}.timer`,
+            service_unit: `nas-game-updater-${target}.service`,
+            timer_installed: false,
+            service_installed: false,
+            clone_refresh: "if_changed",
+        };
+    }
 
-        dom["btn-force-update-now"].disabled = !canEdit || busy;
-        dom["btn-dry-run-update"].disabled = !canEdit || busy;
+    function formatServiceResultText(svcUnit) {
+        if (!svcUnit || !svcUnit.installed) {
+            return "-";
+        }
+        if (svcUnit.result) {
+            const exitTxt =
+                svcUnit.exec_main_status !== null && svcUnit.exec_main_status !== undefined
+                    ? ` (exit ${svcUnit.exec_main_status})`
+                    : "";
+            return `${svcUnit.result}${exitTxt}`;
+        }
+        return svcUnit.active_state || "-";
+    }
 
-        const timerUnit = st.units["nas-game-updater.timer"];
-        const svcUnit = st.units["nas-game-updater.service"];
-        const manualUnit = st.units["nas-game-updater-manual.service"];
-        const sched = st.schedule;
-
-        if (timerUnit.installed) {
+    function renderTimerPills(activeEl, enabledEl, timerUnit) {
+        if (timerUnit && timerUnit.installed) {
+            setPill(activeEl, timerUnit.active_state, formatUnitStateVariant(timerUnit));
             setPill(
-                dom["sched-sum-active-badge"],
-                timerUnit.active_state,
-                formatUnitStateVariant(timerUnit)
-            );
-            setPill(
-                dom["sched-sum-enabled-badge"],
+                enabledEl,
                 timerUnit.enabled ? "enabled" : timerUnit.unit_file_state,
                 timerUnit.enabled ? "info" : "neutral"
             );
         } else {
-            setPill(dom["sched-sum-active-badge"], "not installed", "neutral");
-            setPill(dom["sched-sum-enabled-badge"], "disabled", "neutral");
+            setPill(activeEl, "not installed", "neutral");
+            setPill(enabledEl, "disabled", "neutral");
         }
-
-        const timePills = (sched.update_times || []).map((t) => createPill(t, "info"));
-        dom["sched-sum-times"].replaceChildren(...timePills);
-
-        const nowMs = st.generated_at_epoch_ms || Date.now();
-        dom["sched-sum-next"].textContent = timerUnit.next_elapse_iso
-            ? `${timerUnit.next_elapse_iso} (${H.formatRelativeTime(timerUnit.next_elapse_epoch_ms, nowMs)})`
-            : "-";
-        dom["sched-sum-last"].textContent = timerUnit.last_trigger_iso
-            ? `${timerUnit.last_trigger_iso} (${H.formatRelativeTime(timerUnit.last_trigger_epoch_ms, nowMs)})`
-            : "-";
-
-        const latestSvc =
-            (manualUnit.state_change_epoch_ms || 0) > (svcUnit.state_change_epoch_ms || 0)
-                ? manualUnit
-                : svcUnit;
-        if (latestSvc && latestSvc.installed && latestSvc.result) {
-            const exitTxt =
-                latestSvc.exec_main_status !== null && latestSvc.exec_main_status !== undefined
-                    ? ` (exit ${latestSvc.exec_main_status})`
-                    : "";
-            dom["sched-sum-service-result"].textContent =
-                `${latestSvc.id}: ${latestSvc.result}${exitTxt}`;
-        } else if (svcUnit.installed) {
-            dom["sched-sum-service-result"].textContent =
-                `${svcUnit.active_state}${svcUnit.result ? " / " + svcUnit.result : ""}`;
-        } else {
-            dom["sched-sum-service-result"].textContent = "-";
-        }
-
-        setPill(
-            dom["sched-sum-autorefresh-badge"],
-            sched.auto_refresh_clones ? "Enabled" : "Disabled",
-            sched.auto_refresh_clones ? "ok" : "neutral"
-        );
-
-        const toggleBtn = dom["btn-sched-sum-toggle"];
-        if (!timerUnit.installed) {
-            toggleBtn.textContent = "Install & Enable Timer";
-            toggleBtn.dataset.action = "install";
-        } else if (timerUnit.enabled) {
-            toggleBtn.textContent = "Disable Timer";
-            toggleBtn.dataset.action = "disable";
-        } else {
-            toggleBtn.textContent = "Enable Timer";
-            toggleBtn.dataset.action = "enable";
-        }
-        toggleBtn.disabled = !canEdit || state.busyAction;
     }
 
-    function renderTabSettings(st) {
+    function populateIntervalSelectOptions(selectEl, allowedList, currentVal) {
+        const intervals =
+            Array.isArray(allowedList) && allowedList.length
+                ? allowedList
+                : H.ALLOWED_UPDATE_INTERVALS_MIN;
+        const desired = String(currentVal);
+        const existingValues = Array.from(selectEl.options).map((o) => o.value);
+        const targetValues = intervals.map((m) => String(m));
+        const same =
+            existingValues.length === targetValues.length &&
+            existingValues.every((v, idx) => v === targetValues[idx]);
+        if (!same) {
+            const opts = intervals.map((mins) => {
+                const opt = document.createElement("option");
+                opt.value = String(mins);
+                const label = H.formatIntervalLabel(mins);
+                opt.textContent = mins === 10 ? `${label} (default)` : label;
+                return opt;
+            });
+            selectEl.replaceChildren(...opts);
+        }
+        selectEl.value = targetValues.includes(desired) ? desired : "10";
+    }
+
+    function renderIntervalScheduleCard(st, target) {
         const canEdit = hasAdminAccess();
-        const timerUnit = st.units["nas-game-updater.timer"];
-        const watcherUnit = st.units["nas-clone-watcher.service"];
+        const info = getScheduleTargetInfo(st, target);
+        const timerUnit = (st.units && st.units[info.timer_unit]) || {};
+        const svcUnit = (st.units && st.units[info.service_unit]) || {};
+        const nowMs = st.generated_at_epoch_ms || Date.now();
+        const allowed = st.schedule && st.schedule.allowed_intervals_min;
+
+        const selectEl = dom[`${target}-sched-interval`];
+        populateIntervalSelectOptions(selectEl, allowed, state.scheduleFormIntervals[target]);
+        selectEl.disabled = !canEdit || state.busyAction;
+
+        const chosen = Number.parseInt(selectEl.value, 10) || 10;
+        let calText = "-";
+        try {
+            calText = `OnCalendar=${H.formatSystemdIntervalCalendar(chosen)}`;
+        } catch (_err) {
+            calText = "-";
+        }
+        dom[`${target}-sched-oncalendar`].textContent = calText;
+
+        renderTimerPills(
+            dom[`${target}-sched-active-badge`],
+            dom[`${target}-sched-enabled-badge`],
+            timerUnit
+        );
+        dom[`${target}-sched-dirty-badge`].hidden = !state.scheduleDirty[target];
+
+        dom[`${target}-sched-next`].textContent = timerUnit.next_elapse_iso
+            ? `${timerUnit.next_elapse_iso} (${H.formatRelativeTime(timerUnit.next_elapse_epoch_ms, nowMs)})`
+            : "-";
+        dom[`${target}-sched-last`].textContent = timerUnit.last_trigger_iso
+            ? `${timerUnit.last_trigger_iso} (${H.formatRelativeTime(timerUnit.last_trigger_epoch_ms, nowMs)})`
+            : "-";
+        dom[`${target}-sched-result`].textContent = formatServiceResultText(svcUnit);
+
+        dom[`btn-${target}-sched-save`].disabled = !canEdit || state.busyAction;
+        dom[`btn-${target}-sched-install`].hidden = Boolean(timerUnit.installed);
+        dom[`btn-${target}-sched-install`].disabled = !canEdit || state.busyAction;
+        const toggleBtn = dom[`btn-${target}-sched-toggle`];
+        toggleBtn.hidden = !timerUnit.installed;
+        toggleBtn.textContent = timerUnit.enabled ? "Disable Timer" : "Enable Timer";
+        toggleBtn.dataset.action = timerUnit.enabled ? "disable" : "enable";
+        toggleBtn.disabled = !canEdit || state.busyAction;
+        dom[`btn-${target}-sched-reset`].disabled = !state.scheduleDirty[target] || state.busyAction;
+    }
+
+    function renderVmScheduleCard(st) {
+        const canEdit = hasAdminAccess();
+        const info = getScheduleTargetInfo(st, "vm");
+        const timerUnit = (st.units && st.units[info.timer_unit]) || {};
+        const svcUnit = (st.units && st.units[info.service_unit]) || {};
+        const nowMs = st.generated_at_epoch_ms || Date.now();
 
         dom["sched-tz-note"].textContent = `Local TZ: ${st.system.timezone}`;
-        dom["sched-dirty-badge"].hidden = !state.scheduleDirty;
-        dom["btn-sched-reset"].disabled = !state.scheduleDirty || state.busyAction;
+        dom["sched-dirty-badge"].hidden = !state.scheduleDirty.vm;
+        renderTimerPills(
+            dom["vm-sched-active-badge"],
+            dom["vm-sched-enabled-badge"],
+            timerUnit
+        );
+        dom["vm-sched-next"].textContent = timerUnit.next_elapse_iso
+            ? `${timerUnit.next_elapse_iso} (${H.formatRelativeTime(timerUnit.next_elapse_epoch_ms, nowMs)})`
+            : "-";
+        dom["vm-sched-last"].textContent = timerUnit.last_trigger_iso
+            ? `${timerUnit.last_trigger_iso} (${H.formatRelativeTime(timerUnit.last_trigger_epoch_ms, nowMs)})`
+            : "-";
+        dom["vm-sched-result"].textContent = formatServiceResultText(svcUnit);
 
         const schedValid = validateScheduleEditor();
         dom["btn-sched-save"].disabled = !canEdit || state.busyAction || !schedValid;
-        dom["btn-sched-install"].hidden = timerUnit.installed;
+        dom["btn-sched-install"].hidden = Boolean(timerUnit.installed);
         dom["btn-sched-install"].disabled = !canEdit || state.busyAction || !schedValid;
         dom["btn-sched-toggle-enable"].hidden = !timerUnit.installed;
         dom["btn-sched-toggle-enable"].textContent = timerUnit.enabled
@@ -2753,6 +2857,124 @@
             : "Enable Timer";
         dom["btn-sched-toggle-enable"].dataset.action = timerUnit.enabled ? "disable" : "enable";
         dom["btn-sched-toggle-enable"].disabled = !canEdit || state.busyAction;
+        dom["btn-sched-reset"].disabled = !state.scheduleDirty.vm || state.busyAction;
+    }
+
+    function buildScheduleSummaryRows(st) {
+        const nowMs = st.generated_at_epoch_ms || Date.now();
+        const defs = [
+            { target: "vm", label: "VM (FC Online)" },
+            { target: "steam", label: "SteamLibrary" },
+            { target: "hoyo", label: "HoYoPlay" },
+        ];
+        return defs.map(({ target, label }) => {
+            const info = getScheduleTargetInfo(st, target);
+            const timerUnit = (st.units && st.units[info.timer_unit]) || {};
+            const svcUnit = (st.units && st.units[info.service_unit]) || {};
+            const schedText =
+                info.mode === "interval"
+                    ? `Every ${H.formatIntervalLabel(info.interval_min || 10)}`
+                    : (info.times || []).join(", ") || "-";
+            const nextText = timerUnit.next_elapse_iso
+                ? `${timerUnit.next_elapse_iso} (${H.formatRelativeTime(timerUnit.next_elapse_epoch_ms, nowMs)})`
+                : "-";
+            const statePill = timerUnit.installed
+                ? createPill(
+                    timerUnit.enabled ? timerUnit.active_state : timerUnit.unit_file_state,
+                    timerUnit.enabled ? formatUnitStateVariant(timerUnit) : "neutral"
+                )
+                : createPill("not installed", "neutral");
+            return {
+                target,
+                label,
+                schedText,
+                statePill,
+                nextText,
+                resultText: formatServiceResultText(svcUnit),
+            };
+        });
+    }
+
+    function renderTabUpdates(st) {
+        const canEdit = hasAdminAccess();
+        const busy = state.busyAction || isJobRunning();
+
+        dom["btn-force-update-now"].disabled = !canEdit || busy;
+        dom["btn-dry-run-update"].disabled = !canEdit || busy;
+
+        const sched = st.schedule || {};
+        const rows = buildScheduleSummaryRows(st).map((row) => {
+            const tr = document.createElement("tr");
+            const tdTarget = document.createElement("td");
+            const strong = document.createElement("strong");
+            strong.textContent = row.label;
+            tdTarget.appendChild(strong);
+
+            const tdSched = document.createElement("td");
+            tdSched.textContent = row.schedText;
+
+            const tdState = document.createElement("td");
+            tdState.appendChild(row.statePill);
+
+            const tdNext = document.createElement("td");
+            tdNext.textContent = row.nextText;
+
+            const tdResult = document.createElement("td");
+            tdResult.textContent = row.resultText;
+
+            tr.append(tdTarget, tdSched, tdState, tdNext, tdResult);
+            return tr;
+        });
+        dom["sched-sum-tbody"].replaceChildren(...rows);
+
+        setPill(
+            dom["sched-sum-autorefresh-badge"],
+            `Auto-refresh clones: ${sched.auto_refresh_clones ? "Enabled" : "Disabled"}`,
+            sched.auto_refresh_clones ? "ok" : "neutral"
+        );
+    }
+
+    function renderTabSettings(st) {
+        const canEdit = hasAdminAccess();
+        const sched = st.schedule || {};
+        const watcherUnit = st.units["nas-clone-watcher.service"];
+
+        dom["sched-legacy-warning"].hidden = !sched.legacy_timer_installed;
+        dom["sched-options-dirty-badge"].hidden = !state.scheduleDirty.options;
+        dom["btn-sched-options-save"].disabled = !canEdit || state.busyAction;
+        dom["btn-sched-options-reset"].disabled = !state.scheduleDirty.options || state.busyAction;
+
+        const overviewRows = buildScheduleSummaryRows(st).map((row) => {
+            const tr = document.createElement("tr");
+            const tdTarget = document.createElement("td");
+            const strong = document.createElement("strong");
+            strong.textContent = row.label;
+            tdTarget.appendChild(strong);
+
+            const tdSched = document.createElement("td");
+            tdSched.textContent = row.schedText;
+
+            const tdState = document.createElement("td");
+            tdState.appendChild(row.statePill);
+
+            const tdNext = document.createElement("td");
+            tdNext.textContent = row.nextText;
+
+            const tdAction = document.createElement("td");
+            tdAction.className = "col-actions";
+            const editBtn = document.createElement("button");
+            editBtn.type = "button";
+            editBtn.className = "btn btn-sm btn-secondary";
+            editBtn.textContent = "Edit";
+            editBtn.addEventListener("click", () => {
+                switchTab(row.target, true);
+            });
+            tdAction.appendChild(editBtn);
+
+            tr.append(tdTarget, tdSched, tdState, tdNext, tdAction);
+            return tr;
+        });
+        dom["sched-overview-tbody"].replaceChildren(...overviewRows);
 
         dom["watcher-dirty-badge"].hidden = !state.watcherDirty;
         dom["btn-watch-reset"].disabled = !state.watcherDirty || state.busyAction;
@@ -2814,19 +3036,36 @@
     // Tab 3 Editors (Schedule & Watcher Timing)
     // -----------------------------------------------------------------------
 
-    function syncScheduleFormFromStatus() {
+    function syncVmScheduleFormFromStatus() {
         if (!state.status || !state.status.schedule) {
             return;
         }
-        const sched = state.status.schedule;
-        state.scheduleFormTimes = Array.isArray(sched.update_times)
-            ? sched.update_times.slice()
+        const vmInfo = getScheduleTargetInfo(state.status, "vm");
+        state.scheduleFormTimes = Array.isArray(vmInfo.times)
+            ? vmInfo.times.slice()
             : ["04:00", "06:00", "08:00"];
-        state.scheduleFormAutoRefresh = Boolean(sched.auto_refresh_clones);
         dom["sched-times-input"].value = state.scheduleFormTimes.join(",");
-        dom["sched-auto-refresh"].checked = state.scheduleFormAutoRefresh;
         renderScheduleChips();
         validateScheduleEditor();
+    }
+
+    function syncIntervalScheduleFormFromStatus(target) {
+        if (!state.status || !state.status.schedule) {
+            return;
+        }
+        const info = getScheduleTargetInfo(state.status, target);
+        const mins = Number.parseInt(String(info.interval_min || 10), 10) || 10;
+        state.scheduleFormIntervals[target] = mins;
+        const allowed = state.status.schedule.allowed_intervals_min;
+        populateIntervalSelectOptions(dom[`${target}-sched-interval`], allowed, mins);
+    }
+
+    function syncScheduleOptionsFromStatus() {
+        if (!state.status || !state.status.schedule) {
+            return;
+        }
+        state.scheduleFormAutoRefresh = Boolean(state.status.schedule.auto_refresh_clones);
+        dom["sched-auto-refresh"].checked = state.scheduleFormAutoRefresh;
     }
 
     function renderScheduleChips() {
@@ -2866,10 +3105,10 @@
         }
         state.scheduleFormTimes = state.scheduleFormTimes.filter((t) => t !== timeStr);
         dom["sched-times-input"].value = state.scheduleFormTimes.join(",");
-        state.scheduleDirty = true;
+        state.scheduleDirty.vm = true;
         renderScheduleChips();
         if (state.status) {
-            renderTabSettings(state.status);
+            renderVmScheduleCard(state.status);
         }
     }
 
@@ -2897,11 +3136,11 @@
             const parsed = H.parseScheduleTimes(dom["sched-times-input"].value);
             state.scheduleFormTimes = parsed;
             dom["sched-times-input"].value = parsed.join(",");
-            state.scheduleDirty = true;
+            state.scheduleDirty.vm = true;
             renderScheduleChips();
             validateScheduleEditor();
             if (state.status) {
-                renderTabSettings(state.status);
+                renderVmScheduleCard(state.status);
             }
             return true;
         } catch (err) {
@@ -3210,35 +3449,62 @@
         );
     }
 
-    async function handleSaveSchedule(action) {
-        if (action === "save" || action === "install") {
-            if (!applyScheduleInputText(true)) {
-                return;
-            }
-        }
+    async function handleSaveSchedule(target, action) {
         const args = ["save-schedule", "--action", action];
-        if (action === "save" || action === "install" || action === "enable") {
-            if (validateScheduleEditor()) {
-                args.push("--times", H.parseScheduleTimes(dom["sched-times-input"].value).join(","));
-            }
+        if (target === "options") {
             args.push(
                 "--auto-refresh-clones",
                 dom["sched-auto-refresh"].checked ? "true" : "false"
             );
+        } else if (target === "vm") {
+            if (action === "save" || action === "install") {
+                if (!applyScheduleInputText(true)) {
+                    return;
+                }
+            }
+            args.push("--target", "vm");
+            if (action === "save" || action === "install" || action === "enable") {
+                if (validateScheduleEditor()) {
+                    args.push("--times", H.parseScheduleTimes(dom["sched-times-input"].value).join(","));
+                }
+            }
+        } else if (target === "steam" || target === "hoyo") {
+            args.push("--target", target);
+            if (action === "save" || action === "install" || action === "enable") {
+                const rawVal = dom[`${target}-sched-interval`].value;
+                try {
+                    const mins = H.parseIntervalMinutes(rawVal);
+                    args.push("--interval", String(mins));
+                } catch (err) {
+                    showToast(err.message, "error");
+                    return;
+                }
+            }
         }
 
+        const targetLabel =
+            target === "vm"
+                ? "VM"
+                : target === "steam"
+                    ? "SteamLibrary"
+                    : target === "hoyo"
+                        ? "HoYoPlay"
+                        : "Schedule";
+
         const execute = () =>
-            runMutatingAction(`Schedule (${action})`, args, () => {
-                if (action === "save" || action === "install") {
-                    state.scheduleDirty = false;
+            runMutatingAction(`${targetLabel} Schedule (${action})`, args, () => {
+                if (target === "options") {
+                    state.scheduleDirty.options = false;
+                } else if (action === "save" || action === "install" || action === "enable") {
+                    state.scheduleDirty[target] = false;
                 }
-                showToast(`Schedule action '${action}' completed.`, "ok");
+                showToast(`${targetLabel} schedule action '${action}' completed.`, "ok");
             });
 
         if (action === "disable" || action === "remove") {
             openConfirmModal(
-                "Disable Scheduled Updates",
-                "Disable automatic scheduled game updates? You can still run updates manually at any time.",
+                `Disable ${targetLabel} Schedule`,
+                `Disable automatic scheduled updates for ${targetLabel}? You can still run updates manually at any time.`,
                 "Disable Timer",
                 execute,
                 true
@@ -3365,9 +3631,12 @@
             "nas-game-manager-manual.service",
             "nas-game-updater-manual.service",
             "nas-clone-refresh-manual.service",
+            "nas-game-updater-vm.service",
+            "nas-game-updater-steam.service",
+            "nas-game-updater-hoyo.service",
             "nas-game-updater.service",
         ];
-        let bestUnit = "nas-game-updater.service";
+        let bestUnit = "nas-game-updater-vm.service";
         let bestTs = -1;
         for (const u of candidates) {
             const info = st.units && st.units[u];
@@ -3966,10 +4235,6 @@
         dom["btn-dry-run-update"].addEventListener("click", () => {
             triggerForceUpdate(getSelectedUpdateOptions(true));
         });
-        dom["btn-sched-sum-toggle"].addEventListener("click", () => {
-            const action = dom["btn-sched-sum-toggle"].dataset.action || "enable";
-            handleSaveSchedule(action);
-        });
         dom["btn-sched-sum-edit"].addEventListener("click", () => {
             switchTab("settings", true);
         });
@@ -4006,7 +4271,35 @@
             dom["log-output"].textContent = "";
         });
 
-        // Tab 3 schedule controls
+        // Split schedule controls (Steam, HoYo, VM, and shared options)
+        for (const t of ["steam", "hoyo"]) {
+            dom[`${t}-sched-interval`].addEventListener("change", () => {
+                const parsed = Number.parseInt(dom[`${t}-sched-interval`].value, 10) || 10;
+                state.scheduleFormIntervals[t] = parsed;
+                state.scheduleDirty[t] = true;
+                if (state.status) {
+                    renderIntervalScheduleCard(state.status, t);
+                }
+            });
+            dom[`btn-${t}-sched-save`].addEventListener("click", () => {
+                handleSaveSchedule(t, "save");
+            });
+            dom[`btn-${t}-sched-install`].addEventListener("click", () => {
+                handleSaveSchedule(t, "install");
+            });
+            dom[`btn-${t}-sched-toggle`].addEventListener("click", () => {
+                handleSaveSchedule(t, dom[`btn-${t}-sched-toggle`].dataset.action || "enable");
+            });
+            dom[`btn-${t}-sched-reset`].addEventListener("click", () => {
+                state.scheduleDirty[t] = false;
+                syncIntervalScheduleFormFromStatus(t);
+                if (state.status) {
+                    renderIntervalScheduleCard(state.status, t);
+                }
+            });
+        }
+
+        // VM schedule controls
         dom["btn-sched-add-time"].addEventListener("click", () => {
             const val = dom["sched-time-picker"].value;
             if (!val) {
@@ -4018,11 +4311,11 @@
                 const merged = Array.from(new Set([...state.scheduleFormTimes, norm])).sort();
                 state.scheduleFormTimes = merged;
                 dom["sched-times-input"].value = merged.join(",");
-                state.scheduleDirty = true;
+                state.scheduleDirty.vm = true;
                 renderScheduleChips();
                 validateScheduleEditor();
                 if (state.status) {
-                    renderTabSettings(state.status);
+                    renderVmScheduleCard(state.status);
                 }
             } catch (err) {
                 showToast(err.message, "error");
@@ -4036,7 +4329,7 @@
             applyScheduleInputText(true);
         });
         dom["sched-times-input"].addEventListener("input", () => {
-            state.scheduleDirty = true;
+            state.scheduleDirty.vm = true;
             try {
                 const parsed = H.parseScheduleTimes(dom["sched-times-input"].value);
                 state.scheduleFormTimes = parsed;
@@ -4045,30 +4338,42 @@
                 // wait until user finishes typing valid input
             }
             if (state.status) {
-                renderTabSettings(state.status);
+                renderVmScheduleCard(state.status);
             } else {
                 validateScheduleEditor();
             }
         });
+        dom["btn-sched-save"].addEventListener("click", () => {
+            handleSaveSchedule("vm", "save");
+        });
+        dom["btn-sched-install"].addEventListener("click", () => {
+            handleSaveSchedule("vm", "install");
+        });
+        dom["btn-sched-toggle-enable"].addEventListener("click", () => {
+            handleSaveSchedule("vm", dom["btn-sched-toggle-enable"].dataset.action || "enable");
+        });
+        dom["btn-sched-reset"].addEventListener("click", () => {
+            state.scheduleDirty.vm = false;
+            syncVmScheduleFormFromStatus();
+            if (state.status) {
+                renderVmScheduleCard(state.status);
+            }
+        });
+
+        // Shared schedule options in Settings tab
         dom["sched-auto-refresh"].addEventListener("change", () => {
             state.scheduleFormAutoRefresh = dom["sched-auto-refresh"].checked;
-            state.scheduleDirty = true;
+            state.scheduleDirty.options = true;
             if (state.status) {
                 renderTabSettings(state.status);
             }
         });
-        dom["btn-sched-save"].addEventListener("click", () => {
-            handleSaveSchedule("save");
+        dom["btn-sched-options-save"].addEventListener("click", () => {
+            handleSaveSchedule("options", "save");
         });
-        dom["btn-sched-install"].addEventListener("click", () => {
-            handleSaveSchedule("install");
-        });
-        dom["btn-sched-toggle-enable"].addEventListener("click", () => {
-            handleSaveSchedule(dom["btn-sched-toggle-enable"].dataset.action || "enable");
-        });
-        dom["btn-sched-reset"].addEventListener("click", () => {
-            state.scheduleDirty = false;
-            syncScheduleFormFromStatus();
+        dom["btn-sched-options-reset"].addEventListener("click", () => {
+            state.scheduleDirty.options = false;
+            syncScheduleOptionsFromStatus();
             if (state.status) {
                 renderTabSettings(state.status);
             }

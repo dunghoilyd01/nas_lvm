@@ -49,10 +49,11 @@ Automates **HoYoPlay**, **Steam**, and **FC Online** updates on a master LVM vol
    ```
 4. **Install scheduled updates & disconnect watcher**:
    ```bash
-   sudo ./install_schedule.sh          # Daily at 04:00, 06:00, 08:00 (--times / --cron supported)
+   sudo ./install_schedule.sh          # Installs 3 split timers (migrates legacy combined timer):
+                                       #   vm: 04:00,06:00,08:00 | steam: every 10m | hoyo: every 10m
    sudo ./install_watcher.sh           # Refreshes clone 5s after disconnect (--disconnect-delay N)
    ```
-   *(Do **not** install `hoyo_sophon/install_cron.sh` separately; `nas-game-updater.timer` coordinates all updaters safely.)*
+   *(Do **not** install `hoyo_sophon/install_cron.sh` separately; the split `nas-game-updater-{vm,steam,hoyo}.timer` units coordinate all updaters via `/run/lock/nas-game-updater.lock` with `--lock-wait 14400`, and Steam/HoYo only refresh idle clones when updates are applied.)*
 5. **Install Cockpit WebUI** *(optional)*:
    ```bash
    sudo ./cockpit/install_cockpit.sh   # Supports --user, --symlink, --remove
@@ -85,12 +86,14 @@ sudo ./refresh_clones.py --clones lv_game_pc1             # Refresh one clone (-
 
 ### Schedule, Watcher & Logs
 ```bash
-./install_schedule.sh --show-schedule                     # Show schedule & timer status
-sudo ./install_schedule.sh --set-times 03:00,06:00,09:00  # Change times (24h or AM/PM)
+./install_schedule.sh --show-schedule                     # Show VM times, Steam/HoYo intervals & timers
+sudo ./install_schedule.sh --set-vm-times 03:00,06:00,09:00
+sudo ./install_schedule.sh --set-steam-interval 15        # Allowed: 5,10,15,20,30,60..1440 (or 1h..24h)
+sudo ./install_schedule.sh --set-hoyo-interval 30
 sudo ./install_schedule.sh --disable-clone-refresh --config-only
 sudo ./install_watcher.sh --config-only --disconnect-delay 10
 ```
-- **Logs**: `journalctl -u nas-game-updater.service -n 200`, `journalctl -u nas-clone-watcher.service -f`, `./logs/`, and `fco/*.log`.
+- **Logs**: `journalctl -u nas-game-updater-vm.service -n 200`, `journalctl -u nas-game-updater-steam.service -n 200`, `journalctl -u nas-game-updater-hoyo.service -n 200`, `journalctl -u nas-clone-watcher.service -f`, `./logs/` (`vm-update-*.log`, `steam-update-*.log`, `hoyo-update-*.log`), and `fco/*.log`.
 - **Uninstall timers/services**: `sudo ./install_schedule.sh --remove` and `sudo ./install_watcher.sh --remove`.
 - **Standalone tools** *(only if `lv_game_master` is manually mounted)*: `./hoyo_sophon/hoyo_nas_updater.py --tui|--cli <dir>` and `./steamcmd/update_steam_library.py <SteamLibrary>`.
 

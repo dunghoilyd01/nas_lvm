@@ -23,6 +23,8 @@ access the NTFS volume at the same time:
     - Verifies tiny10 is STOPPED and lv_game_master is closed/unmounted.
     - Refreshes any IDLE clones (no client connected), while safely skipping any
       clone that currently has a client session connected.
+    - Supports split schedules (HoYo, Steam, FCO/VM) with `--refresh-clones-if-changed`,
+      `--lock-wait`, and isolated `--log-prefix` retention.
 """
 
 from __future__ import annotations
@@ -64,6 +66,8 @@ DEFAULT_MAX_POOL_DATA_PCT = nc.DEFAULT_MAX_POOL_DATA_PCT
 DEFAULT_MAX_POOL_META_PCT = nc.DEFAULT_MAX_POOL_META_PCT
 DEFAULT_LOG_RETENTION = nc.DEFAULT_LOG_RETENTION
 ENV_AUTO_REFRESH_CLONES = "AUTO_REFRESH_CLONES"
+CHANGED_EXIT_CODE = 20
+_LOG_PREFIX_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 
 
 @dataclass
@@ -90,6 +94,7 @@ class OrchestratorConfig:
     run_steam: bool = True
     run_fco: bool = True
     run_clones: bool = True
+    clones_only_if_changed: bool = False
     run_fstrim: bool = True
     refresh_on_partial_error: bool = True
     dry_run: bool = False
@@ -449,10 +454,19 @@ def run_hoyo_update(cfg: OrchestratorConfig, mount_dir: Path, logger: nc.RunLogg
 
     logger.log(f"=== [Phase 1a] Updating HoYo games in {hoyo_dir} ===")
     cmd, env = nc.build_user_command(
-        [cfg.python_bin, str(updater), "--cli", str(hoyo_dir)],
+        [
+            cfg.python_bin,
+            str(updater),
+            "--changed-exit-code",
+            str(CHANGED_EXIT_CODE),
+            "--cli",
+            str(hoyo_dir),
+        ],
         run_as_user=cfg.run_as_user,
     )
     rc = nc.run_streaming(cmd, logger, prefix="[HoYo]", env=env)
+    if rc == CHANGED_EXIT_CODE:
+        return nc.StepResult("HoYo", "UPDATED", str(hoyo_dir))
     if rc == 0:
         return nc.StepResult("HoYo", "OK", str(hoyo_dir))
     return nc.StepResult("HoYo", "FAILED", f"Exit code {rc} ({hoyo_dir})")
@@ -476,12 +490,16 @@ def run_steam_update(cfg: OrchestratorConfig, mount_dir: Path, logger: nc.RunLog
             cfg.python_bin,
             str(updater),
             str(steam_dir),
+            "--changed-exit-code",
+            str(CHANGED_EXIT_CODE),
             "--steam-user",
             cfg.steam_user,
         ],
         run_as_user=cfg.run_as_user,
     )
     rc = nc.run_streaming(cmd, logger, prefix="[Steam]", env=env)
+    if rc == CHANGED_EXIT_CODE:
+        return nc.StepResult("Steam", "UPDATED", str(steam_dir))
     if rc == 0:
         return nc.StepResult("Steam", "OK", str(steam_dir))
     return nc.StepResult("Steam", "FAILED", f"Exit code {rc} ({steam_dir})")
@@ -689,6 +707,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Shorthand for --only clones (also available standalone via refresh_clones.py)",
     )
     parser.add_argument(
+        "--refresh-clones-if-changed",
+        action="store_true",
+        help="Skip post-update clone refresh if no HoYo or Steam game files were updated",
+    )
+    parser.add_argument(
         "--no-fstrim",
         action="store_true",
         help="Skip fstrim before unmounting lv_game_master",
@@ -716,9 +739,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"Lock file preventing overlapping runs (default: {DEFAULT_LOCK_FILE})",
     )
     parser.add_argument(
+        "--lock-wait",
+        type=float,
+        default=0.0,
+        help="Wait up to N seconds for the updater lock if busy (< 0 waits indefinitely; default: 0)",
+    )
+    parser.add_argument(
         "--log-dir",
         default=str(SCRIPT_DIR / "logs"),
         help=f"Directory for timestamped run logs (default: {SCRIPT_DIR / 'logs'})",
+    )
+    parser.add_argument(
+        "--log-prefix",
+        default="update",
+        help="Filename prefix for run logs and per-prefix retention (default: update)",
     )
     parser.add_argument(
         "--dry-run",
@@ -821,7 +855,13 @@ def orchestrate(cfg: OrchestratorConfig, logger: nc.RunLogger) -> int:
 
                 # Post-update clone refresh: refresh idle clones only (connected clones skipped)
                 if cfg.run_clones:
-                    if any_update_failed and not cfg.refresh_on_partial_error:
+                    if cfg.clones_only_if_changed and not any(
+                        r.status in {"UPDATED", "DRY_RUN"} for r in update_results
+                    ):
+                        logger.log(
+                            "=== [Phase 3] Skipping idle-clone refresh: no game files changed ==="
+                        )
+                    elif any_update_failed and not cfg.refresh_on_partial_error:
                         logger.log(
                             "[WARN] Skipping clone refresh because --no-refresh-on-error is set and an update failed."
                         )
@@ -886,6 +926,11 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         parser.error(str(exc))
 
+    if not _LOG_PREFIX_RE.fullmatch(args.log_prefix):
+        parser.error(
+            f"--log-prefix must match ^[a-z0-9][a-z0-9-]*$ (got {args.log_prefix!r})."
+        )
+
     clones = tuple(c.strip() for c in args.clones.split(",") if c.strip())
     if not clones:
         parser.error("--clones must specify at least one LV name.")
@@ -914,13 +959,29 @@ def main(argv: list[str] | None = None) -> int:
         run_steam=phase_enabled("steam", args.skip_steam),
         run_fco=phase_enabled("fco", args.skip_fco),
         run_clones=run_clones,
+        clones_only_if_changed=args.refresh_clones_if_changed,
         run_fstrim=not args.no_fstrim,
         refresh_on_partial_error=not args.no_refresh_on_error,
         dry_run=args.dry_run,
     )
 
     lock = nc.ExclusiveLock(cfg.lock_file)
-    if not lock.acquire():
+    if args.lock_wait != 0:
+        acquired = lock.acquire()
+        if not acquired:
+            target_lock = lock.active_path or cfg.lock_file
+            if args.lock_wait < 0:
+                print(f"[INFO] Waiting for lock {target_lock} ...", flush=True)
+            else:
+                print(
+                    f"[INFO] Waiting up to {args.lock_wait:g}s for lock {target_lock} ...",
+                    flush=True,
+                )
+            acquired = lock.acquire(timeout=args.lock_wait)
+    else:
+        acquired = lock.acquire()
+
+    if not acquired:
         print(
             f"[INFO] Another nas-game-updater run holds {lock.active_path}. Skipping overlapping run.",
             flush=True,
@@ -931,7 +992,7 @@ def main(argv: list[str] | None = None) -> int:
         cfg.log_dir,
         retention=cfg.log_retention,
         owner_user=cfg.run_as_user,
-        file_prefix="update",
+        file_prefix=args.log_prefix,
     )
     prev_sigterm = signal.getsignal(signal.SIGTERM)
     has_sighup = hasattr(signal, "SIGHUP")

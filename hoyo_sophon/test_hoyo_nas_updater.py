@@ -1052,6 +1052,51 @@ print(f"Mock downloaded {{mode}} {{game_id}} {{pkg}} -> {{ver}}")
         self.assertFalse((pre_game_dir / "old_core.bin").exists())
         self.assertFalse((pre_game_dir / "old_voice_jp.pck").exists())
 
+    def test_changed_exit_code_flag(self) -> None:
+        # Invalid --changed-exit-code values exit via argparse SystemExit(2)
+        for bad in ("1", "10", "126", "-1"):
+            with self.assertRaises(SystemExit) as ctx:
+                hoyo_nas_updater.main(["--cli", str(self.root), "--changed-exit-code", bad])
+            self.assertEqual(ctx.exception.code, 2)
+
+        fake_api = FakeApiClient(make_catalog(genshin_live="5.5.0", genshin_pre=None, hsr_pre=None))
+        gi_dir = self._seed_game(
+            "Genshin Impact game",
+            "GenshinImpact.exe",
+            "5.4.0",
+            ["Audio_English(US)_pkg_version"],
+        )
+        with patch("hoyo_nas_updater.HoyoApiClient", return_value=fake_api):
+            rc_changed = hoyo_nas_updater.main(
+                [
+                    "--cli",
+                    str(self.root),
+                    "--backend",
+                    "sophon-downloader",
+                    "--sophon-bin",
+                    str(self.fake_sd),
+                    "--changed-exit-code",
+                    "20",
+                ]
+            )
+            self.assertEqual(rc_changed, 20)
+            self.assertEqual(parse_ini_simple(gi_dir / "config.ini")["general"]["game_version"], "5.5.0")
+
+            # Subsequent run with all games up to date returns EXIT_OK (0)
+            rc_noop = hoyo_nas_updater.main(
+                [
+                    "--cli",
+                    str(self.root),
+                    "--backend",
+                    "sophon-downloader",
+                    "--sophon-bin",
+                    str(self.fake_sd),
+                    "--changed-exit-code",
+                    "20",
+                ]
+            )
+            self.assertEqual(rc_noop, EXIT_OK)
+
 
 if __name__ == "__main__":
     unittest.main()

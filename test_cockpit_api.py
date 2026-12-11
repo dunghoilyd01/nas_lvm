@@ -116,20 +116,28 @@ class TestCockpitApi(unittest.TestCase):
 
     def test_status_healthy_and_unix_timestamps(self) -> None:
         self.sched_cfg.write_text(
-            "UPDATE_TIMES=03:00,07:30\nAUTO_REFRESH_CLONES=false\n", encoding="utf-8"
+            "VM_UPDATE_TIMES=03:00,07:30\n"
+            "STEAM_UPDATE_INTERVAL_MIN=15\n"
+            "HOYO_UPDATE_INTERVAL_MIN=30\n"
+            "AUTO_REFRESH_CLONES=false\n",
+            encoding="utf-8",
         )
         self.watch_cfg.write_text(
             "DISCONNECT_DELAY_SEC=8\nPOLL_INTERVAL_SEC=1.5\nLOCK_RETRY_SEC=20\n"
             "WATCH_CLONES=lv_game_pc1,lv_game_pc2,lv_game_pc3\n",
             encoding="utf-8",
         )
-        (self.systemd_dir / "nas-game-updater.timer").write_text("[Timer]\n", encoding="utf-8")
-        (self.systemd_dir / "nas-game-updater.service").write_text("[Service]\n", encoding="utf-8")
+        (self.systemd_dir / "nas-game-updater-vm.timer").write_text("[Timer]\n", encoding="utf-8")
+        (self.systemd_dir / "nas-game-updater-vm.service").write_text("[Service]\n", encoding="utf-8")
+        (self.systemd_dir / "nas-game-updater-steam.timer").write_text("[Timer]\n", encoding="utf-8")
+        (self.systemd_dir / "nas-game-updater-steam.service").write_text("[Service]\n", encoding="utf-8")
+        (self.systemd_dir / "nas-game-updater-hoyo.timer").write_text("[Timer]\n", encoding="utf-8")
+        (self.systemd_dir / "nas-game-updater-hoyo.service").write_text("[Service]\n", encoding="utf-8")
         (self.systemd_dir / "nas-clone-watcher.service").write_text("[Service]\n", encoding="utf-8")
 
         show_output = "\n".join(
             [
-                "Id=nas-game-updater.timer",
+                "Id=nas-game-updater-vm.timer",
                 "LoadState=loaded",
                 "ActiveState=active",
                 "SubState=waiting",
@@ -140,7 +148,7 @@ class TestCockpitApi(unittest.TestCase):
                 "NextElapseUSecRealtime=@1796839200.000000",
                 "LastTriggerUSec=@1796796000.000000",
                 "",
-                "Id=nas-game-updater.service",
+                "Id=nas-game-updater-vm.service",
                 "LoadState=loaded",
                 "ActiveState=inactive",
                 "SubState=dead",
@@ -229,20 +237,26 @@ class TestCockpitApi(unittest.TestCase):
         self.assertEqual(payload["schedule"]["update_times"], ["03:00", "07:30"])
         self.assertFalse(payload["schedule"]["auto_refresh_clones"])
         self.assertTrue(payload["schedule"]["timer_installed"])
+        self.assertFalse(payload["schedule"]["legacy_timer_installed"])
+        self.assertEqual(payload["schedule"]["targets"]["vm"]["times"], ["03:00", "07:30"])
+        self.assertEqual(payload["schedule"]["targets"]["steam"]["interval_min"], 15)
+        self.assertEqual(payload["schedule"]["targets"]["hoyo"]["interval_min"], 30)
+        self.assertEqual(payload["schedule"]["targets"]["steam"]["clone_refresh"], "if_changed")
         self.assertEqual(payload["watcher"]["disconnect_delay_sec"], 8.0)
         self.assertEqual(payload["watcher"]["poll_interval_sec"], 1.5)
         self.assertEqual(payload["watcher"]["lock_retry_sec"], 20.0)
         self.assertEqual(payload["clones"][1]["state"], "ACTIVE")
-        self.assertEqual(payload["units"]["nas-game-updater.timer"]["next_elapse_epoch_ms"], 1796839200000)
+        self.assertEqual(payload["units"]["nas-game-updater-vm.timer"]["next_elapse_epoch_ms"], 1796839200000)
         self.assertEqual(payload["units"]["nas-clone-watcher.service"]["main_pid"], 4321)
         self.assertFalse(payload["active_job"]["running"])
 
     def test_systemd_timestamp_fallback_and_external_lock_detection(self) -> None:
         # Simulate older systemd failing --timestamp=unix, succeeding without it,
-        # and an active external lock held with PID written to lock_file.
+        # legacy timer warning detection, and an active external lock held with PID.
+        (self.systemd_dir / "nas-game-updater.timer").write_text("[Timer]\n", encoding="utf-8")
         fallback_show = "\n".join(
             [
-                "Id=nas-game-updater.timer",
+                "Id=nas-game-updater-vm.timer",
                 "LoadState=loaded",
                 "ActiveState=active",
                 "SubState=waiting",
@@ -289,12 +303,14 @@ class TestCockpitApi(unittest.TestCase):
         self.assertEqual(payload["lock"]["pid"], os.getpid())
         self.assertTrue(payload["active_job"]["running"])
         self.assertEqual(payload["active_job"]["kind"], "external")
-        timer_info = payload["units"]["nas-game-updater.timer"]
+        self.assertTrue(payload["schedule"]["legacy_timer_installed"])
+        self.assertTrue(any("nas-game-updater.timer" in w for w in payload["warnings"]))
+        timer_info = payload["units"]["nas-game-updater-vm.timer"]
         self.assertIsNotNone(timer_info["next_elapse_iso"])
         self.assertIsNotNone(timer_info["next_elapse_epoch_ms"])
         self.assertIsNone(timer_info["last_trigger_iso"])
 
-    def test_validate_times_valid_and_invalid(self) -> None:
+    def test_validate_times_and_interval_valid_and_invalid(self) -> None:
         rc, ok_payload = self._run_cli(["validate-times", "--times", "4AM, 6:30am, 8"])
         self.assertEqual(rc, 0)
         self.assertEqual(ok_payload["times"], ["04:00", "06:30", "08:00"])
@@ -311,6 +327,17 @@ class TestCockpitApi(unittest.TestCase):
         self.assertEqual(rc_cli, 2)
         self.assertFalse(err_cli["ok"])
 
+        rc_int, int_payload = self._run_cli(["validate-interval", "--minutes", "2h"])
+        self.assertEqual(rc_int, 0)
+        self.assertEqual(int_payload["minutes"], 120)
+        self.assertEqual(int_payload["on_calendar"], "*-*-* 00/02:00:00")
+        self.assertEqual(int_payload["cron"], "0 */2 * * *")
+
+        rc_bad_int, err_int = self._run_cli(["--cockpit", "validate-interval", "--minutes", "7"])
+        self.assertEqual(rc_bad_int, 0)
+        self.assertFalse(err_int["ok"])
+        self.assertEqual(err_int["code"], "VALIDATION_ERROR")
+
     def test_save_schedule_delegates_to_install_schedule_and_systemctl(self) -> None:
         recorded: list[tuple[list[str], dict[str, str] | None]] = []
 
@@ -324,6 +351,8 @@ class TestCockpitApi(unittest.TestCase):
                 [
                     "--cockpit",
                     "save-schedule",
+                    "--target",
+                    "vm",
                     "--times",
                     "3AM,6AM",
                     "--auto-refresh-clones",
@@ -332,35 +361,61 @@ class TestCockpitApi(unittest.TestCase):
             )
         self.assertEqual(rc, 0)
         self.assertTrue(payload["ok"])
+        self.assertEqual(payload["target"], "vm")
         self.assertEqual(
             recorded[-1][0],
             [
                 "bash",
                 str(REPO_DIR / "install_schedule.sh"),
                 "--config-only",
-                "--times",
+                "--vm-times",
                 "03:00,06:00",
                 "--auto-refresh-clones",
                 "false",
             ],
         )
+        self.assertEqual(recorded[-1][1]["SYSTEMD_DIR"], str(self.systemd_dir))
 
-        # With timer file present -> --set-times
-        timer_path = self.systemd_dir / "nas-game-updater.timer"
-        timer_path.write_text("[Timer]\n", encoding="utf-8")
+        # Steam interval config-only save
+        with patch.object(nc, "run_capture", side_effect=fake_run):
+            rc_st, payload_st = self._run_cli(
+                ["save-schedule", "--target", "steam", "--interval", "15"]
+            )
+        self.assertEqual(rc_st, 0)
+        self.assertEqual(payload_st["interval_min"], 15)
+        self.assertEqual(
+            recorded[-1][0],
+            [
+                "bash",
+                str(REPO_DIR / "install_schedule.sh"),
+                "--config-only",
+                "--steam-interval",
+                "15",
+            ],
+        )
+
+        # With timer file present -> --update-schedule --targets <target>
+        vm_timer_path = self.systemd_dir / "nas-game-updater-vm.timer"
+        vm_timer_path.write_text("[Timer]\n", encoding="utf-8")
+        steam_timer_path = self.systemd_dir / "nas-game-updater-steam.timer"
+        steam_timer_path.write_text("[Timer]\n", encoding="utf-8")
         recorded.clear()
         with patch.object(nc, "run_capture", side_effect=fake_run):
             self._run_cli(
                 [
                     "save-schedule",
+                    "--target",
+                    "vm",
                     "--times",
                     "04:00,08:00",
                     "--auto-refresh-clones",
                     "true",
                 ]
             )
-            self._run_cli(["save-schedule", "--action", "disable"])
-            self._run_cli(["save-schedule", "--action", "enable"])
+            self._run_cli(["save-schedule", "--target", "steam", "--interval", "30"])
+            self._run_cli(["save-schedule", "--target", "vm", "--action", "disable"])
+            self._run_cli(["save-schedule", "--target", "vm", "--action", "enable"])
+            self._run_cli(["save-schedule", "--target", "hoyo", "--action", "install", "--interval", "20"])
             self._run_cli(["save-schedule", "--action", "remove"])
 
         self.assertEqual(
@@ -368,15 +423,46 @@ class TestCockpitApi(unittest.TestCase):
             [
                 "bash",
                 str(REPO_DIR / "install_schedule.sh"),
-                "--set-times",
+                "--update-schedule",
+                "--targets",
+                "vm",
+                "--vm-times",
                 "04:00,08:00",
                 "--auto-refresh-clones",
                 "true",
             ],
         )
-        self.assertEqual(recorded[1][0], ["systemctl", "disable", "--now", "nas-game-updater.timer"])
-        self.assertEqual(recorded[2][0], ["systemctl", "enable", "--now", "nas-game-updater.timer"])
-        self.assertEqual(recorded[3][0], ["bash", str(REPO_DIR / "install_schedule.sh"), "--remove"])
+        self.assertEqual(
+            recorded[1][0],
+            [
+                "bash",
+                str(REPO_DIR / "install_schedule.sh"),
+                "--update-schedule",
+                "--targets",
+                "steam",
+                "--steam-interval",
+                "30",
+            ],
+        )
+        self.assertEqual(recorded[2][0], ["systemctl", "disable", "--now", "nas-game-updater-vm.timer"])
+        self.assertEqual(recorded[3][0], ["systemctl", "enable", "--now", "nas-game-updater-vm.timer"])
+        self.assertEqual(
+            recorded[4][0],
+            [
+                "bash",
+                str(REPO_DIR / "install_schedule.sh"),
+                "--targets",
+                "hoyo",
+                "--hoyo-interval",
+                "20",
+            ],
+        )
+        self.assertEqual(recorded[5][0], ["bash", str(REPO_DIR / "install_schedule.sh"), "--remove"])
+
+        # Validation: enable/disable without --target fails
+        rc_notgt, err_notgt = self._run_cli(["--cockpit", "save-schedule", "--action", "enable"])
+        self.assertEqual(rc_notgt, 0)
+        self.assertEqual(err_notgt["code"], "VALIDATION_ERROR")
 
         # Permission denied check without root or NAS_ALLOW_NONROOT_TEST
         if os.geteuid() != 0:
@@ -504,17 +590,17 @@ class TestCockpitApi(unittest.TestCase):
                 return _cp(0, stdout="")
             return _cp(0, stdout="")
 
-        # 1. Default force-update when service unit exists -> systemctl start --no-block
-        (self.systemd_dir / "nas-game-updater.service").write_text("[Service]\n", encoding="utf-8")
+        # 1. Default force-update always launches transient systemd-run unit
+        (self.systemd_dir / "nas-game-updater-vm.service").write_text("[Service]\n", encoding="utf-8")
         with (
             patch.object(api.shutil, "which", return_value="/usr/bin/systemd-run"),
             patch.object(nc, "run_capture", side_effect=fake_run),
         ):
             rc, payload = self._run_cli(["force-update"])
         self.assertEqual(rc, 0)
-        self.assertEqual(payload["unit"], "nas-game-updater.service")
-        self.assertEqual(payload["mode"], "service")
-        self.assertIn(["systemctl", "start", "--no-block", "nas-game-updater.service"], recorded)
+        self.assertEqual(payload["unit"], "nas-game-updater-manual.service")
+        self.assertEqual(payload["mode"], "transient")
+        self.assertIn(["systemctl", "reset-failed", "nas-game-updater-manual.service"], recorded)
 
         # 2. Custom force-update -> systemd-run transient unit
         recorded.clear()
@@ -585,6 +671,9 @@ class TestCockpitApi(unittest.TestCase):
 
     def test_logs_and_journal_security_and_behavior(self) -> None:
         log1 = self.log_dir / "update-2026-12-09-040000.log"
+        log_steam = self.log_dir / "steam-update-2026-12-09-041000.log"
+        log_hoyo = self.log_dir / "hoyo-update-2026-12-09-042000.log"
+        log_vm = self.log_dir / "vm-update-2026-12-09-040000.log"
         log2 = self.log_dir / "refresh-2026-12-09-050000.log"
         other_file = self.tmp_path / "secret.log"
         other_file.write_text("secret\n", encoding="utf-8")
@@ -593,16 +682,34 @@ class TestCockpitApi(unittest.TestCase):
         (self.log_dir / "ignored.txt").write_text("not a log\n", encoding="utf-8")
 
         log1.write_text("line1\nline2\nline3\n", encoding="utf-8")
+        log_steam.write_text("s1\n", encoding="utf-8")
+        log_hoyo.write_text("h1\n", encoding="utf-8")
+        log_vm.write_text("v1\n", encoding="utf-8")
         log2.write_text("r1\nr2\n", encoding="utf-8")
         os.utime(log1, (1000, 1000))
+        os.utime(log_vm, (1100, 1100))
+        os.utime(log_steam, (1200, 1200))
+        os.utime(log_hoyo, (1300, 1300))
         os.utime(log2, (2000, 2000))
 
         rc, list_payload = self._run_cli(["list-logs"])
         self.assertEqual(rc, 0)
         names = [f["name"] for f in list_payload["files"]]
-        self.assertEqual(names, ["refresh-2026-12-09-050000.log", "update-2026-12-09-040000.log"])
+        self.assertEqual(
+            names,
+            [
+                "refresh-2026-12-09-050000.log",
+                "hoyo-update-2026-12-09-042000.log",
+                "steam-update-2026-12-09-041000.log",
+                "vm-update-2026-12-09-040000.log",
+                "update-2026-12-09-040000.log",
+            ],
+        )
         self.assertEqual(list_payload["files"][0]["kind"], "refresh")
         self.assertEqual(list_payload["files"][1]["kind"], "update")
+        self.assertEqual(list_payload["files"][2]["kind"], "update")
+        self.assertEqual(list_payload["files"][3]["kind"], "update")
+        self.assertEqual(list_payload["files"][4]["kind"], "update")
 
         rc_read, read_payload = self._run_cli(
             ["read-log", "--name", "update-2026-12-09-040000.log", "--tail", "2"]
@@ -627,7 +734,7 @@ class TestCockpitApi(unittest.TestCase):
             patch.object(nc, "run_capture", return_value=_cp(0, stdout="Dec 09 log line\n")),
         ):
             rc_j, j_payload = self._run_cli(
-                ["journal", "--unit", "nas-game-updater.service", "--lines", "50"]
+                ["journal", "--unit", "nas-game-updater-steam.service", "--lines", "50"]
             )
         self.assertEqual(rc_j, 0)
         self.assertEqual(j_payload["content"], "Dec 09 log line")

@@ -169,6 +169,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Clone via CoW reflink (Btrfs/XFS) before patching and swap atomically (auto-falls back on NTFS/ext4)",
     )
+    parser.add_argument(
+        "--changed-exit-code",
+        type=int,
+        default=0,
+        help="Exit code to return instead of 0 when one or more games were updated/predownloaded (0 = disabled, or 2..125 excluding 10)",
+    )
     return parser
 
 
@@ -192,6 +198,14 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("Cannot combine --install with --uninstall.")
     if args.threads < 0:
         parser.error("--threads must be >= 0.")
+    if args.changed_exit_code != 0 and (
+        args.changed_exit_code < 2
+        or args.changed_exit_code > 125
+        or args.changed_exit_code == EXIT_ACTION_NEEDED
+    ):
+        parser.error(
+            f"--changed-exit-code must be 0 or between 2 and 125 (excluding {EXIT_ACTION_NEEDED})."
+        )
 
     # Decide TUI vs headless terminal CLI mode:
     # - Explicit --cli / --auto / --sync (or other headless flags) always runs in terminal CLI mode.
@@ -347,7 +361,11 @@ def main(argv: list[str] | None = None) -> int:
                     errors += 1
                     log_stdout(f"ERROR processing {plan.catalog.name} ({plan.catalog.biz}): {exc}")
 
-            return EXIT_ERROR if errors else EXIT_OK
+            if errors:
+                return EXIT_ERROR
+            if args.changed_exit_code and actionable:
+                return args.changed_exit_code
+            return EXIT_OK
 
     except KeyboardInterrupt:
         print("\nInterrupted.", file=sys.stderr)

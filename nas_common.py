@@ -52,6 +52,8 @@ DEFAULT_MAX_POOL_DATA_PCT = 95.0
 DEFAULT_MAX_POOL_META_PCT = 95.0
 DEFAULT_LOG_RETENTION = 30
 DEFAULT_UPDATE_TIMES = ("04:00", "06:00", "08:00")
+ALLOWED_UPDATE_INTERVALS_MIN = (5, 10, 15, 20, 30, 60, 120, 180, 240, 360, 480, 720, 1440)
+DEFAULT_UPDATE_INTERVAL_MIN = 10
 DEFAULT_DISCONNECT_DEBOUNCE_SEC = 5.0
 ENV_FILE_VAR = "NAS_ENV_FILE"
 
@@ -200,11 +202,17 @@ class ExclusiveLock:
         self.active_path: Path | None = None
         self._fp = None
 
-    def acquire(self) -> bool:
+    def acquire(self, timeout: float = 0.0, poll_interval: float = 5.0) -> bool:
         candidates = [self.requested_path]
         fallback = Path("/tmp") / self.requested_path.name
         if fallback != self.requested_path:
             candidates.append(fallback)
+
+        deadline: float | None = None
+        if timeout > 0:
+            deadline = time.monotonic() + timeout
+        wait_forever = timeout < 0
+        step = max(0.01, float(poll_interval))
 
         last_err: OSError | None = None
         for path in candidates:
@@ -227,12 +235,26 @@ class ExclusiveLock:
                 else:
                     last_err = exc
                     continue
-            try:
-                fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                fp.close()
-                self.active_path = path
-                return False
+
+            while True:
+                try:
+                    fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if not wait_forever:
+                        if deadline is None:
+                            fp.close()
+                            self.active_path = path
+                            return False
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            fp.close()
+                            self.active_path = path
+                            return False
+                        time.sleep(min(step, remaining))
+                    else:
+                        time.sleep(step)
+
             self._fp = fp
             self.active_path = path
             if writable:
@@ -899,6 +921,74 @@ def format_cron_schedules(times: Sequence[str]) -> list[str]:
     return [f"{int(mm)} {','.join(str(int(h)) for h in hours)} * * *" for mm, hours in groups]
 
 
+_INTERVAL_RE = re.compile(r"^(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours)?$", re.IGNORECASE)
+
+
+def _format_allowed_intervals_msg() -> str:
+    return ", ".join(str(v) for v in ALLOWED_UPDATE_INTERVALS_MIN)
+
+
+def parse_interval_minutes(raw: str | int) -> int:
+    """
+    Parse an update interval (e.g. `10`, `"10m"`, `"10min"`, `"1h"`, `"24h"`)
+    into an integer number of minutes from `ALLOWED_UPDATE_INTERVALS_MIN`.
+    """
+    if isinstance(raw, bool):
+        raise ValueError(
+            f"Invalid update interval {raw!r}. Allowed values (minutes): {_format_allowed_intervals_msg()}."
+        )
+    if isinstance(raw, int):
+        minutes = raw
+    elif isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            raise ValueError(
+                f"Invalid update interval {raw!r}. Allowed values (minutes): {_format_allowed_intervals_msg()}."
+            )
+        m = _INTERVAL_RE.match(cleaned)
+        if not m:
+            raise ValueError(
+                f"Invalid update interval {raw!r}. Expected minutes or hours like '10', '10m', '1h'. "
+                f"Allowed values (minutes): {_format_allowed_intervals_msg()}."
+            )
+        num = int(m.group(1))
+        unit = (m.group(2) or "m").lower()
+        minutes = num * 60 if unit.startswith("h") else num
+    else:
+        raise ValueError(
+            f"Invalid update interval {raw!r}. Allowed values (minutes): {_format_allowed_intervals_msg()}."
+        )
+
+    if minutes not in ALLOWED_UPDATE_INTERVALS_MIN:
+        raise ValueError(
+            f"Unsupported update interval {minutes} minute(s). "
+            f"Allowed values (minutes): {_format_allowed_intervals_msg()}."
+        )
+    return minutes
+
+
+def format_systemd_interval_calendar(minutes: int) -> str:
+    """Format an allowed interval in minutes into a systemd `OnCalendar=` expression."""
+    mins = parse_interval_minutes(minutes)
+    if mins < 60:
+        return f"*-*-* *:00/{mins:02d}:00"
+    if mins == 1440:
+        return "*-*-* 00:00:00"
+    hours = mins // 60
+    return f"*-*-* 00/{hours:02d}:00:00"
+
+
+def format_cron_interval(minutes: int) -> str:
+    """Format an allowed interval in minutes into a 5-field cron schedule expression."""
+    mins = parse_interval_minutes(minutes)
+    if mins < 60:
+        return f"*/{mins} * * * *"
+    if mins == 1440:
+        return "0 0 * * *"
+    hours = mins // 60
+    return f"0 */{hours} * * *"
+
+
 def _build_cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Validate and render NAS updater schedule times."
@@ -918,6 +1008,21 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         "--cron-schedules",
         metavar="TIMES",
         help="Print 5-field cron schedule expressions (one per line)",
+    )
+    group.add_argument(
+        "--normalize-interval",
+        metavar="INTERVAL",
+        help="Validate and print interval in integer minutes",
+    )
+    group.add_argument(
+        "--systemd-interval-calendar",
+        metavar="INTERVAL",
+        help="Print systemd OnCalendar expression for an interval",
+    )
+    group.add_argument(
+        "--cron-interval",
+        metavar="INTERVAL",
+        help="Print 5-field cron expression for an interval",
     )
     group.add_argument(
         "--default-run-as",
@@ -946,6 +1051,14 @@ def main(argv: list[str] | None = None) -> int:
             times = parse_schedule_times(args.cron_schedules)
             for expr in format_cron_schedules(times):
                 print(expr)
+        elif args.normalize_interval is not None:
+            print(parse_interval_minutes(args.normalize_interval))
+        elif args.systemd_interval_calendar is not None:
+            mins = parse_interval_minutes(args.systemd_interval_calendar)
+            print(format_systemd_interval_calendar(mins))
+        elif args.cron_interval is not None:
+            mins = parse_interval_minutes(args.cron_interval)
+            print(format_cron_interval(mins))
         elif args.default_run_as:
             print(resolve_default_run_as())
         elif args.get_env is not None:

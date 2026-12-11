@@ -44,15 +44,19 @@ import steam_store
 import update_all_games as uag
 import update_steam_library as usl
 
-UPDATER_TIMER_UNIT = "nas-game-updater.timer"
-UPDATER_SERVICE_UNIT = "nas-game-updater.service"
+SCHEDULE_TARGETS = ("vm", "steam", "hoyo")
+TARGET_TIMER_UNITS = {t: f"nas-game-updater-{t}.timer" for t in SCHEDULE_TARGETS}
+TARGET_SERVICE_UNITS = {t: f"nas-game-updater-{t}.service" for t in SCHEDULE_TARGETS}
+LEGACY_TIMER_UNIT = "nas-game-updater.timer"
+LEGACY_SERVICE_UNIT = "nas-game-updater.service"
 UPDATER_MANUAL_UNIT = "nas-game-updater-manual.service"
 REFRESH_MANUAL_UNIT = "nas-clone-refresh-manual.service"
 MANAGER_MANUAL_UNIT = "nas-game-manager-manual.service"
 WATCHER_SERVICE_UNIT = "nas-clone-watcher.service"
 
 ALLOWED_JOURNAL_UNITS = (
-    UPDATER_SERVICE_UNIT,
+    *TARGET_SERVICE_UNITS.values(),
+    LEGACY_SERVICE_UNIT,
     UPDATER_MANUAL_UNIT,
     REFRESH_MANUAL_UNIT,
     MANAGER_MANUAL_UNIT,
@@ -60,8 +64,10 @@ ALLOWED_JOURNAL_UNITS = (
 )
 
 ALL_STATUS_UNITS = (
-    UPDATER_TIMER_UNIT,
-    UPDATER_SERVICE_UNIT,
+    *TARGET_TIMER_UNITS.values(),
+    *TARGET_SERVICE_UNITS.values(),
+    LEGACY_TIMER_UNIT,
+    LEGACY_SERVICE_UNIT,
     UPDATER_MANUAL_UNIT,
     REFRESH_MANUAL_UNIT,
     MANAGER_MANUAL_UNIT,
@@ -621,10 +627,13 @@ def detect_active_job(
 ) -> dict[str, Any]:
     """Identify any currently running update/refresh unit or external lock holder."""
     candidates = (
-        (UPDATER_SERVICE_UNIT, "update"),
         (UPDATER_MANUAL_UNIT, "update"),
         (REFRESH_MANUAL_UNIT, "refresh"),
         (MANAGER_MANUAL_UNIT, "manage"),
+        (TARGET_SERVICE_UNITS["vm"], "update"),
+        (TARGET_SERVICE_UNITS["steam"], "update"),
+        (TARGET_SERVICE_UNITS["hoyo"], "update"),
+        (LEGACY_SERVICE_UNIT, "update"),
     )
     for unit_name, kind in candidates:
         info = units.get(unit_name, {})
@@ -711,15 +720,42 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
 
     config_warnings: list[str] = []
 
-    raw_times = sched_env.get("UPDATE_TIMES", "")
+    raw_vm_times = sched_env.get("VM_UPDATE_TIMES", "")
+    raw_legacy_times = sched_env.get("UPDATE_TIMES", "")
+    raw_times = raw_vm_times or raw_legacy_times
+    times_key = "VM_UPDATE_TIMES" if raw_vm_times else "UPDATE_TIMES"
     if raw_times:
         try:
             update_times = nc.parse_schedule_times(raw_times)
         except ValueError as exc:
-            config_warnings.append(f"Invalid UPDATE_TIMES in {paths.schedule_config}: {exc}")
+            config_warnings.append(f"Invalid {times_key} in {paths.schedule_config}: {exc}")
             update_times = nc.DEFAULT_UPDATE_TIMES
     else:
         update_times = nc.DEFAULT_UPDATE_TIMES
+
+    raw_steam_interval = sched_env.get("STEAM_UPDATE_INTERVAL_MIN", "")
+    if raw_steam_interval:
+        try:
+            steam_interval_min = nc.parse_interval_minutes(raw_steam_interval)
+        except ValueError as exc:
+            config_warnings.append(
+                f"Invalid STEAM_UPDATE_INTERVAL_MIN in {paths.schedule_config}: {exc}"
+            )
+            steam_interval_min = nc.DEFAULT_UPDATE_INTERVAL_MIN
+    else:
+        steam_interval_min = nc.DEFAULT_UPDATE_INTERVAL_MIN
+
+    raw_hoyo_interval = sched_env.get("HOYO_UPDATE_INTERVAL_MIN", "")
+    if raw_hoyo_interval:
+        try:
+            hoyo_interval_min = nc.parse_interval_minutes(raw_hoyo_interval)
+        except ValueError as exc:
+            config_warnings.append(
+                f"Invalid HOYO_UPDATE_INTERVAL_MIN in {paths.schedule_config}: {exc}"
+            )
+            hoyo_interval_min = nc.DEFAULT_UPDATE_INTERVAL_MIN
+    else:
+        hoyo_interval_min = nc.DEFAULT_UPDATE_INTERVAL_MIN
 
     raw_auto_refresh = sched_env.get("AUTO_REFRESH_CLONES")
     try:
@@ -870,10 +906,60 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
             c: cs.CloneServingStatus(clone_lv=c, vg=paths.vg) for c in clones
         }
 
-    timer_unit = units[UPDATER_TIMER_UNIT]
-    service_unit = units[UPDATER_SERVICE_UNIT]
+    legacy_timer_unit = units[LEGACY_TIMER_UNIT]
+    legacy_timer_installed = bool(legacy_timer_unit["installed"])
+    if legacy_timer_installed:
+        config_warnings.append(
+            f"Legacy combined timer ({LEGACY_TIMER_UNIT}) is still installed; "
+            "click Install & Enable on a schedule or run 'sudo ./install_schedule.sh' to migrate to split timers."
+        )
+
     watcher_unit = units[WATCHER_SERVICE_UNIT]
     fco_logs = _list_fco_logs(paths.repo_dir / "fco")
+
+    vm_timer_unit = units[TARGET_TIMER_UNITS["vm"]]
+    vm_svc_unit = units[TARGET_SERVICE_UNITS["vm"]]
+    steam_timer_unit = units[TARGET_TIMER_UNITS["steam"]]
+    steam_svc_unit = units[TARGET_SERVICE_UNITS["steam"]]
+    hoyo_timer_unit = units[TARGET_TIMER_UNITS["hoyo"]]
+    hoyo_svc_unit = units[TARGET_SERVICE_UNITS["hoyo"]]
+
+    schedule_targets = {
+        "vm": {
+            "mode": "times",
+            "times": list(update_times),
+            "times_csv": ",".join(update_times),
+            "on_calendar": nc.format_systemd_on_calendar(update_times),
+            "cron": nc.format_cron_schedules(update_times),
+            "timer_unit": TARGET_TIMER_UNITS["vm"],
+            "service_unit": TARGET_SERVICE_UNITS["vm"],
+            "timer_installed": bool(vm_timer_unit["installed"]),
+            "service_installed": bool(vm_svc_unit["installed"]),
+            "clone_refresh": "follow",
+        },
+        "steam": {
+            "mode": "interval",
+            "interval_min": steam_interval_min,
+            "on_calendar": [nc.format_systemd_interval_calendar(steam_interval_min)],
+            "cron": [nc.format_cron_interval(steam_interval_min)],
+            "timer_unit": TARGET_TIMER_UNITS["steam"],
+            "service_unit": TARGET_SERVICE_UNITS["steam"],
+            "timer_installed": bool(steam_timer_unit["installed"]),
+            "service_installed": bool(steam_svc_unit["installed"]),
+            "clone_refresh": "if_changed",
+        },
+        "hoyo": {
+            "mode": "interval",
+            "interval_min": hoyo_interval_min,
+            "on_calendar": [nc.format_systemd_interval_calendar(hoyo_interval_min)],
+            "cron": [nc.format_cron_interval(hoyo_interval_min)],
+            "timer_unit": TARGET_TIMER_UNITS["hoyo"],
+            "service_unit": TARGET_SERVICE_UNITS["hoyo"],
+            "timer_installed": bool(hoyo_timer_unit["installed"]),
+            "service_installed": bool(hoyo_svc_unit["installed"]),
+            "clone_refresh": "if_changed",
+        },
+    }
 
     return {
         "ok": True,
@@ -949,8 +1035,15 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
             "on_calendar": nc.format_systemd_on_calendar(update_times),
             "cron": nc.format_cron_schedules(update_times),
             "auto_refresh_clones": auto_refresh_clones,
-            "timer_installed": bool(timer_unit["installed"]),
-            "service_installed": bool(service_unit["installed"]),
+            "timer_installed": any(
+                schedule_targets[t]["timer_installed"] for t in SCHEDULE_TARGETS
+            ),
+            "service_installed": any(
+                schedule_targets[t]["service_installed"] for t in SCHEDULE_TARGETS
+            ),
+            "legacy_timer_installed": legacy_timer_installed,
+            "allowed_intervals_min": list(nc.ALLOWED_UPDATE_INTERVALS_MIN),
+            "targets": schedule_targets,
         },
         "watcher": {
             "config_path": str(paths.watcher_config),
@@ -980,6 +1073,19 @@ def cmd_validate_times(raw_times: str) -> dict[str, Any]:
     }
 
 
+def cmd_validate_interval(raw_minutes: str) -> dict[str, Any]:
+    try:
+        minutes = nc.parse_interval_minutes(raw_minutes)
+    except ValueError as exc:
+        raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+    return {
+        "ok": True,
+        "minutes": minutes,
+        "on_calendar": nc.format_systemd_interval_calendar(minutes),
+        "cron": nc.format_cron_interval(minutes),
+    }
+
+
 def _run_helper_command(
     cmd: list[str],
     *,
@@ -999,10 +1105,34 @@ def _run_helper_command(
 
 def cmd_save_schedule(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
     action = args.action
+    target: str | None = getattr(args, "target", None)
+    raw_interval = getattr(args, "interval", None)
+
     norm_times: str | None = None
     if args.times is not None:
+        if target in ("steam", "hoyo"):
+            raise ApiError(
+                "VALIDATION_ERROR",
+                f"--times is only valid for --target vm (got --target {target}).",
+                exit_code=2,
+            )
         try:
             norm_times = ",".join(nc.parse_schedule_times(args.times))
+        except ValueError as exc:
+            raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+        if target is None:
+            target = "vm"
+
+    norm_interval: int | None = None
+    if raw_interval is not None:
+        if target not in ("steam", "hoyo"):
+            raise ApiError(
+                "VALIDATION_ERROR",
+                "--interval requires --target steam or --target hoyo.",
+                exit_code=2,
+            )
+        try:
+            norm_interval = nc.parse_interval_minutes(raw_interval)
         except ValueError as exc:
             raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
 
@@ -1016,10 +1146,22 @@ def cmd_save_schedule(paths: ApiPaths, args: argparse.Namespace) -> dict[str, An
             raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
         auto_refresh_str = "true" if flag else "false"
 
-    if action == "save" and norm_times is None and auto_refresh_str is None:
+    if (
+        action == "save"
+        and norm_times is None
+        and norm_interval is None
+        and auto_refresh_str is None
+    ):
         raise ApiError(
             "VALIDATION_ERROR",
-            "Specify --times and/or --auto-refresh-clones when saving schedule.",
+            "Specify --times, --interval, and/or --auto-refresh-clones when saving schedule.",
+            exit_code=2,
+        )
+
+    if action in ("enable", "disable") and target is None:
+        raise ApiError(
+            "VALIDATION_ERROR",
+            f"--action {action} requires --target (vm, steam, or hoyo).",
             exit_code=2,
         )
 
@@ -1029,67 +1171,75 @@ def cmd_save_schedule(paths: ApiPaths, args: argparse.Namespace) -> dict[str, An
     if not script.is_file():
         raise ApiError("SCRIPT_MISSING", f"Required script not found: {script}")
 
-    timer_unit_path = paths.systemd_dir / UPDATER_TIMER_UNIT
-    service_unit_path = paths.systemd_dir / UPDATER_SERVICE_UNIT
-    timer_exists = timer_unit_path.is_file()
-
     env = nc.build_base_env(
         {
             "PYTHONDONTWRITEBYTECODE": "1",
             "PYTHON_BIN": paths.python_bin,
             "CONFIG_PATH": str(paths.schedule_config),
-            "SERVICE_PATH": str(service_unit_path),
-            "TIMER_PATH": str(timer_unit_path),
+            "SYSTEMD_DIR": str(paths.systemd_dir),
             "RUN_AS_USER": paths.run_as_user,
         }
     )
 
+    def _setter_args() -> list[str]:
+        extra: list[str] = []
+        if norm_times is not None:
+            extra.extend(["--vm-times", norm_times])
+        if norm_interval is not None and target in ("steam", "hoyo"):
+            extra.extend([f"--{target}-interval", str(norm_interval)])
+        if auto_refresh_str is not None:
+            extra.extend(["--auto-refresh-clones", auto_refresh_str])
+        return extra
+
     output = ""
     if action == "save":
+        target_timer_exists = (
+            target is not None
+            and (paths.systemd_dir / TARGET_TIMER_UNITS[target]).is_file()
+        )
         cmd = ["bash", str(script)]
-        if timer_exists and norm_times is not None:
-            cmd.extend(["--set-times", norm_times])
-            if auto_refresh_str is not None:
-                cmd.extend(["--auto-refresh-clones", auto_refresh_str])
+        if target_timer_exists and target is not None:
+            cmd.extend(["--update-schedule", "--targets", target])
         else:
             cmd.append("--config-only")
-            if norm_times is not None:
-                cmd.extend(["--times", norm_times])
-            if auto_refresh_str is not None:
-                cmd.extend(["--auto-refresh-clones", auto_refresh_str])
+        cmd.extend(_setter_args())
         output = _run_helper_command(cmd, env=env)
     elif action == "install":
         cmd = ["bash", str(script)]
-        if norm_times is not None:
-            cmd.extend(["--times", norm_times])
-        if auto_refresh_str is not None:
-            cmd.extend(["--auto-refresh-clones", auto_refresh_str])
+        if target is not None:
+            cmd.extend(["--targets", target])
+        cmd.extend(_setter_args())
         output = _run_helper_command(cmd, env=env)
     elif action == "enable":
-        if timer_exists:
+        assert target is not None
+        timer_unit = TARGET_TIMER_UNITS[target]
+        if (paths.systemd_dir / timer_unit).is_file():
             output = _run_helper_command(
-                ["systemctl", "enable", "--now", UPDATER_TIMER_UNIT],
+                ["systemctl", "enable", "--now", timer_unit],
                 env=env,
             )
         else:
-            cmd = ["bash", str(script)]
-            if norm_times is not None:
-                cmd.extend(["--times", norm_times])
-            if auto_refresh_str is not None:
-                cmd.extend(["--auto-refresh-clones", auto_refresh_str])
+            cmd = ["bash", str(script), "--targets", target, *_setter_args()]
             output = _run_helper_command(cmd, env=env)
     elif action == "disable":
+        assert target is not None
+        timer_unit = TARGET_TIMER_UNITS[target]
         output = _run_helper_command(
-            ["systemctl", "disable", "--now", UPDATER_TIMER_UNIT],
+            ["systemctl", "disable", "--now", timer_unit],
             env=env,
         )
     elif action == "remove":
-        output = _run_helper_command(["bash", str(script), "--remove"], env=env)
+        cmd = ["bash", str(script), "--remove"]
+        if target is not None:
+            cmd.extend(["--targets", target])
+        output = _run_helper_command(cmd, env=env)
 
     return {
         "ok": True,
         "action": action,
+        "target": target,
         "times": norm_times.split(",") if norm_times else None,
+        "interval_min": norm_interval,
         "auto_refresh_clones": (
             auto_refresh_str == "true" if auto_refresh_str is not None else None
         ),
@@ -1262,28 +1412,6 @@ def cmd_force_update(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any
 
     units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
     _check_busy_or_raise(paths, units)
-
-    has_custom_flags = (
-        only_phases is not None
-        or args.refresh_clones is not None
-        or args.dry_run
-        or args.no_fstrim
-        or args.no_refresh_on_error
-    )
-
-    service_unit_path = paths.systemd_dir / UPDATER_SERVICE_UNIT
-    if not has_custom_flags and service_unit_path.is_file():
-        _run_helper_command(
-            ["systemctl", "start", "--no-block", UPDATER_SERVICE_UNIT],
-            env=nc.build_base_env({"PYTHONDONTWRITEBYTECODE": "1"}),
-        )
-        return {
-            "ok": True,
-            "unit": UPDATER_SERVICE_UNIT,
-            "mode": "service",
-            "dry_run": False,
-            "message": f"Started {UPDATER_SERVICE_UNIT} asynchronously.",
-        }
 
     if not shutil.which("systemd-run"):
         raise ApiError(
@@ -2031,7 +2159,7 @@ def cmd_set_master_expose(paths: ApiPaths, expose_raw: str) -> dict[str, Any]:
 
 
 def _classify_log_kind(filename: str) -> str:
-    if filename.startswith("update-"):
+    if filename.startswith(("update-", "vm-update-", "steam-update-", "hoyo-update-")):
         return "update"
     if filename.startswith("refresh-"):
         return "refresh"
@@ -2402,8 +2530,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_val = subparsers.add_parser("validate-times", help="Validate and render schedule update times")
     p_val.add_argument("--times", required=True, help="Comma-separated update times (24h or AM/PM)")
 
+    p_val_int = subparsers.add_parser(
+        "validate-interval", help="Validate and render an interval schedule"
+    )
+    p_val_int.add_argument(
+        "--minutes", required=True, help="Interval in minutes or hours (e.g. 10, 15m, 1h)"
+    )
+
     p_sched = subparsers.add_parser("save-schedule", help="Update schedule config or manage timer unit")
-    p_sched.add_argument("--times", default=None, help="Comma-separated local update times")
+    p_sched.add_argument(
+        "--target",
+        choices=SCHEDULE_TARGETS,
+        default=None,
+        help="Schedule target (vm, steam, hoyo)",
+    )
+    p_sched.add_argument("--times", default=None, help="Comma-separated local VM update times")
+    p_sched.add_argument(
+        "--interval",
+        default=None,
+        help="Check interval for steam or hoyo (e.g. 10, 15m, 1h)",
+    )
     p_sched.add_argument(
         "--auto-refresh-clones",
         default=None,
@@ -2610,6 +2756,8 @@ def dispatch(args: argparse.Namespace, paths: ApiPaths) -> dict[str, Any]:
         return cmd_status(paths)
     if cmd == "validate-times":
         return cmd_validate_times(args.times)
+    if cmd == "validate-interval":
+        return cmd_validate_interval(args.minutes)
     if cmd == "save-schedule":
         return cmd_save_schedule(paths, args)
     if cmd == "save-watcher":

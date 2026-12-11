@@ -2910,6 +2910,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="/tmp/steam_library_updater.lock",
         help="Lock file path to prevent concurrent updater runs.",
     )
+    parser.add_argument(
+        "--changed-exit-code",
+        type=int,
+        default=0,
+        help=(
+            "Exit code to return instead of 0 when updates are applied "
+            "(0 = disabled, or 2..125 excluding 10)."
+        ),
+    )
     return parser
 
 
@@ -2958,6 +2967,15 @@ def _resolve_steamcmd_and_user(
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+
+    if args.changed_exit_code != 0 and (
+        args.changed_exit_code < 2
+        or args.changed_exit_code > 125
+        or args.changed_exit_code == EXIT_OUTDATED_CHECK_ONLY
+    ):
+        parser.error(
+            f"--changed-exit-code must be 0 or between 2 and 125 (excluding {EXIT_OUTDATED_CHECK_ONLY})."
+        )
 
     list_branches_appid: str | None = None
     if args.list_branches_appid is not None:
@@ -3154,7 +3172,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             return EXIT_ERROR
 
-        return EXIT_OK_UPDATED
+        return args.changed_exit_code if (args.changed_exit_code and install_ids is None) else EXIT_OK_UPDATED
 
     except Exception as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)

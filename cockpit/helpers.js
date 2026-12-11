@@ -256,6 +256,75 @@
         return sortedEntries.map(([mm, hours]) => `*-*-* ${hours.join(",")}:${mm}:00`);
     }
 
+    const ALLOWED_UPDATE_INTERVALS_MIN = Object.freeze([
+        5, 10, 15, 20, 30, 60, 120, 180, 240, 360, 480, 720, 1440,
+    ]);
+    const INTERVAL_RE = /^(\d+)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours)?$/i;
+
+    function parseIntervalMinutes(raw) {
+        if (typeof raw === "boolean") {
+            throw new Error(
+                `Invalid update interval '${String(raw)}'. Allowed values (minutes): ${ALLOWED_UPDATE_INTERVALS_MIN.join(", ")}.`
+            );
+        }
+        let minutes;
+        if (typeof raw === "number") {
+            if (!Number.isInteger(raw)) {
+                throw new Error(
+                    `Invalid update interval '${String(raw)}'. Allowed values (minutes): ${ALLOWED_UPDATE_INTERVALS_MIN.join(", ")}.`
+                );
+            }
+            minutes = raw;
+        } else if (typeof raw === "string") {
+            const cleaned = raw.trim();
+            if (!cleaned) {
+                throw new Error(
+                    `Invalid update interval '${raw}'. Allowed values (minutes): ${ALLOWED_UPDATE_INTERVALS_MIN.join(", ")}.`
+                );
+            }
+            const m = INTERVAL_RE.exec(cleaned);
+            if (!m) {
+                throw new Error(
+                    `Invalid update interval '${raw}' (expected e.g. '10', '10m', '1h'). Allowed values (minutes): ${ALLOWED_UPDATE_INTERVALS_MIN.join(", ")}.`
+                );
+            }
+            const num = Number.parseInt(m[1], 10);
+            const unit = (m[2] || "m").toLowerCase();
+            minutes = unit.startsWith("h") ? num * 60 : num;
+        } else {
+            throw new Error(
+                `Invalid update interval '${String(raw)}'. Allowed values (minutes): ${ALLOWED_UPDATE_INTERVALS_MIN.join(", ")}.`
+            );
+        }
+
+        if (!ALLOWED_UPDATE_INTERVALS_MIN.includes(minutes)) {
+            throw new Error(
+                `Unsupported update interval ${minutes} minute(s). Allowed values (minutes): ${ALLOWED_UPDATE_INTERVALS_MIN.join(", ")}.`
+            );
+        }
+        return minutes;
+    }
+
+    function formatSystemdIntervalCalendar(minutes) {
+        const mins = parseIntervalMinutes(minutes);
+        if (mins < 60) {
+            return `*-*-* *:00/${String(mins).padStart(2, "0")}:00`;
+        }
+        if (mins === 1440) {
+            return "*-*-* 00:00:00";
+        }
+        const hours = Math.floor(mins / 60);
+        return `*-*-* 00/${String(hours).padStart(2, "0")}:00:00`;
+    }
+
+    function formatIntervalLabel(minutes) {
+        const mins = parseIntervalMinutes(minutes);
+        if (mins < 60) {
+            return `${mins} min`;
+        }
+        return `${mins / 60} h`;
+    }
+
     function validateWatcherTiming(input) {
         const errors = [];
         const rawDelay = input && input.disconnectDelay;
@@ -722,8 +791,12 @@
     return {
         WATCHER_SLIDER_MIN_SEC,
         WATCHER_SLIDER_MAX_SEC,
+        ALLOWED_UPDATE_INTERVALS_MIN,
         parseScheduleTimes,
         formatSystemdOnCalendar,
+        parseIntervalMinutes,
+        formatSystemdIntervalCalendar,
+        formatIntervalLabel,
         normalizeDurationUnit,
         convertDurationToSeconds,
         splitSecondsForUnitInput,

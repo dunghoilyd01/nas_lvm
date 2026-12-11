@@ -1470,6 +1470,90 @@ class TestSteamLibraryUpdater(unittest.TestCase):
             self.assertEqual(parsed_sec.branch, "secret")
             self.assertEqual(parsed_sec.local_buildid, "90")
 
+    def test_changed_exit_code_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib_dir = root / "SteamLibrary"
+            steamapps = lib_dir / "steamapps"
+            steamapps.mkdir(parents=True)
+            (steamapps / "appmanifest_730.acf").write_text(
+                '"AppState"\n{\n\t"appid"\t\t"730"\n\t"name"\t\t"CS2"\n'
+                '\t"installdir"\t\t"CS2"\n\t"StateFlags"\t\t"4"\n\t"buildid"\t\t"100"\n}\n',
+                encoding="utf-8",
+            )
+
+            steamcmd_root = root / "steamcmd_home"
+            (steamcmd_root / "linux32").mkdir(parents=True)
+            (steamcmd_root / "linux32" / "steamcmd").write_text("", encoding="utf-8")
+            fake_steamcmd = steamcmd_root / "steamcmd.sh"
+            fake_steamcmd.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            fake_steamcmd.chmod(fake_steamcmd.stat().st_mode | stat.S_IXUSR)
+            lock_file = root / "steam.lock"
+
+            for bad in ("1", "10", "126", "-1"):
+                with self.assertRaises(SystemExit) as ctx:
+                    usl.main([str(lib_dir), "--changed-exit-code", bad])
+                self.assertEqual(ctx.exception.code, 2)
+
+            app = usl.parse_manifest_file(steamapps / "appmanifest_730.acf")
+            assert app is not None
+            noop_res = [
+                usl.CheckResult(
+                    app=app,
+                    remote_buildid="100",
+                    source="webapi",
+                    needs_update=False,
+                    reason="up-to-date",
+                )
+            ]
+            with patch.object(usl, "evaluate_updates", return_value=noop_res):
+                rc_noop = usl.main(
+                    [
+                        str(lib_dir),
+                        "--steamcmd",
+                        str(fake_steamcmd),
+                        "--steam-user",
+                        "steamuser",
+                        "--check-method",
+                        "webapi",
+                        "--lock-file",
+                        str(lock_file),
+                        "--changed-exit-code",
+                        "20",
+                    ]
+                )
+            self.assertEqual(rc_noop, usl.EXIT_OK_NO_UPDATES)
+
+            outdated_res = [
+                usl.CheckResult(
+                    app=app,
+                    remote_buildid="200",
+                    source="webapi",
+                    needs_update=True,
+                    reason="buildid 100 -> 200",
+                )
+            ]
+            with (
+                patch.object(usl, "evaluate_updates", return_value=outdated_res),
+                patch.object(usl, "update_outdated_apps", side_effect=lambda **kw: (kw["outdated"], [])),
+            ):
+                rc_updated = usl.main(
+                    [
+                        str(lib_dir),
+                        "--steamcmd",
+                        str(fake_steamcmd),
+                        "--steam-user",
+                        "steamuser",
+                        "--check-method",
+                        "webapi",
+                        "--lock-file",
+                        str(lock_file),
+                        "--changed-exit-code",
+                        "20",
+                    ]
+                )
+            self.assertEqual(rc_updated, 20)
+
 
 if __name__ == "__main__":
     unittest.main()

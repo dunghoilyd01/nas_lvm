@@ -1,33 +1,48 @@
 #!/usr/bin/env bash
-# Install, configure, preview, or remove the automated schedule for NAS Game Auto-Updater.
-# Defaults to 04:00, 06:00, and 08:00 local time and can be customized at install time
-# or anytime after installation.
+# Install, configure, preview, or remove split automated schedules for NAS Game Auto-Updater.
+# Installs three coordinated timers/services sharing /run/lock/nas-game-updater.lock:
+#   - VM / FC Online (nas-game-updater-vm):    daily at 04:00, 06:00, 08:00 local time
+#   - SteamLibrary   (nas-game-updater-steam): every 10 minutes (or chosen interval)
+#   - HoYoPlay       (nas-game-updater-hoyo):  every 10 minutes (or chosen interval)
 #
 # Usage:
-#   sudo ./install_schedule.sh                              # Install & enable systemd timer (04:00,06:00,08:00)
-#   sudo ./install_schedule.sh --times 03:00,06:30,09:00    # Install with custom update times (24h or AM/PM)
-#   sudo ./install_schedule.sh --interactive                # Prompt for update times interactively at install
-#   sudo ./install_schedule.sh --set-times 02:00,05:30      # Update schedule after install (updates config + timer & restarts)
-#   sudo ./install_schedule.sh --update-schedule            # Apply UPDATE_TIMES from config file to systemd timer / cron
-#   ./install_schedule.sh --show-schedule                   # Show active/configured update times and timer status
+#   sudo ./install_schedule.sh                              # Install & enable all 3 systemd timers (migrates legacy timer)
+#   sudo ./install_schedule.sh --vm-times 03:00,06:30,09:00 # Install with custom VM update times (24h or AM/PM)
+#   sudo ./install_schedule.sh --steam-interval 15          # Install with 15m Steam check interval (allowed: 5..1440)
+#   sudo ./install_schedule.sh --hoyo-interval 30           # Install with 30m HoYo check interval (e.g. 5,10,15,20,30,1h..24h)
+#   sudo ./install_schedule.sh --targets steam,hoyo         # Act only on selected targets (vm,steam,hoyo)
+#   sudo ./install_schedule.sh --interactive                # Prompt for VM times and Steam/HoYo intervals interactively
+#   sudo ./install_schedule.sh --set-vm-times 02:00,05:30   # Update VM schedule after install (config + timer & restart)
+#   sudo ./install_schedule.sh --set-steam-interval 15      # Update Steam interval after install (config + timer & restart)
+#   sudo ./install_schedule.sh --set-hoyo-interval 1h       # Update HoYo interval after install (config + timer & restart)
+#   sudo ./install_schedule.sh --update-schedule            # Apply config file schedules to installed systemd timers / cron
+#   ./install_schedule.sh --show-schedule                   # Show active/configured schedules and timer status
 #   sudo ./install_schedule.sh --disable-clone-refresh      # Install with AUTO_REFRESH_CLONES=false
 #   sudo ./install_schedule.sh --enable-clone-refresh       # Install/update with AUTO_REFRESH_CLONES=true
 #   sudo ./install_schedule.sh --auto-refresh-clones false  # Install/update with explicit true|false
 #   sudo ./install_schedule.sh --config-only --disable-clone-refresh
 #                                                           # Create/update only /etc/default/nas-game-updater
 #   ./install_schedule.sh --print                           # Preview config, service, & timer units
-#   sudo ./install_schedule.sh --remove                     # Disable & remove systemd units
-#   sudo ./install_schedule.sh --cron                       # Install root crontab entry instead of systemd
-#   sudo ./install_schedule.sh --cron --set-times 03:00,07:00
-#   ./install_schedule.sh --cron --print                    # Preview root crontab entry
+#   sudo ./install_schedule.sh --remove                     # Disable & remove systemd units (including legacy unit)
+#   sudo ./install_schedule.sh --cron                       # Install root crontab entries instead of systemd
+#   sudo ./install_schedule.sh --cron --set-vm-times 03:00,07:00
+#   ./install_schedule.sh --cron --print                    # Preview root crontab block
 #   sudo ./install_schedule.sh --cron --remove
+#
+# Aliases accepted for compatibility:
+#   --times, -t, --schedule-times   -> same as --vm-times
+#   --set-times                     -> same as --set-vm-times
 #
 # Optional environment overrides:
 #   RUN_AS_USER=""                         # Non-root user (defaults to .env NAS_RUN_AS_USER / auto-detected)
-#   UPDATE_TIMES="04:00,06:00,08:00"       # Comma-separated local update times (24h or AM/PM, e.g. "4AM,6:30AM,8AM")
-#   ON_CALENDAR="*-*-* 04,06,08:00:00"     # Raw systemd OnCalendar override (used if UPDATE_TIMES/--times unset)
-#   CRON_SCHEDULE="0 4,6,8 * * *"          # Raw cron schedule override (used if UPDATE_TIMES/--times unset)
+#   VM_UPDATE_TIMES="04:00,06:00,08:00"    # Comma-separated VM local times (fallback: UPDATE_TIMES)
+#   STEAM_UPDATE_INTERVAL_MIN="10"         # SteamLibrary check interval in minutes (5..1440)
+#   HOYO_UPDATE_INTERVAL_MIN="10"          # HoYoPlay check interval in minutes (5..1440)
+#   ON_CALENDAR="*-*-* 04,06,08:00:00"     # Raw systemd OnCalendar override for VM target only
+#   CRON_SCHEDULE="0 4,6,8 * * *"          # Raw cron schedule override for VM target only
 #   AUTO_REFRESH_CLONES="true"             # Enable/disable post-update idle-clone refresh in config/cron
+#   LOCK_WAIT_SEC="14400"                  # Seconds each timer waits on /run/lock/nas-game-updater.lock
+#   SYSTEMD_DIR="/etc/systemd/system"      # Directory containing systemd unit files
 #   CONFIG_PATH="/etc/default/nas-game-updater"  # Systemd EnvironmentFile path
 #   EXTRA_ARGS=""                          # Extra flags passed to update_all_games.py
 
@@ -39,18 +54,27 @@ COMMON="${SCRIPT_DIR}/nas_common.py"
 SERVING="${SCRIPT_DIR}/clone_serving.py"
 REFRESHER="${SCRIPT_DIR}/refresh_clones.py"
 PYTHON_BIN="${PYTHON_BIN:-$(command -v python3 || echo /usr/bin/python3)}"
-UNIT_NAME="nas-game-updater"
-SERVICE_PATH="${SERVICE_PATH:-/etc/systemd/system/${UNIT_NAME}.service}"
-TIMER_PATH="${TIMER_PATH:-/etc/systemd/system/${UNIT_NAME}.timer}"
-CONFIG_PATH="${CONFIG_PATH:-/etc/default/${UNIT_NAME}}"
+UNIT_PREFIX="nas-game-updater"
+SYSTEMD_DIR="${SYSTEMD_DIR:-/etc/systemd/system}"
+CONFIG_PATH="${CONFIG_PATH:-/etc/default/${UNIT_PREFIX}}"
+LOCK_WAIT_SEC="${LOCK_WAIT_SEC:-14400}"
 
-DEFAULT_UPDATE_TIMES="04:00,06:00,08:00"
+LEGACY_SERVICE_PATH="${SYSTEMD_DIR}/${UNIT_PREFIX}.service"
+LEGACY_TIMER_PATH="${SYSTEMD_DIR}/${UNIT_PREFIX}.timer"
+
+DEFAULT_VM_UPDATE_TIMES="04:00,06:00,08:00"
+DEFAULT_STEAM_INTERVAL_MIN="10"
+DEFAULT_HOYO_INTERVAL_MIN="10"
+ALL_TARGETS=("vm" "steam" "hoyo")
+
 if [[ -z "${RUN_AS_USER:-}" ]]; then
   RUN_AS_USER="$("$PYTHON_BIN" "$COMMON" --default-run-as)"
 fi
 EXTRA_ARGS="${EXTRA_ARGS:-}"
 
-ENV_UPDATE_TIMES="${UPDATE_TIMES:-}"
+ENV_VM_UPDATE_TIMES="${VM_UPDATE_TIMES:-${UPDATE_TIMES:-}}"
+ENV_STEAM_INTERVAL_MIN="${STEAM_UPDATE_INTERVAL_MIN:-}"
+ENV_HOYO_INTERVAL_MIN="${HOYO_UPDATE_INTERVAL_MIN:-}"
 ENV_ON_CALENDAR="${ON_CALENDAR:-}"
 ENV_CRON_SCHEDULE="${CRON_SCHEDULE:-}"
 
@@ -81,6 +105,37 @@ normalize_times() {
   "$PYTHON_BIN" "$COMMON" --normalize-times "$raw"
 }
 
+normalize_interval() {
+  local raw="$1"
+  "$PYTHON_BIN" "$COMMON" --normalize-interval "$raw"
+}
+
+parse_targets() {
+  local raw="$1"
+  "$PYTHON_BIN" - "$raw" <<'PY'
+import sys
+
+raw = sys.argv[1]
+valid = {"vm", "steam", "hoyo"}
+parts = [p.strip().lower() for p in raw.split(",") if p.strip()]
+if not parts:
+    print("Error: --targets requires at least one target (vm, steam, hoyo).", file=sys.stderr)
+    sys.exit(1)
+unknown = sorted(set(parts) - valid)
+if unknown:
+    print(
+        f"Error: Unknown target(s): {', '.join(unknown)}. Valid targets: vm, steam, hoyo.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+deduped = []
+for p in parts:
+    if p not in deduped:
+        deduped.append(p)
+print(" ".join(deduped))
+PY
+}
+
 AUTO_REFRESH_EXPLICIT="false"
 if [[ -n "${AUTO_REFRESH_CLONES:-}" ]]; then
   AUTO_REFRESH_CLONES="$(normalize_bool "$AUTO_REFRESH_CLONES" "AUTO_REFRESH_CLONES")"
@@ -95,9 +150,20 @@ END_MARK="# END nas-game-updater"
 MODE=""
 BACKEND="systemd"
 INTERACTIVE="false"
-CLI_TIMES_SET="false"
-UPDATE_TIMES_EXPLICIT="false"
-UPDATE_TIMES="$DEFAULT_UPDATE_TIMES"
+
+CLI_VM_TIMES_SET="false"
+VM_TIMES_EXPLICIT="false"
+VM_UPDATE_TIMES="$DEFAULT_VM_UPDATE_TIMES"
+
+CLI_STEAM_INTERVAL_SET="false"
+STEAM_INTERVAL_EXPLICIT="false"
+STEAM_INTERVAL_MIN="$DEFAULT_STEAM_INTERVAL_MIN"
+
+CLI_HOYO_INTERVAL_SET="false"
+HOYO_INTERVAL_EXPLICIT="false"
+HOYO_INTERVAL_MIN="$DEFAULT_HOYO_INTERVAL_MIN"
+
+SELECTED_TARGETS=("${ALL_TARGETS[@]}")
 
 set_mode() {
   local next="$1"
@@ -131,38 +197,118 @@ while [[ $# -gt 0 ]]; do
       set_mode "show-schedule" "$1"
       shift
       ;;
-    --times|-t|--schedule-times)
+    --vm-times|--times|-t|--schedule-times)
       if [[ $# -lt 2 ]]; then
         echo "Error: Option '$1' requires a comma-separated list of times (e.g. 04:00,06:00,08:00)." >&2
         exit 1
       fi
-      UPDATE_TIMES="$(normalize_times "$2")"
-      CLI_TIMES_SET="true"
-      UPDATE_TIMES_EXPLICIT="true"
+      VM_UPDATE_TIMES="$(normalize_times "$2")"
+      CLI_VM_TIMES_SET="true"
+      VM_TIMES_EXPLICIT="true"
       shift 2
       ;;
-    --times=*|--schedule-times=*)
-      UPDATE_TIMES="$(normalize_times "${1#*=}")"
-      CLI_TIMES_SET="true"
-      UPDATE_TIMES_EXPLICIT="true"
+    --vm-times=*|--times=*|--schedule-times=*)
+      VM_UPDATE_TIMES="$(normalize_times "${1#*=}")"
+      CLI_VM_TIMES_SET="true"
+      VM_TIMES_EXPLICIT="true"
       shift
       ;;
-    --set-times)
+    --set-vm-times|--set-times)
       if [[ $# -lt 2 ]]; then
         echo "Error: Option '$1' requires a comma-separated list of times (e.g. 04:00,06:00,08:00)." >&2
         exit 1
       fi
       set_mode "update-schedule" "$1"
-      UPDATE_TIMES="$(normalize_times "$2")"
-      CLI_TIMES_SET="true"
-      UPDATE_TIMES_EXPLICIT="true"
+      VM_UPDATE_TIMES="$(normalize_times "$2")"
+      CLI_VM_TIMES_SET="true"
+      VM_TIMES_EXPLICIT="true"
       shift 2
       ;;
-    --set-times=*)
+    --set-vm-times=*|--set-times=*)
       set_mode "update-schedule" "${1%%=*}"
-      UPDATE_TIMES="$(normalize_times "${1#*=}")"
-      CLI_TIMES_SET="true"
-      UPDATE_TIMES_EXPLICIT="true"
+      VM_UPDATE_TIMES="$(normalize_times "${1#*=}")"
+      CLI_VM_TIMES_SET="true"
+      VM_TIMES_EXPLICIT="true"
+      shift
+      ;;
+    --steam-interval)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: Option '$1' requires an interval (e.g. 10, 15m, 1h)." >&2
+        exit 1
+      fi
+      STEAM_INTERVAL_MIN="$(normalize_interval "$2")"
+      CLI_STEAM_INTERVAL_SET="true"
+      STEAM_INTERVAL_EXPLICIT="true"
+      shift 2
+      ;;
+    --steam-interval=*)
+      STEAM_INTERVAL_MIN="$(normalize_interval "${1#*=}")"
+      CLI_STEAM_INTERVAL_SET="true"
+      STEAM_INTERVAL_EXPLICIT="true"
+      shift
+      ;;
+    --set-steam-interval)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: Option '$1' requires an interval (e.g. 10, 15m, 1h)." >&2
+        exit 1
+      fi
+      set_mode "update-schedule" "$1"
+      STEAM_INTERVAL_MIN="$(normalize_interval "$2")"
+      CLI_STEAM_INTERVAL_SET="true"
+      STEAM_INTERVAL_EXPLICIT="true"
+      shift 2
+      ;;
+    --set-steam-interval=*)
+      set_mode "update-schedule" "${1%%=*}"
+      STEAM_INTERVAL_MIN="$(normalize_interval "${1#*=}")"
+      CLI_STEAM_INTERVAL_SET="true"
+      STEAM_INTERVAL_EXPLICIT="true"
+      shift
+      ;;
+    --hoyo-interval)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: Option '$1' requires an interval (e.g. 10, 15m, 1h)." >&2
+        exit 1
+      fi
+      HOYO_INTERVAL_MIN="$(normalize_interval "$2")"
+      CLI_HOYO_INTERVAL_SET="true"
+      HOYO_INTERVAL_EXPLICIT="true"
+      shift 2
+      ;;
+    --hoyo-interval=*)
+      HOYO_INTERVAL_MIN="$(normalize_interval "${1#*=}")"
+      CLI_HOYO_INTERVAL_SET="true"
+      HOYO_INTERVAL_EXPLICIT="true"
+      shift
+      ;;
+    --set-hoyo-interval)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: Option '$1' requires an interval (e.g. 10, 15m, 1h)." >&2
+        exit 1
+      fi
+      set_mode "update-schedule" "$1"
+      HOYO_INTERVAL_MIN="$(normalize_interval "$2")"
+      CLI_HOYO_INTERVAL_SET="true"
+      HOYO_INTERVAL_EXPLICIT="true"
+      shift 2
+      ;;
+    --set-hoyo-interval=*)
+      set_mode "update-schedule" "${1%%=*}"
+      HOYO_INTERVAL_MIN="$(normalize_interval "${1#*=}")"
+      CLI_HOYO_INTERVAL_SET="true"
+      HOYO_INTERVAL_EXPLICIT="true"
+      shift
+      ;;
+    --targets)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: Option '$1' requires a comma-separated list of targets (vm,steam,hoyo)." >&2
+        exit 1
+      fi
+      read -r -a SELECTED_TARGETS <<< "$(parse_targets "$2")"
+      shift 2
+      ;;
+    --targets=*)
+      read -r -a SELECTED_TARGETS <<< "$(parse_targets "${1#*=}")"
       shift
       ;;
     --interactive|-i)
@@ -259,27 +405,63 @@ USE_RAW_ON_CALENDAR="false"
 USE_RAW_CRON_SCHEDULE="false"
 RAW_ON_CALENDAR=""
 RAW_CRON_SCHEDULE=""
-TIMES_SOURCE="default"
+VM_SOURCE="default"
+STEAM_SOURCE="default"
+HOYO_SOURCE="default"
 
-if [[ "$CLI_TIMES_SET" == "true" ]]; then
-  TIMES_SOURCE="cli"
-elif [[ -n "$ENV_UPDATE_TIMES" ]]; then
-  UPDATE_TIMES="$(normalize_times "$ENV_UPDATE_TIMES")"
-  UPDATE_TIMES_EXPLICIT="true"
-  TIMES_SOURCE="env"
+if [[ "$CLI_VM_TIMES_SET" == "true" ]]; then
+  VM_SOURCE="cli"
+elif [[ -n "$ENV_VM_UPDATE_TIMES" ]]; then
+  VM_UPDATE_TIMES="$(normalize_times "$ENV_VM_UPDATE_TIMES")"
+  VM_TIMES_EXPLICIT="true"
+  VM_SOURCE="env"
 elif [[ "$BACKEND" == "systemd" && -n "$ENV_ON_CALENDAR" ]]; then
   USE_RAW_ON_CALENDAR="true"
   RAW_ON_CALENDAR="$ENV_ON_CALENDAR"
-  TIMES_SOURCE="ON_CALENDAR"
+  VM_SOURCE="ON_CALENDAR"
 elif [[ "$BACKEND" == "cron" && -n "$ENV_CRON_SCHEDULE" ]]; then
   USE_RAW_CRON_SCHEDULE="true"
   RAW_CRON_SCHEDULE="$ENV_CRON_SCHEDULE"
-  TIMES_SOURCE="CRON_SCHEDULE"
+  VM_SOURCE="CRON_SCHEDULE"
 elif [[ "$MODE" != "print" && "$MODE" != "remove" && -f "$CONFIG_PATH" ]]; then
-  existing_times="$(read_config_key "$CONFIG_PATH" "UPDATE_TIMES" || true)"
-  if [[ -n "$existing_times" ]]; then
-    UPDATE_TIMES="$(normalize_times "$existing_times")"
-    TIMES_SOURCE="$CONFIG_PATH"
+  existing_vm_times="$(read_config_key "$CONFIG_PATH" "VM_UPDATE_TIMES" || true)"
+  if [[ -n "$existing_vm_times" ]]; then
+    VM_UPDATE_TIMES="$(normalize_times "$existing_vm_times")"
+    VM_SOURCE="$CONFIG_PATH"
+  else
+    legacy_times="$(read_config_key "$CONFIG_PATH" "UPDATE_TIMES" || true)"
+    if [[ -n "$legacy_times" ]]; then
+      VM_UPDATE_TIMES="$(normalize_times "$legacy_times")"
+      VM_SOURCE="${CONFIG_PATH} (UPDATE_TIMES)"
+    fi
+  fi
+fi
+
+if [[ "$CLI_STEAM_INTERVAL_SET" == "true" ]]; then
+  STEAM_SOURCE="cli"
+elif [[ -n "$ENV_STEAM_INTERVAL_MIN" ]]; then
+  STEAM_INTERVAL_MIN="$(normalize_interval "$ENV_STEAM_INTERVAL_MIN")"
+  STEAM_INTERVAL_EXPLICIT="true"
+  STEAM_SOURCE="env"
+elif [[ "$MODE" != "print" && "$MODE" != "remove" && -f "$CONFIG_PATH" ]]; then
+  existing_steam="$(read_config_key "$CONFIG_PATH" "STEAM_UPDATE_INTERVAL_MIN" || true)"
+  if [[ -n "$existing_steam" ]]; then
+    STEAM_INTERVAL_MIN="$(normalize_interval "$existing_steam")"
+    STEAM_SOURCE="$CONFIG_PATH"
+  fi
+fi
+
+if [[ "$CLI_HOYO_INTERVAL_SET" == "true" ]]; then
+  HOYO_SOURCE="cli"
+elif [[ -n "$ENV_HOYO_INTERVAL_MIN" ]]; then
+  HOYO_INTERVAL_MIN="$(normalize_interval "$ENV_HOYO_INTERVAL_MIN")"
+  HOYO_INTERVAL_EXPLICIT="true"
+  HOYO_SOURCE="env"
+elif [[ "$MODE" != "print" && "$MODE" != "remove" && -f "$CONFIG_PATH" ]]; then
+  existing_hoyo="$(read_config_key "$CONFIG_PATH" "HOYO_UPDATE_INTERVAL_MIN" || true)"
+  if [[ -n "$existing_hoyo" ]]; then
+    HOYO_INTERVAL_MIN="$(normalize_interval "$existing_hoyo")"
+    HOYO_SOURCE="$CONFIG_PATH"
   fi
 fi
 
@@ -288,19 +470,45 @@ if [[ "$INTERACTIVE" == "true" ]]; then
     echo "Error: --interactive cannot be combined with '--${MODE}'." >&2
     exit 1
   fi
-  echo "Configure daily local update times (24h like '04:00,06:00,08:00' or AM/PM like '4AM,6AM,8AM')."
+  echo "Configure daily local VM (FC Online) update times (24h like '04:00,06:00,08:00' or AM/PM like '4AM,6AM,8AM')."
   while true; do
-    read -r -p "Update times [${UPDATE_TIMES}]: " user_times || true
-    user_times="${user_times:-$UPDATE_TIMES}"
+    read -r -p "VM update times [${VM_UPDATE_TIMES}]: " user_times || true
+    user_times="${user_times:-$VM_UPDATE_TIMES}"
     if normalized_input="$(normalize_times "$user_times")"; then
-      UPDATE_TIMES="$normalized_input"
-      UPDATE_TIMES_EXPLICIT="true"
+      VM_UPDATE_TIMES="$normalized_input"
+      VM_TIMES_EXPLICIT="true"
       USE_RAW_ON_CALENDAR="false"
       USE_RAW_CRON_SCHEDULE="false"
-      TIMES_SOURCE="interactive"
+      VM_SOURCE="interactive"
       break
     fi
     echo "Please enter valid comma-separated times (e.g. 04:00,06:00,08:00 or 4AM,6:30AM,8AM)." >&2
+  done
+
+  echo "Configure SteamLibrary check interval in minutes (allowed: 5,10,15,20,30,60,120,180,240,360,480,720,1440 or e.g. 1h)."
+  while true; do
+    read -r -p "Steam interval [${STEAM_INTERVAL_MIN}]: " user_steam || true
+    user_steam="${user_steam:-$STEAM_INTERVAL_MIN}"
+    if norm_steam="$(normalize_interval "$user_steam")"; then
+      STEAM_INTERVAL_MIN="$norm_steam"
+      STEAM_INTERVAL_EXPLICIT="true"
+      STEAM_SOURCE="interactive"
+      break
+    fi
+    echo "Please enter a supported interval (e.g. 10, 15, 30, 1h)." >&2
+  done
+
+  echo "Configure HoYoPlay check interval in minutes (allowed: 5,10,15,20,30,60,120,180,240,360,480,720,1440 or e.g. 1h)."
+  while true; do
+    read -r -p "HoYo interval [${HOYO_INTERVAL_MIN}]: " user_hoyo || true
+    user_hoyo="${user_hoyo:-$HOYO_INTERVAL_MIN}"
+    if norm_hoyo="$(normalize_interval "$user_hoyo")"; then
+      HOYO_INTERVAL_MIN="$norm_hoyo"
+      HOYO_INTERVAL_EXPLICIT="true"
+      HOYO_SOURCE="interactive"
+      break
+    fi
+    echo "Please enter a supported interval (e.g. 10, 15, 30, 1h)." >&2
   done
 fi
 
@@ -309,18 +517,54 @@ if [[ -n "$EXTRA_ARGS" ]]; then
   EXTRA_SUFFIX=" ${EXTRA_ARGS}"
 fi
 
+unit_name_for() {
+  printf '%s-%s\n' "$UNIT_PREFIX" "$1"
+}
+
+service_path_for() {
+  printf '%s/%s-%s.service\n' "$SYSTEMD_DIR" "$UNIT_PREFIX" "$1"
+}
+
+timer_path_for() {
+  printf '%s/%s-%s.timer\n' "$SYSTEMD_DIR" "$UNIT_PREFIX" "$1"
+}
+
+target_args_for() {
+  local target="$1"
+  case "$target" in
+    vm)
+      printf '%s\n' "--skip-hoyo --skip-steam --lock-wait ${LOCK_WAIT_SEC} --log-prefix vm-update"
+      ;;
+    steam)
+      printf '%s\n' "--skip-hoyo --skip-fco --refresh-clones-if-changed --lock-wait ${LOCK_WAIT_SEC} --log-prefix steam-update"
+      ;;
+    hoyo)
+      printf '%s\n' "--skip-steam --skip-fco --refresh-clones-if-changed --lock-wait ${LOCK_WAIT_SEC} --log-prefix hoyo-update"
+      ;;
+    *)
+      echo "Error: Unknown target '$target'." >&2
+      return 1
+      ;;
+  esac
+}
+
 render_config() {
   cat <<EOF
-# Configuration for ${UNIT_NAME}.service and ${UNIT_NAME}.timer
-# Loaded automatically by ${UNIT_NAME}.service via EnvironmentFile=-${CONFIG_PATH}.
-# To change AUTO_REFRESH_CLONES, edit and wait for next run (or use install_schedule.sh).
-# To change UPDATE_TIMES after installation, run:
-#   sudo ./install_schedule.sh --set-times 03:00,06:00,09:00
-# or edit UPDATE_TIMES below and run:
+# Configuration for ${UNIT_PREFIX}-{vm,steam,hoyo}.{service,timer}
+# Loaded automatically by each service via EnvironmentFile=-${CONFIG_PATH}.
+# To change schedules after installation, run e.g.:
+#   sudo ./install_schedule.sh --set-vm-times 03:00,06:00,09:00
+#   sudo ./install_schedule.sh --set-steam-interval 15
+#   sudo ./install_schedule.sh --set-hoyo-interval 15
+# or edit values below and run:
 #   sudo ./install_schedule.sh --update-schedule
 
-# Comma-separated local update times (24-hour HH:MM)
-UPDATE_TIMES=${UPDATE_TIMES}
+# Comma-separated local update times for FC Online VM (tiny10) (24-hour HH:MM)
+VM_UPDATE_TIMES=${VM_UPDATE_TIMES}
+
+# SteamLibrary and HoYoPlay check intervals in minutes (5,10,15,20,30,60,120,180,240,360,480,720,1440)
+STEAM_UPDATE_INTERVAL_MIN=${STEAM_INTERVAL_MIN}
+HOYO_UPDATE_INTERVAL_MIN=${HOYO_INTERVAL_MIN}
 
 # Set to true to automatically refresh IDLE LVM/iSCSI thin clones after updates
 # (connected clones are skipped), or false to disable post-update clone refresh.
@@ -332,7 +576,9 @@ upsert_config_keys() {
   local file="$1"
   local tmp_cfg="$2"
   "$PYTHON_BIN" - "$file" "$tmp_cfg" \
-    "UPDATE_TIMES:${UPDATE_TIMES_EXPLICIT}:${UPDATE_TIMES}" \
+    "VM_UPDATE_TIMES:${VM_TIMES_EXPLICIT}:${VM_UPDATE_TIMES}" \
+    "STEAM_UPDATE_INTERVAL_MIN:${STEAM_INTERVAL_EXPLICIT}:${STEAM_INTERVAL_MIN}" \
+    "HOYO_UPDATE_INTERVAL_MIN:${HOYO_INTERVAL_EXPLICIT}:${HOYO_INTERVAL_MIN}" \
     "AUTO_REFRESH_CLONES:${AUTO_REFRESH_EXPLICIT}:${AUTO_REFRESH_CLONES}" <<'PY'
 import re
 import sys
@@ -346,6 +592,8 @@ for item in sys.argv[3:]:
     if explicit == "true":
         updates[key] = val
 
+drop_legacy_update_times = "VM_UPDATE_TIMES" in updates
+
 lines = src_path.read_text(encoding="utf-8", errors="replace").splitlines()
 if not updates:
     dst_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
@@ -357,12 +605,15 @@ out_lines = []
 for line in lines:
     clean = line.rstrip("\r")
     m = key_pattern.match(clean)
-    if m and m.group(1) in updates:
+    if m:
         k = m.group(1)
-        if k not in seen:
-            out_lines.append(f"{k}={updates[k]}")
-            seen.add(k)
-        continue
+        if drop_legacy_update_times and k == "UPDATE_TIMES":
+            continue
+        if k in updates:
+            if k not in seen:
+                out_lines.append(f"{k}={updates[k]}")
+                seen.add(k)
+            continue
     out_lines.append(clean)
 
 for k, v in updates.items():
@@ -379,7 +630,7 @@ sync_config_file() {
 
   if [[ ! -f "$CONFIG_PATH" ]]; then
     mkdir -p "$cfg_dir"
-    tmp_cfg="$(mktemp "${cfg_dir}/.${UNIT_NAME}.XXXXXX")"
+    tmp_cfg="$(mktemp "${cfg_dir}/.${UNIT_PREFIX}.XXXXXX")"
     if ! render_config > "$tmp_cfg"; then
       rm -f "$tmp_cfg"
       echo "Error: Failed to write ${CONFIG_PATH}" >&2
@@ -387,12 +638,12 @@ sync_config_file() {
     fi
     chmod 0644 "$tmp_cfg"
     mv -f "$tmp_cfg" "$CONFIG_PATH"
-    echo "[+] Created ${CONFIG_PATH} (UPDATE_TIMES=${UPDATE_TIMES}, AUTO_REFRESH_CLONES=${AUTO_REFRESH_CLONES})."
+    echo "[+] Created ${CONFIG_PATH} (VM_UPDATE_TIMES=${VM_UPDATE_TIMES}, STEAM_UPDATE_INTERVAL_MIN=${STEAM_INTERVAL_MIN}, HOYO_UPDATE_INTERVAL_MIN=${HOYO_INTERVAL_MIN}, AUTO_REFRESH_CLONES=${AUTO_REFRESH_CLONES})."
     return 0
   fi
 
-  if [[ "$UPDATE_TIMES_EXPLICIT" == "true" || "$AUTO_REFRESH_EXPLICIT" == "true" ]]; then
-    tmp_cfg="$(mktemp "${cfg_dir}/.${UNIT_NAME}.XXXXXX")"
+  if [[ "$VM_TIMES_EXPLICIT" == "true" || "$STEAM_INTERVAL_EXPLICIT" == "true" || "$HOYO_INTERVAL_EXPLICIT" == "true" || "$AUTO_REFRESH_EXPLICIT" == "true" ]]; then
+    tmp_cfg="$(mktemp "${cfg_dir}/.${UNIT_PREFIX}.XXXXXX")"
     if ! upsert_config_keys "$CONFIG_PATH" "$tmp_cfg"; then
       rm -f "$tmp_cfg"
       echo "Error: Failed to update ${CONFIG_PATH}" >&2
@@ -400,30 +651,47 @@ sync_config_file() {
     fi
     chmod 0644 "$tmp_cfg"
     mv -f "$tmp_cfg" "$CONFIG_PATH"
-    local cur_times cur_refresh
-    cur_times="$(read_config_key "$CONFIG_PATH" "UPDATE_TIMES" || true)"
+    local cur_vm cur_steam cur_hoyo cur_refresh
+    cur_vm="$(read_config_key "$CONFIG_PATH" "VM_UPDATE_TIMES" || true)"
+    cur_steam="$(read_config_key "$CONFIG_PATH" "STEAM_UPDATE_INTERVAL_MIN" || true)"
+    cur_hoyo="$(read_config_key "$CONFIG_PATH" "HOYO_UPDATE_INTERVAL_MIN" || true)"
     cur_refresh="$(read_config_key "$CONFIG_PATH" "AUTO_REFRESH_CLONES" || true)"
-    echo "[+] Updated ${CONFIG_PATH} (UPDATE_TIMES=${cur_times:-$UPDATE_TIMES}, AUTO_REFRESH_CLONES=${cur_refresh:-$AUTO_REFRESH_CLONES})."
+    echo "[+] Updated ${CONFIG_PATH} (VM_UPDATE_TIMES=${cur_vm:-$VM_UPDATE_TIMES}, STEAM_UPDATE_INTERVAL_MIN=${cur_steam:-$STEAM_INTERVAL_MIN}, HOYO_UPDATE_INTERVAL_MIN=${cur_hoyo:-$HOYO_INTERVAL_MIN}, AUTO_REFRESH_CLONES=${cur_refresh:-$AUTO_REFRESH_CLONES})."
     return 0
   fi
 
-  local existing_val existing_times
+  local existing_val existing_vm
   existing_val="$(read_config_key "$CONFIG_PATH" "AUTO_REFRESH_CLONES" || true)"
-  existing_times="$(read_config_key "$CONFIG_PATH" "UPDATE_TIMES" || true)"
+  existing_vm="$(read_config_key "$CONFIG_PATH" "VM_UPDATE_TIMES" || read_config_key "$CONFIG_PATH" "UPDATE_TIMES" || true)"
   if [[ -n "$existing_val" ]]; then
     if ! normalize_bool "$existing_val" "$CONFIG_PATH" >/dev/null 2>&1; then
       echo "Warning: ${CONFIG_PATH} has invalid AUTO_REFRESH_CLONES='${existing_val}' (expected true/false)." >&2
     fi
-    echo "[*] Kept existing ${CONFIG_PATH} (UPDATE_TIMES=${existing_times:-$UPDATE_TIMES}, AUTO_REFRESH_CLONES=${existing_val})."
+    echo "[*] Kept existing ${CONFIG_PATH} (VM=${existing_vm:-$VM_UPDATE_TIMES}, STEAM=${STEAM_INTERVAL_MIN}m, HOYO=${HOYO_INTERVAL_MIN}m, AUTO_REFRESH_CLONES=${existing_val})."
   else
-    echo "[*] Kept existing ${CONFIG_PATH} (UPDATE_TIMES=${existing_times:-$UPDATE_TIMES}, AUTO_REFRESH_CLONES unset; defaults to true)."
+    echo "[*] Kept existing ${CONFIG_PATH} (VM=${existing_vm:-$VM_UPDATE_TIMES}, STEAM=${STEAM_INTERVAL_MIN}m, HOYO=${HOYO_INTERVAL_MIN}m, AUTO_REFRESH_CLONES unset; defaults to true)."
   fi
 }
 
 render_service() {
+  local target="$1"
+  local desc args
+  case "$target" in
+    vm)
+      desc="NAS Game Auto-Updater (FC Online VM / tiny10)"
+      ;;
+    steam)
+      desc="NAS Game Auto-Updater (SteamLibrary)"
+      ;;
+    hoyo)
+      desc="NAS Game Auto-Updater (HoYoPlay)"
+      ;;
+  esac
+  args="$(target_args_for "$target")"
+
   cat <<EOF
 [Unit]
-Description=NAS Game Auto-Updater (HoYoPlay + SteamLibrary + FC Online)
+Description=${desc}
 After=network-online.target local-fs.target
 Wants=network-online.target
 
@@ -435,7 +703,7 @@ Environment="PYTHONDONTWRITEBYTECODE=1"
 Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/snap/bin"
 EnvironmentFile=-${SCRIPT_DIR}/.env
 EnvironmentFile=-${CONFIG_PATH}
-ExecStart=${PYTHON_BIN} ${ORCHESTRATOR} --run-as ${RUN_AS_USER}${EXTRA_SUFFIX}
+ExecStart=${PYTHON_BIN} ${ORCHESTRATOR} ${args} --run-as ${RUN_AS_USER}${EXTRA_SUFFIX}
 TimeoutStartSec=infinity
 StandardOutput=journal
 StandardError=journal
@@ -443,23 +711,39 @@ EOF
 }
 
 render_timer() {
+  local target="$1"
+  local desc=""
   local cal_lines=""
-  if [[ "$USE_RAW_ON_CALENDAR" == "true" ]]; then
-    cal_lines="OnCalendar=${RAW_ON_CALENDAR}"
-  else
-    local expr
-    while IFS= read -r expr; do
-      [[ -n "$expr" ]] || continue
-      if [[ -n "$cal_lines" ]]; then
-        cal_lines+=$'\n'
+
+  case "$target" in
+    vm)
+      desc="Run NAS VM (FC Online) Auto-Updater at ${VM_UPDATE_TIMES} local time"
+      if [[ "$USE_RAW_ON_CALENDAR" == "true" ]]; then
+        cal_lines="OnCalendar=${RAW_ON_CALENDAR}"
+      else
+        local expr
+        while IFS= read -r expr; do
+          [[ -n "$expr" ]] || continue
+          if [[ -n "$cal_lines" ]]; then
+            cal_lines+=$'\n'
+          fi
+          cal_lines+="OnCalendar=${expr}"
+        done < <("$PYTHON_BIN" "$COMMON" --systemd-calendar "$VM_UPDATE_TIMES")
       fi
-      cal_lines+="OnCalendar=${expr}"
-    done < <("$PYTHON_BIN" "$COMMON" --systemd-calendar "$UPDATE_TIMES")
-  fi
+      ;;
+    steam)
+      desc="Run NAS SteamLibrary Auto-Updater every ${STEAM_INTERVAL_MIN} minute(s)"
+      cal_lines="OnCalendar=$("$PYTHON_BIN" "$COMMON" --systemd-interval-calendar "$STEAM_INTERVAL_MIN")"
+      ;;
+    hoyo)
+      desc="Run NAS HoYoPlay Auto-Updater every ${HOYO_INTERVAL_MIN} minute(s)"
+      cal_lines="OnCalendar=$("$PYTHON_BIN" "$COMMON" --systemd-interval-calendar "$HOYO_INTERVAL_MIN")"
+      ;;
+  esac
 
   cat <<EOF
 [Unit]
-Description=Run NAS Game Auto-Updater at ${UPDATE_TIMES} local time
+Description=${desc}
 
 [Timer]
 ${cal_lines}
@@ -487,22 +771,34 @@ render_cron_block() {
   cron_auto_refresh="$AUTO_REFRESH_CLONES"
 
   local cron_lines=""
-  if [[ "$USE_RAW_CRON_SCHEDULE" == "true" ]]; then
-    cron_lines="${RAW_CRON_SCHEDULE} PYTHONDONTWRITEBYTECODE=1 AUTO_REFRESH_CLONES=${cron_auto_refresh} ${q_py} ${q_orch} --run-as ${q_user}${extra_cron}"
-  else
-    local sched
-    while IFS= read -r sched; do
-      [[ -n "$sched" ]] || continue
-      if [[ -n "$cron_lines" ]]; then
-        cron_lines+=$'\n'
+  local t sched args
+  for t in "${SELECTED_TARGETS[@]}"; do
+    args="$(target_args_for "$t")"
+    if [[ "$t" == "vm" ]]; then
+      if [[ "$USE_RAW_CRON_SCHEDULE" == "true" ]]; then
+        [[ -n "$cron_lines" ]] && cron_lines+=$'\n'
+        cron_lines+="${RAW_CRON_SCHEDULE} PYTHONDONTWRITEBYTECODE=1 AUTO_REFRESH_CLONES=${cron_auto_refresh} ${q_py} ${q_orch} ${args} --run-as ${q_user}${extra_cron}"
+      else
+        while IFS= read -r sched; do
+          [[ -n "$sched" ]] || continue
+          [[ -n "$cron_lines" ]] && cron_lines+=$'\n'
+          cron_lines+="${sched} PYTHONDONTWRITEBYTECODE=1 AUTO_REFRESH_CLONES=${cron_auto_refresh} ${q_py} ${q_orch} ${args} --run-as ${q_user}${extra_cron}"
+        done < <("$PYTHON_BIN" "$COMMON" --cron-schedules "$VM_UPDATE_TIMES")
       fi
-      cron_lines+="${sched} PYTHONDONTWRITEBYTECODE=1 AUTO_REFRESH_CLONES=${cron_auto_refresh} ${q_py} ${q_orch} --run-as ${q_user}${extra_cron}"
-    done < <("$PYTHON_BIN" "$COMMON" --cron-schedules "$UPDATE_TIMES")
-  fi
+    elif [[ "$t" == "steam" ]]; then
+      sched="$("$PYTHON_BIN" "$COMMON" --cron-interval "$STEAM_INTERVAL_MIN")"
+      [[ -n "$cron_lines" ]] && cron_lines+=$'\n'
+      cron_lines+="${sched} PYTHONDONTWRITEBYTECODE=1 AUTO_REFRESH_CLONES=${cron_auto_refresh} ${q_py} ${q_orch} ${args} --run-as ${q_user}${extra_cron}"
+    elif [[ "$t" == "hoyo" ]]; then
+      sched="$("$PYTHON_BIN" "$COMMON" --cron-interval "$HOYO_INTERVAL_MIN")"
+      [[ -n "$cron_lines" ]] && cron_lines+=$'\n'
+      cron_lines+="${sched} PYTHONDONTWRITEBYTECODE=1 AUTO_REFRESH_CLONES=${cron_auto_refresh} ${q_py} ${q_orch} ${args} --run-as ${q_user}${extra_cron}"
+    fi
+  done
 
   cat <<EOF
 ${BEGIN_MARK}
-# Update HoYo, Steam, FCO (tiny10) and refresh idle LVM/iSCSI clones at ${UPDATE_TIMES} local time
+# Split NAS updater schedules: VM (${VM_UPDATE_TIMES}), Steam (every ${STEAM_INTERVAL_MIN}m), HoYo (every ${HOYO_INTERVAL_MIN}m)
 ${cron_lines}
 ${END_MARK}
 EOF
@@ -563,16 +859,30 @@ make_executable_if_writable() {
   done
 }
 
+remove_legacy_units() {
+  if [[ -f "$LEGACY_TIMER_PATH" || -f "$LEGACY_SERVICE_PATH" ]]; then
+    ensure_path_writable "$LEGACY_SERVICE_PATH"
+    ensure_path_writable "$LEGACY_TIMER_PATH"
+    systemctl disable --now "${UNIT_PREFIX}.timer" 2>/dev/null || true
+    rm -f "$LEGACY_SERVICE_PATH" "$LEGACY_TIMER_PATH"
+    echo "[*] Migrated and removed legacy ${UNIT_PREFIX}.service and ${UNIT_PREFIX}.timer."
+    return 0
+  fi
+  return 1
+}
+
 if [[ "$MODE" == "print" ]]; then
   if [[ "$BACKEND" == "systemd" ]]; then
     echo "# --- ${CONFIG_PATH} ---"
     render_config
-    echo ""
-    echo "# --- ${SERVICE_PATH} ---"
-    render_service
-    echo ""
-    echo "# --- ${TIMER_PATH} ---"
-    render_timer
+    for t in "${SELECTED_TARGETS[@]}"; do
+      echo ""
+      echo "# --- $(service_path_for "$t") ---"
+      render_service "$t"
+      echo ""
+      echo "# --- $(timer_path_for "$t") ---"
+      render_timer "$t"
+    done
   else
     render_cron_block
   fi
@@ -580,29 +890,44 @@ if [[ "$MODE" == "print" ]]; then
 fi
 
 if [[ "$MODE" == "show-schedule" ]]; then
-  echo "Configured update times (local): ${UPDATE_TIMES} (source: ${TIMES_SOURCE})"
-  echo ""
-  echo "Systemd OnCalendar:"
+  echo "Configured schedules (local):"
+  echo "  VM (FC Online): ${VM_UPDATE_TIMES} (source: ${VM_SOURCE})"
   if [[ "$USE_RAW_ON_CALENDAR" == "true" ]]; then
-    echo "  OnCalendar=${RAW_ON_CALENDAR}"
+    echo "    OnCalendar=${RAW_ON_CALENDAR}"
   else
     while IFS= read -r expr; do
-      [[ -n "$expr" ]] && echo "  OnCalendar=${expr}"
-    done < <("$PYTHON_BIN" "$COMMON" --systemd-calendar "$UPDATE_TIMES")
+      [[ -n "$expr" ]] && echo "    OnCalendar=${expr}"
+    done < <("$PYTHON_BIN" "$COMMON" --systemd-calendar "$VM_UPDATE_TIMES")
   fi
-  echo ""
-  echo "Cron schedule:"
   if [[ "$USE_RAW_CRON_SCHEDULE" == "true" ]]; then
-    echo "  ${RAW_CRON_SCHEDULE}"
+    echo "    Cron: ${RAW_CRON_SCHEDULE}"
   else
     while IFS= read -r sched; do
-      [[ -n "$sched" ]] && echo "  ${sched}"
-    done < <("$PYTHON_BIN" "$COMMON" --cron-schedules "$UPDATE_TIMES")
+      [[ -n "$sched" ]] && echo "    Cron: ${sched}"
+    done < <("$PYTHON_BIN" "$COMMON" --cron-schedules "$VM_UPDATE_TIMES")
   fi
-  if command -v systemctl >/dev/null 2>&1 && [[ -f "$TIMER_PATH" ]]; then
-    echo ""
-    echo "Systemd timer status:"
-    systemctl list-timers "${UNIT_NAME}.timer" --no-pager || true
+
+  echo "  SteamLibrary:   every ${STEAM_INTERVAL_MIN} minute(s) (source: ${STEAM_SOURCE})"
+  echo "    OnCalendar=$("$PYTHON_BIN" "$COMMON" --systemd-interval-calendar "$STEAM_INTERVAL_MIN")"
+  echo "    Cron: $("$PYTHON_BIN" "$COMMON" --cron-interval "$STEAM_INTERVAL_MIN")"
+
+  echo "  HoYoPlay:       every ${HOYO_INTERVAL_MIN} minute(s) (source: ${HOYO_SOURCE})"
+  echo "    OnCalendar=$("$PYTHON_BIN" "$COMMON" --systemd-interval-calendar "$HOYO_INTERVAL_MIN")"
+  echo "    Cron: $("$PYTHON_BIN" "$COMMON" --cron-interval "$HOYO_INTERVAL_MIN")"
+
+  if command -v systemctl >/dev/null 2>&1; then
+    local_any_timer="false"
+    for t in "${ALL_TARGETS[@]}"; do
+      if [[ -f "$(timer_path_for "$t")" ]]; then
+        local_any_timer="true"
+        break
+      fi
+    done
+    if [[ "$local_any_timer" == "true" ]]; then
+      echo ""
+      echo "Systemd timer status:"
+      systemctl list-timers "${UNIT_PREFIX}-*.timer" --no-pager || true
+    fi
   fi
   exit 0
 fi
@@ -610,25 +935,40 @@ fi
 if [[ "$MODE" == "config-only" ]]; then
   ensure_path_writable "$CONFIG_PATH"
   sync_config_file
-  if [[ -f "$SERVICE_PATH" ]] && ! grep -q 'EnvironmentFile=' "$SERVICE_PATH" 2>/dev/null; then
-    echo "Warning: ${SERVICE_PATH} does not reference EnvironmentFile=. Run 'sudo $0' once to update the systemd unit." >&2
-  fi
-  if [[ "$UPDATE_TIMES_EXPLICIT" == "true" ]]; then
-    echo "[*] Note: UPDATE_TIMES in ${CONFIG_PATH} updated. Apply to systemd timer anytime with: sudo $0 --update-schedule"
+  for t in "${SELECTED_TARGETS[@]}"; do
+    svc="$(service_path_for "$t")"
+    if [[ -f "$svc" ]] && ! grep -q 'EnvironmentFile=' "$svc" 2>/dev/null; then
+      echo "Warning: ${svc} does not reference EnvironmentFile=. Run 'sudo $0' once to update systemd units." >&2
+    fi
+  done
+  if [[ "$VM_TIMES_EXPLICIT" == "true" || "$STEAM_INTERVAL_EXPLICIT" == "true" || "$HOYO_INTERVAL_EXPLICIT" == "true" ]]; then
+    echo "[*] Note: Schedule settings in ${CONFIG_PATH} updated. Apply to systemd timers anytime with: sudo $0 --update-schedule"
   else
-    echo "[*] Changes take effect on the next scheduled or manual ${UNIT_NAME}.service run (no daemon-reload required)."
+    echo "[*] Changes take effect on the next scheduled or manual ${UNIT_PREFIX}-*.service run (no daemon-reload required)."
   fi
   exit 0
 fi
 
 if [[ "$BACKEND" == "systemd" ]]; then
   if [[ "$MODE" == "remove" ]]; then
-    ensure_path_writable "$SERVICE_PATH"
-    ensure_path_writable "$TIMER_PATH"
-    systemctl disable --now "${UNIT_NAME}.timer" 2>/dev/null || true
-    rm -f "$SERVICE_PATH" "$TIMER_PATH"
+    removed_any="false"
+    for t in "${SELECTED_TARGETS[@]}"; do
+      svc="$(service_path_for "$t")"
+      tmr="$(timer_path_for "$t")"
+      unit="$(unit_name_for "$t")"
+      ensure_path_writable "$svc"
+      ensure_path_writable "$tmr"
+      if [[ -f "$svc" || -f "$tmr" ]]; then
+        removed_any="true"
+      fi
+      systemctl disable --now "${unit}.timer" 2>/dev/null || true
+      rm -f "$svc" "$tmr"
+      echo "[+] Removed ${unit}.service and ${unit}.timer."
+    done
+    if remove_legacy_units; then
+      removed_any="true"
+    fi
     systemctl daemon-reload
-    echo "[+] Removed ${UNIT_NAME}.service and ${UNIT_NAME}.timer."
     if [[ -f "$CONFIG_PATH" ]]; then
       echo "[*] Kept config file ${CONFIG_PATH} (remove manually if no longer needed)."
     fi
@@ -636,52 +976,87 @@ if [[ "$BACKEND" == "systemd" ]]; then
   fi
 
   if [[ "$MODE" == "update-schedule" ]]; then
-    if [[ ! -f "$TIMER_PATH" ]]; then
-      echo "Error: Timer unit ${TIMER_PATH} is not installed yet. Run 'sudo $0' first." >&2
+    installed_targets=()
+    for t in "${SELECTED_TARGETS[@]}"; do
+      if [[ -f "$(timer_path_for "$t")" ]]; then
+        installed_targets+=("$t")
+      fi
+    done
+    if [[ ${#installed_targets[@]} -eq 0 ]]; then
+      echo "Error: No selected timer units are installed in ${SYSTEMD_DIR} yet. Run 'sudo $0' first." >&2
       exit 1
     fi
+
     ensure_path_writable "$CONFIG_PATH"
-    ensure_path_writable "$TIMER_PATH"
+    for t in "${installed_targets[@]}"; do
+      ensure_path_writable "$(timer_path_for "$t")"
+    done
     sync_config_file
-    render_timer > "$TIMER_PATH"
-    chmod 0644 "$TIMER_PATH"
+
+    for t in "${installed_targets[@]}"; do
+      tmr="$(timer_path_for "$t")"
+      render_timer "$t" > "$tmr"
+      chmod 0644 "$tmr"
+    done
     systemctl daemon-reload
-    if systemctl is-enabled --quiet "${UNIT_NAME}.timer" 2>/dev/null || systemctl is-active --quiet "${UNIT_NAME}.timer" 2>/dev/null; then
-      systemctl restart "${UNIT_NAME}.timer"
-    fi
-    echo "[+] Updated ${TIMER_PATH} schedule to: ${UPDATE_TIMES} local time."
-    systemctl list-timers "${UNIT_NAME}.timer" --no-pager || true
+
+    for t in "${installed_targets[@]}"; do
+      unit="$(unit_name_for "$t")"
+      if systemctl is-enabled --quiet "${unit}.timer" 2>/dev/null || systemctl is-active --quiet "${unit}.timer" 2>/dev/null; then
+        systemctl restart "${unit}.timer"
+      fi
+    done
+
+    echo "[+] Updated timer schedule(s) for: ${installed_targets[*]}."
+    systemctl list-timers "${UNIT_PREFIX}-*.timer" --no-pager || true
     exit 0
   fi
 
   # MODE == "install"
   ensure_path_writable "$CONFIG_PATH"
-  ensure_path_writable "$SERVICE_PATH"
-  ensure_path_writable "$TIMER_PATH"
+  for t in "${SELECTED_TARGETS[@]}"; do
+    ensure_path_writable "$(service_path_for "$t")"
+    ensure_path_writable "$(timer_path_for "$t")"
+  done
   make_executable_if_writable "$ORCHESTRATOR" "$COMMON" "$SERVING" "$REFRESHER"
   sync_config_file
-  mkdir -p "$(dirname "$SERVICE_PATH")" "$(dirname "$TIMER_PATH")"
-  render_service > "$SERVICE_PATH"
-  render_timer > "$TIMER_PATH"
-  chmod 0644 "$SERVICE_PATH" "$TIMER_PATH"
+
+  mkdir -p "$SYSTEMD_DIR"
+  remove_legacy_units || true
+
+  was_active_list=()
+  for t in "${SELECTED_TARGETS[@]}"; do
+    unit="$(unit_name_for "$t")"
+    if systemctl is-active --quiet "${unit}.timer" 2>/dev/null; then
+      was_active_list+=("$t")
+    fi
+    svc="$(service_path_for "$t")"
+    tmr="$(timer_path_for "$t")"
+    render_service "$t" > "$svc"
+    render_timer "$t" > "$tmr"
+    chmod 0644 "$svc" "$tmr"
+  done
 
   systemctl daemon-reload
-  was_active="false"
-  if systemctl is-active --quiet "${UNIT_NAME}.timer" 2>/dev/null; then
-    was_active="true"
-  fi
-  systemctl enable --now "${UNIT_NAME}.timer"
-  if [[ "$was_active" == "true" ]]; then
-    systemctl restart "${UNIT_NAME}.timer"
-  fi
+  for t in "${SELECTED_TARGETS[@]}"; do
+    unit="$(unit_name_for "$t")"
+    systemctl enable --now "${unit}.timer"
+    for active_t in "${was_active_list[@]+"${was_active_list[@]}"}"; do
+      if [[ "$active_t" == "$t" ]]; then
+        systemctl restart "${unit}.timer"
+        break
+      fi
+    done
+  done
 
-  echo "[+] Installed and enabled ${UNIT_NAME}.timer (${UPDATE_TIMES} local time)."
+  echo "[+] Installed and enabled timers for: ${SELECTED_TARGETS[*]}."
   echo "[*] Config file:   ${CONFIG_PATH}"
-  echo "[*] Change times:  sudo $0 --set-times <times> (e.g. 03:00,06:00,09:00)"
-  echo "[*] Toggle clones: sudo $0 --disable-clone-refresh --config-only | --enable-clone-refresh --config-only"
+  echo "[*] VM schedule:   ${VM_UPDATE_TIMES} local time"
+  echo "[*] Steam interval: every ${STEAM_INTERVAL_MIN} minute(s)"
+  echo "[*] HoYo interval:  every ${HOYO_INTERVAL_MIN} minute(s)"
   echo "[*] Verify NAS timezone with: timedatectl"
   echo "[*] Next scheduled runs:"
-  systemctl list-timers "${UNIT_NAME}.timer" --no-pager || true
+  systemctl list-timers "${UNIT_PREFIX}-*.timer" --no-pager || true
   exit 0
 fi
 
@@ -700,13 +1075,12 @@ if [[ "$MODE" == "remove" ]]; then
   else
     printf '%s\n' "$UPDATED" | crontab -
   fi
-  echo "[+] Removed ${UNIT_NAME} entry from root crontab."
+  echo "[+] Removed ${UNIT_PREFIX} entry from root crontab."
   exit 0
 fi
 
 CURRENT="$(crontab -l 2>/dev/null || true)"
 if [[ "$MODE" == "update-schedule" && "$AUTO_REFRESH_EXPLICIT" == "false" ]]; then
-  # Preserve existing AUTO_REFRESH_CLONES setting inside the managed cron block if present
   existing_cron_refresh="$("$PYTHON_BIN" -c '
 import re, sys
 begin, end = sys.argv[1], sys.argv[2]
@@ -738,8 +1112,8 @@ else
   printf '%s\n' "$BLOCK" | crontab -
 fi
 if [[ "$MODE" == "update-schedule" ]]; then
-  echo "[+] Updated ${UNIT_NAME} root crontab schedule (${UPDATE_TIMES} local time)."
+  echo "[+] Updated ${UNIT_PREFIX} root crontab schedule."
 else
-  echo "[+] Installed ${UNIT_NAME} entry into root crontab (${UPDATE_TIMES} local time)."
+  echo "[+] Installed ${UNIT_PREFIX} entries into root crontab."
 fi
 printf '%s\n' "$BLOCK"

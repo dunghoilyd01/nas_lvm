@@ -355,6 +355,73 @@
           <div id="steam-status-notice" class="log-status-bar muted" hidden></div>
         </article>
 
+        <article class="card card-full">
+          <div class="card-header">
+            <div>
+              <h2>Automatic Update Schedule</h2>
+              <p class="helper-text">Configures <code>nas-game-updater-steam.timer</code> via <code>/etc/default/nas-game-updater</code>.</p>
+            </div>
+            <div class="pill-group">
+              <span id="steam-sched-dirty-badge" class="pill pill-warn" hidden>Unsaved changes</span>
+              <span id="steam-sched-active-badge" class="pill pill-neutral">-</span>
+              <span id="steam-sched-enabled-badge" class="pill pill-neutral">-</span>
+            </div>
+          </div>
+          <div class="card-body">
+            <div class="cards-grid cards-grid-2">
+              <div class="form-row">
+                <label for="steam-sched-interval" class="form-label">Check &amp; Update Interval</label>
+                <select id="steam-sched-interval" class="form-control">
+                  <option value="5">5 min</option>
+                  <option value="10" selected>10 min (default)</option>
+                  <option value="15">15 min</option>
+                  <option value="20">20 min</option>
+                  <option value="30">30 min</option>
+                  <option value="60">1 h</option>
+                  <option value="120">2 h</option>
+                  <option value="180">3 h</option>
+                  <option value="240">4 h</option>
+                  <option value="360">6 h</option>
+                  <option value="480">8 h</option>
+                  <option value="720">12 h</option>
+                  <option value="1440">24 h</option>
+                </select>
+                <span class="form-label">Systemd <code>OnCalendar=</code></span>
+                <pre id="steam-sched-oncalendar" class="code-preview">OnCalendar=*-*-* *:00/10:00</pre>
+                <p class="helper-text">Idle PC clones refresh only when updates were applied (follows <code>AUTO_REFRESH_CLONES</code>).</p>
+              </div>
+              <dl class="kv-list">
+                <div class="kv-row">
+                  <dt>Next Scheduled Run</dt>
+                  <dd id="steam-sched-next">-</dd>
+                </div>
+                <div class="kv-row">
+                  <dt>Last Trigger</dt>
+                  <dd id="steam-sched-last">-</dd>
+                </div>
+                <div class="kv-row">
+                  <dt>Last Service Result</dt>
+                  <dd id="steam-sched-result">-</dd>
+                </div>
+              </dl>
+            </div>
+            <div class="btn-row">
+              <button id="btn-steam-sched-save" type="button" class="btn btn-primary">
+                Save Schedule
+              </button>
+              <button id="btn-steam-sched-install" type="button" class="btn btn-secondary">
+                Install &amp; Enable Timer
+              </button>
+              <button id="btn-steam-sched-toggle" type="button" class="btn btn-secondary">
+                Disable Timer
+              </button>
+              <button id="btn-steam-sched-reset" type="button" class="btn btn-ghost">
+                Reset
+              </button>
+            </div>
+          </div>
+        </article>
+
         <div class="cards-grid cards-grid-2">
           <article class="card">
             <div class="card-header">
@@ -571,6 +638,73 @@
         <article class="card card-full">
           <div class="card-header">
             <div>
+              <h2>Automatic Update Schedule</h2>
+              <p class="helper-text">Configures <code>nas-game-updater-hoyo.timer</code> via <code>/etc/default/nas-game-updater</code>.</p>
+            </div>
+            <div class="pill-group">
+              <span id="hoyo-sched-dirty-badge" class="pill pill-warn" hidden>Unsaved changes</span>
+              <span id="hoyo-sched-active-badge" class="pill pill-neutral">-</span>
+              <span id="hoyo-sched-enabled-badge" class="pill pill-neutral">-</span>
+            </div>
+          </div>
+          <div class="card-body">
+            <div class="cards-grid cards-grid-2">
+              <div class="form-row">
+                <label for="hoyo-sched-interval" class="form-label">Check &amp; Update Interval</label>
+                <select id="hoyo-sched-interval" class="form-control">
+                  <option value="5">5 min</option>
+                  <option value="10" selected>10 min (default)</option>
+                  <option value="15">15 min</option>
+                  <option value="20">20 min</option>
+                  <option value="30">30 min</option>
+                  <option value="60">1 h</option>
+                  <option value="120">2 h</option>
+                  <option value="180">3 h</option>
+                  <option value="240">4 h</option>
+                  <option value="360">6 h</option>
+                  <option value="480">8 h</option>
+                  <option value="720">12 h</option>
+                  <option value="1440">24 h</option>
+                </select>
+                <span class="form-label">Systemd <code>OnCalendar=</code></span>
+                <pre id="hoyo-sched-oncalendar" class="code-preview">OnCalendar=*-*-* *:00/10:00</pre>
+                <p class="helper-text">Idle PC clones refresh only when updates were applied (follows <code>AUTO_REFRESH_CLONES</code>).</p>
+              </div>
+              <dl class="kv-list">
+                <div class="kv-row">
+                  <dt>Next Scheduled Run</dt>
+                  <dd id="hoyo-sched-next">-</dd>
+                </div>
+                <div class="kv-row">
+                  <dt>Last Trigger</dt>
+                  <dd id="hoyo-sched-last">-</dd>
+                </div>
+                <div class="kv-row">
+                  <dt>Last Service Result</dt>
+                  <dd id="hoyo-sched-result">-</dd>
+                </div>
+              </dl>
+            </div>
+            <div class="btn-row">
+              <button id="btn-hoyo-sched-save" type="button" class="btn btn-primary">
+                Save Schedule
+              </button>
+              <button id="btn-hoyo-sched-install" type="button" class="btn btn-secondary">
+                Install &amp; Enable Timer
+              </button>
+              <button id="btn-hoyo-sched-toggle" type="button" class="btn btn-secondary">
+                Disable Timer
+              </button>
+              <button id="btn-hoyo-sched-reset" type="button" class="btn btn-ghost">
+                Reset
+              </button>
+            </div>
+          </div>
+        </article>
+
+        <article class="card card-full">
+          <div class="card-header">
+            <div>
               <h2>HoYoPlay Games</h2>
               <p class="helper-text">Manage HoYoPlay titles and voice packs in <code>hoyo/</code> via Sophon.</p>
             </div>
@@ -699,6 +833,87 @@
         <article class="card card-full">
           <div class="card-header">
             <div>
+              <h2>Update Schedule (Times)</h2>
+              <p class="helper-text">Configures <code>nas-game-updater-vm.timer</code> via <code>/etc/default/nas-game-updater</code>.</p>
+            </div>
+            <div class="pill-group">
+              <span id="sched-dirty-badge" class="pill pill-warn" hidden>Unsaved changes</span>
+              <span id="vm-sched-active-badge" class="pill pill-neutral">-</span>
+              <span id="vm-sched-enabled-badge" class="pill pill-neutral">-</span>
+            </div>
+          </div>
+          <div class="card-body">
+            <div class="cards-grid cards-grid-2">
+              <div class="form-row">
+                <span class="form-label">Configured Update Times (<span id="sched-tz-note">-</span>)</span>
+                <div id="sched-chips" class="chips-editor" aria-live="polite"></div>
+
+                <label for="sched-time-picker" class="form-label">Add Single Time</label>
+                <div class="inline-input-row">
+                  <input id="sched-time-picker" type="time" class="form-control" value="04:00">
+                  <button id="btn-sched-add-time" type="button" class="btn btn-secondary">
+                    Add Time
+                  </button>
+                </div>
+
+                <label for="sched-times-input" class="form-label">Comma-Separated Times (24h or AM/PM)</label>
+                <div class="inline-input-row">
+                  <input
+                    id="sched-times-input"
+                    type="text"
+                    class="form-control"
+                    placeholder="04:00,06:00,08:00 or 4AM,6:30AM,8AM"
+                  >
+                  <button id="btn-sched-apply-input" type="button" class="btn btn-secondary">
+                    Apply Input
+                  </button>
+                  <button id="btn-sched-default-times" type="button" class="btn btn-ghost">
+                    Defaults
+                  </button>
+                </div>
+                <p id="sched-validation-msg" class="validation-msg"></p>
+              </div>
+
+              <div class="form-row">
+                <dl class="kv-list">
+                  <div class="kv-row">
+                    <dt>Next Scheduled Run</dt>
+                    <dd id="vm-sched-next">-</dd>
+                  </div>
+                  <div class="kv-row">
+                    <dt>Last Trigger</dt>
+                    <dd id="vm-sched-last">-</dd>
+                  </div>
+                  <div class="kv-row">
+                    <dt>Last Service Result</dt>
+                    <dd id="vm-sched-result">-</dd>
+                  </div>
+                </dl>
+                <span class="form-label">Systemd <code>OnCalendar=</code> Preview</span>
+                <pre id="sched-oncalendar-preview" class="code-preview">-</pre>
+              </div>
+            </div>
+
+            <div class="btn-row">
+              <button id="btn-sched-save" type="button" class="btn btn-primary">
+                Save Schedule
+              </button>
+              <button id="btn-sched-install" type="button" class="btn btn-secondary">
+                Install &amp; Enable Timer
+              </button>
+              <button id="btn-sched-toggle-enable" type="button" class="btn btn-secondary">
+                Disable Timer
+              </button>
+              <button id="btn-sched-reset" type="button" class="btn btn-ghost">
+                Reset
+              </button>
+            </div>
+          </div>
+        </article>
+
+        <article class="card card-full">
+          <div class="card-header">
+            <div>
               <h2>Windows VM Games</h2>
               <p class="helper-text">Titles updated inside the Windows VM instead of Linux-native updaters.</p>
             </div>
@@ -812,38 +1027,28 @@
           <article class="card">
             <div class="card-header">
               <h2>Scheduled Updates Summary</h2>
-              <div class="pill-group">
-                <span id="sched-sum-active-badge" class="pill pill-neutral">-</span>
-                <span id="sched-sum-enabled-badge" class="pill pill-neutral">-</span>
-              </div>
+              <span id="sched-sum-autorefresh-badge" class="pill pill-neutral">-</span>
             </div>
             <div class="card-body">
-              <div class="kv-row">
-                <dt>Update Times</dt>
-                <dd id="sched-sum-times" class="chips-inline"></dd>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Target</th>
+                      <th>Schedule</th>
+                      <th>State</th>
+                      <th>Next Run</th>
+                      <th>Last Result</th>
+                    </tr>
+                  </thead>
+                  <tbody id="sched-sum-tbody">
+                    <tr>
+                      <td colspan="5" class="empty-cell">Loading schedules...</td>
+                    </tr>
+                  </tbody>
+                </table>
               </div>
-              <dl class="kv-list">
-                <div class="kv-row">
-                  <dt>Next Scheduled Run</dt>
-                  <dd id="sched-sum-next">-</dd>
-                </div>
-                <div class="kv-row">
-                  <dt>Last Trigger</dt>
-                  <dd id="sched-sum-last">-</dd>
-                </div>
-                <div class="kv-row">
-                  <dt>Last Service Result</dt>
-                  <dd id="sched-sum-service-result">-</dd>
-                </div>
-                <div class="kv-row">
-                  <dt>Auto-Refresh Clones</dt>
-                  <dd><span id="sched-sum-autorefresh-badge" class="pill pill-neutral">-</span></dd>
-                </div>
-              </dl>
               <div class="btn-row">
-                <button id="btn-sched-sum-toggle" type="button" class="btn btn-sm btn-secondary">
-                  Enable Timer
-                </button>
                 <button id="btn-sched-sum-edit" type="button" class="btn btn-sm btn-ghost">
                   Edit Schedule &amp; Timing
                 </button>
@@ -858,11 +1063,14 @@
               <h2>Live Output &amp; Run Logs</h2>
               <select id="log-source-select" class="form-control form-control-sm" aria-label="Log source">
                 <option value="active">Active / Live Job</option>
-                <option value="journal:nas-game-updater.service">Updater Service (nas-game-updater.service)</option>
+                <option value="journal:nas-game-updater-vm.service">VM Updater (nas-game-updater-vm.service)</option>
+                <option value="journal:nas-game-updater-steam.service">Steam Updater (nas-game-updater-steam.service)</option>
+                <option value="journal:nas-game-updater-hoyo.service">HoYo Updater (nas-game-updater-hoyo.service)</option>
                 <option value="journal:nas-game-updater-manual.service">Manual Update (nas-game-updater-manual.service)</option>
                 <option value="journal:nas-game-manager-manual.service">Game Manager (nas-game-manager-manual.service)</option>
                 <option value="journal:nas-clone-refresh-manual.service">Manual Refresh (nas-clone-refresh-manual.service)</option>
                 <option value="journal:nas-clone-watcher.service">Clone Watcher (nas-clone-watcher.service)</option>
+                <option value="journal:nas-game-updater.service">Legacy Updater Service (nas-game-updater.service)</option>
                 <option value="file">Log Files</option>
               </select>
               <div id="log-file-wrap" class="inline-control" hidden>
@@ -903,49 +1111,33 @@
           <article class="card">
             <div class="card-header">
               <div>
-                <h2>Game Update Schedule</h2>
-                <p class="helper-text">Configures <code>/etc/default/nas-game-updater</code> and <code>nas-game-updater.timer</code>.</p>
+                <h2>Game Update Schedules</h2>
+                <p class="helper-text">Split timers configured in <code>/etc/default/nas-game-updater</code> (<code>nas-game-updater-{vm,steam,hoyo}.timer</code>).</p>
               </div>
-              <span id="sched-dirty-badge" class="pill pill-warn" hidden>Unsaved changes</span>
+              <span id="sched-options-dirty-badge" class="pill pill-warn" hidden>Unsaved changes</span>
             </div>
             <div class="card-body">
-              <div class="form-row">
-                <span class="form-label">Configured Update Times (<span id="sched-tz-note">-</span>)</span>
-                <div id="sched-chips" class="chips-editor" aria-live="polite"></div>
+              <div id="sched-legacy-warning" class="alert alert-warning" hidden>
+                Legacy combined timer (<code>nas-game-updater.timer</code>) is still installed. Click <strong>Install &amp; Enable Timer</strong> on any tab or run <code>sudo ./install_schedule.sh</code> to migrate to split timers.
               </div>
 
-              <div class="form-row">
-                <label for="sched-time-picker" class="form-label">Add Single Time</label>
-                <div class="inline-input-row">
-                  <input id="sched-time-picker" type="time" class="form-control" value="04:00">
-                  <button id="btn-sched-add-time" type="button" class="btn btn-secondary">
-                    Add Time
-                  </button>
-                </div>
-              </div>
-
-              <div class="form-row">
-                <label for="sched-times-input" class="form-label">Comma-Separated Times (24h or AM/PM)</label>
-                <div class="inline-input-row">
-                  <input
-                    id="sched-times-input"
-                    type="text"
-                    class="form-control"
-                    placeholder="04:00,06:00,08:00 or 4AM,6:30AM,8AM"
-                  >
-                  <button id="btn-sched-apply-input" type="button" class="btn btn-secondary">
-                    Apply Input
-                  </button>
-                  <button id="btn-sched-default-times" type="button" class="btn btn-ghost">
-                    Defaults
-                  </button>
-                </div>
-                <p id="sched-validation-msg" class="validation-msg"></p>
-              </div>
-
-              <div class="form-row">
-                <span class="form-label">Systemd <code>OnCalendar=</code> Preview</span>
-                <pre id="sched-oncalendar-preview" class="code-preview">-</pre>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Target</th>
+                      <th>Schedule</th>
+                      <th>Timer</th>
+                      <th>Next Run</th>
+                      <th class="col-actions">Edit</th>
+                    </tr>
+                  </thead>
+                  <tbody id="sched-overview-tbody">
+                    <tr>
+                      <td colspan="5" class="empty-cell">Loading schedules...</td>
+                    </tr>
+                  </tbody>
+                </table>
               </div>
 
               <div class="form-row">
@@ -953,19 +1145,14 @@
                   <input id="sched-auto-refresh" type="checkbox" checked>
                   <span>Auto-refresh idle thin clones after updates (<code>AUTO_REFRESH_CLONES</code>)</span>
                 </label>
+                <p class="helper-text">Applies to all scheduled runs. Steam and HoYoPlay runs only refresh clones when files were updated.</p>
               </div>
 
               <div class="btn-row">
-                <button id="btn-sched-save" type="button" class="btn btn-primary">
-                  Save Schedule
+                <button id="btn-sched-options-save" type="button" class="btn btn-primary">
+                  Save Options
                 </button>
-                <button id="btn-sched-install" type="button" class="btn btn-secondary">
-                  Install &amp; Enable Timer
-                </button>
-                <button id="btn-sched-toggle-enable" type="button" class="btn btn-secondary">
-                  Disable Timer
-                </button>
-                <button id="btn-sched-reset" type="button" class="btn btn-ghost">
+                <button id="btn-sched-options-reset" type="button" class="btn btn-ghost">
                   Reset
                 </button>
               </div>

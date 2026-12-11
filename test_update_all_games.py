@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 import io
 import os
 from pathlib import Path
@@ -498,6 +498,145 @@ class TestUpdateAllGames(unittest.TestCase):
             uag.main(["--lock-file", str(lock_path), "--log-dir", str(log_dir)])
         self.assertEqual(ctx_bad_env.exception.code, 2)
 
+    def test_orchestrate_changed_exit_code_and_refresh_clones_if_changed(self) -> None:
+        repo = self.tmp_path / "repo_if_changed"
+        (repo / "hoyo_sophon").mkdir(parents=True)
+        (repo / "steamcmd").mkdir(parents=True)
+        (repo / "hoyo_sophon" / "hoyo_nas_updater.py").write_text("", encoding="utf-8")
+        (repo / "steamcmd" / "update_steam_library.py").write_text("", encoding="utf-8")
+
+        mnt = self.tmp_path / "mnt_if_changed"
+        (mnt / "hoyo").mkdir(parents=True)
+        (mnt / "SteamLibrary").mkdir(parents=True)
+
+        class FakeMount:
+            def __init__(self, _cfg, _logger) -> None:
+                pass
+
+            def __enter__(self) -> Path:
+                return mnt
+
+            def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                pass
+
+        healthy_pool = nc.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 48.0, 38.0)
+        closed_master = nc.LvInfo("vg_raid0", "lv_game_master", "Vwi-a-tz--", "", "thinpool_game", 50.6, None)
+
+        def fake_lv_info(_vg: str, lv: str):
+            return healthy_pool if lv == "thinpool_game" else closed_master
+
+        # 1) rc=0 (no changes) -> clones skipped when clones_only_if_changed=True
+        cfg_noop = uag.OrchestratorConfig(
+            repo_dir=repo,
+            mount_dir=mnt,
+            log_dir=self.tmp_path / "logs",
+            run_as_user="nasuser",
+            run_hoyo=False,
+            run_steam=True,
+            run_fco=False,
+            run_clones=True,
+            clones_only_if_changed=True,
+        )
+        logger_noop = _SilentLogger(self.tmp_path / "logs")
+        with (
+            patch.object(uag.os, "geteuid", return_value=0),
+            patch.object(nc, "get_lv_info", side_effect=fake_lv_info),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(nc, "is_mountpoint", return_value=False),
+            patch.object(nc, "find_mounted_children", return_value=[]),
+            patch.object(uag, "MasterVolumeMount", FakeMount),
+            patch.object(nc, "build_user_command", side_effect=lambda cmd, run_as_user, extra_env=None: (cmd, {})),
+            patch.object(nc, "run_streaming", return_value=0),
+            patch.object(rc_mod, "refresh_all_clones") as mock_refresh_noop,
+        ):
+            rc = uag.orchestrate(cfg_noop, logger_noop)
+        self.assertEqual(rc, 0)
+        mock_refresh_noop.assert_not_called()
+        self.assertTrue(any("no game files changed" in ln for ln in logger_noop.lines))
+
+        # 2) rc=20 -> StepResult UPDATED -> clones refreshed
+        cfg_changed = uag.OrchestratorConfig(
+            repo_dir=repo,
+            mount_dir=mnt,
+            log_dir=self.tmp_path / "logs",
+            run_as_user="nasuser",
+            run_hoyo=True,
+            run_steam=False,
+            run_fco=False,
+            run_clones=True,
+            clones_only_if_changed=True,
+        )
+        logger_changed = _SilentLogger(self.tmp_path / "logs")
+        with (
+            patch.object(uag.os, "geteuid", return_value=0),
+            patch.object(nc, "get_lv_info", side_effect=fake_lv_info),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(nc, "is_mountpoint", return_value=False),
+            patch.object(nc, "find_mounted_children", return_value=[]),
+            patch.object(uag, "MasterVolumeMount", FakeMount),
+            patch.object(nc, "build_user_command", side_effect=lambda cmd, run_as_user, extra_env=None: (cmd, {})),
+            patch.object(nc, "run_streaming", return_value=uag.CHANGED_EXIT_CODE),
+            patch.object(rc_mod, "refresh_all_clones", return_value=[nc.StepResult("lv_game_pc1", "OK", "ok")]) as mock_refresh_changed,
+        ):
+            rc = uag.orchestrate(cfg_changed, logger_changed)
+        self.assertEqual(rc, 0)
+        mock_refresh_changed.assert_called_once()
+        self.assertTrue(any("HoYo" in ln and "UPDATED" in ln for ln in logger_changed.lines))
+
+    def test_main_lock_wait_and_log_prefix(self) -> None:
+        lock_path = self.tmp_path / "wait.lock"
+        log_dir = self.tmp_path / "logs"
+
+        # Invalid --log-prefix rejected
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx_bad:
+            uag.main(["--log-prefix", "../evil"])
+        self.assertEqual(ctx_bad.exception.code, 2)
+
+        acquire_calls: list[float] = []
+
+        class FakeLock:
+            def __init__(self, path: Path) -> None:
+                self.active_path = path
+
+            def acquire(self, timeout: float = 0.0, poll_interval: float = 5.0) -> bool:
+                acquire_calls.append(timeout)
+                return len(acquire_calls) >= 2
+
+            def release(self) -> None:
+                pass
+
+        seen_prefixes: list[str] = []
+
+        class SpyLogger(nc.RunLogger):
+            def __init__(self, d: Path, retention: int = 30, owner_user: str | None = None, file_prefix: str = "update") -> None:
+                seen_prefixes.append(file_prefix)
+                super().__init__(d, retention=retention, owner_user=owner_user, file_prefix=file_prefix)
+
+        with (
+            patch.object(nc, "ExclusiveLock", FakeLock),
+            patch.object(nc, "RunLogger", SpyLogger),
+            patch.object(uag, "orchestrate", return_value=0),
+            redirect_stdout(io.StringIO()) as out,
+        ):
+            rc = uag.main(
+                [
+                    "--lock-file",
+                    str(lock_path),
+                    "--log-dir",
+                    str(log_dir),
+                    "--lock-wait",
+                    "120",
+                    "--log-prefix",
+                    "steam-update",
+                    "--refresh-clones-if-changed",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(acquire_calls, [0.0, 120.0])
+        self.assertEqual(seen_prefixes, ["steam-update"])
+        self.assertIn("Waiting up to 120s for lock", out.getvalue())
+        self.assertTrue(list(log_dir.glob("steam-update-*.log")))
+
     def test_install_schedule_print_systemd_and_cron_and_times(self) -> None:
         installer = Path(__file__).resolve().parent / "install_schedule.sh"
         repo_dir = Path(__file__).resolve().parent
@@ -510,9 +649,12 @@ class TestUpdateAllGames(unittest.TestCase):
             not in {
                 "AUTO_REFRESH_CLONES",
                 "CONFIG_PATH",
-                "SERVICE_PATH",
-                "TIMER_PATH",
+                "SYSTEMD_DIR",
+                "LOCK_WAIT_SEC",
+                "VM_UPDATE_TIMES",
                 "UPDATE_TIMES",
+                "STEAM_UPDATE_INTERVAL_MIN",
+                "HOYO_UPDATE_INTERVAL_MIN",
                 "ON_CALENDAR",
                 "CRON_SCHEDULE",
                 "RUN_AS_USER",
@@ -529,13 +671,30 @@ class TestUpdateAllGames(unittest.TestCase):
             text=True,
             check=True,
         )
-        self.assertIn("UPDATE_TIMES=04:00,06:00,08:00", res_sd.stdout)
+        self.assertIn("VM_UPDATE_TIMES=04:00,06:00,08:00", res_sd.stdout)
+        self.assertIn("STEAM_UPDATE_INTERVAL_MIN=10", res_sd.stdout)
+        self.assertIn("HOYO_UPDATE_INTERVAL_MIN=10", res_sd.stdout)
         self.assertIn("AUTO_REFRESH_CLONES=true", res_sd.stdout)
         self.assertIn(f"EnvironmentFile=-{repo_dir}/.env", res_sd.stdout)
         self.assertIn("EnvironmentFile=-/etc/default/nas-game-updater", res_sd.stdout)
+        for target in ("vm", "steam", "hoyo"):
+            self.assertIn(f"nas-game-updater-{target}.service", res_sd.stdout)
+            self.assertIn(f"nas-game-updater-{target}.timer", res_sd.stdout)
         self.assertIn("OnCalendar=*-*-* 04,06,08:00:00", res_sd.stdout)
+        self.assertIn("OnCalendar=*-*-* *:00/10:00", res_sd.stdout)
         self.assertIn("Persistent=false", res_sd.stdout)
-        self.assertIn("update_all_games.py --run-as nasuser", res_sd.stdout)
+        self.assertIn(
+            "--skip-hoyo --skip-steam --lock-wait 14400 --log-prefix vm-update --run-as nasuser",
+            res_sd.stdout,
+        )
+        self.assertIn(
+            "--skip-hoyo --skip-fco --refresh-clones-if-changed --lock-wait 14400 --log-prefix steam-update --run-as nasuser",
+            res_sd.stdout,
+        )
+        self.assertIn(
+            "--skip-steam --skip-fco --refresh-clones-if-changed --lock-wait 14400 --log-prefix hoyo-update --run-as nasuser",
+            res_sd.stdout,
+        )
 
         # Explicit RUN_AS_USER env var overrides .env
         res_override = subprocess.run(
@@ -545,7 +704,7 @@ class TestUpdateAllGames(unittest.TestCase):
             text=True,
             check=True,
         )
-        self.assertIn("update_all_games.py --run-as overrideuser", res_override.stdout)
+        self.assertIn("--log-prefix vm-update --run-as overrideuser", res_override.stdout)
 
         res_cron = subprocess.run(
             ["bash", str(installer), "--cron", "--print"],
@@ -555,23 +714,51 @@ class TestUpdateAllGames(unittest.TestCase):
             check=True,
         )
         self.assertIn("0 4,6,8 * * *", res_cron.stdout)
+        self.assertIn("*/10 * * * *", res_cron.stdout)
         self.assertIn("AUTO_REFRESH_CLONES=true", res_cron.stdout)
-        self.assertIn("update_all_games.py", res_cron.stdout)
+        self.assertIn("--log-prefix vm-update", res_cron.stdout)
+        self.assertIn("--log-prefix steam-update", res_cron.stdout)
+        self.assertIn("--log-prefix hoyo-update", res_cron.stdout)
 
-        # Install-time --times with mixed minutes and AM/PM
+        # Install-time custom VM times + Steam/HoYo intervals
         res_custom_sd = subprocess.run(
-            ["bash", str(installer), "--print", "--times", "02:00,5:30AM,9am"],
+            [
+                "bash",
+                str(installer),
+                "--print",
+                "--vm-times",
+                "02:00,5:30AM,9am",
+                "--steam-interval",
+                "15",
+                "--hoyo-interval",
+                "2h",
+            ],
             env=base_env,
             capture_output=True,
             text=True,
             check=True,
         )
-        self.assertIn("UPDATE_TIMES=02:00,05:30,09:00", res_custom_sd.stdout)
+        self.assertIn("VM_UPDATE_TIMES=02:00,05:30,09:00", res_custom_sd.stdout)
+        self.assertIn("STEAM_UPDATE_INTERVAL_MIN=15", res_custom_sd.stdout)
+        self.assertIn("HOYO_UPDATE_INTERVAL_MIN=120", res_custom_sd.stdout)
         self.assertIn("OnCalendar=*-*-* 02,09:00:00", res_custom_sd.stdout)
         self.assertIn("OnCalendar=*-*-* 05:30:00", res_custom_sd.stdout)
+        self.assertIn("OnCalendar=*-*-* *:00/15:00", res_custom_sd.stdout)
+        self.assertIn("OnCalendar=*-*-* 00/02:00:00", res_custom_sd.stdout)
 
         res_custom_cron = subprocess.run(
-            ["bash", str(installer), "--cron", "--print", "--times", "02:00,05:30,09:00"],
+            [
+                "bash",
+                str(installer),
+                "--cron",
+                "--print",
+                "--times",
+                "02:00,05:30,09:00",
+                "--steam-interval",
+                "30m",
+                "--hoyo-interval",
+                "24h",
+            ],
             env=base_env,
             capture_output=True,
             text=True,
@@ -579,8 +766,10 @@ class TestUpdateAllGames(unittest.TestCase):
         )
         self.assertIn("0 2,9 * * *", res_custom_cron.stdout)
         self.assertIn("30 5 * * *", res_custom_cron.stdout)
+        self.assertIn("*/30 * * * *", res_custom_cron.stdout)
+        self.assertIn("0 0 * * *", res_custom_cron.stdout)
 
-        # Invalid time rejected cleanly
+        # Invalid time and invalid interval rejected cleanly
         res_bad_time = subprocess.run(
             ["bash", str(installer), "--print", "--times", "25:00"],
             env=base_env,
@@ -590,6 +779,16 @@ class TestUpdateAllGames(unittest.TestCase):
         )
         self.assertNotEqual(res_bad_time.returncode, 0)
         self.assertIn("Invalid", res_bad_time.stderr)
+
+        res_bad_interval = subprocess.run(
+            ["bash", str(installer), "--print", "--steam-interval", "7"],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res_bad_interval.returncode, 0)
+        self.assertIn("Allowed values", res_bad_interval.stderr)
 
     def test_install_schedule_config_only_and_post_install_updates(self) -> None:
         installer = Path(__file__).resolve().parent / "install_schedule.sh"
@@ -602,9 +801,12 @@ class TestUpdateAllGames(unittest.TestCase):
             not in {
                 "AUTO_REFRESH_CLONES",
                 "CONFIG_PATH",
-                "SERVICE_PATH",
-                "TIMER_PATH",
+                "SYSTEMD_DIR",
+                "LOCK_WAIT_SEC",
+                "VM_UPDATE_TIMES",
                 "UPDATE_TIMES",
+                "STEAM_UPDATE_INTERVAL_MIN",
+                "HOYO_UPDATE_INTERVAL_MIN",
                 "ON_CALENDAR",
                 "CRON_SCHEDULE",
                 "RUN_AS_USER",
@@ -622,18 +824,17 @@ class TestUpdateAllGames(unittest.TestCase):
             check=True,
         )
         self.assertIn("--disable-clone-refresh", res_help.stdout)
-        self.assertIn("--times", res_help.stdout)
-        self.assertIn("--set-times", res_help.stdout)
-        self.assertIn("UPDATE_TIMES", res_help.stdout)
+        self.assertIn("--vm-times", res_help.stdout)
+        self.assertIn("--steam-interval", res_help.stdout)
+        self.assertIn("--hoyo-interval", res_help.stdout)
+        self.assertIn("VM_UPDATE_TIMES", res_help.stdout)
 
         cfg_path = self.tmp_path / "default" / "nas-game-updater"
-        svc_path = self.tmp_path / "systemd" / "nas-game-updater.service"
-        timer_path = self.tmp_path / "systemd" / "nas-game-updater.timer"
+        systemd_dir = self.tmp_path / "systemd"
         cfg_env = {
             **base_env,
             "CONFIG_PATH": str(cfg_path),
-            "SERVICE_PATH": str(svc_path),
-            "TIMER_PATH": str(timer_path),
+            "SYSTEMD_DIR": str(systemd_dir),
         }
 
         # 1) Create default config
@@ -647,7 +848,9 @@ class TestUpdateAllGames(unittest.TestCase):
         self.assertTrue(cfg_path.is_file())
         cfg_text = cfg_path.read_text(encoding="utf-8")
         self.assertIn("AUTO_REFRESH_CLONES=true", cfg_text)
-        self.assertIn("UPDATE_TIMES=04:00,06:00,08:00", cfg_text)
+        self.assertIn("VM_UPDATE_TIMES=04:00,06:00,08:00", cfg_text)
+        self.assertIn("STEAM_UPDATE_INTERVAL_MIN=10", cfg_text)
+        self.assertIn("HOYO_UPDATE_INTERVAL_MIN=10", cfg_text)
         self.assertIn("Created", res_create.stdout)
 
         # 2) Preserve existing file when no explicit override flag passed
@@ -684,10 +887,19 @@ class TestUpdateAllGames(unittest.TestCase):
             ["AUTO_REFRESH_CLONES=false"],
         )
 
-        # 4) Existing config lacking AUTO_REFRESH_CLONES gets only AUTO_REFRESH_CLONES appended
-        cfg_path.write_text("STEAM_USER=bob\n", encoding="utf-8")
+        # 4) Existing config with legacy UPDATE_TIMES + --steam-interval 15
+        cfg_path.write_text("STEAM_USER=bob\nUPDATE_TIMES=05:00,07:00\n", encoding="utf-8")
+        res_show_legacy = subprocess.run(
+            ["bash", str(installer), "--show-schedule"],
+            env=cfg_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("05:00,07:00", res_show_legacy.stdout)
+
         subprocess.run(
-            ["bash", str(installer), "--config-only", "--enable-clone-refresh"],
+            ["bash", str(installer), "--config-only", "--steam-interval", "15"],
             env=cfg_env,
             capture_output=True,
             text=True,
@@ -695,10 +907,10 @@ class TestUpdateAllGames(unittest.TestCase):
         )
         self.assertEqual(
             cfg_path.read_text(encoding="utf-8"),
-            "STEAM_USER=bob\nAUTO_REFRESH_CLONES=true\n",
+            "STEAM_USER=bob\nUPDATE_TIMES=05:00,07:00\nSTEAM_UPDATE_INTERVAL_MIN=15\n",
         )
 
-        # 5) Mock systemd install + post-install --set-times & --update-schedule
+        # 5) Mock systemd install (migrating legacy unit) + post-install updates
         bin_dir = self.tmp_path / "mock_bin"
         bin_dir.mkdir()
         sys_log = self.tmp_path / "systemctl.log"
@@ -733,32 +945,71 @@ class TestUpdateAllGames(unittest.TestCase):
 
         mock_env = {**cfg_env, "PATH": f"{bin_dir}:{base_env.get('PATH', '')}"}
 
-        # Initial install with defaults (04:00, 06:00, 08:00)
-        cfg_path.unlink(missing_ok=True)
-        subprocess.run(["bash", str(installer)], env=mock_env, capture_output=True, text=True, check=True)
-        self.assertIn("OnCalendar=*-*-* 04,06,08:00:00", timer_path.read_text(encoding="utf-8"))
-        self.assertIn("TimeoutStartSec=infinity", svc_path.read_text(encoding="utf-8"))
+        systemd_dir.mkdir(parents=True, exist_ok=True)
+        legacy_svc = systemd_dir / "nas-game-updater.service"
+        legacy_tmr = systemd_dir / "nas-game-updater.timer"
+        legacy_svc.write_text("[Service]\n", encoding="utf-8")
+        legacy_tmr.write_text("[Timer]\n", encoding="utf-8")
 
-        # Post-install --set-times changes both CONFIG_PATH and TIMER_PATH and restarts timer
-        sys_log.write_text("", encoding="utf-8")
-        subprocess.run(
-            ["bash", str(installer), "--set-times", "3AM,6:30AM,9AM"],
+        # Initial install with defaults removes legacy unit and installs 3 targets
+        cfg_path.unlink(missing_ok=True)
+        res_install = subprocess.run(
+            ["bash", str(installer)],
             env=mock_env,
             capture_output=True,
             text=True,
             check=True,
         )
-        self.assertIn("UPDATE_TIMES=03:00,06:30,09:00", cfg_path.read_text(encoding="utf-8"))
-        timer_text = timer_path.read_text(encoding="utf-8")
-        self.assertIn("OnCalendar=*-*-* 03,09:00:00", timer_text)
-        self.assertIn("OnCalendar=*-*-* 06:30:00", timer_text)
+        self.assertIn("Migrated and removed legacy", res_install.stdout)
+        self.assertFalse(legacy_svc.exists())
+        self.assertFalse(legacy_tmr.exists())
+
+        vm_timer = systemd_dir / "nas-game-updater-vm.timer"
+        steam_timer = systemd_dir / "nas-game-updater-steam.timer"
+        hoyo_timer = systemd_dir / "nas-game-updater-hoyo.timer"
+        vm_svc = systemd_dir / "nas-game-updater-vm.service"
+        self.assertIn("OnCalendar=*-*-* 04,06,08:00:00", vm_timer.read_text(encoding="utf-8"))
+        self.assertIn("OnCalendar=*-*-* *:00/10:00", steam_timer.read_text(encoding="utf-8"))
+        self.assertIn("OnCalendar=*-*-* *:00/10:00", hoyo_timer.read_text(encoding="utf-8"))
+        self.assertIn("TimeoutStartSec=infinity", vm_svc.read_text(encoding="utf-8"))
+
+        # Post-install --set-vm-times (plus legacy UPDATE_TIMES cleanup) and --set-steam-interval
+        cfg_path.write_text(
+            "UPDATE_TIMES=04:00\nSTEAM_UPDATE_INTERVAL_MIN=10\nHOYO_UPDATE_INTERVAL_MIN=10\nAUTO_REFRESH_CLONES=true\n",
+            encoding="utf-8",
+        )
+        sys_log.write_text("", encoding="utf-8")
+        subprocess.run(
+            ["bash", str(installer), "--targets", "vm", "--set-vm-times", "3AM,6:30AM,9AM"],
+            env=mock_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        cfg_after_vm = cfg_path.read_text(encoding="utf-8")
+        self.assertIn("VM_UPDATE_TIMES=03:00,06:30,09:00", cfg_after_vm)
+        self.assertNotIn("\nUPDATE_TIMES=", "\n" + cfg_after_vm)
+        vm_timer_text = vm_timer.read_text(encoding="utf-8")
+        self.assertIn("OnCalendar=*-*-* 03,09:00:00", vm_timer_text)
+        self.assertIn("OnCalendar=*-*-* 06:30:00", vm_timer_text)
         sys_calls = sys_log.read_text(encoding="utf-8")
         self.assertIn("daemon-reload", sys_calls)
-        self.assertIn("restart nas-game-updater.timer", sys_calls)
+        self.assertIn("restart nas-game-updater-vm.timer", sys_calls)
+        self.assertNotIn("restart nas-game-updater-steam.timer", sys_calls)
 
-        # Post-install manual edit of UPDATE_TIMES in CONFIG_PATH + --update-schedule
+        subprocess.run(
+            ["bash", str(installer), "--targets", "steam", "--set-steam-interval", "30"],
+            env=mock_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("STEAM_UPDATE_INTERVAL_MIN=30", cfg_path.read_text(encoding="utf-8"))
+        self.assertIn("OnCalendar=*-*-* *:00/30:00", steam_timer.read_text(encoding="utf-8"))
+
+        # Post-install manual edit of CONFIG_PATH + --update-schedule
         cfg_path.write_text(
-            "UPDATE_TIMES=01:15,07:15\nAUTO_REFRESH_CLONES=false\n",
+            "VM_UPDATE_TIMES=01:15,07:15\nSTEAM_UPDATE_INTERVAL_MIN=20\nHOYO_UPDATE_INTERVAL_MIN=60\nAUTO_REFRESH_CLONES=false\n",
             encoding="utf-8",
         )
         subprocess.run(
@@ -768,7 +1019,9 @@ class TestUpdateAllGames(unittest.TestCase):
             text=True,
             check=True,
         )
-        self.assertIn("OnCalendar=*-*-* 01,07:15:00", timer_path.read_text(encoding="utf-8"))
+        self.assertIn("OnCalendar=*-*-* 01,07:15:00", vm_timer.read_text(encoding="utf-8"))
+        self.assertIn("OnCalendar=*-*-* *:00/20:00", steam_timer.read_text(encoding="utf-8"))
+        self.assertIn("OnCalendar=*-*-* 00/01:00:00", hoyo_timer.read_text(encoding="utf-8"))
 
         # --show-schedule reads CONFIG_PATH
         res_show = subprocess.run(
@@ -780,6 +1033,8 @@ class TestUpdateAllGames(unittest.TestCase):
         )
         self.assertIn("01:15,07:15", res_show.stdout)
         self.assertIn("OnCalendar=*-*-* 01,07:15:00", res_show.stdout)
+        self.assertIn("every 20 minute(s)", res_show.stdout)
+        self.assertIn("every 60 minute(s)", res_show.stdout)
 
         # Cron install + post-install --cron --set-times preserves AUTO_REFRESH_CLONES=false
         subprocess.run(
@@ -798,7 +1053,21 @@ class TestUpdateAllGames(unittest.TestCase):
         )
         cron_text = cron_store.read_text(encoding="utf-8")
         self.assertIn("30 2,5 * * *", cron_text)
+        self.assertIn("*/20 * * * *", cron_text)
+        self.assertIn("0 */1 * * *", cron_text)
         self.assertIn("AUTO_REFRESH_CLONES=false", cron_text)
+
+        # --remove removes all 3 targets + legacy
+        subprocess.run(
+            ["bash", str(installer), "--remove"],
+            env=mock_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertFalse(vm_timer.exists())
+        self.assertFalse(steam_timer.exists())
+        self.assertFalse(hoyo_timer.exists())
 
 
 if __name__ == "__main__":

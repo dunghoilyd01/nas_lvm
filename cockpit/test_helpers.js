@@ -31,6 +31,31 @@ test("formatSystemdOnCalendar groups hours by minute", () => {
     assert.throws(() => H.formatSystemdOnCalendar([]), /required/i);
 });
 
+test("parseIntervalMinutes, formatSystemdIntervalCalendar, and formatIntervalLabel match nas_common.py", () => {
+    assert.equal(H.parseIntervalMinutes(10), 10);
+    assert.equal(H.parseIntervalMinutes("10"), 10);
+    assert.equal(H.parseIntervalMinutes(" 15m "), 15);
+    assert.equal(H.parseIntervalMinutes("30min"), 30);
+    assert.equal(H.parseIntervalMinutes("1h"), 60);
+    assert.equal(H.parseIntervalMinutes("2H"), 120);
+    assert.equal(H.parseIntervalMinutes("24h"), 1440);
+
+    for (const bad of ["", "  ", "0", "7", "45", "10s", "-5", "1.5h", "abc", 7, 1.5, true]) {
+        assert.throws(() => H.parseIntervalMinutes(bad), /Invalid|Unsupported/i);
+    }
+
+    assert.equal(H.formatSystemdIntervalCalendar(5), "*-*-* *:00/05:00");
+    assert.equal(H.formatSystemdIntervalCalendar(10), "*-*-* *:00/10:00");
+    assert.equal(H.formatSystemdIntervalCalendar(60), "*-*-* 00/01:00:00");
+    assert.equal(H.formatSystemdIntervalCalendar(120), "*-*-* 00/02:00:00");
+    assert.equal(H.formatSystemdIntervalCalendar(1440), "*-*-* 00:00:00");
+
+    assert.equal(H.formatIntervalLabel(5), "5 min");
+    assert.equal(H.formatIntervalLabel(10), "10 min");
+    assert.equal(H.formatIntervalLabel(60), "1 h");
+    assert.equal(H.formatIntervalLabel(1440), "24 h");
+});
+
 test("validateWatcherTiming enforces bounds and clone LV names", () => {
     const ok = H.validateWatcherTiming({
         disconnectDelay: "0",
