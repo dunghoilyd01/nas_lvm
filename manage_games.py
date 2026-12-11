@@ -1175,7 +1175,7 @@ def run_manager(
         action=prog_action,
         target_type=prog_type,
         target_id=prog_id,
-        unit="nas-cockpit-manager.service",
+        unit=uag.detect_systemd_unit(),
     )
     logger.set_progress_tracker(tracker)
     tracker.start("Preparing master volume...")

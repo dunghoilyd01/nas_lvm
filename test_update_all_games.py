@@ -243,6 +243,178 @@ class TestUpdateAllGames(unittest.TestCase):
 
         self.assertEqual(kpartx_del_attempts["n"], 2)
 
+    def test_kpartx_teardown_falls_back_to_individual_maps(self) -> None:
+        cfg = uag.OrchestratorConfig(mount_dir=self.tmp_path / "game_master_maps")
+        mounted_state = {"is_mounted": False}
+        removed: list[str] = []
+        p1_attempts = {"n": 0}
+        map_holders = [
+            ("vg_raid0-lv_game_master1", "dm-13"),
+            ("vg_raid0-lv_game_master2", "dm-14"),
+        ]
+
+        def fake_run_capture(cmd: list[str], env=None, timeout=None):
+            if cmd[0] == "kpartx" and "-avs" in cmd:
+                return _cp(
+                    0,
+                    "add map vg_raid0-lv_game_master1 (253:13): 0 1000 linear 253:1 2048\n"
+                    "add map vg_raid0-lv_game_master2 (253:14): 0 2000 linear 253:1 4096\n",
+                )
+            if cmd[0] == "mount":
+                mounted_state["is_mounted"] = True
+                return _cp(0)
+            if cmd[0] == "umount":
+                mounted_state["is_mounted"] = False
+                return _cp(0)
+            if cmd[0] == "kpartx" and "-dvs" in cmd:
+                # kpartx stops at the first busy map and never detaches the second.
+                return _cp(1, "", "vg_raid0-lv_game_master1 is in use. Not removing")
+            if cmd[0] == "dmsetup" and cmd[1] == "remove":
+                name = cmd[2]
+                if name.endswith("1"):
+                    p1_attempts["n"] += 1
+                    if p1_attempts["n"] == 1:
+                        return _cp(
+                            1,
+                            "",
+                            "device-mapper: remove ioctl failed: Device or resource busy",
+                        )
+                removed.append(name)
+                return _cp(0)
+            return _cp(0)
+
+        master_info = nc.LvInfo(
+            "vg_raid0", "lv_game_master", "Vwi-a-tz--", "", "thinpool_game", 50.62, None
+        )
+        blkid_map = {
+            "/dev/vg_raid0/lv_game_master": "",
+            "/dev/mapper/vg_raid0-lv_game_master1": "",
+            "/dev/mapper/vg_raid0-lv_game_master2": "ntfs",
+        }
+        with (
+            patch.object(nc, "run_capture", side_effect=fake_run_capture),
+            patch.object(nc, "is_mountpoint", side_effect=lambda _p: mounted_state["is_mounted"]),
+            patch.object(nc, "get_lv_info", return_value=master_info),
+            patch.object(nc, "find_mounted_children", return_value=[]),
+            patch.object(nc, "find_sysfs_dm_holders", return_value=map_holders),
+            patch.object(uag, "_dm_map_name", return_value="vg_raid0-lv_game_master"),
+            patch.object(uag, "probe_blkid_type", side_effect=lambda d: blkid_map[d]),
+            patch.object(uag, "get_blockdev_size", return_value=10**12),
+            patch.object(nc, "lookup_user_info", return_value=(1000, 1000, "/home/nasuser")),
+            patch.object(uag, "detect_ntfs_driver", return_value=("ntfs3", "iocharset=utf8")),
+            patch.object(uag.shutil, "which", side_effect=lambda name: f"/sbin/{name}"),
+            patch.object(uag.time, "sleep"),
+        ):
+            with uag.MasterVolumeMount(cfg, self.logger):
+                self.assertTrue(mounted_state["is_mounted"])
+
+        self.assertFalse(mounted_state["is_mounted"])
+        self.assertEqual(
+            removed,
+            ["vg_raid0-lv_game_master2", "vg_raid0-lv_game_master1"],
+        )
+
+    def test_master_mount_cleans_stale_kpartx_maps_before_mount(self) -> None:
+        cfg = uag.OrchestratorConfig(mount_dir=self.tmp_path / "game_master_stale")
+        mounted_state = {"is_mounted": False}
+        lv_calls = {"n": 0}
+        removed: list[str] = []
+        map_holders = [
+            ("vg_raid0-lv_game_master1", "dm-13"),
+            ("vg_raid0-lv_game_master2", "dm-14"),
+        ]
+        open_info = nc.LvInfo(
+            "vg_raid0", "lv_game_master", "Vwi-aotz--", "", "thinpool_game", 50.62, None
+        )
+        closed_info = nc.LvInfo(
+            "vg_raid0", "lv_game_master", "Vwi-a-tz--", "", "thinpool_game", 50.62, None
+        )
+
+        def fake_lv_info(_vg: str, _lv: str):
+            lv_calls["n"] += 1
+            return open_info if lv_calls["n"] == 1 else closed_info
+
+        def fake_run_capture(cmd: list[str], env=None, timeout=None):
+            if cmd[0] == "kpartx" and "-avs" in cmd:
+                return _cp(
+                    0,
+                    "add map vg_raid0-lv_game_master1 (253:13): 0 1000 linear 253:1 2048\n"
+                    "add map vg_raid0-lv_game_master2 (253:14): 0 2000 linear 253:1 4096\n",
+                )
+            if cmd[0] == "mount":
+                mounted_state["is_mounted"] = True
+                return _cp(0)
+            if cmd[0] == "umount":
+                mounted_state["is_mounted"] = False
+                return _cp(0)
+            if cmd[0] == "dmsetup" and cmd[1] == "remove":
+                removed.append(cmd[2])
+                return _cp(0)
+            return _cp(0)
+
+        blkid_map = {
+            "/dev/vg_raid0/lv_game_master": "",
+            "/dev/mapper/vg_raid0-lv_game_master1": "",
+            "/dev/mapper/vg_raid0-lv_game_master2": "ntfs",
+        }
+        with (
+            patch.object(nc, "run_capture", side_effect=fake_run_capture),
+            patch.object(nc, "is_mountpoint", side_effect=lambda _p: mounted_state["is_mounted"]),
+            patch.object(nc, "get_lv_info", side_effect=fake_lv_info),
+            patch.object(nc, "find_mounted_children", return_value=[]),
+            patch.object(nc, "find_sysfs_dm_holders", return_value=map_holders),
+            patch.object(
+                cs,
+                "inspect_lv_holders",
+                return_value=nc.OpenLvHolders(dm_holders=map_holders),
+            ),
+            patch.object(uag, "_dm_map_name", return_value="vg_raid0-lv_game_master"),
+            patch.object(uag, "probe_blkid_type", side_effect=lambda d: blkid_map[d]),
+            patch.object(uag, "get_blockdev_size", return_value=10**12),
+            patch.object(nc, "lookup_user_info", return_value=(1000, 1000, "/home/nasuser")),
+            patch.object(uag, "detect_ntfs_driver", return_value=("ntfs3", "iocharset=utf8")),
+            patch.object(uag.shutil, "which", side_effect=lambda name: f"/sbin/{name}"),
+            patch.object(uag.time, "sleep"),
+        ):
+            with uag.MasterVolumeMount(cfg, self.logger):
+                self.assertTrue(mounted_state["is_mounted"])
+
+        self.assertFalse(mounted_state["is_mounted"])
+        self.assertEqual(
+            removed,
+            ["vg_raid0-lv_game_master1", "vg_raid0-lv_game_master2"],
+        )
+        self.assertGreaterEqual(lv_calls["n"], 2)
+
+    def test_detach_kpartx_maps_reports_partitions_still_in_use(self) -> None:
+        holders = [("vg_raid0-lv_game_master1", "dm-13")]
+        with (
+            patch.object(nc, "find_sysfs_dm_holders", return_value=holders),
+            patch.object(uag, "_dm_map_name", return_value="vg_raid0-lv_game_master"),
+            patch.object(
+                nc,
+                "run_capture",
+                return_value=_cp(
+                    1, "", "device-mapper: remove ioctl failed: Device or resource busy"
+                ),
+            ),
+        ):
+            detached, err = uag.detach_kpartx_maps("/dev/vg_raid0/lv_game_master")
+
+        self.assertFalse(detached)
+        self.assertIn("vg_raid0-lv_game_master1", err)
+        self.assertIn("still in use", err)
+
+    def test_detach_kpartx_maps_succeeds_when_no_maps_remain(self) -> None:
+        with (
+            patch.object(nc, "find_sysfs_dm_holders", return_value=[]),
+            patch.object(uag, "_dm_map_name", return_value="vg_raid0-lv_game_master"),
+        ):
+            detached, err = uag.detach_kpartx_maps("/dev/vg_raid0/lv_game_master")
+
+        self.assertTrue(detached)
+        self.assertEqual(err, "")
+
     def test_master_mount_reports_other_mountpoint_and_open_lv_holders(self) -> None:
         cfg = uag.OrchestratorConfig(mount_dir=self.tmp_path / "game_master_open")
         open_master = nc.LvInfo("vg_raid0", "lv_game_master", "Vwi-aotz--", "", "thinpool_game", 50.62, None)

@@ -68,6 +68,8 @@ DEFAULT_LOG_RETENTION = nc.DEFAULT_LOG_RETENTION
 ENV_AUTO_REFRESH_CLONES = "AUTO_REFRESH_CLONES"
 CHANGED_EXIT_CODE = 20
 _LOG_PREFIX_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+_KPARTX_DETACH_ATTEMPTS = 6
+_KPARTX_DETACH_DELAY_SEC = 2.0
 
 
 @dataclass
@@ -147,6 +149,88 @@ def select_largest_ntfs_partition(candidates: list[str]) -> str | None:
         return None
     ntfs_parts.sort(key=lambda item: item[0], reverse=True)
     return ntfs_parts[0][1]
+
+
+def _dm_map_name(dev_path: str) -> str:
+    """Return the device-mapper name backing `dev_path` (for example vg-lv)."""
+    real_name = Path(os.path.realpath(dev_path)).name
+    name = nc.read_text_safe(Path("/sys/block") / real_name / "dm" / "name")
+    if name:
+        return name
+    res = nc.run_capture(
+        ["dmsetup", "info", "-c", "--noheadings", "-o", "name", dev_path], timeout=15
+    )
+    if res.returncode == 0:
+        return res.stdout.strip()
+    return ""
+
+
+def _kpartx_map_names(master_dev: str) -> list[str]:
+    """Names of kpartx partition maps directly layered on `master_dev`."""
+    parent = _dm_map_name(master_dev)
+    if not parent:
+        return []
+    pattern = re.compile(rf"^{re.escape(parent)}(?:p)?\d+$")
+    return [
+        name
+        for name, _kernel_name in nc.find_sysfs_dm_holders(master_dev)
+        if pattern.match(name)
+    ]
+
+
+def detach_kpartx_maps(master_dev: str) -> tuple[bool, str]:
+    """Remove kpartx partition maps individually, retrying until no progress remains.
+
+    ``kpartx -d`` stops at the first busy partition map and leaves every later map
+    attached. One transiently busy partition therefore aborts teardown and keeps the
+    master LV open, which blocks all later mounts. Removing maps one at a time lets
+    idle maps detach, and repeated passes resolve parent/child dependency order.
+    """
+    pending = _kpartx_map_names(master_dev)
+    if not pending:
+        return True, ""
+    last_err = ""
+    for _ in range(len(pending) + 1):
+        progressed = False
+        for name in list(pending):
+            res = nc.run_capture(["dmsetup", "remove", name], timeout=30)
+            if res.returncode == 0:
+                pending.remove(name)
+                progressed = True
+            else:
+                last_err = (res.stderr or res.stdout).strip()
+        if not pending:
+            nc.udev_settle()
+            return True, ""
+        if not progressed:
+            break
+    nc.udev_settle()
+    if not _kpartx_map_names(master_dev):
+        # Maps vanished between inspection and removal (for example a udev-triggered
+        # cleanup); the desired end state is already reached.
+        return True, ""
+    remaining = ", ".join(pending) if pending else "unknown partition map(s)"
+    detail = f" ({last_err})" if last_err else ""
+    return False, f"still in use: {remaining}{detail}"
+
+
+def _are_stale_kpartx_maps(master_dev: str, holders: nc.OpenLvHolders) -> bool:
+    """True when the only detected holders are stale kpartx partition maps."""
+    if not holders.dm_holders:
+        return False
+    if (
+        holders.mounts
+        or holders.loop_devs
+        or holders.lio_backstores
+        or holders.tgt_luns
+        or holders.processes
+    ):
+        return False
+    parent = _dm_map_name(master_dev)
+    if not parent:
+        return False
+    pattern = re.compile(rf"^{re.escape(parent)}(?:p)?\d+$")
+    return all(pattern.match(name) for name, _kernel_name in holders.dm_holders)
 
 
 def detect_ntfs_driver() -> tuple[str, str]:
@@ -239,14 +323,39 @@ class MasterVolumeMount:
                 f"Master LV {master_dev} already has mounted partition(s): {desc}"
             )
         if lv_info.is_open:
-            raise nc.SafetyAbortError(
-                cs.format_open_lv_error(
-                    self.cfg.vg,
-                    self.cfg.master_lv,
-                    lv_info.attr,
-                    vm_name=self.cfg.vm_name,
+            holders = cs.inspect_lv_holders(self.cfg.vg, self.cfg.master_lv)
+            if _are_stale_kpartx_maps(master_dev, holders):
+                map_names = ", ".join(name for name, _kernel in holders.dm_holders)
+                self.logger.log(
+                    f"[MOUNT] Detected stale partition map(s) ({map_names}); "
+                    "detaching them before mounting..."
                 )
-            )
+                detached, detach_err = detach_kpartx_maps(master_dev)
+                if not detached:
+                    raise nc.SafetyAbortError(
+                        cs.format_open_lv_error(
+                            self.cfg.vg,
+                            self.cfg.master_lv,
+                            lv_info.attr,
+                            vm_name=self.cfg.vm_name,
+                            holders=holders,
+                        )
+                        + f" Automatic detach failed: {detach_err}"
+                    )
+                lv_info = (
+                    nc.get_lv_info(self.cfg.vg, self.cfg.master_lv) or lv_info
+                )
+                self.logger.log("[MOUNT] Stale partition maps detached cleanly.")
+            if lv_info.is_open:
+                raise nc.SafetyAbortError(
+                    cs.format_open_lv_error(
+                        self.cfg.vg,
+                        self.cfg.master_lv,
+                        lv_info.attr,
+                        vm_name=self.cfg.vm_name,
+                        holders=holders,
+                    )
+                )
 
         try:
             self.target_dev = self._expose_ntfs_device(master_dev)
@@ -390,17 +499,27 @@ class MasterVolumeMount:
             if self.mapper_mode == "kpartx":
                 detached = False
                 last_kpartx_err = ""
-                for attempt in range(1, 4):
+                for attempt in range(1, _KPARTX_DETACH_ATTEMPTS + 1):
                     res = nc.run_capture(["kpartx", "-dvs", self.cfg.master_dev_path], timeout=30)
                     if res.returncode == 0:
                         detached = True
                         break
                     last_kpartx_err = (res.stderr or res.stdout).strip()
                     self.logger.log(
-                        f"[MOUNT] kpartx -dvs attempt {attempt}/3 busy ({last_kpartx_err}); retrying..."
+                        f"[MOUNT] kpartx -dvs attempt {attempt}/{_KPARTX_DETACH_ATTEMPTS} "
+                        f"busy ({last_kpartx_err}); retrying..."
                     )
-                    nc.udev_settle()
-                    time.sleep(1)
+                    if attempt < _KPARTX_DETACH_ATTEMPTS:
+                        nc.udev_settle()
+                        time.sleep(_KPARTX_DETACH_DELAY_SEC)
+                if not detached:
+                    self.logger.log(
+                        "[MOUNT] kpartx could not detach all partition maps; "
+                        "removing individual maps..."
+                    )
+                    detached, map_err = detach_kpartx_maps(self.cfg.master_dev_path)
+                    if not detached:
+                        last_kpartx_err = map_err or last_kpartx_err
                 if detached:
                     self.mapper_mode = "none"
                     nc.udev_settle()
