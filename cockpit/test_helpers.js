@@ -394,3 +394,41 @@ test("validateSteamLanguage, buildJobProgressModel, and row state classification
         "installed"
     );
 });
+
+test("buildSteamLanguageChoices lists real language depots and defaults to auto", () => {
+    const model = H.buildSteamLanguageChoices({
+        requires_language: true,
+        languages: ["english", "japanese"],
+        language_depots: [
+            { language: "english", depot: "4125931", size: 68418932663 },
+            { language: "japanese", depot: "4125934", size: 68370425868 },
+        ],
+    }, "");
+    assert.equal(model.show, true);
+    assert.equal(model.value, "");
+    assert.equal(model.options.length, 3);
+    assert.equal(model.options[0].value, "");
+    assert.match(model.options[0].label, /licensed to this account/i);
+    const japanese = model.options.find((option) => option.value === "japanese");
+    assert.ok(japanese);
+    assert.match(japanese.label, /depot 4125934/);
+    assert.match(japanese.label, /GiB/);
+    assert.equal(H.buildSteamLanguageChoices({
+        requires_language: true,
+        language_depots: [
+            { language: "english", depot: "4125931", size: 1 },
+            { language: "japanese", depot: "4125934", size: 1 },
+        ],
+    }, "JAPANESE").value, "japanese");
+});
+
+test("buildSteamLanguageChoices hides the picker when there are no language depots", () => {
+    const model = H.buildSteamLanguageChoices({
+        requires_language: false,
+        languages: ["english", "french"],
+        language_depots: [],
+    }, "");
+    assert.equal(model.show, false);
+    assert.deepEqual(model.options, [{ value: "", label: "Auto / Default" }]);
+    assert.equal(model.value, "");
+});

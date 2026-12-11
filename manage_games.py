@@ -290,7 +290,7 @@ def run_steam_install_cli(
         cmd.extend(["--branch", branch])
     if validate:
         cmd.append("--validate")
-    if language:
+    if language and str(language).strip().lower() not in ("", "auto", "default", "none"):
         cmd.extend(["--language", str(language).strip().lower()])
     extra_env = {"STEAM_BETA_PASSWORD": beta_password} if beta_password else None
     return run_user_interactive(cmd, run_as_user=cfg.run_as_user, extra_env=extra_env)
@@ -347,9 +347,11 @@ def select_steam_branch_interactive(
     cfg: uag.OrchestratorConfig | None = None,
     current_branch: str | None = None,
     current_buildid: str | None = None,
+    info: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
     """Display available branches/builds when reachable and prompt for branch (+ optional password)."""
-    info = fetch_steam_branches_best_effort(appid, cfg=cfg)
+    if info is None:
+        info = fetch_steam_branches_best_effort(appid, cfg=cfg)
     branches: list[dict[str, Any]] = list(info.get("branches") or []) if info else []
 
     if branches:
@@ -401,6 +403,158 @@ def select_steam_branch_interactive(
         beta_password = prompt_secret(prompt_text, "")
 
     return chosen, beta_password
+
+
+_STEAM_LANGUAGE_LABELS = {
+    "english": "English",
+    "japanese": "Japanese",
+    "koreana": "Korean",
+    "tchinese": "Traditional Chinese",
+    "schinese": "Simplified Chinese",
+    "russian": "Russian",
+    "french": "French",
+    "german": "German",
+    "spanish": "Spanish",
+    "latam": "Latin American Spanish",
+    "italian": "Italian",
+    "portuguese": "Portuguese",
+    "brazilian": "Brazilian Portuguese",
+    "polish": "Polish",
+    "turkish": "Turkish",
+    "thai": "Thai",
+    "vietnamese": "Vietnamese",
+    "ukrainian": "Ukrainian",
+    "czech": "Czech",
+    "dutch": "Dutch",
+    "swedish": "Swedish",
+    "danish": "Danish",
+    "finnish": "Finnish",
+    "norwegian": "Norwegian",
+    "hungarian": "Hungarian",
+    "romanian": "Romanian",
+    "bulgarian": "Bulgarian",
+    "greek": "Greek",
+    "arabic": "Arabic",
+}
+
+
+def _format_steam_language_label(language: str) -> str:
+    cleaned = str(language or "").strip().lower()
+    return _STEAM_LANGUAGE_LABELS.get(cleaned, cleaned.title() or cleaned)
+
+
+def _format_size_gib(num_bytes: int) -> str:
+    if num_bytes <= 0:
+        return ""
+    return f"{num_bytes / (1024 ** 3):.1f} GiB"
+
+
+def select_steam_language_interactive(
+    appid: str,
+    *,
+    cfg: uag.OrchestratorConfig | None = None,
+    info: dict[str, Any] | None = None,
+) -> str:
+    """
+    Let the user pick a depot language for games that split content by language.
+
+    Returns the chosen language, or "" to let the updater auto-pick a depot the
+    Steam account actually owns (recommended when the account is region-locked).
+    """
+    if info is None:
+        info = fetch_steam_branches_best_effort(appid, cfg=cfg)
+    if not info:
+        return ""
+
+    requires_language = bool(info.get("requires_language"))
+    languages = [
+        str(lang).strip().lower()
+        for lang in (info.get("languages") or [])
+        if str(lang).strip()
+    ]
+    depots = [
+        entry
+        for entry in (info.get("language_depots") or [])
+        if isinstance(entry, dict) and str(entry.get("language") or "").strip()
+    ]
+
+    depot_languages = {
+        str(entry.get("language") or "").strip().lower() for entry in depots
+    }
+    depot_languages.discard("")
+
+    if len(depot_languages) >= 2:
+        prompt_languages = set(depot_languages)
+    elif requires_language and depot_languages:
+        only = sorted(depot_languages)[0]
+        print(f"[INFO] Only one depot language is available for AppID {appid}: {only}.")
+        return only
+    elif requires_language and len(languages) >= 2:
+        # Fallback when appinfo has language names but no per-depot config.
+        prompt_languages = set(languages)
+    elif requires_language and len(languages) == 1:
+        only = languages[0]
+        print(f"[INFO] Only one depot language is available for AppID {appid}: {only}.")
+        return only
+    else:
+        # No separate language depots (all content shares an untagged depot).
+        return ""
+
+    by_language: dict[str, dict[str, Any]] = {}
+    for entry in depots:
+        lang = str(entry.get("language") or "").strip().lower()
+        if lang and lang not in by_language:
+            by_language[lang] = entry
+    for lang in prompt_languages:
+        by_language.setdefault(lang, {"language": lang, "depot": None, "size": 0})
+
+    ordered = sorted(by_language.values(), key=lambda entry: str(entry["language"]))
+    if not ordered:
+        return ""
+
+    resolved_id = info.get("resolved_appid") or appid
+    game_name = info.get("game_name") or f"AppID {resolved_id}"
+
+    print(f"\nAvailable depot languages for {game_name} (AppID {resolved_id}):")
+    for idx, entry in enumerate(ordered, start=1):
+        lang = str(entry["language"])
+        depot = entry.get("depot")
+        details: list[str] = []
+        if depot:
+            details.append(f"depot {depot}")
+        size_text = _format_size_gib(int(entry.get("size") or 0))
+        if size_text:
+            details.append(size_text)
+        suffix = f"  [{', '.join(details)}]" if details else ""
+        print(f"  {idx}) {_format_steam_language_label(lang):<24}{suffix}")
+
+    hint = (
+        "blank = auto: pick a depot licensed to your account"
+        if requires_language
+        else "blank = keep the default language"
+    )
+    raw = prompt_input(f"Select depot language ({hint}): ", "").strip().lower()
+    if not raw or raw in ("a", "auto"):
+        return ""
+    if raw.isdigit():
+        num = int(raw)
+        if 1 <= num <= len(ordered):
+            return str(ordered[num - 1]["language"])
+        depot_hit = next(
+            (entry for entry in ordered if str(entry.get("depot") or "") == raw),
+            None,
+        )
+        if depot_hit is not None:
+            return str(depot_hit["language"])
+        print(f"Invalid language number: {raw}.")
+        return ""
+    if raw in by_language:
+        return raw
+    print(
+        f"Unknown language '{raw}'. Available: "
+        f"{', '.join(str(entry['language']) for entry in ordered)}."
+    )
+    return ""
 
 
 def browse_f2p_steam_interactive() -> str | None:
@@ -600,8 +754,12 @@ def steam_menu(cfg: uag.OrchestratorConfig, mnt: Path) -> bool:
             appid = resolve_steam_appid_interactive()
             if not appid:
                 continue
+            branch_info = fetch_steam_branches_best_effort(appid, cfg=cfg)
             branch, beta_password = select_steam_branch_interactive(
-                appid, default_branch="public", cfg=cfg
+                appid, default_branch="public", cfg=cfg, info=branch_info
+            )
+            language = select_steam_language_interactive(
+                appid, cfg=cfg, info=branch_info
             )
             validate = prompt_yes_no("Verify files (validate)?", default=False)
             rc = run_steam_install_cli(
@@ -611,6 +769,7 @@ def steam_menu(cfg: uag.OrchestratorConfig, mnt: Path) -> bool:
                 branch=branch,
                 validate=validate,
                 beta_password=beta_password,
+                language=language or None,
             )
             if rc == 0:
                 changed = True
@@ -661,8 +820,12 @@ def steam_menu(cfg: uag.OrchestratorConfig, mnt: Path) -> bool:
             appid = browse_f2p_steam_interactive()
             if not appid:
                 continue
+            branch_info = fetch_steam_branches_best_effort(appid, cfg=cfg)
             branch, beta_password = select_steam_branch_interactive(
-                appid, default_branch="public", cfg=cfg
+                appid, default_branch="public", cfg=cfg, info=branch_info
+            )
+            language = select_steam_language_interactive(
+                appid, cfg=cfg, info=branch_info
             )
             validate = prompt_yes_no("Verify files (validate)?", default=False)
             rc = run_steam_install_cli(
@@ -672,6 +835,7 @@ def steam_menu(cfg: uag.OrchestratorConfig, mnt: Path) -> bool:
                 branch=branch,
                 validate=validate,
                 beta_password=beta_password,
+                language=language or None,
             )
             if rc == 0:
                 changed = True

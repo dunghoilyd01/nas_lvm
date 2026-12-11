@@ -1,0 +1,241 @@
+#!/usr/bin/env bash
+# Local development helper for the NAS test host.
+#
+# Keeps a separate working copy on the NAS (~/nas_updater-dev) and runs tests or
+# isolated SteamCMD installs there. It never writes to the production checkout
+# (~/nas_updater) or the production SteamCMD cache.
+#
+# Usage: ./dev/nas <command> [options]
+# Run `./dev/nas help` for details.
+set -euo pipefail
+
+DEV_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "$DEV_DIR/.." && pwd)"
+
+# Copy dev/nas.env.example to dev/nas.env to override any of these.
+if [[ -f "$DEV_DIR/nas.env" ]]; then
+  # shellcheck source=/dev/null
+  source "$DEV_DIR/nas.env"
+fi
+
+NAS_HOST="${NAS_HOST:-nas-test}"
+NAS_USER="${NAS_USER:-nasuser}"
+NAS_DEV_DIR="${NAS_DEV_DIR:-/home/$NAS_USER/nas_updater-dev}"
+NAS_PYTHON="${NAS_PYTHON:-python3}"
+NAS_TEST_HOME="${NAS_TEST_HOME:-/home/$NAS_USER/steam-test-home}"
+NAS_TEST_LIB="${NAS_TEST_LIB:-/home/$NAS_USER/steam-test-library}"
+NAS_STEAM_USER="${NAS_STEAM_USER:-steamuser}"
+
+DEFAULT_TEST_MODULES=(
+  test_nas_common
+  test_update_all_games
+  test_manage_games
+  test_cockpit_api
+  test_clone_serving
+  test_refresh_clones
+  test_watch_clones
+  steamcmd.test_update_steam_library
+  steamcmd.test_steam_store
+  hoyo_sophon.test_hoyo_nas_updater
+  fco.test_fco_update
+)
+
+log() { printf '==> %s\n' "$*"; }
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+remote() { ssh -o BatchMode=yes "$NAS_HOST" "$@"; }
+
+sync_code() {
+  local dry=()
+  if [[ "${DRY_RUN:-0}" == "1" ]]; then
+    dry=(--dry-run)
+  fi
+  log "Syncing $REPO_DIR -> $NAS_HOST:$NAS_DEV_DIR"
+  remote "mkdir -p '$NAS_DEV_DIR'"
+  rsync -az --delete "${dry[@]}" \
+    --exclude '.git/' \
+    --exclude '__pycache__/' \
+    --exclude '*.pyc' \
+    --exclude '.env' \
+    --exclude 'dev/nas.env' \
+    "$REPO_DIR/" "$NAS_HOST:$NAS_DEV_DIR/"
+}
+
+require_reachable() {
+  remote true || die "cannot SSH to '$NAS_HOST' (try: ssh $NAS_HOST true)"
+}
+
+cmd_sync() {
+  require_reachable
+  sync_code
+}
+
+cmd_test() {
+  local mods=("$@")
+  if ((${#mods[@]} == 0)); then
+    mods=("${DEFAULT_TEST_MODULES[@]}")
+  fi
+  require_reachable
+  sync_code
+  log "Running ${#mods[@]} test module(s) on $NAS_HOST"
+  remote "cd '$NAS_DEV_DIR' && PYTHONDONTWRITEBYTECODE=1 $NAS_PYTHON -m unittest ${mods[*]}"
+}
+
+cmd_appinfo() {
+  local appid="${1:-4125930}"
+  require_reachable
+  log "Fetching appinfo for $appid in isolated SteamCMD home"
+  remote "HOME='$NAS_TEST_HOME' timeout 120 steamcmd +login '$NAS_STEAM_USER' +app_info_print '$appid' +quit 2>&1 | grep -aE 'Logging in|FAILED|Steam Guard|buildid|Depot|depot|ERROR' | head -40"
+}
+
+cmd_repro() {
+  local appid="4125930"
+  local language="english"
+  local seconds="120"
+  local branch="public"
+  local reset="0"
+  local validate="0"
+
+  while (($#)); do
+    case "$1" in
+      --appid) appid="$2"; shift 2 ;;
+      --language) language="$2"; shift 2 ;;
+      --seconds) seconds="$2"; shift 2 ;;
+      --branch) branch="$2"; shift 2 ;;
+      --reset) reset="1"; shift ;;
+      --validate) validate="1"; shift ;;
+      --help|-h) cmd_help; exit 0 ;;
+      *) die "unknown repro option: $1" ;;
+    esac
+  done
+
+  require_reachable
+  sync_code
+
+  local updater_args=(
+    --install "$appid"
+    --steam-user "$NAS_STEAM_USER"
+    --branch "$branch"
+    --lock-file "$NAS_TEST_HOME/updater-dev.lock"
+  )
+  if [[ -n "$language" ]]; then
+    updater_args+=(--language "$language")
+  fi
+  if [[ "$validate" == "1" ]]; then
+    updater_args+=(--validate)
+  fi
+
+  remote bash -s -- \
+    "$NAS_DEV_DIR" "$NAS_TEST_HOME" "$NAS_TEST_LIB" "$NAS_PYTHON" \
+    "$seconds" "$reset" "${updater_args[@]}" <<'REMOTE_SCRIPT'
+set -uo pipefail
+DEV="$1"; TEST_HOME="$2"; TEST_LIB="$3"; PYTHON="$4"; SECONDS_TO_RUN="$5"; RESET="$6"
+shift 6
+
+if [[ "$RESET" == "1" ]]; then
+  echo "==> Removing old test library: $TEST_LIB"
+  rm -rf "$TEST_LIB"
+fi
+mkdir -p "$TEST_LIB"
+
+free_kb_before=$(df -Pk "$TEST_LIB" | awk 'NR==2 {print $4}')
+echo "==> NAS dev copy:   $DEV"
+echo "==> Isolated HOME:  $TEST_HOME"
+echo "==> Test library:   $TEST_LIB"
+echo "==> Free space:     $((free_kb_before / 1024 / 1024)) GiB"
+echo
+
+cd "$DEV"
+set +e
+HOME="$TEST_HOME" timeout -s INT -k 15 "$SECONDS_TO_RUN" \
+  "$PYTHON" steamcmd/update_steam_library.py "$TEST_LIB" "$@"
+rc=$?
+set -e
+
+echo
+echo "==> Updater exit code: $rc"
+case "$rc" in
+  0) ;;
+  124|130) echo "==> Stopped by the ${SECONDS_TO_RUN}s timeout (expected during partial downloads)" ;;
+  *) echo "==> Updater failed" ;;
+esac
+
+manifest="$(ls "$TEST_LIB"/steamapps/appmanifest_*.acf 2>/dev/null | head -1 || true)"
+echo
+echo "==> Result"
+if [[ -n "$manifest" ]]; then
+  echo "manifest: $manifest"
+  grep -aE '"(StateFlags|buildid|SizeOnDisk|UpdateResult|InstalledDepots)"' "$manifest" || true
+  echo "depot ids: $(grep -acE '^[[:space:]]*"[0-9]+"[[:space:]]*$' "$manifest" || true)"
+else
+  echo "manifest: none (SteamCMD created no manifest)"
+fi
+echo "files:     $(find "$TEST_LIB/steamapps/common" -type f 2>/dev/null | wc -l)"
+du -sh "$TEST_LIB" 2>/dev/null || true
+free_kb_after=$(df -Pk "$TEST_LIB" | awk 'NR==2 {print $4}')
+echo "free now:  $((free_kb_after / 1024 / 1024)) GiB"
+REMOTE_SCRIPT
+}
+
+cmd_status() {
+  require_reachable
+  remote "hostname; echo; echo 'dev copy:'; ls -d '$NAS_DEV_DIR' 2>/dev/null || echo '  (not synced yet)'; echo; echo 'disk:'; df -h \$HOME | tail -1; echo; echo 'production .env:'; grep -E '^(NAS_RUN_AS_USER|STEAM_USER)=' /etc/default/nas-game-updater ~/nas_updater/.env 2>/dev/null || true; echo; echo 'timers:'; systemctl is-active nas-game-updater-steam.timer nas-game-updater-hoyo.timer nas-game-updater-vm.timer 2>/dev/null || true"
+}
+
+cmd_shell() {
+  require_reachable
+  remote "mkdir -p '$NAS_DEV_DIR'"
+  exec ssh -t "$NAS_HOST" "cd '$NAS_DEV_DIR' && exec bash -l"
+}
+
+cmd_help() {
+  cat <<'EOF'
+Usage: ./dev/nas <command> [args]
+
+Commands:
+  sync                     Copy this working tree to the NAS dev checkout.
+  test [module ...]        Sync, then run unit tests on the NAS.
+                           Default modules: all Python test modules.
+                           Example: ./dev/nas test steamcmd.test_update_steam_library
+  repro [options]          Run an isolated SteamCMD install against a scratch
+                           library on the NAS (does not touch production).
+                           --appid N        AppID (default 4125930)
+                           --language LANG  Depot language (default english)
+                           --seconds N      Kill after N seconds (default 120)
+                           --branch NAME    Branch (default public)
+                           --validate       Pass validate to SteamCMD
+                           --reset          Delete the scratch library first
+  appinfo [appid]          Print SteamCMD appinfo using the isolated home.
+  status                   Show NAS disk, dev copy and updater timers.
+  shell                    Interactive shell in the NAS dev checkout.
+  help                     Show this help.
+
+Configuration:
+  Copy dev/nas.env.example to dev/nas.env and edit if your NAS user, paths,
+  account name or SSH alias differ.
+
+Safety:
+  - The NAS dev checkout is separate from production (~/nas_updater).
+  - Repro runs with an isolated HOME (~/steam-test-home), so it cannot move
+    the production ~/.local/share/Steam/steamapps symlink.
+  - The scratch library lives in ~/steam-test-library. A full PGR install is
+    ~68 GB; the default 120s timeout keeps partial tests small.
+EOF
+}
+
+main() {
+  local cmd="${1:-help}"
+  shift || true
+  case "$cmd" in
+    sync) cmd_sync "$@" ;;
+    test) cmd_test "$@" ;;
+    repro) cmd_repro "$@" ;;
+    appinfo) cmd_appinfo "$@" ;;
+    status) cmd_status "$@" ;;
+    shell) cmd_shell "$@" ;;
+    help|-h|--help) cmd_help ;;
+    *) die "unknown command '$cmd' (try: ./dev/nas help)" ;;
+  esac
+}
+
+main "$@"

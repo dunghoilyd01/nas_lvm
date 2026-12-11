@@ -1740,5 +1740,256 @@ class TestSteamLibraryUpdater(unittest.TestCase):
             self.assertEqual(jp_app.language, "japanese")
 
 
+    def test_extract_licensed_depots_and_pick_regional_language(self) -> None:
+        raw = textwrap.dedent(
+            """
+            License packageID 1513600:
+             - State   : Active (flags 0x0) - Purchased : Fri Dec 11 13:12:19 2026 in "JP", Complimentary
+             - Apps    : 4125930,  (1 in total)
+             - Depots  : 4125934,  (1 in total)
+            License packageID 0:
+             - State   : Active (flags 0x200)
+             - Apps    : 5, 7,  (2 in total)
+             - Depots  : 1, 2, 4125931,  (3 in total)
+            """
+        )
+        owned = usl._extract_licensed_depots(raw)
+        self.assertEqual(owned, frozenset({"1", "2", "4125931", "4125934"}))
+
+        pgr_appinfo = {
+            "common": {"name": "Punishing: Gray Raven", "type": "Game", "oslist": "windows"},
+            "config": {"installdir": "Punishing Gray Raven"},
+            "depots": {
+                "branches": {"public": {"buildid": "26260993"}},
+                "4125931": {
+                    "config": {"oslist": "windows", "language": "english"},
+                    "manifests": {"public": {"gid": "1", "size": "68418932663"}},
+                },
+                "4125934": {
+                    "config": {"oslist": "windows", "language": "japanese"},
+                    "manifests": {"public": {"gid": "2", "size": "68370425868"}},
+                },
+            },
+        }
+        info = usl.parse_remote_appinfo("4125930", pgr_appinfo, "public", "windows", "webapi")
+
+        # Account owns both depots: English stays preferred.
+        chosen, langs = usl._pick_licensed_language(info, owned, "english")
+        self.assertEqual(chosen, "english")
+        self.assertEqual(langs, ("english", "japanese"))
+
+        # JP-only package: English is not licensed, so fall back to Japanese.
+        chosen, langs = usl._pick_licensed_language(info, frozenset({"4125934"}), "english")
+        self.assertEqual(chosen, "japanese")
+        self.assertEqual(langs, ("japanese",))
+
+        # No base depot owned at all: caller must fail instead of hanging on validate.
+        chosen, langs = usl._pick_licensed_language(info, frozenset({"999999"}), "english")
+        self.assertIsNone(chosen)
+        self.assertEqual(langs, ())
+
+    def test_regional_language_fallback_downloads_licensed_depot(self) -> None:
+        """AppID 4125930 with a JP-only license must switch from english to japanese."""
+        pgr_appinfo = {
+            "common": {
+                "name": "Punishing: Gray Raven",
+                "type": "Game",
+                "oslist": "windows",
+                "baselanguages": "english,koreana,tchinese,japanese",
+            },
+            "config": {"installdir": "Punishing Gray Raven"},
+            "depots": {
+                "branches": {"public": {"buildid": "26260993"}},
+                "4125931": {
+                    "config": {"oslist": "windows", "language": "english"},
+                    "manifests": {"public": {"gid": "1", "size": "68418932663"}},
+                },
+                "4125934": {
+                    "config": {"oslist": "windows", "language": "japanese"},
+                    "manifests": {"public": {"gid": "2", "size": "68370425868"}},
+                },
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib_dir = root / "SteamLibrary"
+            steamapps = lib_dir / "steamapps"
+            steamapps.mkdir(parents=True)
+            script_log = root / "scripts.log"
+            fake_steamcmd = root / "steamcmd.sh"
+            fake_steamcmd.write_text(
+                textwrap.dedent(
+                    f"""\
+                    #!/usr/bin/env bash
+                    set -euo pipefail
+                    SCRIPT=""
+                    while [[ $# -gt 0 ]]; do
+                      if [[ "$1" == "+runscript" ]]; then SCRIPT="$2"; shift 2; continue; fi
+                      shift
+                    done
+                    cat "$SCRIPT" >> {shlex.quote(str(script_log))}
+                    echo "---" >> {shlex.quote(str(script_log))}
+                    STEAMAPPS="$HOME/.local/share/Steam/steamapps"
+                    if grep -qx 'licenses_print' "$SCRIPT"; then
+                      echo "License packageID 1513600:"
+                      echo " - Apps    : 4125930,  (1 in total)"
+                      echo " - Depots  : 4125934,  (1 in total)"
+                    fi
+                    if grep -q -- '-language english' "$SCRIPT"; then
+                      cat > "$STEAMAPPS/appmanifest_4125930.acf" <<'EOF'
+                    "AppState" {{
+                      "appid" "4125930"
+                      "name" "Punishing: Gray Raven"
+                      "installdir" "Punishing Gray Raven"
+                      "StateFlags" "4"
+                      "buildid" "26260993"
+                      "SizeOnDisk" "0"
+                      "InstalledDepots" {{}}
+                      "UserConfig" {{ "language" "english" }}
+                    }}
+                    EOF
+                      echo "Success! App '4125930' fully installed."
+                      exit 0
+                    fi
+                    if grep -q -- '-language japanese' "$SCRIPT"; then
+                      mkdir -p "$STEAMAPPS/common/Punishing Gray Raven"
+                      printf 'gamebytes' > "$STEAMAPPS/common/Punishing Gray Raven/PGR.exe"
+                      cat > "$STEAMAPPS/appmanifest_4125930.acf" <<'EOF'
+                    "AppState" {{
+                      "appid" "4125930"
+                      "name" "Punishing: Gray Raven"
+                      "installdir" "Punishing Gray Raven"
+                      "StateFlags" "4"
+                      "buildid" "26260993"
+                      "SizeOnDisk" "68370425868"
+                      "InstalledDepots" {{ "4125934" {{ "manifest" "2" "size" "68370425868" }} }}
+                      "UserConfig" {{ "language" "japanese" }}
+                    }}
+                    EOF
+                      echo "Success! App '4125930' fully installed."
+                      exit 0
+                    fi
+                    exit 1
+                    """
+                ),
+                encoding="utf-8",
+            )
+            fake_steamcmd.chmod(0o755)
+            lock_file = root / "updater.lock"
+
+            with (
+                patch.dict(os.environ, {"HOME": str(root / "home")}, clear=False),
+                patch.object(
+                    usl,
+                    "fetch_appinfo_via_webapi",
+                    return_value=usl.parse_remote_appinfo(
+                        "4125930", pgr_appinfo, "public", "windows", "webapi"
+                    ),
+                ),
+            ):
+                Path(root / "home").mkdir(exist_ok=True)
+                rc = usl.main(
+                    [
+                        str(lib_dir),
+                        "--steamcmd",
+                        str(fake_steamcmd),
+                        "--steam-user",
+                        "steamuser",
+                        "--check-method",
+                        "webapi",
+                        "--install",
+                        "4125930",
+                        "--lock-file",
+                        str(lock_file),
+                    ]
+                )
+
+            self.assertEqual(rc, usl.EXIT_OK_UPDATED)
+            installed = usl.parse_manifest_file(steamapps / "appmanifest_4125930.acf")
+            assert installed is not None
+            self.assertIn("4125934", installed.installed_depots)
+            self.assertEqual(installed.language, "japanese")
+            scripts_text = script_log.read_text(encoding="utf-8")
+            self.assertIn("app_update 4125930 -language english\n", scripts_text)
+            self.assertIn("app_update 4125930 -language japanese validate\n", scripts_text)
+
+
+    def test_extract_language_depots_auto_language_and_license_results(self) -> None:
+        pgr_appinfo = {
+            "common": {
+                "name": "Punishing: Gray Raven",
+                "type": "Game",
+                "oslist": "windows",
+                "baselanguages": "english,koreana,tchinese,japanese",
+            },
+            "config": {"installdir": "Punishing Gray Raven"},
+            "depots": {
+                "branches": {"public": {"buildid": "26260993"}},
+                "4125931": {
+                    "config": {"oslist": "windows", "language": "english"},
+                    "manifests": {"public": {"gid": "1", "size": "68418932663"}},
+                },
+                "4125934": {
+                    "config": {"oslist": "windows", "language": "japanese"},
+                    "manifests": {"public": {"gid": "2", "size": "68370425868"}},
+                },
+            },
+        }
+        info = usl.parse_remote_appinfo("4125930", pgr_appinfo, "public", "windows", "webapi")
+        self.assertEqual(
+            usl.extract_language_depots(info),
+            [
+                {"language": "english", "depot": "4125931", "size": 68418932663},
+                {"language": "japanese", "depot": "4125934", "size": 68370425868},
+            ],
+        )
+
+        self.assertEqual(usl._validate_steam_language("auto"), "")
+        self.assertEqual(usl._validate_steam_language("AUTO"), "")
+
+        raw = (
+            "Requesting license for AppID 1172470 ... Success.\n"
+            "Failed getting license for appID 4125931\n"
+        )
+        self.assertEqual(
+            usl._extract_license_request_results(raw),
+            {"1172470": "success", "4125931": "failed"},
+        )
+
+    def test_free_license_request_runs_before_app_update(self) -> None:
+        app = usl.InstalledApp(
+            appid="4125930",
+            name="Punishing: Gray Raven",
+            installdir="Punishing Gray Raven",
+            local_buildid="0",
+            state_flags="0",
+            branch="public",
+            manifest_path=Path("/tmp/appmanifest_4125930.acf"),
+            had_platform_override=False,
+        )
+        app.target_language = "japanese"
+        item = usl.CheckResult(
+            app=app,
+            remote_buildid="26260993",
+            source="steamcmd",
+            needs_update=True,
+            reason="test",
+        )
+        lines = usl._build_item_runscript_lines(item, "steamuser", validate=False)
+        self.assertIn("app_status 4125930", lines)
+        self.assertIn("app_license_request 4125930", lines)
+        self.assertIn("app_info_update 1", lines)
+        license_idx = lines.index("app_license_request 4125930")
+        update_idx = next(
+            idx
+            for idx, line in enumerate(lines)
+            if line.startswith("app_update 4125930")
+        )
+        self.assertLess(license_idx, update_idx)
+
+        anon_lines = usl._build_item_runscript_lines(item, "anonymous", validate=False)
+        self.assertNotIn("app_license_request 4125930", anon_lines)
+
+
 if __name__ == "__main__":
     unittest.main()

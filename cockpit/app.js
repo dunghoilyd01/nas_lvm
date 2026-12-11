@@ -92,6 +92,7 @@
         steamInstallBranchLoading: false,
         steamInstallBranchError: "",
         steamInstallBranchReqId: 0,
+        steamInstallBranchDebounce: 0,
         steamModifyApp: null,
         steamModifyBranchData: null,
         steamModifyBranchLoading: false,
@@ -1670,13 +1671,25 @@
                     : (installedApp ? "Validate" : "Install");
                 btnInstall.disabled = mutatingDisabled;
                 btnInstall.addEventListener("click", () => {
+                    if (!installedApp) {
+                        // Route new installs through the detail modal so branch,
+                        // depot language, DLCs, and validate options are visible.
+                        openSteamModifyModal({
+                            appid,
+                            name: item.name,
+                            branch: "public",
+                            local_buildid: null,
+                            installed: false,
+                        });
+                        return;
+                    }
                     confirmInstallSteam(
                         appid,
-                        installedApp ? (installedApp.branch || "public") : "public",
-                        Boolean(installedApp),
+                        installedApp.branch || "public",
+                        true,
                         item.name,
                         "",
-                        installedApp ? (installedApp.language || "") : ""
+                        installedApp.language || ""
                     );
                 });
                 group.appendChild(btnInstall);
@@ -2557,41 +2570,28 @@
     }
 
     function renderSteamLanguageSelector(cfg) {
-        const languages = (cfg.data && Array.isArray(cfg.data.languages)) ? cfg.data.languages : [];
-        const requiresLang = Boolean(cfg.data && cfg.data.requires_language);
-        if (!languages.length) {
+        const model = H.buildSteamLanguageChoices(
+            cfg.data,
+            cfg.selectEl.value || cfg.currentLang || ""
+        );
+        if (!model.show) {
             cfg.rowEl.hidden = true;
             cfg.selectEl.replaceChildren();
             cfg.hintEl.textContent = "";
             return;
         }
         cfg.rowEl.hidden = false;
-        const prevVal = (cfg.selectEl.value || cfg.currentLang || "").trim().toLowerCase();
-        const opts = [];
-        if (!requiresLang) {
-            const autoOpt = document.createElement("option");
-            autoOpt.value = "";
-            autoOpt.textContent = "Auto / Default";
-            opts.push(autoOpt);
-        }
-        for (const lang of languages) {
+        const opts = model.options.map((choice) => {
             const o = document.createElement("option");
-            o.value = lang;
-            o.textContent = H.formatSteamLanguageLabel(lang);
-            opts.push(o);
-        }
+            o.value = choice.value;
+            o.textContent = choice.label;
+            return o;
+        });
         cfg.selectEl.replaceChildren(...opts);
-        const lowerSet = new Set(languages.map((l) => String(l).toLowerCase()));
-        if (prevVal && lowerSet.has(prevVal)) {
-            cfg.selectEl.value = prevVal;
-        } else if (requiresLang) {
-            cfg.selectEl.value = lowerSet.has("english") ? "english" : languages[0];
-        } else {
-            cfg.selectEl.value = "";
-        }
-        cfg.hintEl.textContent = requiresLang
-            ? "Required: this game separates depots by language and needs one selected to download."
-            : "Optional: choose a specific depot language if needed.";
+        // Default to Auto so regional accounts do not request an unlicensed
+        // depot and silently download nothing.
+        cfg.selectEl.value = model.value;
+        cfg.hintEl.textContent = model.hint;
     }
 
     function renderDirectInstallBranches() {
@@ -2621,6 +2621,10 @@
 
     async function loadDirectInstallBranches(options) {
         const opts = options || {};
+        if (state.steamInstallBranchDebounce) {
+            window.clearTimeout(state.steamInstallBranchDebounce);
+            state.steamInstallBranchDebounce = 0;
+        }
         const primaryId = H.extractPrimarySteamAppId(dom["steam-install-appid"].value);
         if (!primaryId) {
             if (!opts.quiet) {
@@ -4411,6 +4415,29 @@
                 ev.preventDefault();
                 loadDirectInstallBranches({ force: false, quiet: false });
             }
+        });
+        dom["steam-install-appid"].addEventListener("input", () => {
+            const primaryId = H.extractPrimarySteamAppId(dom["steam-install-appid"].value);
+            if (state.steamInstallBranchDebounce) {
+                window.clearTimeout(state.steamInstallBranchDebounce);
+                state.steamInstallBranchDebounce = 0;
+            }
+            if (!primaryId) {
+                state.steamInstallBranchAppid = "";
+                state.steamInstallBranchData = null;
+                state.steamInstallBranchError = "";
+                renderDirectInstallBranches();
+                return;
+            }
+            if (primaryId === state.steamInstallBranchAppid) {
+                return;
+            }
+            // Load depot/branch metadata automatically so the language picker
+            // appears without requiring a separate "Load Branches" click.
+            state.steamInstallBranchDebounce = window.setTimeout(() => {
+                state.steamInstallBranchDebounce = 0;
+                loadDirectInstallBranches({ force: false, quiet: true });
+            }, 500);
         });
         dom["steam-install-appid"].addEventListener("change", () => {
             const primaryId = H.extractPrimarySteamAppId(dom["steam-install-appid"].value);

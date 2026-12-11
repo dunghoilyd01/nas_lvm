@@ -1693,11 +1693,15 @@ def fetch_steam_game_branches(
         for b in branches
     ]
 
-    (_baselangs, platform_depot_languages, has_untagged_platform_depot, _platform_depots) = (
-        usl.extract_platform_depots_from_appinfo(app_node, "windows")
+    app_info = usl.parse_remote_appinfo(
+        resolved_appid,
+        app_node,
+        "public",
+        "windows",
+        "webapi",
     )
-    requires_language = bool(platform_depot_languages and not has_untagged_platform_depot)
-    languages = list(usl.merge_ordered_languages(platform_depot_languages, _baselangs))
+    requires_language = bool(app_info.requires_language)
+    languages = list(app_info.available_languages())
 
     return {
         "appid": cleaned_appid,
@@ -1707,5 +1711,6 @@ def fetch_steam_game_branches(
         "branches": formatted_branches,
         "languages": languages,
         "requires_language": requires_language,
+        "language_depots": usl.extract_language_depots(app_info),
         "warnings": warnings,
     }

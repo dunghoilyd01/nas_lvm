@@ -55,10 +55,24 @@ Exit with code `10` when updates are available (useful for wrapper scripts decid
 | `--branch <name>` | Branch name for `--install` (switches installed games too, including back to `public`; default: `public`). |
 | `--beta-password <pw>` | Optional beta password for password-protected branches (or `STEAM_BETA_PASSWORD`). |
 | `--list-branches <appid>` | Print available branches and build IDs for `<appid>` (`--json` for JSON output). |
+| `--language <code>` | Depot language for `--install`/updates (e.g. `english`, `japanese`, `tchinese`). Use `auto` (default when omitted) to let the updater pick a language depot the logged-in account actually owns. |
 | `--appids 730,570` | Only check/update specific comma-separated AppIDs. |
 | `--exclude-appids 228980` | Skip specific comma-separated AppIDs. |
 | `--steamcmd /path/to/steamcmd.sh` | Explicit path to `steamcmd` binary/script. |
 | `--steamcmd-root /path/to/dir` | Explicit SteamCMD runtime directory whose `steamapps` symlink is managed. |
+
+## Language Depots and Free-to-Play Licenses
+
+Some games (for example AppID **4125930**, *Punishing: Gray Raven*) publish **one depot per language** and a region-specific Steam package only grants the depot for that region. Asking SteamCMD for an unlicensed language can silently report success while installing **0 depots**.
+
+The updater therefore:
+
+1. Passes `licenses_print` during language-gated installs and parses which depots the account owns.
+2. If the requested/default language depot is not licensed, switches to a licensed language and retries automatically (for example `english` → `japanese`).
+3. Fails with a clear "account license grants no base depot" message instead of leaving an empty `SizeOnDisk=0` manifest.
+4. Runs `app_license_request <appid>` before `app_update` for every non-anonymous install. This claims the **free-to-play license** automatically for titles the account has not added yet; paid/restricted games still require an account that owns them.
+
+The interactive manager (`manage_games.py` → SteamLibrary → Install) lists the app's real language depots (language, depot ID, size) and lets you pick one, or leave it blank to auto-select a licensed depot.
 
 ## How Windows Compatibility is Preserved
 

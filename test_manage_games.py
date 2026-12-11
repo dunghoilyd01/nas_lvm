@@ -780,5 +780,56 @@ class TestManageGames(unittest.TestCase):
         self.assertEqual(prog_cancel["state"], "cancelled")
 
 
+class TestSteamLanguageSelection(unittest.TestCase):
+    INFO = {
+        "appid": "4125930",
+        "resolved_appid": "4125930",
+        "game_name": "Punishing: Gray Raven",
+        "requires_language": True,
+        "languages": ["english", "japanese"],
+        "language_depots": [
+            {"language": "english", "depot": "4125931", "size": 1},
+            {"language": "japanese", "depot": "4125934", "size": 2},
+        ],
+    }
+
+    def _select(self, answer: str, info: dict | None = None) -> str:
+        with (
+            patch.object(mg, "fetch_steam_branches_best_effort", return_value=info or self.INFO),
+            patch.object(mg, "prompt_input", return_value=answer),
+            redirect_stdout(io.StringIO()),
+        ):
+            return mg.select_steam_language_interactive("4125930")
+
+    def test_select_by_number_language_name_depot_and_auto(self) -> None:
+        self.assertEqual(self._select("2"), "japanese")
+        self.assertEqual(self._select("japanese"), "japanese")
+        self.assertEqual(self._select("4125931"), "english")
+        self.assertEqual(self._select(""), "")
+        self.assertEqual(self._select("auto"), "")
+
+    def test_non_language_gated_game_skips_prompt(self) -> None:
+        info = dict(self.INFO)
+        info["requires_language"] = False
+        info["languages"] = ["english"]
+        info["language_depots"] = []
+        with patch.object(mg, "fetch_steam_branches_best_effort", return_value=info) as fetch:
+            with patch.object(mg, "prompt_input") as prompt:
+                self.assertEqual(mg.select_steam_language_interactive("4125930"), "")
+                prompt.assert_not_called()
+
+    def test_single_language_is_returned_without_prompt(self) -> None:
+        info = dict(self.INFO)
+        info["languages"] = ["japanese"]
+        info["language_depots"] = [{"language": "japanese", "depot": "4125934", "size": 2}]
+        with (
+            patch.object(mg, "fetch_steam_branches_best_effort", return_value=info),
+            patch.object(mg, "prompt_input") as prompt,
+            redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(mg.select_steam_language_interactive("4125930"), "japanese")
+            prompt.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

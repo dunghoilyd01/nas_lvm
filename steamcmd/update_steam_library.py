@@ -233,6 +233,7 @@ class CheckResult:
     requested_dlcs: tuple[DlcInstallRequest, ...] = ()
     expected_content: bool = False
     had_manifest_before: bool = False
+    remote_info: RemoteAppInfo | None = None
 
 
 def merge_ordered_languages(*groups: Any) -> tuple[str, ...]:
@@ -1798,7 +1799,7 @@ _ORIG_FETCH_BUILDID_VIA_WEBAPI = fetch_buildid_via_webapi
 def _validate_steam_language(lang: str | None) -> str:
     """Validate and normalize an explicit SteamCMD depot language code."""
     cleaned = (lang or "").strip().lower()
-    if not cleaned:
+    if not cleaned or cleaned in ("auto", "default", "none"):
         return ""
     if not re.fullmatch(r"[a-z0-9_-]{1,32}", cleaned):
         raise ValueError(
@@ -2299,6 +2300,7 @@ def evaluate_updates(
                 requested_dlcs=req_dlcs,
                 expected_content=expected_content,
                 had_manifest_before=had_manifest_before,
+                remote_info=info,
             )
         )
 
@@ -2649,11 +2651,15 @@ def _build_item_runscript_lines(
 ) -> list[str]:
     """Generate SteamCMD runscript commands for one game (including any requested DLCs)."""
     lines: list[str] = []
-    # Claim free/F2P licenses onto the updater account (DLCs first, then parent/base app)
+    # Claim free/F2P licenses onto the updater account (DLCs first, then parent/base app).
+    # This is what makes a free-to-play title downloadable by an account that has
+    # never explicitly "purchased" it; SteamCMD reports the result via app_status.
     if steam_user.lower() != "anonymous":
+        lines.append(f"app_status {item.app.appid}")
         for dlc in item.requested_dlcs:
             lines.append(f"app_license_request {dlc.appid}")
         lines.append(f"app_license_request {item.app.appid}")
+        lines.append("app_info_update 1")
 
     if item.requested_dlcs:
         cfg_updates = _compute_dlc_user_config_updates(item.app, item.requested_dlcs)
@@ -2760,6 +2766,125 @@ def _extract_app_license_states(cleaned_output: str) -> dict[str, str]:
     return states
 
 
+def _extract_licensed_depots(cleaned_output: str) -> frozenset[str]:
+    """Parse `licenses_print` output and return every depot ID granted to the account."""
+    licensed: set[str] = set()
+    for raw_line in cleaned_output.splitlines():
+        line = strip_ansi(raw_line).strip()
+        m = re.match(r"^-\s*Depots\s*:\s*(.+)$", line, re.IGNORECASE)
+        if not m:
+            continue
+        for token in re.split(r"[,\s]+", m.group(1)):
+            if token.isdigit():
+                licensed.add(token)
+    return frozenset(licensed)
+
+
+def _extract_license_request_results(cleaned_output: str) -> dict[str, str]:
+    """
+    Parse SteamCMD `app_license_request` results.
+
+    SteamCMD prints either ``Requesting license for AppID 123 ... Success.`` on a
+    single line or a neighbouring ``Failed getting license for appID 123`` line.
+    Values are ``"success"`` or ``"failed"``.
+    """
+    results: dict[str, str] = {}
+    for raw_line in cleaned_output.splitlines():
+        line = strip_ansi(raw_line).strip()
+        m_req = re.match(
+            r"^Requesting license for AppID\s+(\d+)\s*\.{0,3}\s*(.*)$",
+            line,
+            re.IGNORECASE,
+        )
+        if m_req:
+            appid, tail = m_req.group(1), m_req.group(2).lower()
+            if "success" in tail:
+                results[appid] = "success"
+            elif any(word in tail for word in ("fail", "denied", "error", "no license")):
+                results[appid] = "failed"
+            continue
+        m_fail = re.match(
+            r"^(?:Failed getting license for appID|Could not request license for AppID)\s+(\d+)",
+            line,
+            re.IGNORECASE,
+        )
+        if m_fail:
+            results[m_fail.group(1)] = "failed"
+    return results
+
+
+def _licensed_depot_languages(
+    info: RemoteAppInfo | None,
+    owned_depots: frozenset[str],
+) -> tuple[str, ...]:
+    """Return the base-depot languages the account actually owns for `info`, in appinfo order."""
+    if info is None or not info.requires_language or not owned_depots:
+        return ()
+    languages: list[str] = []
+    for depot_id, meta in info.platform_depots.items():
+        if meta.get("dlcappid"):
+            continue
+        lang = str(meta.get("language") or "").strip().lower()
+        if lang and depot_id in owned_depots and lang not in languages:
+            languages.append(lang)
+    return tuple(languages)
+
+
+def extract_language_depots(info: RemoteAppInfo | None) -> list[dict[str, Any]]:
+    """
+    Return one entry per base platform depot that carries a language tag.
+
+    Steam games such as AppID 4125930 publish a separate depot for each region
+    language (english/japanese/...).  The list lets installers show a real
+    language/depot picker instead of guessing.
+    """
+    if info is None:
+        return []
+    entries: list[dict[str, Any]] = []
+    for depot_id, meta in info.platform_depots.items():
+        if meta.get("dlcappid"):
+            continue
+        language = str(meta.get("language") or "").strip().lower()
+        if not language:
+            continue
+        manifests = meta.get("manifests")
+        size = 0
+        if isinstance(manifests, dict):
+            public = manifests.get("public")
+            if isinstance(public, dict):
+                for key in ("size", "download"):
+                    value = public.get(key)
+                    if isinstance(value, int) and value > 0:
+                        size = value
+                        break
+        entries.append({"language": language, "depot": depot_id, "size": size})
+    entries.sort(key=lambda item: (item["language"], int(item["depot"])))
+    return entries
+
+
+def _pick_licensed_language(
+    info: RemoteAppInfo | None,
+    owned_depots: frozenset[str],
+    preferred: str,
+) -> tuple[str | None, tuple[str, ...]]:
+    """
+    Choose a depot language that the account can actually download.
+
+    SteamCMD silently installs 0 depots when `-language` names a depot the account
+    does not own (e.g. AppID 4125930 is region-split into one depot per language).
+    Returns `(chosen_language_or_None, all_licensed_languages)`.
+    """
+    languages = _licensed_depot_languages(info, owned_depots)
+    if not languages:
+        return None, ()
+    pref = (preferred or "").strip().lower()
+    if pref in languages:
+        return pref, languages
+    if "english" in languages:
+        return "english", languages
+    return languages[0], languages
+
+
 def _is_post_update_build_ok(item: CheckResult, refreshed_buildid: str) -> bool:
     """Verify updated buildid matches expected remote buildid or moved forward to a newer hotfix."""
     if item.remote_buildid is None:
@@ -2827,6 +2952,13 @@ def update_outdated_apps(
             f"login {steam_user}",
             "app_info_update 1",
         ]
+        # Needed to distinguish "this account owns no depot for the requested language"
+        # from "SteamCMD just skipped the download"; only language-gated apps need it.
+        if steam_user.lower() != "anonymous" and any(
+            entry.remote_info is not None and entry.remote_info.requires_language
+            for entry in items
+        ):
+            script.append("licenses_print")
         for entry in items:
             repair_empty_manifest = (
                 entry.had_manifest_before
@@ -2849,6 +2981,7 @@ def update_outdated_apps(
     output_lines: list[str] = []
     login_err: str | None = None
     license_states: dict[str, str] = {}
+    license_blocked_appids: set[str] = set()
     redact_patterns: list[str] = []
     for item in outdated:
         if item.app.beta_password:
@@ -2906,10 +3039,13 @@ def update_outdated_apps(
         output_lines = cleaned_out.splitlines()
         login_err = _detect_login_error(cleaned_out)
         license_states = _extract_app_license_states(cleaned_out)
+        license_requests = _extract_license_request_results(cleaned_out)
+        owned_depots = _extract_licensed_depots(cleaned_out)
+        license_dump_available = "license packageid" in cleaned_out.lower()
 
         # SteamCMD sometimes reports "already up to date" without downloading newly enabled
         # optionaldlc/DLC depots or language-tagged base depots unless 'validate' is passed.
-        if not validate and not login_err:
+        if not login_err:
             retry_with_validate: list[CheckResult] = []
             for item in outdated:
                 manifest_path = _resolve_post_update_manifest(steamapps_dir, item)
@@ -2931,6 +3067,41 @@ def update_outdated_apps(
                     )
                 )
                 missing_content = _item_missing_expected_content(item, refreshed)
+                language_switched = False
+                # Region-split apps (e.g. AppID 4125930) publish one depot per language and
+                # only grant the depot for the account's region package. Asking SteamCMD for
+                # an unlicensed language silently installs 0 depots, so switch to a language
+                # the account actually owns before retrying.
+                if (
+                    missing_content
+                    and not app_no_license
+                    and license_dump_available
+                    and item.remote_info is not None
+                    and item.remote_info.requires_language
+                ):
+                    chosen_lang, licensed_langs = _pick_licensed_language(
+                        item.remote_info, owned_depots, item.app.target_language
+                    )
+                    if chosen_lang is None:
+                        license_blocked_appids.add(item.app.appid)
+                        print(
+                            f"[WARN] AppID {item.app.appid} ({item.app.name}): the Steam "
+                            f"account '{steam_user}' owns no base depot for this app "
+                            f"(target language '{item.app.target_language or 'unset'}'). "
+                            "The game may be region-locked or owned by another account.",
+                            file=sys.stderr,
+                        )
+                    elif chosen_lang != (item.app.target_language or "").strip().lower():
+                        old_lang = item.app.target_language or "unset"
+                        print(
+                            f"[WARN] AppID {item.app.appid} ({item.app.name}): depot language "
+                            f"'{old_lang}' is not licensed on '{steam_user}'. Licensed "
+                            f"language(s): {', '.join(licensed_langs)}. Switching to "
+                            f"'{chosen_lang}'.",
+                            file=sys.stderr,
+                        )
+                        item.app.target_language = chosen_lang
+                        language_switched = True
                 missing_dlcs = (
                     _missing_requested_dlcs(refreshed, item.requested_dlcs)
                     if item.requested_dlcs
@@ -2945,7 +3116,15 @@ def update_outdated_apps(
                         for ln in output_lines
                     )
                 ]
-                if (missing_content and not app_no_license) or retryable_dlcs:
+                needs_validate_retry = (not validate) and (
+                    (
+                        missing_content
+                        and not app_no_license
+                        and item.app.appid not in license_blocked_appids
+                    )
+                    or bool(retryable_dlcs)
+                )
+                if language_switched or needs_validate_retry:
                     cfg_updates = (
                         _compute_dlc_user_config_updates(item.app, item.requested_dlcs)
                         if retryable_dlcs
@@ -2975,8 +3154,8 @@ def update_outdated_apps(
                     for it in retry_with_validate
                 )
                 print(
-                    f"\n[INFO] SteamCMD skipped expected depot download without 'validate' for "
-                    f"{retry_desc}; retrying with 'validate'...\n"
+                    f"\n[INFO] SteamCMD did not download the expected depots for "
+                    f"{retry_desc}; retrying with a licensed language and/or 'validate'...\n"
                 )
                 retry_lines = _build_session_script(retry_with_validate, use_validate=True)
                 _, retry_raw = run_steamcmd_pty(
@@ -2992,6 +3171,7 @@ def update_outdated_apps(
                 if retry_login_err:
                     login_err = retry_login_err
                 license_states.update(_extract_app_license_states(retry_cleaned))
+                license_requests.update(_extract_license_request_results(retry_cleaned))
     finally:
         # Preserve Windows libraryfolder(s).vdf so Linux paths never leak onto NTFS LUN
         restore_optional_file(libfolder_vdf, orig_libfolder)
@@ -3038,6 +3218,15 @@ def update_outdated_apps(
         )
 
         if base_ok and not missing_dlcs:
+            lic_state = license_states.get(item.app.appid, "")
+            if (
+                license_requests.get(item.app.appid) == "success"
+                and "free" in lic_state.lower()
+            ):
+                print(
+                    f"[INFO] Claimed free-to-play license automatically for "
+                    f"{refreshed.name} (AppID {refreshed.appid})."
+                )
             if item.requested_dlcs:
                 dlc_summary = ", ".join(
                     f"{d.appid} ({d.name})" if d.name else d.appid for d in item.requested_dlcs
@@ -3128,15 +3317,28 @@ def update_outdated_apps(
             if login_err:
                 detail += f" [Login failed: {login_err}]"
             elif lic_state.lower() == "no license":
+                req_state = license_requests.get(item.app.appid, "")
+                req_note = (
+                    "automatic license request failed"
+                    if req_state == "failed"
+                    else "automatic license request did not grant access"
+                )
                 detail += (
-                    f" [No license on '{steam_user}' — paid/restricted game owned by another "
-                    f"Steam account, or add free license in Steam / skip with --exclude-appids {item.app.appid}]"
+                    f" [No license on '{steam_user}' — {req_note}; if this is a "
+                    "free-to-play title, verify the cached Steam login/region, otherwise "
+                    "it is a paid/restricted game owned by another Steam account "
+                    f"(skip with --exclude-appids {item.app.appid})]"
                 )
             elif any(
                 f"App '{item.app.appid}'" in line and "No subscription" in line
                 for line in output_lines
             ):
                 detail += " [No subscription — check --steam-user account ownership]"
+            elif item.app.appid in license_blocked_appids:
+                detail += (
+                    " [Account license grants no base depot for this app/region; "
+                    "use an account whose package includes this app, or pick a licensed language]"
+                )
             elif not branch_matches:
                 detail += " [Verify branch name and beta password]"
             elif content_missing and not item.app.target_language:
@@ -3266,6 +3468,7 @@ def fetch_app_branches(
         "branches": branches,
         "languages": list(info.available_languages()),
         "requires_language": bool(info.requires_language),
+        "language_depots": extract_language_depots(info),
         "warnings": warnings,
     }
 

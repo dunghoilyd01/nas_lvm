@@ -827,6 +827,66 @@
         return STEAM_LANGUAGE_LABELS[norm] || norm;
     }
 
+    function buildSteamLanguageChoices(data, currentLang) {
+        const source = data || {};
+        const requiresLang = Boolean(source.requires_language);
+        const depots = Array.isArray(source.language_depots)
+            ? source.language_depots.filter((entry) => entry && entry.language)
+            : [];
+        const depotByLanguage = new Map();
+        for (const entry of depots) {
+            const lang = String(entry.language).trim().toLowerCase();
+            if (lang && !depotByLanguage.has(lang)) {
+                depotByLanguage.set(lang, entry);
+            }
+        }
+        const depotLanguages = Array.from(depotByLanguage.keys());
+        const declaredLanguages = (Array.isArray(source.languages) ? source.languages : [])
+            .map((lang) => String(lang || "").trim().toLowerCase())
+            .filter(Boolean);
+        const languages = depotLanguages.length ? depotLanguages : declaredLanguages;
+
+        // Only offer a choice when the game actually splits content across
+        // language depots (or, as a fallback, when appinfo marks it as gated).
+        const show = depotLanguages.length >= 2 ||
+            (!depotLanguages.length && requiresLang && languages.length > 0);
+        const options = [{
+            value: "",
+            label: requiresLang
+                ? "Auto (pick a depot licensed to this account)"
+                : "Auto / Default",
+        }];
+        if (show) {
+            for (const lang of languages) {
+                const depot = depotByLanguage.get(lang);
+                const details = [];
+                if (depot && depot.depot) {
+                    details.push(`depot ${depot.depot}`);
+                }
+                if (depot && Number(depot.size) > 0) {
+                    details.push(formatBytes(Number(depot.size)));
+                }
+                const baseLabel = formatSteamLanguageLabel(lang);
+                options.push({
+                    value: lang,
+                    label: details.length ? `${baseLabel} - ${details.join(", ")}` : baseLabel,
+                });
+            }
+        }
+        const requested = String(currentLang || "").trim().toLowerCase();
+        const value = requested && languages.includes(requested) ? requested : "";
+        return {
+            show,
+            requiresLang,
+            languages,
+            options,
+            value,
+            hint: requiresLang
+                ? "This game ships one depot per language. Auto picks a depot your Steam account owns; choose a language to override."
+                : "Optional: choose a specific depot language if needed.",
+        };
+    }
+
     function formatJobDurationCompact(seconds) {
         if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) {
             return "";
@@ -1080,6 +1140,7 @@
         validateSteamBetaPassword,
         validateSteamLanguage,
         formatSteamLanguageLabel,
+        buildSteamLanguageChoices,
         extractPrimarySteamAppId,
         formatSteamBranchOptionLabel,
         formatSteamBranchSummary,
