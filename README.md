@@ -77,6 +77,13 @@ sudo ./update_all_games.py                                # Update HoYo + Steam 
 sudo ./update_all_games.py --only hoyo                    # Subset: hoyo, steam, fco, clones (--skip-clones)
 ```
 
+### Live Network & Disk Activity
+While a game install, update, or verification is running, `ProgressTracker` samples host network and physical-disk throughput once per second and publishes it through the job progress file. Cockpit shows the live rates under the active-job banner and inline job rows:
+```text
+Network ↓ 42.1 MiB/s ↑ 1.2 MiB/s · Disk R 12.4 MiB/s W 48.0 MiB/s
+```
+Rates are host-wide (physical NICs and whole disks), so they also include iSCSI client traffic and background I/O. Set `NAS_PROGRESS_MONITOR=false` to disable sampling or `NAS_PROGRESS_MONITOR_INTERVAL_SEC=2` to slow it down.
+
 ### Clone Status & Refresh (`clone_serving.py`, `refresh_clones.py`)
 ```bash
 sudo ./clone_serving.py status --include-master           # Show IDLE/ACTIVE state, targets, master status

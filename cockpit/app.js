@@ -127,6 +127,7 @@
             "banner-active-job", "banner-active-job-title", "banner-active-job-text",
             "btn-cancel-active-job", "btn-jump-logs",
             "banner-active-job-progress", "banner-active-job-pct", "banner-active-job-detail",
+            "banner-active-job-io",
             "tab-clones", "tab-steam", "tab-hoyo", "tab-vm", "tab-updates", "tab-settings",
             "panel-clones", "panel-steam", "panel-hoyo", "panel-vm", "panel-updates", "panel-settings",
             "steam-master-badge", "steam-iscsi-badge", "steam-toggle-master-expose",
@@ -470,6 +471,12 @@
         meta.className = "job-inline-meta";
         meta.textContent = jobModel.metaText || jobModel.stageLabel || "In progress...";
         box.appendChild(meta);
+        if (jobModel.ioText) {
+            const io = document.createElement("div");
+            io.className = "job-inline-meta job-inline-io";
+            io.textContent = jobModel.ioText;
+            box.appendChild(io);
+        }
         return box;
     }
 
@@ -734,6 +741,8 @@
                 jobModel
             );
             dom["banner-active-job-detail"].textContent = jobModel.metaText || "Working...";
+            dom["banner-active-job-io"].textContent = jobModel.ioText || "";
+            dom["banner-active-job-io"].hidden = !jobModel.ioText;
             dom["btn-cancel-active-job"].hidden = false;
             dom["btn-cancel-active-job"].textContent = (jobModel.cancelling || state.cancelInFlight)
                 ? "Cancelling..."

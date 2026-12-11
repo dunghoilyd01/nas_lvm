@@ -459,6 +459,17 @@
         return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
     }
 
+    function formatRate(bytesPerSec) {
+        if (bytesPerSec === null || bytesPerSec === undefined || bytesPerSec === "") {
+            return "-";
+        }
+        const n = Number(bytesPerSec);
+        if (!Number.isFinite(n) || n < 0) {
+            return "-";
+        }
+        return `${formatBytes(n)}/s`;
+    }
+
     function resolveTabFromLocation(pathInput) {
         let segments = [];
         if (Array.isArray(pathInput)) {
@@ -960,6 +971,13 @@
                 elapsedText: "",
                 message: "",
                 metaText: "",
+                netRxText: "",
+                netTxText: "",
+                diskReadText: "",
+                diskWriteText: "",
+                networkText: "",
+                diskText: "",
+                ioText: "",
                 cancellable: false,
                 unit: "",
             };
@@ -991,6 +1009,22 @@
             const doneSafe = (typeof bDone === "number" && Number.isFinite(bDone) && bDone >= 0) ? bDone : 0;
             bytesText = `${formatBytes(doneSafe)} / ${formatBytes(bTotal)}`;
         }
+
+        const nonNegativeNumber = (value) =>
+            (typeof value === "number" && Number.isFinite(value) && value >= 0) ? value : null;
+        const netRx = nonNegativeNumber(prog && prog.net_rx_bps);
+        const netTx = nonNegativeNumber(prog && prog.net_tx_bps);
+        const diskRead = nonNegativeNumber(prog && prog.disk_read_bps);
+        const diskWrite = nonNegativeNumber(prog && prog.disk_write_bps);
+        const hasNetwork = netRx !== null || netTx !== null;
+        const hasDisk = diskRead !== null || diskWrite !== null;
+        const netRxText = hasNetwork ? formatRate(netRx || 0) : "";
+        const netTxText = hasNetwork ? formatRate(netTx || 0) : "";
+        const diskReadText = hasDisk ? formatRate(diskRead || 0) : "";
+        const diskWriteText = hasDisk ? formatRate(diskWrite || 0) : "";
+        const networkText = hasNetwork ? `Network ↓ ${netRxText} ↑ ${netTxText}` : "";
+        const diskText = hasDisk ? `Disk R ${diskReadText} W ${diskWriteText}` : "";
+        const ioText = [networkText, diskText].filter(Boolean).join(" · ");
 
         const elapsedText = prog && typeof prog.elapsed_sec === "number"
             ? formatJobDurationCompact(prog.elapsed_sec)
@@ -1053,6 +1087,13 @@
             elapsedText,
             message,
             metaText: metaParts.filter(Boolean).join(" · "),
+            netRxText,
+            netTxText,
+            diskReadText,
+            diskWriteText,
+            networkText,
+            diskText,
+            ioText,
             cancellable: Boolean(
                 active &&
                 !cancelling &&
@@ -1133,6 +1174,7 @@
         classifyThinpoolPercent,
         formatRelativeTime,
         formatBytes,
+        formatRate,
         resolveTabFromLocation,
         formatCockpitError,
         parseSteamAppIds,

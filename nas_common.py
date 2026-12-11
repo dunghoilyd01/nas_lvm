@@ -28,6 +28,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 
@@ -58,6 +59,9 @@ DEFAULT_UPDATE_TIMES = ("04:00", "06:00", "08:00")
 ALLOWED_UPDATE_INTERVALS_MIN = (5, 10, 15, 20, 30, 60, 120, 180, 240, 360, 480, 720, 1440)
 DEFAULT_UPDATE_INTERVAL_MIN = 10
 DEFAULT_DISCONNECT_DEBOUNCE_SEC = 5.0
+DEFAULT_PROGRESS_MONITOR_INTERVAL_SEC = 1.0
+PROGRESS_MONITOR_ENV = "NAS_PROGRESS_MONITOR"
+PROGRESS_MONITOR_INTERVAL_ENV = "NAS_PROGRESS_MONITOR_INTERVAL_SEC"
 ENV_FILE_VAR = "NAS_ENV_FILE"
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -356,6 +360,134 @@ def read_progress_file(path: Path) -> dict[str, Any] | None:
         return None
 
 
+# Network interfaces that mirror another interface (bridges, bonds, VLANs,
+# containers, VPNs) are skipped so host-wide throughput is not double-counted.
+_VIRTUAL_NET_IFACE_PREFIXES = (
+    "veth",
+    "docker",
+    "br",
+    "virbr",
+    "vmnet",
+    "tap",
+    "tun",
+    "wg",
+    "zt",
+    "lxc",
+    "incus",
+    "cni",
+    "flannel",
+    "cilium",
+    "kube",
+    "macvlan",
+    "macvtap",
+    "bond",
+    "team",
+    "dummy",
+    "ifb",
+    "sit",
+    "gre",
+    "gretap",
+    "ip6tnl",
+    "ipip",
+    "fou",
+    "vxlan",
+    "geneve",
+    "erspan",
+    "nlmon",
+)
+# Whole-disk block devices only (partitions, dm, loop, md, and ram devices are
+# skipped to avoid double-counting I/O that is already visible on the disk).
+_WHOLE_DISK_RE = re.compile(
+    r"^(?:sd[a-z]+|vd[a-z]+|xvd[a-z]+|hd[a-z]+|nvme\d+c\d+n\d+|nvme\d+n\d+"
+    r"|mmcblk\d+|pmem\d+|dasd[a-z]+)$"
+)
+_DISKSTAT_SECTOR_BYTES = 512
+
+
+def _is_counted_net_interface(name: str) -> bool:
+    if not name or name == "lo" or "." in name:
+        return False
+    return not name.startswith(_VIRTUAL_NET_IFACE_PREFIXES)
+
+
+def parse_proc_net_dev(text: str) -> tuple[int, int]:
+    """Sum (rx_bytes, tx_bytes) from `/proc/net/dev` for physical-ish interfaces."""
+    rx_total = 0
+    tx_total = 0
+    for line in text.splitlines():
+        if ":" not in line:
+            continue
+        name, rest = line.split(":", 1)
+        if not _is_counted_net_interface(name.strip()):
+            continue
+        fields = rest.split()
+        if len(fields) < 9:
+            continue
+        try:
+            rx_total += int(fields[0])
+            tx_total += int(fields[8])
+        except ValueError:
+            continue
+    return rx_total, tx_total
+
+
+def read_network_counters(path: Path = Path("/proc/net/dev")) -> tuple[int, int] | None:
+    """Return cumulative host network `(rx_bytes, tx_bytes)` or None if unavailable."""
+    try:
+        return parse_proc_net_dev(path.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return None
+
+
+def parse_proc_diskstats(text: str) -> tuple[int, int]:
+    """Sum (read_bytes, write_bytes) for whole disks from `/proc/diskstats`."""
+    read_total = 0
+    write_total = 0
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) < 14:
+            continue
+        name = fields[2]
+        if not _WHOLE_DISK_RE.match(name):
+            continue
+        try:
+            sectors_read = int(fields[5])
+            sectors_written = int(fields[9])
+        except ValueError:
+            continue
+        read_total += sectors_read * _DISKSTAT_SECTOR_BYTES
+        write_total += sectors_written * _DISKSTAT_SECTOR_BYTES
+    return read_total, write_total
+
+
+def read_disk_counters(path: Path = Path("/proc/diskstats")) -> tuple[int, int] | None:
+    """Return cumulative host disk `(read_bytes, write_bytes)` or None if unavailable."""
+    try:
+        return parse_proc_diskstats(path.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return None
+
+
+def _progress_monitor_settings() -> tuple[bool, float]:
+    """Read progress-monitor enable/interval settings, falling back to safe defaults."""
+    enabled = True
+    raw_enabled = os.environ.get(PROGRESS_MONITOR_ENV, "").strip()
+    if raw_enabled:
+        try:
+            enabled = parse_bool_flag(raw_enabled, default=True, name=PROGRESS_MONITOR_ENV)
+        except ValueError:
+            enabled = True
+    try:
+        interval = float(
+            os.environ.get(PROGRESS_MONITOR_INTERVAL_ENV, DEFAULT_PROGRESS_MONITOR_INTERVAL_SEC)
+        )
+    except ValueError:
+        interval = DEFAULT_PROGRESS_MONITOR_INTERVAL_SEC
+    if not math.isfinite(interval) or interval <= 0:
+        interval = DEFAULT_PROGRESS_MONITOR_INTERVAL_SEC
+    return enabled, max(0.25, min(60.0, interval))
+
+
 _STEAM_UPDATE_STATE_RE = re.compile(
     r"Update\s+state\s+\(0x[0-9a-fA-F]+\)\s+([A-Za-z][A-Za-z ]*?),\s*"
     r"progress:\s*(\d+(?:\.\d+)?)\s*\((\d+)\s*/\s*(\d+)\)",
@@ -442,6 +574,14 @@ class ProgressTracker:
 
         self._last_write_mono = 0.0
         self._pkg_pct: float | None = None
+        self._lock = threading.RLock()
+        self._monitor_enabled, self._monitor_interval_sec = _progress_monitor_settings()
+        self._monitor_stop = threading.Event()
+        self._monitor_thread: threading.Thread | None = None
+        self._prev_net: tuple[float, int, int] | None = None
+        self._prev_disk: tuple[float, int, int] | None = None
+        self._net_base: tuple[int, int] | None = None
+        self._disk_base: tuple[int, int] | None = None
         self.data: dict[str, Any] = {
             "job_id": job_id or f"job-{int(now)}-{os.getpid()}",
             "pid": os.getpid(),
@@ -459,6 +599,14 @@ class ProgressTracker:
             "bytes_total": None,
             "items_done": None,
             "items_total": None,
+            "net_rx_bps": None,
+            "net_tx_bps": None,
+            "disk_read_bps": None,
+            "disk_write_bps": None,
+            "net_rx_bytes": 0,
+            "net_tx_bytes": 0,
+            "disk_read_bytes": 0,
+            "disk_write_bytes": 0,
             "started_at": now,
             "updated_at": now,
             "finished_at": None,
@@ -467,8 +615,102 @@ class ProgressTracker:
         }
 
     def start(self, message: str | None = None) -> None:
-        if message:
-            self.data["message"] = message
+        with self._lock:
+            if message:
+                self.data["message"] = message
+            self.flush(force=True)
+            self._ensure_monitor_locked()
+
+    def _ensure_monitor_locked(self) -> None:
+        """Start the background throughput sampler once (caller holds the lock)."""
+        if self.progress_path is None or not self._monitor_enabled:
+            return
+        thread = self._monitor_thread
+        if thread is not None and thread.is_alive():
+            return
+        self._monitor_stop.clear()
+        self._sample_io_locked()
+        thread = threading.Thread(
+            target=self._monitor_loop,
+            name="nas-progress-monitor",
+            daemon=True,
+        )
+        self._monitor_thread = thread
+        thread.start()
+
+    def _stop_monitor(self) -> None:
+        self._monitor_stop.set()
+        thread = self._monitor_thread
+        self._monitor_thread = None
+        if (
+            thread is not None
+            and thread.is_alive()
+            and thread is not threading.current_thread()
+        ):
+            thread.join(timeout=max(0.5, min(2.0, self._monitor_interval_sec * 2.0)))
+
+    def _monitor_loop(self) -> None:
+        while not self._monitor_stop.wait(self._monitor_interval_sec):
+            try:
+                with self._lock:
+                    self._sample_io_locked()
+            except Exception:
+                # Sampling must never break an in-flight update.
+                pass
+
+    def _sample_io_locked(self) -> None:
+        """Sample host network/disk counters and write smoothed rates."""
+        now = time.monotonic()
+        net = read_network_counters()
+        if net is None:
+            self.data["net_rx_bps"] = None
+            self.data["net_tx_bps"] = None
+        else:
+            rx_bytes, tx_bytes = net
+            if (
+                self._net_base is None
+                or rx_bytes < self._net_base[0]
+                or tx_bytes < self._net_base[1]
+            ):
+                self._net_base = (rx_bytes, tx_bytes)
+            self.data["net_rx_bytes"] = max(0, rx_bytes - self._net_base[0])
+            self.data["net_tx_bytes"] = max(0, tx_bytes - self._net_base[1])
+            prev = self._prev_net
+            if prev is None:
+                self.data["net_rx_bps"] = 0
+                self.data["net_tx_bps"] = 0
+            else:
+                elapsed = now - prev[0]
+                if elapsed > 0:
+                    self.data["net_rx_bps"] = max(0, int((rx_bytes - prev[1]) / elapsed))
+                    self.data["net_tx_bps"] = max(0, int((tx_bytes - prev[2]) / elapsed))
+            self._prev_net = (now, rx_bytes, tx_bytes)
+
+        disk = read_disk_counters()
+        if disk is None:
+            self.data["disk_read_bps"] = None
+            self.data["disk_write_bps"] = None
+        else:
+            read_bytes, write_bytes = disk
+            if (
+                self._disk_base is None
+                or read_bytes < self._disk_base[0]
+                or write_bytes < self._disk_base[1]
+            ):
+                self._disk_base = (read_bytes, write_bytes)
+            self.data["disk_read_bytes"] = max(0, read_bytes - self._disk_base[0])
+            self.data["disk_write_bytes"] = max(0, write_bytes - self._disk_base[1])
+            prev = self._prev_disk
+            if prev is None:
+                self.data["disk_read_bps"] = 0
+                self.data["disk_write_bps"] = 0
+            else:
+                elapsed = now - prev[0]
+                if elapsed > 0:
+                    self.data["disk_read_bps"] = max(0, int((read_bytes - prev[1]) / elapsed))
+                    self.data["disk_write_bps"] = max(0, int((write_bytes - prev[2]) / elapsed))
+            self._prev_disk = (now, read_bytes, write_bytes)
+
         self.flush(force=True)
 
     def _maybe_write(self, *, significant: bool) -> None:
@@ -480,15 +722,16 @@ class ProgressTracker:
     def flush(self, *, force: bool = False) -> None:
         if self.progress_path is None:
             return
-        now_mono = time.monotonic()
-        if not force and (now_mono - self._last_write_mono) < self.min_write_interval_sec:
-            return
-        self.data["updated_at"] = time.time()
-        try:
-            write_progress_file(self.progress_path, self.data)
-            self._last_write_mono = now_mono
-        except OSError:
-            pass
+        with self._lock:
+            now_mono = time.monotonic()
+            if not force and (now_mono - self._last_write_mono) < self.min_write_interval_sec:
+                return
+            self.data["updated_at"] = time.time()
+            try:
+                write_progress_file(self.progress_path, self.data)
+                self._last_write_mono = now_mono
+            except OSError:
+                pass
 
     def finish(
         self,
@@ -497,28 +740,30 @@ class ProgressTracker:
         message: str | None = None,
         error: str | None = None,
     ) -> None:
-        now = time.time()
-        self.data["state"] = status
-        if status == "completed":
-            self.data["stage"] = "done"
-            self.data["percent"] = 100.0
-            self.data["error"] = None
-            if message:
-                self.data["message"] = message
-            elif not self.data.get("message"):
-                self.data["message"] = "Completed"
-        elif status == "cancelled":
-            self.data["stage"] = "cancelled"
-            self.data["error"] = error or "Cancelled by user"
-            self.data["message"] = message or "Cancelled by user"
-        else:
-            self.data["stage"] = "failed"
-            self.data["error"] = error or message or "Job failed"
-            if message:
-                self.data["message"] = message
-        self.data["cancellable"] = False
-        self.data["finished_at"] = now
-        self.flush(force=True)
+        self._stop_monitor()
+        with self._lock:
+            now = time.time()
+            self.data["state"] = status
+            if status == "completed":
+                self.data["stage"] = "done"
+                self.data["percent"] = 100.0
+                self.data["error"] = None
+                if message:
+                    self.data["message"] = message
+                elif not self.data.get("message"):
+                    self.data["message"] = "Completed"
+            elif status == "cancelled":
+                self.data["stage"] = "cancelled"
+                self.data["error"] = error or "Cancelled by user"
+                self.data["message"] = message or "Cancelled by user"
+            else:
+                self.data["stage"] = "failed"
+                self.data["error"] = error or message or "Job failed"
+                if message:
+                    self.data["message"] = message
+            self.data["cancellable"] = False
+            self.data["finished_at"] = now
+            self.flush(force=True)
 
     def _compute_weighted_pct(self, item_pct: float) -> float:
         items_total = self.data.get("items_total")
@@ -531,6 +776,10 @@ class ProgressTracker:
 
     def feed_line(self, raw_line: str) -> None:
         """Update progress state from a raw stdout/log line."""
+        with self._lock:
+            self._feed_line_locked(raw_line)
+
+    def _feed_line_locked(self, raw_line: str) -> None:
         hint_phase, text = _strip_log_prefix(str(raw_line or ""))
         if not text:
             return

@@ -337,6 +337,10 @@ test("validateSteamLanguage, buildJobProgressModel, and row state classification
         percent: 42.3,
         bytes_done: 1024 ** 3,
         bytes_total: 4 * 1024 ** 3,
+        net_rx_bps: 5 * 1024 ** 2,
+        net_tx_bps: 1024 ** 2,
+        disk_read_bps: 2 * 1024 ** 2,
+        disk_write_bps: 10 * 1024 ** 2,
         elapsed_sec: 75,
         cancellable: true,
     };
@@ -347,6 +351,13 @@ test("validateSteamLanguage, buildJobProgressModel, and row state classification
     assert.equal(model.title, "Installing: Punishing: Gray Raven");
     assert.equal(model.elapsedText, "1m 15s");
     assert.equal(model.cancellable, true);
+    assert.equal(H.formatRate(5 * 1024 ** 2), "5.0 MiB/s");
+    assert.equal(model.networkText, "Network ↓ 5.0 MiB/s ↑ 1.0 MiB/s");
+    assert.equal(model.diskText, "Disk R 2.0 MiB/s W 10.0 MiB/s");
+    assert.equal(
+        model.ioText,
+        "Network ↓ 5.0 MiB/s ↑ 1.0 MiB/s · Disk R 2.0 MiB/s W 10.0 MiB/s"
+    );
     // The active systemd unit wins over a stale unit name in progress.json.
     assert.equal(model.unit, "nas-game-manager-manual.service");
     assert.equal(

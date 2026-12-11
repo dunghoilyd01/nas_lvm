@@ -344,7 +344,6 @@ class TestNasCommon(unittest.TestCase):
         )
         tracker.start("Starting Steam install...")
         self.assertEqual(os.stat(derived).st_mode & 0o777, 0o644)
-
         # SteamCMD indeterminate reconfiguring -> determinate download bytes
         tracker.feed_line("Update state (0x3) reconfiguring, progress: 0.00 (0 / 0)")
         self.assertIsNone(tracker.data["percent"])
@@ -372,7 +371,83 @@ class TestNasCommon(unittest.TestCase):
         self.assertEqual(loaded["state"], "cancelled")
         self.assertFalse(loaded["cancellable"])
         self.assertEqual(loaded["message"], "Stopped safely")
+        for key in (
+            "net_rx_bps",
+            "net_tx_bps",
+            "disk_read_bps",
+            "disk_write_bps",
+            "net_rx_bytes",
+            "net_tx_bytes",
+            "disk_read_bytes",
+            "disk_write_bytes",
+        ):
+            self.assertIn(key, loaded)
 
+    def test_proc_throughput_parsers(self) -> None:
+        net_sample = """Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo: 1000 1 0 0 0 0 0 0 1000 1 0 0 0 0 0 0
+  eth0: 5000 5 0 0 0 0 0 0 2000 2 0 0 0 0 0 0
+docker0: 999 9 0 0 0 0 0 0 999 9 0 0 0 0 0 0
+   br0: 7000 7 0 0 0 0 0 0 7000 7 0 0 0 0 0 0
+veth123: 1 1 0 0 0 0 0 0 1 1 0 0 0 0 0 0
+ enp1s0: 300 3 0 0 0 0 0 0 400 4 0 0 0 0 0 0
+"""
+        self.assertEqual(nc.parse_proc_net_dev(net_sample), (5300, 2400))
+
+        disk_sample = """
+   8       0 sda 100 0 2000 0 50 0 4000 0 0 0 0 0 0 0
+   8       1 sda1 100 0 2000 0 50 0 4000 0 0 0 0 0 0 0
+ 259       0 nvme0n1 10 0 100 0 20 0 200 0 0 0 0 0 0 0
+ 259       1 nvme0n1p1 10 0 100 0 20 0 200 0 0 0 0 0 0 0
+   7       0 loop0 1 0 999 0 1 0 999 0 0 0 0 0 0 0
+ 253       0 dm-0 1 0 1000 0 1 0 1000 0 0 0 0 0 0 0
+"""
+        self.assertEqual(
+            nc.parse_proc_diskstats(disk_sample),
+            ((2000 + 100) * 512, (4000 + 200) * 512),
+        )
+
+    def test_progress_io_sampling_with_fake_proc_files(self) -> None:
+        net_file = self.tmp_path / "net_dev"
+        disk_file = self.tmp_path / "diskstats"
+        net_file.write_text(
+            " eth0: 1000 1 0 0 0 0 0 0 500 1 0 0 0 0 0 0\n",
+            encoding="utf-8",
+        )
+        disk_file.write_text(
+            "   8       0 sda 1 0 100 0 1 0 50 0 0 0 0 0 0 0\n",
+            encoding="utf-8",
+        )
+        tracker = nc.ProgressTracker(
+            None,
+            action="install-steam",
+            min_write_interval_sec=0.05,
+        )
+        orig_net = nc.read_network_counters
+        orig_disk = nc.read_disk_counters
+        with (
+            patch.object(nc, "read_network_counters", side_effect=lambda: orig_net(net_file)),
+            patch.object(nc, "read_disk_counters", side_effect=lambda: orig_disk(disk_file)),
+        ):
+            tracker._sample_io_locked()
+            self.assertEqual(tracker.data["net_rx_bps"], 0)
+            self.assertEqual(tracker.data["disk_write_bps"], 0)
+            net_file.write_text(
+                " eth0: 2500 2 0 0 0 0 0 0 900 2 0 0 0 0 0 0\n",
+                encoding="utf-8",
+            )
+            disk_file.write_text(
+                "   8       0 sda 1 0 300 0 1 0 250 0 0 0 0 0 0 0\n",
+                encoding="utf-8",
+            )
+            with patch.object(nc.time, "monotonic", return_value=tracker._prev_net[0] + 2.0):
+                tracker._sample_io_locked()
+        self.assertGreater(tracker.data["net_rx_bps"], 0)
+        self.assertGreater(tracker.data["disk_write_bps"], 0)
+        self.assertEqual(tracker.data["net_rx_bytes"], 1500)
+        self.assertEqual(tracker.data["disk_write_bytes"], 200 * 512)
+        tracker.finish("completed", message="done")
 
 if __name__ == "__main__":
     unittest.main()
