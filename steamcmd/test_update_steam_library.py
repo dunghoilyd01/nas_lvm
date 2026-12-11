@@ -3,6 +3,7 @@
 
 import os
 from pathlib import Path
+import shlex
 import stat
 import sys
 import tempfile
@@ -1553,6 +1554,190 @@ class TestSteamLibraryUpdater(unittest.TestCase):
                     ]
                 )
             self.assertEqual(rc_updated, 20)
+
+    def test_language_only_depots_auto_select_and_zero_byte_failure_handling(self) -> None:
+        """Language-gated games (like AppID 4125930) select a language and fail on 0-byte stubs."""
+        pgr_appinfo = {
+            "common": {
+                "name": "Punishing: Gray Raven",
+                "type": "Game",
+                "oslist": "windows",
+                "baselanguages": "english,koreana,tchinese,japanese",
+            },
+            "config": {"installdir": "Punishing Gray Raven"},
+            "depots": {
+                "branches": {"public": {"buildid": "26260993"}},
+                "4125931": {
+                    "config": {"oslist": "windows", "language": "english"},
+                    "manifests": {"public": {"gid": "1", "size": "68400000000", "download": "32000000000"}},
+                },
+                "4125934": {
+                    "config": {"oslist": "windows", "language": "japanese"},
+                    "manifests": {"public": {"gid": "2", "size": "68400000000", "download": "32000000000"}},
+                },
+            },
+        }
+        parsed_remote = usl.parse_remote_appinfo("4125930", pgr_appinfo, "public", "windows", "webapi")
+        self.assertTrue(parsed_remote.requires_language)
+        self.assertIn("english", parsed_remote.available_languages())
+        self.assertIn("japanese", parsed_remote.available_languages())
+        self.assertTrue(parsed_remote.has_any_platform_depot_bytes("public"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib_dir = root / "SteamLibrary"
+            steamapps = lib_dir / "steamapps"
+            steamapps.mkdir(parents=True)
+            mode_file = root / "steam_mode.txt"
+            mode_file.write_text("require_language", encoding="utf-8")
+            script_log = root / "scripts.log"
+            fake_steamcmd = root / "steamcmd.sh"
+            fake_steamcmd.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                "SCRIPT=\"\"\n"
+                "while [[ $# -gt 0 ]]; do\n"
+                "  if [[ \"$1\" == \"+runscript\" ]]; then SCRIPT=\"$2\"; shift 2; continue; fi\n"
+                "  shift\n"
+                "done\n"
+                "cat \"$SCRIPT\" >> " + shlex.quote(str(script_log)) + "\n"
+                "echo \"---\" >> " + shlex.quote(str(script_log)) + "\n"
+                "MODE=$(cat " + shlex.quote(str(mode_file)) + ")\n"
+                "STEAMAPPS=\"$HOME/.steam/steam/steamapps\"\n"
+                "if [[ -L \"$HOME/.local/share/Steam/steamapps\" ]]; then STEAMAPPS=\"$HOME/.local/share/Steam/steamapps\"; fi\n"
+                "if [[ \"$MODE\" == \"always_empty\" ]]; then\n"
+                "  cat > \"$STEAMAPPS/appmanifest_4125930.acf\" <<'EOF'\n"
+                "\"AppState\" {\n"
+                "  \"appid\" \"4125930\"\n"
+                "  \"name\" \"Punishing: Gray Raven\"\n"
+                "  \"installdir\" \"Punishing Gray Raven\"\n"
+                "  \"StateFlags\" \"4\"\n"
+                "  \"buildid\" \"26260993\"\n"
+                "  \"SizeOnDisk\" \"0\"\n"
+                "  \"InstalledDepots\" {}\n"
+                "}\n"
+                "EOF\n"
+                "  echo \"Success! App '4125930' fully installed.\"\n"
+                "  exit 0\n"
+                "fi\n"
+                "if grep -q -- '-language ' \"$SCRIPT\"; then\n"
+                "  LANG=$(grep -oE -- '-language [a-z0-9_-]+' \"$SCRIPT\" | head -n1 | awk '{print $2}')\n"
+                "  DEPOT=$([[ \"$LANG\" == \"japanese\" ]] && echo 4125934 || echo 4125931)\n"
+                "  mkdir -p \"$STEAMAPPS/common/Punishing Gray Raven\"\n"
+                "  printf 'gamebytes' > \"$STEAMAPPS/common/Punishing Gray Raven/PGR.exe\"\n"
+                "  printf '\\rUpdate state (0x61) downloading, progress: 50.00 (500 / 1000)\\rUpdate state (0x61) downloading, progress: 100.00 (1000 / 1000)\\n'\n"
+                "  cat > \"$STEAMAPPS/appmanifest_4125930.acf\" <<EOF\n"
+                "\"AppState\" {\n"
+                "  \"appid\" \"4125930\"\n"
+                "  \"name\" \"Punishing: Gray Raven\"\n"
+                "  \"installdir\" \"Punishing Gray Raven\"\n"
+                "  \"StateFlags\" \"4\"\n"
+                "  \"buildid\" \"26260993\"\n"
+                "  \"SizeOnDisk\" \"68400000000\"\n"
+                "  \"InstalledDepots\" { \"$DEPOT\" { \"manifest\" \"1\" \"size\" \"68400000000\" } }\n"
+                "  \"UserConfig\" { \"language\" \"$LANG\" }\n"
+                "}\n"
+                "EOF\n"
+                "  echo \"Success! App '4125930' fully installed.\"\n"
+                "fi\n",
+                encoding="utf-8",
+            )
+            fake_steamcmd.chmod(0o755)
+            lock_file = root / "updater.lock"
+
+            # 1) Fresh install with fake SteamCMD that refuses to download if no depots matched (0 bytes)
+            mode_file.write_text("always_empty", encoding="utf-8")
+            with (
+                patch.dict(os.environ, {"HOME": str(root / "home")}, clear=False),
+                patch.object(usl, "fetch_appinfo_via_webapi", return_value=usl.parse_remote_appinfo("4125930", pgr_appinfo, "public", "windows", "webapi")),
+            ):
+                Path(root / "home").mkdir(exist_ok=True)
+                rc_empty = usl.main(
+                    [
+                        str(lib_dir),
+                        "--steamcmd",
+                        str(fake_steamcmd),
+                        "--steam-user",
+                        "steamuser",
+                        "--check-method",
+                        "webapi",
+                        "--install",
+                        "4125930",
+                        "--lock-file",
+                        str(lock_file),
+                    ]
+                )
+            self.assertEqual(rc_empty, usl.EXIT_ERROR)
+            # Empty 0-byte manifest stub must NOT be left behind after failed fresh install
+            self.assertFalse((steamapps / "appmanifest_4125930.acf").exists())
+            scripts_text = script_log.read_text(encoding="utf-8")
+            # Both -language auto-selection and pass-2 validate retry should have run
+            self.assertIn("app_update 4125930 -language english\n", scripts_text)
+            self.assertIn("app_update 4125930 -language english validate\n", scripts_text)
+
+            # 2) Pre-existing broken 0-byte manifest (StateFlags=4, buildid matches 26260993, SizeOnDisk=0)
+            script_log.unlink()
+            mode_file.write_text("require_language", encoding="utf-8")
+            (steamapps / "appmanifest_4125930.acf").write_text(
+                '"AppState"\n{\n\t"appid"\t\t"4125930"\n\t"name"\t\t"Punishing: Gray Raven"\n'
+                '\t"installdir"\t\t"Punishing Gray Raven"\n\t"StateFlags"\t\t"4"\n'
+                '\t"buildid"\t\t"26260993"\n\t"SizeOnDisk"\t\t"0"\n\t"InstalledDepots"\t{}\n}\n',
+                encoding="utf-8",
+            )
+            with (
+                patch.dict(os.environ, {"HOME": str(root / "home")}, clear=False),
+                patch.object(usl, "fetch_appinfo_via_webapi", return_value=usl.parse_remote_appinfo("4125930", pgr_appinfo, "public", "windows", "webapi")),
+            ):
+                # Must detect missing content during regular update check and repair cleanly with validate!
+                rc_repair = usl.main(
+                    [
+                        str(lib_dir),
+                        "--steamcmd",
+                        str(fake_steamcmd),
+                        "--steam-user",
+                        "steamuser",
+                        "--check-method",
+                        "webapi",
+                        "--lock-file",
+                        str(lock_file),
+                    ]
+                )
+            self.assertEqual(rc_repair, usl.EXIT_OK_UPDATED)
+            repaired_app = usl.parse_manifest_file(steamapps / "appmanifest_4125930.acf")
+            assert repaired_app is not None
+            self.assertEqual(repaired_app.size_on_disk, 68400000000)
+            self.assertIn("4125931", repaired_app.installed_depots)
+            self.assertEqual(repaired_app.language, "english")
+            self.assertIn("app_update 4125930 -language english validate", script_log.read_text(encoding="utf-8"))
+
+            # 3) Explicit --language japanese switches depot language
+            script_log.unlink()
+            with (
+                patch.dict(os.environ, {"HOME": str(root / "home")}, clear=False),
+                patch.object(usl, "fetch_appinfo_via_webapi", return_value=usl.parse_remote_appinfo("4125930", pgr_appinfo, "public", "windows", "webapi")),
+            ):
+                rc_jp = usl.main(
+                    [
+                        str(lib_dir),
+                        "--steamcmd",
+                        str(fake_steamcmd),
+                        "--steam-user",
+                        "steamuser",
+                        "--check-method",
+                        "webapi",
+                        "--install",
+                        "4125930",
+                        "--language",
+                        "japanese",
+                        "--lock-file",
+                        str(lock_file),
+                    ]
+                )
+            self.assertEqual(rc_jp, usl.EXIT_OK_UPDATED)
+            jp_app = usl.parse_manifest_file(steamapps / "appmanifest_4125930.acf")
+            assert jp_app is not None
+            self.assertIn("4125934", jp_app.installed_depots)
+            self.assertEqual(jp_app.language, "japanese")
 
 
 if __name__ == "__main__":

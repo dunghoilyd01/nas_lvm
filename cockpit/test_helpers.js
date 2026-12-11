@@ -313,3 +313,81 @@ test("extractPrimarySteamAppId, validateSteamBetaPassword, and buildSteamBranchS
     assert.equal(modelPrivateCurrent.isCustom, false);
     assert.match(modelPrivateCurrent.options[2].label, /private_cur.*\[Current\]/);
 });
+
+test("validateSteamLanguage, buildJobProgressModel, and row state classification", () => {
+    assert.equal(H.validateSteamLanguage(""), "");
+    assert.equal(H.validateSteamLanguage("  Japanese "), "japanese");
+    assert.throws(() => H.validateSteamLanguage("bad lang!"), /Invalid Steam language/);
+    assert.equal(H.formatSteamLanguageLabel("tchinese"), "Traditional Chinese (tchinese)");
+
+    const job = {
+        running: true,
+        unit: "nas-game-manager-manual.service",
+        active_state: "activating",
+        cancellable: true,
+    };
+    const prog = {
+        action: "install-steam",
+        target_type: "steam",
+        target_id: "4125930",
+        target_name: "Punishing: Gray Raven",
+        state: "running",
+        stage: "downloading",
+        percent: 42.3,
+        bytes_done: 1024 ** 3,
+        bytes_total: 4 * 1024 ** 3,
+        elapsed_sec: 75,
+        cancellable: true,
+    };
+    const model = H.buildJobProgressModel(job, prog);
+    assert.equal(model.active, true);
+    assert.equal(model.determinate, true);
+    assert.equal(model.percent, 42.3);
+    assert.equal(model.title, "Installing: Punishing: Gray Raven");
+    assert.equal(model.elapsedText, "1m 15s");
+    assert.equal(model.cancellable, true);
+    assert.equal(
+        H.classifySteamRowState({ appid: "4125930", clean_state: true, incomplete: false }, model),
+        "installing"
+    );
+    assert.equal(
+        H.classifySteamRowState({ appid: "730", clean_state: true, incomplete: true }, model),
+        "incomplete"
+    );
+    assert.equal(
+        H.classifySteamRowState({ appid: "730", clean_state: true, incomplete: false }, model),
+        "installed"
+    );
+
+    const cancellingModel = H.buildJobProgressModel(
+        { running: true, active_state: "deactivating" },
+        { ...prog, state: "cancelling", percent: null }
+    );
+    assert.equal(cancellingModel.cancelling, true);
+    assert.equal(cancellingModel.cancellable, false);
+    assert.equal(cancellingModel.determinate, false);
+    assert.equal(
+        H.classifySteamRowState({ appid: "4125930" }, cancellingModel),
+        "cancelling"
+    );
+
+    const hoyoJobModel = H.buildJobProgressModel(job, {
+        action: "install-hoyo",
+        target_type: "hoyo",
+        target_id: "nap_global",
+        target_name: "Zenless Zone Zero",
+        stage: "downloading",
+    });
+    assert.equal(
+        H.classifyHoyoRowState({ biz: "nap_global", installed: false }, hoyoJobModel),
+        "installing"
+    );
+    assert.equal(
+        H.classifyHoyoRowState({ biz: "hk4e_global", installed: false, incomplete: true }, hoyoJobModel),
+        "incomplete"
+    );
+    assert.equal(
+        H.classifyHoyoRowState({ biz: "hkrpg_global", installed: true }, hoyoJobModel),
+        "installed"
+    );
+});

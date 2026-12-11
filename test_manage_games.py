@@ -715,6 +715,70 @@ class TestManageGames(unittest.TestCase):
         self.assertIn("Counter-Strike 2", buf.getvalue())
         self.assertIn("777", buf.getvalue())
 
+    def test_language_forwarding_and_sigterm_writes_cancelled_progress(self) -> None:
+        mnt = self.tmp_path / "mnt_lang_cancel"
+        (mnt / "SteamLibrary" / "steamapps").mkdir(parents=True)
+        lock_path = self.tmp_path / "mgr.lock"
+        cfg = uag.OrchestratorConfig(
+            mount_dir=mnt,
+            log_dir=self.tmp_path / "logs",
+            lock_file=lock_path,
+        )
+        healthy_pool = nc.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 40.0, 20.0)
+        captured_cmds: list[list[str]] = []
+
+        class FakeMount:
+            def __init__(self, _cfg, _logger) -> None:
+                pass
+
+            def __enter__(self) -> Path:
+                return mnt
+
+            def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                pass
+
+        def ok_interactive(cmd: list[str], run_as_user: str, extra_env=None) -> int:
+            captured_cmds.append(list(cmd))
+            return 0
+
+        args_lang = mg.build_arg_parser().parse_args(
+            ["--install-steam", "4125930", "--language", "japanese", "--no-refresh-clones"]
+        )
+        with (
+            patch.object(mg.os, "geteuid", return_value=0),
+            patch.object(nc, "get_lv_info", return_value=healthy_pool),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(uag, "MasterVolumeMount", FakeMount),
+            patch.object(cs, "verify_master_quiescent"),
+            patch.object(mg, "run_user_interactive", side_effect=ok_interactive),
+        ):
+            rc = mg.run_manager(cfg, args_lang, self.logger)
+        self.assertEqual(rc, 0)
+        self.assertIn("--language", captured_cmds[0])
+        self.assertEqual(captured_cmds[0][captured_cmds[0].index("--language") + 1], "japanese")
+        prog_done = nc.read_progress_file(nc.progress_file_for_lock(lock_path))
+        assert prog_done is not None
+        self.assertEqual(prog_done["state"], "completed")
+
+        # Simulated SIGTERM (SystemExit(143)) writes state='cancelled' cleanly
+        def cancelled_interactive(_cmd: list[str], run_as_user: str, extra_env=None) -> int:
+            raise SystemExit(143)
+
+        with (
+            patch.object(mg.os, "geteuid", return_value=0),
+            patch.object(nc, "get_lv_info", return_value=healthy_pool),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(uag, "MasterVolumeMount", FakeMount),
+            patch.object(cs, "verify_master_quiescent"),
+            patch.object(mg, "run_user_interactive", side_effect=cancelled_interactive),
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                mg.run_manager(cfg, args_lang, self.logger)
+        self.assertEqual(ctx.exception.code, 143)
+        prog_cancel = nc.read_progress_file(nc.progress_file_for_lock(lock_path))
+        assert prog_cancel is not None
+        self.assertEqual(prog_cancel["state"], "cancelled")
+
 
 if __name__ == "__main__":
     unittest.main()

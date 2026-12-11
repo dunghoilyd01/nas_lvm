@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 from contextlib import redirect_stdout
 from html.parser import HTMLParser
 import io
@@ -13,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -1653,6 +1655,165 @@ class TestCockpitApi(unittest.TestCase):
         )
         self.assertEqual(rc_bad_pw, 0)
         self.assertEqual(p_bad_pw["code"], "VALIDATION_ERROR")
+
+    def test_progress_status_cancel_job_language_and_incomplete_scan(self) -> None:
+        # 1) Seed active progress + verify cmd_status returns job_progress & KillMode/language forwarding
+        nc.write_progress_file(
+            self.paths.resolved_progress_file(),
+            {
+                "unit": api.MANAGER_MANUAL_UNIT,
+                "action": "install-steam",
+                "target_type": "steam",
+                "target_id": "4125930",
+                "target_name": "Punishing: Gray Raven",
+                "state": "running",
+                "phase": "steam",
+                "stage": "downloading",
+                "message": "Downloading...",
+                "percent": 33.5,
+                "started_at": time.time() - 5,
+                "cancellable": True,
+            },
+        )
+        recorded: list[list[str]] = []
+
+        def fake_active_run(cmd: list[str], env=None, timeout=None):
+            recorded.append(list(cmd))
+            if cmd[:2] == ["systemctl", "show"]:
+                return _cp(
+                    0,
+                    stdout=(
+                        "Id=nas-game-manager-manual.service\n"
+                        "LoadState=loaded\n"
+                        "ActiveState=activating\n"
+                        "SubState=start\n"
+                        "MainPID=4242\n"
+                    ),
+                )
+            return _cp(0, stdout="")
+
+        with (
+            patch.object(api.shutil, "which", return_value="/usr/bin/systemctl"),
+            patch.object(nc, "run_capture", side_effect=fake_active_run),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(nc, "is_lock_busy", return_value=True),
+        ):
+            st_active = api.cmd_status(self.paths)
+            self.assertTrue(st_active["active_job"]["running"])
+            self.assertEqual(st_active["active_job"]["unit"], api.MANAGER_MANUAL_UNIT)
+            self.assertTrue(st_active["active_job"]["cancellable"])
+            self.assertEqual(st_active["job_progress"]["percent"], 33.5)
+
+            rc_c_deny, deny_res = self._run_cli(["--cockpit", "cancel-job"], allow_nonroot=False)
+            self.assertEqual(rc_c_deny, 0)
+            self.assertEqual(deny_res["code"], "PERMISSION_DENIED")
+
+            rc_c, cancel_res = self._run_cli(["cancel-job"])
+            self.assertEqual(rc_c, 0)
+
+        self.assertTrue(cancel_res["cancelled"])
+        self.assertEqual(cancel_res["unit"], api.MANAGER_MANUAL_UNIT)
+        self.assertIn(["systemctl", "stop", "--no-block", api.MANAGER_MANUAL_UNIT], recorded)
+        prog_after_cancel = nc.read_progress_file(self.paths.resolved_progress_file())
+        assert prog_after_cancel is not None
+        self.assertEqual(prog_after_cancel["state"], "cancelling")
+        self.assertFalse(prog_after_cancel["cancellable"])
+
+        # 1b) External lock holder PID (no systemd unit) falls back to SIGTERM via os.kill
+        self.lock_file.write_text("43210\n", encoding="utf-8")
+        killed: list[tuple[int, int]] = []
+        with (
+            patch.object(api.shutil, "which", return_value=None),
+            patch.object(nc, "is_lock_busy", return_value=True),
+            patch.object(api.os, "kill", side_effect=lambda p, s: killed.append((p, s))),
+        ):
+            rc_ext, ext_res = self._run_cli(["cancel-job"])
+            self.assertEqual(rc_ext, 0)
+        self.assertTrue(ext_res["cancelled"])
+        self.assertEqual(ext_res["method"], "sigterm")
+        self.assertEqual(killed, [(43210, api.signal.SIGTERM)])
+
+        # 2) Idle cancel returns already_stopped cleanly
+        with (
+            patch.object(nc, "run_capture", return_value=_cp(0, stdout="")),
+            patch.object(nc, "is_lock_busy", return_value=False),
+        ):
+            rc_idle, idle_cancel = self._run_cli(["cancel-job"])
+            self.assertEqual(rc_idle, 0)
+        self.assertTrue(idle_cancel["already_stopped"])
+        self.assertFalse(idle_cancel["cancelled"])
+
+        # 3) install-steam forwards --language, --name, and --property=KillMode=mixed
+        inst_recorded: list[list[str]] = []
+
+        def fake_idle_run(cmd: list[str], env=None, timeout=None):
+            inst_recorded.append(list(cmd))
+            if cmd[:2] == ["systemctl", "show"]:
+                return _cp(0, stdout="LoadState=loaded\nActiveState=inactive\n")
+            return _cp(0, stdout="")
+
+        with (
+            patch.object(api.shutil, "which", return_value="/usr/bin/systemd-run"),
+            patch.object(nc, "run_capture", side_effect=fake_idle_run),
+            patch.object(nc, "is_lock_busy", return_value=False),
+        ):
+            rc_pgr, p_pgr = self._run_cli(
+                [
+                    "install-steam",
+                    "--appid",
+                    "4125930",
+                    "--language",
+                    "english",
+                    "--name",
+                    "Punishing: Gray Raven",
+                ]
+            )
+        self.assertEqual(rc_pgr, 0)
+        self.assertEqual(p_pgr["language"], "english")
+        run_cmd = next(c for c in inst_recorded if c[0] == "systemd-run")
+        self.assertIn("--property=KillMode=mixed", run_cmd)
+        self.assertIn("--language", run_cmd)
+        self.assertEqual(run_cmd[run_cmd.index("--language") + 1], "english")
+        seeded = nc.read_progress_file(self.paths.resolved_progress_file())
+        assert seeded is not None
+        self.assertEqual(seeded["target_name"], "Punishing: Gray Raven")
+
+        # 4) Incomplete Steam (0 bytes / 0 depots) & Incomplete HoYo scan detection
+        mnt_inc = self.tmp_path / "mnt_incomplete"
+        steamapps = mnt_inc / "SteamLibrary" / "steamapps"
+        steamapps.mkdir(parents=True)
+        (steamapps / "appmanifest_4125930.acf").write_text(
+            '"AppState"\n{\n\t"appid"\t\t"4125930"\n\t"name"\t\t"Punishing: Gray Raven"\n'
+            '\t"installdir"\t\t"Punishing Gray Raven"\n\t"StateFlags"\t\t"4"\n'
+            '\t"buildid"\t\t"26260993"\n\t"SizeOnDisk"\t\t"0"\n\t"InstalledDepots"\t{}\n}\n',
+            encoding="utf-8",
+        )
+        hoyo_inc = mnt_inc / "hoyo" / "Genshin Impact game"
+        hoyo_inc.mkdir(parents=True)
+        (hoyo_inc / ".hoyo_nas_meta.json").write_text(
+            json.dumps(
+                {
+                    "biz": "hk4e_global",
+                    "region": "OSREL",
+                    "game_id": "gopR6Cufr3",
+                    "name": "Genshin Impact",
+                    "audio_langs": ["ja-jp"],
+                    "install_status": "incomplete",
+                    "target_version": "5.5.0",
+                }
+            ),
+            encoding="utf-8",
+        )
+        steam_rows = api._scan_steam_games_mounted(mnt_inc, "SteamLibrary")
+        self.assertEqual(len(steam_rows), 1)
+        self.assertTrue(steam_rows[0]["incomplete"])
+        self.assertIn("0 bytes", steam_rows[0]["incomplete_reason"])
+
+        hoyo_rows = api._scan_hoyo_games_mounted(mnt_inc, "hoyo", ("OSREL",), None)
+        self.assertEqual(len(hoyo_rows), 1)
+        self.assertFalse(hoyo_rows[0]["installed"])
+        self.assertTrue(hoyo_rows[0]["incomplete"])
+        self.assertEqual(hoyo_rows[0]["action"], "INCOMPLETE")
 
 
 if __name__ == "__main__":

@@ -129,6 +129,10 @@ class InstalledApp:
     size_on_disk: int = 0
     installed_branch: str | None = None
     beta_password: str = ""
+    language: str = ""
+    target_language: str = ""
+    explicit_language: bool = False
+    has_explicit_zero_size: bool = False
 
 
 @dataclass
@@ -153,12 +157,70 @@ class RemoteAppInfo:
     dlc_depots_by_dlc: dict[str, frozenset[str]] = field(default_factory=dict)
     source: str = ""
     branches: tuple[dict[str, Any], ...] = ()
+    baselanguages: tuple[str, ...] = ()
+    platform_depot_languages: tuple[str, ...] = ()
+    has_untagged_platform_depot: bool = False
+    platform_depots: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     @property
     def is_dlc(self) -> bool:
         if self.app_type.lower() == "dlc":
             return True
         return bool(self.parent_appid and self.buildid is None)
+
+    @property
+    def requires_language(self) -> bool:
+        return bool(self.platform_depot_languages and not self.has_untagged_platform_depot)
+
+    def available_languages(self) -> tuple[str, ...]:
+        return merge_ordered_languages(self.platform_depot_languages, self.baselanguages)
+
+    def _branch_manifest_bytes(self, depot_meta: dict[str, Any], branch: str) -> int:
+        manifests = depot_meta.get("manifests")
+        if not isinstance(manifests, dict) or not manifests:
+            return 0
+        branch_key = (branch or "public").strip().lower()
+        chosen = None
+        for k, v in manifests.items():
+            if str(k).strip().lower() == branch_key and isinstance(v, dict):
+                chosen = v
+                break
+        if chosen is None and branch_key != "public":
+            for k, v in manifests.items():
+                if str(k).strip().lower() == "public" and isinstance(v, dict):
+                    chosen = v
+                    break
+        if not isinstance(chosen, dict):
+            return 0
+        size_val = chosen.get("size")
+        if isinstance(size_val, int) and size_val > 0:
+            return size_val
+        dl_val = chosen.get("download")
+        if isinstance(dl_val, int) and dl_val > 0:
+            return dl_val
+        return 0
+
+    def expected_download_bytes(self, branch: str, language: str = "") -> int:
+        """Return total manifest bytes across base platform depots matching `branch` and `language`."""
+        lang_norm = (language or "").strip().lower()
+        total = 0
+        for meta in self.platform_depots.values():
+            if meta.get("dlcappid"):
+                continue
+            depot_lang = str(meta.get("language") or "").strip().lower()
+            if depot_lang and (not lang_norm or depot_lang != lang_norm):
+                continue
+            total += self._branch_manifest_bytes(meta, branch)
+        return total
+
+    def has_any_platform_depot_bytes(self, branch: str) -> bool:
+        """Return True if any non-DLC platform depot has non-zero manifest bytes on `branch`."""
+        for meta in self.platform_depots.values():
+            if meta.get("dlcappid"):
+                continue
+            if self._branch_manifest_bytes(meta, branch) > 0:
+                return True
+        return False
 
 
 @dataclass
@@ -169,6 +231,23 @@ class CheckResult:
     needs_update: bool
     reason: str
     requested_dlcs: tuple[DlcInstallRequest, ...] = ()
+    expected_content: bool = False
+    had_manifest_before: bool = False
+
+
+def merge_ordered_languages(*groups: Any) -> tuple[str, ...]:
+    """Merge iterable language sequences into a normalized deduplicated tuple."""
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for group in groups:
+        if not group:
+            continue
+        for lang in group:
+            cleaned = str(lang or "").strip().lower()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                ordered.append(cleaned)
+    return tuple(ordered)
 
 
 def _parse_appid_csv_tuple(raw: Any) -> tuple[str, ...]:
@@ -491,6 +570,7 @@ def parse_manifest_file(acf_path: Path) -> InstalledApp | None:
     state_flags = _as_str(get_ci(app_state, "StateFlags")) or "0"
     raw_size = _as_str(get_ci(app_state, "SizeOnDisk"))
     size_on_disk = int(raw_size) if raw_size.isdigit() else 0
+    has_explicit_zero_size = raw_size == "0"
 
     user_cfg = get_ci(app_state, "UserConfig", {})
     mounted_cfg = get_ci(app_state, "MountedConfig", {})
@@ -499,6 +579,10 @@ def parse_manifest_file(acf_path: Path) -> InstalledApp | None:
         or _as_str(get_ci(mounted_cfg, "BetaKey"))
         or "public"
     )
+    language = (
+        _as_str(get_ci(user_cfg, "language"))
+        or _as_str(get_ci(mounted_cfg, "language"))
+    ).lower()
 
     had_override = bool(
         get_ci(user_cfg, "platform_override_dest")
@@ -543,6 +627,8 @@ def parse_manifest_file(acf_path: Path) -> InstalledApp | None:
         installed_dlc_appids=frozenset(installed_dlc_ids_set),
         size_on_disk=size_on_disk,
         installed_branch=branch,
+        language=language,
+        has_explicit_zero_size=has_explicit_zero_size,
     )
 
 
@@ -955,6 +1041,97 @@ def _redact_text(text: str, secrets: list[str] | tuple[str, ...]) -> str:
     return cleaned
 
 
+_STEAMCMD_PROGRESS_LINE_RE = re.compile(
+    r"^\s*Update state\s*\(0x[0-9a-fA-F]+\)\s*([a-zA-Z ]+?),\s*progress:\s*(\d+(?:\.\d+)?)\s*\((\d+)\s*/\s*(\d+)\)",
+    re.IGNORECASE,
+)
+_STEAMCMD_SELF_UPDATE_LINE_RE = re.compile(
+    r"^\s*Downloading update\s*\(\s*([\d,]+)\s*/\s*([\d,]+)\s*KB\s*\)",
+    re.IGNORECASE,
+)
+
+
+class _PtyStreamLineRelay:
+    """Normalize PTY \\r/\\n progress updates into throttled \\n-terminated lines for log pipes."""
+
+    def __init__(self, redact_patterns: tuple[str, ...] | list[str] = ()) -> None:
+        self.redact_patterns = redact_patterns
+        self._buf = ""
+        self._last_stage = ""
+        self._last_pct = -1.0
+        self._last_emit_ts = 0.0
+
+    def _emit_line(self, raw_line: str) -> None:
+        cleaned = ANSI_ESCAPE_RE.sub("", raw_line).strip()
+        if not cleaned:
+            return
+        if self.redact_patterns:
+            cleaned = _redact_text(cleaned, self.redact_patterns)
+
+        m_prog = _STEAMCMD_PROGRESS_LINE_RE.match(cleaned)
+        if m_prog:
+            stage = m_prog.group(1).strip().lower()
+            pct = float(m_prog.group(2))
+            now = time.monotonic()
+            should_emit = (
+                stage != self._last_stage
+                or abs(pct - self._last_pct) >= 1.0
+                or (pct >= 100.0 and self._last_pct < 100.0)
+                or (now - self._last_emit_ts) >= 0.5
+            )
+            if not should_emit:
+                return
+            self._last_stage = stage
+            self._last_pct = pct
+            self._last_emit_ts = now
+        else:
+            m_self = _STEAMCMD_SELF_UPDATE_LINE_RE.match(cleaned)
+            if m_self:
+                done_kb = int(m_self.group(1).replace(",", ""))
+                total_kb = int(m_self.group(2).replace(",", ""))
+                pct = (done_kb * 100.0 / total_kb) if total_kb > 0 else 0.0
+                now = time.monotonic()
+                should_emit = (
+                    self._last_stage != "__self_update__"
+                    or abs(pct - self._last_pct) >= 2.0
+                    or (pct >= 100.0 and self._last_pct < 100.0)
+                    or (now - self._last_emit_ts) >= 0.5
+                )
+                if not should_emit:
+                    return
+                self._last_stage = "__self_update__"
+                self._last_pct = pct
+                self._last_emit_ts = now
+
+        sys.stdout.write(cleaned + "\n")
+        sys.stdout.flush()
+
+    def feed(self, text: str) -> None:
+        if not text:
+            return
+        self._buf += text
+        while True:
+            idx_n = self._buf.find("\n")
+            idx_r = self._buf.find("\r")
+            if idx_n == -1 and idx_r == -1:
+                break
+            if idx_n == -1:
+                idx = idx_r
+            elif idx_r == -1:
+                idx = idx_n
+            else:
+                idx = min(idx_n, idx_r)
+            line = self._buf[:idx]
+            sep_len = 2 if (self._buf[idx : idx + 2] == "\r\n") else 1
+            self._buf = self._buf[idx + sep_len :]
+            self._emit_line(line)
+
+    def flush(self) -> None:
+        if self._buf:
+            self._emit_line(self._buf)
+            self._buf = ""
+
+
 def run_steamcmd_pty(
     steamcmd_bin: Path,
     runscript_lines: list[str],
@@ -978,6 +1155,8 @@ def run_steamcmd_pty(
     chunks: list[bytes] = []
     start_time = time.monotonic()
     proc: subprocess.Popen[bytes] | None = None
+    use_line_relay = bool(stream_output and not sys.stdout.isatty())
+    relay = _PtyStreamLineRelay(redact_patterns) if use_line_relay else None
 
     try:
         proc = subprocess.Popen(
@@ -1033,10 +1212,13 @@ def run_steamcmd_pty(
                 if decoder is not None:
                     text = decoder.decode(data, final=False)
                     if text:
-                        if redact_patterns:
-                            text = _redact_text(text, redact_patterns)
-                        sys.stdout.write(text)
-                        sys.stdout.flush()
+                        if relay is not None:
+                            relay.feed(text)
+                        else:
+                            if redact_patterns:
+                                text = _redact_text(text, redact_patterns)
+                            sys.stdout.write(text)
+                            sys.stdout.flush()
             except OSError as exc:
                 if exc.errno == errno.EINTR:
                     continue
@@ -1046,10 +1228,15 @@ def run_steamcmd_pty(
         if decoder is not None:
             tail = decoder.decode(b"", final=True)
             if tail:
-                if redact_patterns:
-                    tail = _redact_text(tail, redact_patterns)
-                sys.stdout.write(tail)
-                sys.stdout.flush()
+                if relay is not None:
+                    relay.feed(tail)
+                else:
+                    if redact_patterns:
+                        tail = _redact_text(tail, redact_patterns)
+                    sys.stdout.write(tail)
+                    sys.stdout.flush()
+        if relay is not None:
+            relay.flush()
 
         ret = proc.wait()
     finally:
@@ -1189,6 +1376,108 @@ def extract_dlc_depots_from_appinfo(
     return {dlc_id: frozenset(ids) for dlc_id, ids in by_dlc.items()}
 
 
+def _parse_optional_nonneg_int(raw: Any) -> int | None:
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    if cleaned.isdigit():
+        return int(cleaned)
+    return None
+
+
+def extract_platform_depots_from_appinfo(
+    app_node: dict[str, Any],
+    platform: str,
+) -> tuple[tuple[str, ...], tuple[str, ...], bool, dict[str, dict[str, Any]]]:
+    """
+    Extract `(baselanguages, platform_depot_languages, has_untagged_platform_depot, platform_depots)`
+    from Steam appinfo for `platform`.
+    """
+    depots = get_ci(app_node, "depots")
+    if not isinstance(depots, dict):
+        return (), (), False, {}
+
+    common = get_ci(app_node, "common")
+    raw_base_langs = str(
+        get_ci(depots, "baselanguages", "") or get_ci(common, "baselanguages", "") or ""
+    ).strip()
+    baselanguages: list[str] = []
+    seen_base: set[str] = set()
+    for part in raw_base_langs.split(","):
+        cleaned = part.strip().lower()
+        if cleaned and cleaned not in seen_base:
+            seen_base.add(cleaned)
+            baselanguages.append(cleaned)
+
+    target_os = platform.strip().lower()
+    platform_depots: dict[str, dict[str, Any]] = {}
+    depot_langs: list[str] = []
+    seen_depot_langs: set[str] = set()
+    has_untagged = False
+
+    for depot_key, depot_val in depots.items():
+        depot_id = str(depot_key).strip()
+        if not depot_id.isdigit() or not isinstance(depot_val, dict):
+            continue
+
+        cfg = get_ci(depot_val, "config")
+        lang = ""
+        if isinstance(cfg, dict):
+            oslist_raw = str(get_ci(cfg, "oslist", "") or "").strip().lower()
+            if oslist_raw:
+                os_tokens = {tok.strip() for tok in oslist_raw.split(",") if tok.strip()}
+                if target_os not in os_tokens:
+                    continue
+            osarch = str(get_ci(cfg, "osarch", "") or "").strip()
+            if osarch and osarch not in ("64", "32"):
+                continue
+            if str(get_ci(cfg, "lowviolence", "") or "").strip() == "1":
+                continue
+            realm = str(get_ci(cfg, "realm", "") or "").strip().lower()
+            if realm == "steamchina":
+                continue
+            lang = str(get_ci(cfg, "language", "") or "").strip().lower()
+
+        manifests = get_ci(depot_val, "manifests")
+        parsed_manifests: dict[str, dict[str, int]] = {}
+        if isinstance(manifests, dict):
+            for m_branch, m_val in manifests.items():
+                if not isinstance(m_val, dict):
+                    continue
+                b_name = str(m_branch).strip().lower()
+                if not b_name:
+                    continue
+                entry_meta: dict[str, int] = {}
+                sz = _parse_optional_nonneg_int(get_ci(m_val, "size"))
+                dl = _parse_optional_nonneg_int(get_ci(m_val, "download"))
+                if sz is not None:
+                    entry_meta["size"] = sz
+                if dl is not None:
+                    entry_meta["download"] = dl
+                parsed_manifests[b_name] = entry_meta
+
+        # Untagged depots without manifests (e.g. depotfromapp redist pointers) don't count as base content.
+        if not parsed_manifests and not lang:
+            continue
+
+        dlc_id = str(get_ci(depot_val, "dlcappid", "") or "").strip()
+        is_dlc_depot = dlc_id.isdigit()
+        platform_depots[depot_id] = {
+            "language": lang,
+            "dlcappid": dlc_id if is_dlc_depot else "",
+            "manifests": parsed_manifests,
+        }
+        if not is_dlc_depot:
+            if lang:
+                if lang not in seen_depot_langs:
+                    seen_depot_langs.add(lang)
+                    depot_langs.append(lang)
+            elif parsed_manifests:
+                has_untagged = True
+
+    return tuple(baselanguages), tuple(depot_langs), has_untagged, platform_depots
+
+
 def parse_remote_appinfo(
     appid: str,
     app_node: dict[str, Any],
@@ -1229,6 +1518,9 @@ def parse_remote_appinfo(
     oslist = tuple(tok.strip() for tok in oslist_raw.split(",") if tok.strip())
 
     dlc_depots_by_dlc = extract_dlc_depots_from_appinfo(app_node, branch, platform)
+    baselangs, depot_langs, has_untagged, platform_depots = extract_platform_depots_from_appinfo(
+        app_node, platform
+    )
 
     return RemoteAppInfo(
         appid=appid,
@@ -1241,6 +1533,10 @@ def parse_remote_appinfo(
         dlc_depots_by_dlc=dlc_depots_by_dlc,
         source=source,
         branches=branches,
+        baselanguages=baselangs,
+        platform_depot_languages=depot_langs,
+        has_untagged_platform_depot=has_untagged,
+        platform_depots=platform_depots,
     )
 
 
@@ -1496,6 +1792,102 @@ def _query_remote_appinfos(
     return info_map
 
 
+_ORIG_FETCH_BUILDID_VIA_WEBAPI = fetch_buildid_via_webapi
+
+
+def _validate_steam_language(lang: str | None) -> str:
+    """Validate and normalize an explicit SteamCMD depot language code."""
+    cleaned = (lang or "").strip().lower()
+    if not cleaned:
+        return ""
+    if not re.fullmatch(r"[a-z0-9_-]{1,32}", cleaned):
+        raise ValueError(
+            f"Invalid Steam language {lang!r}: expected letters/digits/'-'/'_' (e.g. english, japanese, tchinese)."
+        )
+    return cleaned
+
+
+def _resolve_target_language(
+    app: InstalledApp,
+    info: RemoteAppInfo | None,
+) -> str:
+    """
+    Determine the Steam `-language` / `UserConfig.language` to target for `app`.
+
+    Returns "" unless the user requested a language, all platform depots require
+    a language tag (e.g. AppID 4125930), or a broken 0-byte manifest needs a
+    depot language selected from appinfo.
+    """
+    available = info.available_languages() if info is not None else ()
+    available_by_lower = {lang.lower(): lang.lower() for lang in available}
+
+    explicit = _validate_steam_language(app.explicit_language)
+    if explicit:
+        if available and explicit not in available_by_lower:
+            if info is not None and info.requires_language:
+                raise RuntimeError(
+                    f"Steam language '{explicit}' is not available for AppID {app.appid} ({app.name}). "
+                    f"Available languages: {', '.join(available)}."
+                )
+            print(
+                f"[WARN] Language '{explicit}' for AppID {app.appid} is not listed in depot metadata "
+                f"({', '.join(available)}); passing '-language {explicit}' to SteamCMD anyway.",
+                file=sys.stderr,
+            )
+            return explicit
+        return available_by_lower.get(explicit, explicit)
+
+    if info is None:
+        return ""
+
+    missing_content_manifest = (
+        app.manifest_path.is_file()
+        and not app.installed_depots
+        and app.size_on_disk == 0
+        and (app.has_explicit_zero_size or info.has_any_platform_depot_bytes(app.branch))
+    )
+    if not info.requires_language and not missing_content_manifest:
+        return ""
+
+    if not available:
+        return app.language.strip().lower() if app.language else ""
+
+    existing_lang = app.language.strip().lower()
+    if existing_lang and existing_lang in available_by_lower:
+        return available_by_lower[existing_lang]
+    if "english" in available_by_lower:
+        return available_by_lower["english"]
+    return available[0].lower()
+
+
+def _installdir_has_files(steamapps_dir: Path, app: InstalledApp) -> bool:
+    """Return True if `common/<installdir>` exists and contains at least one file."""
+    if not app.installdir:
+        return False
+    common_dir = _find_child_ci(steamapps_dir, "common") or (steamapps_dir / "common")
+    if not common_dir.is_dir():
+        return False
+    game_dir = _find_child_ci(common_dir, app.installdir)
+    if game_dir is None or not game_dir.is_dir():
+        return False
+    for _root, _dirs, files in os.walk(game_dir):
+        if files:
+            return True
+    return False
+
+
+def _app_expects_downloaded_content(
+    app: InstalledApp,
+    info: RemoteAppInfo | None,
+) -> bool:
+    """Return True if `app` is expected to install real depots/files (not an empty redist stub)."""
+    if app.appid in SHARED_REDIST_APPIDS:
+        return False
+    if info is not None and info.has_any_platform_depot_bytes(app.branch):
+        return True
+    return app.has_explicit_zero_size
+
+
 def _validate_and_normalize_requested_branch(
     app: InstalledApp,
     info: RemoteAppInfo | None,
@@ -1544,6 +1936,7 @@ def resolve_install_targets(
     *,
     explicit_branch: bool = False,
     beta_password: str = "",
+    language: str | None = None,
 ) -> tuple[list[InstalledApp], dict[str, tuple[DlcInstallRequest, ...]], dict[str, RemoteAppInfo]]:
     """
     Resolve `--install` AppIDs, transparently mapping Steam DLCs (including `optionaldlc`
@@ -1551,6 +1944,7 @@ def resolve_install_targets(
     """
     cleaned_branch = (default_branch or "public").strip() or "public"
     apply_branch_override = bool(explicit_branch or cleaned_branch.lower() != "public")
+    cleaned_language = _validate_steam_language(language)
 
     existing = scan_installed_apps(
         steamapps_dir=steamapps_dir,
@@ -1571,6 +1965,8 @@ def resolve_install_targets(
                 branch_targeted_ids.add(aid)
             if beta_password:
                 app.beta_password = beta_password
+            if cleaned_language:
+                app.explicit_language = cleaned_language
             initial_apps.append(app)
         else:
             branch_targeted_ids.add(aid)
@@ -1586,6 +1982,7 @@ def resolve_install_targets(
                     had_platform_override=False,
                     installed_branch=None,
                     beta_password=beta_password,
+                    explicit_language=cleaned_language,
                 )
             )
 
@@ -1643,6 +2040,8 @@ def resolve_install_targets(
                     branch_targeted_ids.add(parent_id)
                 if beta_password:
                     parent_app.beta_password = beta_password
+                if cleaned_language and parent_id in install_ids:
+                    parent_app.explicit_language = cleaned_language
                 resolved_by_id[parent_id] = parent_app
             else:
                 branch_targeted_ids.add(parent_id)
@@ -1657,6 +2056,7 @@ def resolve_install_targets(
                     had_platform_override=False,
                     installed_branch=None,
                     beta_password=beta_password,
+                    explicit_language=cleaned_language if parent_id in install_ids else "",
                 )
         if parent_id not in info_map:
             missing_parent_apps.append(resolved_by_id[parent_id])
@@ -1735,6 +2135,7 @@ def evaluate_updates(
 ) -> list[CheckResult]:
     """Compare all installed apps (and any requested DLCs) against remote Steam state."""
     remote_map: dict[str, tuple[str, str]] = {}
+    info_map: dict[str, RemoteAppInfo] = dict(prefetched_info or {})
     already_checked_ids: set[str] = set()
 
     if prefetched_info:
@@ -1767,6 +2168,7 @@ def evaluate_updates(
                     platform=platform,
                 )
                 for appid, info in sc_infos.items():
+                    info_map[appid] = info
                     if info.buildid:
                         remote_map[appid] = (info.buildid, "steamcmd")
             except (RuntimeError, TimeoutError) as exc:
@@ -1792,22 +2194,49 @@ def evaluate_updates(
             for idx, app in enumerate(missing):
                 if idx > 0:
                     time.sleep(0.2)  # Polite pacing
-                bid = fetch_buildid_via_webapi(app.appid, app.branch)
-                if bid:
-                    remote_map[app.appid] = (bid, "webapi")
+                if fetch_buildid_via_webapi is _ORIG_FETCH_BUILDID_VIA_WEBAPI:
+                    info = fetch_appinfo_via_webapi(app.appid, app.branch, platform=platform)
+                    if info is not None:
+                        info_map[app.appid] = info
+                        if info.buildid:
+                            remote_map[app.appid] = (info.buildid, "webapi")
+                else:
+                    bid = fetch_buildid_via_webapi(app.appid, app.branch)
+                    if bid:
+                        remote_map[app.appid] = (bid, "webapi")
 
     results: list[CheckResult] = []
     for app in apps:
+        info = info_map.get(app.appid)
         remote_entry = remote_map.get(app.appid)
         remote_bid = remote_entry[0] if remote_entry else None
         if remote_entry:
             source = remote_entry[1]
-        elif prefetched_info and app.appid in prefetched_info:
-            source = prefetched_info[app.appid].source or "unavailable"
+        elif info is not None:
+            source = info.source or "unavailable"
         else:
             source = "unavailable"
         req_dlcs = (requested_dlcs_by_parent or {}).get(app.appid, ())
         missing_dlcs = _missing_requested_dlcs(app, req_dlcs) if req_dlcs else []
+        target_language = _resolve_target_language(app, info)
+        if target_language:
+            app.target_language = target_language
+        expected_content = _app_expects_downloaded_content(app, info)
+        had_manifest_before = app.manifest_path.is_file()
+        steamapps_dir = app.manifest_path.parent
+        missing_installed_content = (
+            had_manifest_before
+            and is_clean_installed_state(app.state_flags)
+            and expected_content
+            and not app.installed_depots
+            and app.size_on_disk == 0
+            and not _installdir_has_files(steamapps_dir, app)
+        )
+        language_changed = bool(
+            app.explicit_language
+            and target_language
+            and app.language.lower() != target_language.lower()
+        )
         branch_changed = (
             app.installed_branch is not None
             and app.installed_branch.lower() != app.branch.lower()
@@ -1819,6 +2248,11 @@ def evaluate_updates(
             reason = f"StateFlags={app.state_flags} (incomplete/pending update)"
             if branch_changed:
                 reason = f"switch branch {app.installed_branch} -> {app.branch}; {reason}"
+        elif missing_installed_content:
+            needs_update = True
+            reason = "no content downloaded (SizeOnDisk=0 / 0 depots)"
+            if branch_changed:
+                reason = f"switch branch {app.installed_branch} -> {app.branch}; {reason}"
         elif branch_changed:
             needs_update = True
             if remote_bid is not None and app.local_buildid != remote_bid:
@@ -1828,6 +2262,9 @@ def evaluate_updates(
                 )
             else:
                 reason = f"switch branch {app.installed_branch} -> {app.branch}"
+        elif language_changed:
+            needs_update = True
+            reason = f"switch language {app.language or 'unset'} -> {target_language}"
         elif remote_bid is None:
             needs_update = False
             reason = "Remote buildid unavailable (skipped)"
@@ -1860,6 +2297,8 @@ def evaluate_updates(
                 needs_update=needs_update,
                 reason=reason,
                 requested_dlcs=req_dlcs,
+                expected_content=expected_content,
+                had_manifest_before=had_manifest_before,
             )
         )
 
@@ -2242,6 +2681,9 @@ def _build_item_runscript_lines(
                 )
             quoted_pwd = f'"{pwd}"' if any(ch in pwd for ch in (" ", "\t")) else pwd
             cmd_parts.extend(["-betapassword", quoted_pwd])
+    if item.app.target_language:
+        _validate_steam_language(item.app.target_language)
+        cmd_parts.extend(["-language", item.app.target_language])
     if validate:
         cmd_parts.append("validate")
     lines.append(" ".join(cmd_parts))
@@ -2366,6 +2808,16 @@ def update_outdated_apps(
 
     backup_steamapps = link_steamcmd_steamapps(steamcmd_root, steamapps_dir)
 
+    def _item_missing_expected_content(item: CheckResult, refreshed: InstalledApp) -> bool:
+        expected = item.expected_content or (
+            refreshed.has_explicit_zero_size and item.app.appid not in SHARED_REDIST_APPIDS
+        )
+        if not expected:
+            return False
+        if refreshed.installed_depots or refreshed.size_on_disk > 0:
+            return False
+        return not _installdir_has_files(steamapps_dir, refreshed)
+
     def _build_session_script(items: list[CheckResult], use_validate: bool) -> list[str]:
         script = [
             "@ShutdownOnFailedCommand 0",
@@ -2376,12 +2828,23 @@ def update_outdated_apps(
             "app_info_update 1",
         ]
         for entry in items:
-            script.extend(_build_item_runscript_lines(entry, steam_user, validate=use_validate))
+            repair_empty_manifest = (
+                entry.had_manifest_before
+                and _item_missing_expected_content(entry, entry.app)
+            )
+            script.extend(
+                _build_item_runscript_lines(
+                    entry,
+                    steam_user,
+                    validate=bool(use_validate or repair_empty_manifest),
+                )
+            )
         script.append("quit")
         return script
 
     pre_patched_appids: set[str] = set()
     pre_patched_cleared_beta: dict[str, str] = {}
+    pre_patched_prev_lang: dict[str, str | None] = {}
     cleaned_out = ""
     output_lines: list[str] = []
     login_err: str | None = None
@@ -2394,8 +2857,8 @@ def update_outdated_apps(
             redact_patterns.append(f'-betapassword "{pwd}"')
 
     try:
-        # For existing parent manifests, pre-apply UserConfig DLC changes and public branch
-        # opt-out before SteamCMD starts so Steam immediately detects UserConfig != MountedConfig.
+        # For existing parent manifests, pre-apply UserConfig DLC/language changes and public
+        # branch opt-out before SteamCMD starts so Steam detects UserConfig != MountedConfig.
         for item in outdated:
             if not item.app.manifest_path.is_file():
                 continue
@@ -2409,13 +2872,27 @@ def update_outdated_apps(
             )
             if branch_switched_to_public:
                 cfg_updates["BetaKey"] = None
+            changing_lang = bool(
+                item.app.target_language
+                and item.app.language.lower() != item.app.target_language.lower()
+            )
+            if changing_lang:
+                cfg_updates["language"] = item.app.target_language
             if cfg_updates and patch_manifest_user_config(item.app.manifest_path, cfg_updates):
                 if item.requested_dlcs:
                     pre_patched_appids.add(item.app.appid)
                 if branch_switched_to_public and item.app.installed_branch:
                     pre_patched_cleared_beta[item.app.appid] = item.app.installed_branch
+                if changing_lang:
+                    pre_patched_prev_lang[item.app.appid] = item.app.language or None
 
         lines = _build_session_script(outdated, use_validate=validate)
+        if outdated:
+            first_item = outdated[0]
+            print(
+                f"[PROGRESS] steam 1/{len(outdated)} appid={first_item.app.appid} name={first_item.app.name}",
+                flush=True,
+            )
         print(f"\n[INFO] Updating {len(outdated)} game(s) via SteamCMD (target platform: {platform})...\n")
         _, raw_output = run_steamcmd_pty(
             steamcmd_bin=steamcmd_bin,
@@ -2431,12 +2908,10 @@ def update_outdated_apps(
         license_states = _extract_app_license_states(cleaned_out)
 
         # SteamCMD sometimes reports "already up to date" without downloading newly enabled
-        # optionaldlc/DLC depots unless 'validate' is passed. Detect and retry automatically.
+        # optionaldlc/DLC depots or language-tagged base depots unless 'validate' is passed.
         if not validate and not login_err:
             retry_with_validate: list[CheckResult] = []
             for item in outdated:
-                if not item.requested_dlcs:
-                    continue
                 manifest_path = _resolve_post_update_manifest(steamapps_dir, item)
                 if not manifest_path.is_file():
                     continue
@@ -2448,7 +2923,19 @@ def update_outdated_apps(
                     and _is_post_update_build_ok(item, refreshed.local_buildid)
                 ):
                     continue
-                missing_dlcs = _missing_requested_dlcs(refreshed, item.requested_dlcs)
+                app_no_license = (
+                    license_states.get(item.app.appid, "").lower() == "no license"
+                    or any(
+                        f"App '{item.app.appid}'" in ln and "No subscription" in ln
+                        for ln in output_lines
+                    )
+                )
+                missing_content = _item_missing_expected_content(item, refreshed)
+                missing_dlcs = (
+                    _missing_requested_dlcs(refreshed, item.requested_dlcs)
+                    if item.requested_dlcs
+                    else []
+                )
                 retryable_dlcs = [
                     d
                     for d in missing_dlcs
@@ -2458,20 +2945,37 @@ def update_outdated_apps(
                         for ln in output_lines
                     )
                 ]
-                if retryable_dlcs:
-                    cfg_updates = _compute_dlc_user_config_updates(item.app, item.requested_dlcs)
+                if (missing_content and not app_no_license) or retryable_dlcs:
+                    cfg_updates = (
+                        _compute_dlc_user_config_updates(item.app, item.requested_dlcs)
+                        if retryable_dlcs
+                        else {}
+                    )
+                    if (
+                        item.app.target_language
+                        and refreshed.language.lower() != item.app.target_language.lower()
+                    ):
+                        cfg_updates["language"] = item.app.target_language
+                        pre_patched_prev_lang.setdefault(
+                            item.app.appid, item.app.language or None
+                        )
                     if cfg_updates:
                         patch_manifest_user_config(manifest_path, cfg_updates)
-                        pre_patched_appids.add(item.app.appid)
+                        if retryable_dlcs:
+                            pre_patched_appids.add(item.app.appid)
                     retry_with_validate.append(item)
 
             if retry_with_validate:
                 retry_desc = ", ".join(
-                    f"{it.app.appid} (DLC {','.join(d.appid for d in it.requested_dlcs)})"
+                    (
+                        f"{it.app.appid} (DLC {','.join(d.appid for d in it.requested_dlcs)})"
+                        if it.requested_dlcs
+                        else f"{it.app.appid} (0 depots downloaded)"
+                    )
                     for it in retry_with_validate
                 )
                 print(
-                    f"\n[INFO] SteamCMD skipped requested DLC download without 'validate' for "
+                    f"\n[INFO] SteamCMD skipped expected depot download without 'validate' for "
                     f"{retry_desc}; retrying with 'validate'...\n"
                 )
                 retry_lines = _build_session_script(retry_with_validate, use_validate=True)
@@ -2519,10 +3023,13 @@ def update_outdated_apps(
 
         build_matches = _is_post_update_build_ok(item, refreshed.local_buildid)
         branch_matches = refreshed.branch.lower() == item.app.branch.lower()
+        content_missing = _item_missing_expected_content(item, refreshed)
+        content_ok = not content_missing
         base_ok = (
             is_clean_installed_state(refreshed.state_flags)
             and build_matches
             and branch_matches
+            and content_ok
         )
         missing_dlcs = (
             _missing_requested_dlcs(refreshed, item.requested_dlcs)
@@ -2580,6 +3087,29 @@ def update_outdated_apps(
                     reverted_any = True
                 except (OSError, ValueError):
                     pass
+            if item.app.appid in pre_patched_prev_lang:
+                try:
+                    patch_manifest_user_config(
+                        manifest_path, {"language": pre_patched_prev_lang[item.app.appid]}
+                    )
+                    reverted_any = True
+                except (OSError, ValueError):
+                    pass
+            # Never leave a brand-new empty 0-byte manifest behind after a failed fresh install.
+            removed_empty_stub = False
+            if (
+                not item.had_manifest_before
+                and content_missing
+                and refreshed.size_on_disk == 0
+                and not refreshed.installed_depots
+                and not _installdir_has_files(steamapps_dir, refreshed)
+            ):
+                try:
+                    manifest_path.unlink(missing_ok=True)
+                    removed_empty_stub = True
+                    reverted_any = True
+                except OSError:
+                    pass
             detail = (
                 f"Post-update StateFlags={refreshed.state_flags}, "
                 f"buildid={refreshed.local_buildid} (expected {item.remote_buildid or 'StateFlags=4'})"
@@ -2587,6 +3117,12 @@ def update_outdated_apps(
             if not branch_matches:
                 detail += (
                     f", branch={refreshed.branch} (expected {item.app.branch})"
+                )
+            if content_missing:
+                detail += (
+                    f", SizeOnDisk={refreshed.size_on_disk}, InstalledDepots={len(refreshed.installed_depots)}"
+                    + (f", target_language={item.app.target_language}" if item.app.target_language else "")
+                    + (" [no game files downloaded; removed empty manifest stub]" if removed_empty_stub else " [no game files downloaded]")
                 )
             lic_state = license_states.get(item.app.appid, "")
             if login_err:
@@ -2603,6 +3139,8 @@ def update_outdated_apps(
                 detail += " [No subscription — check --steam-user account ownership]"
             elif not branch_matches:
                 detail += " [Verify branch name and beta password]"
+            elif content_missing and not item.app.target_language:
+                detail += " [SteamCMD downloaded 0 depots; check depot language/OS configuration or run with --language <lang>]"
             failed.append((item, detail))
 
     if reverted_any and hasattr(os, "sync"):
@@ -2726,6 +3264,8 @@ def fetch_app_branches(
         "game_name": info.name or f"App {resolved_appid}",
         "source": info.source or check_method,
         "branches": branches,
+        "languages": list(info.available_languages()),
+        "requires_language": bool(info.requires_language),
         "warnings": warnings,
     }
 
@@ -2898,6 +3438,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional beta access password for password-protected branches (or set STEAM_BETA_PASSWORD).",
     )
     parser.add_argument(
+        "--language",
+        default=None,
+        help="Optional Steam depot language (e.g. english, japanese, tchinese) for --install or updates.",
+    )
+    parser.add_argument(
         "--appids",
         help="Comma-separated list of AppIDs to check/update (default: all installed games).",
     )
@@ -3049,6 +3594,17 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[ERROR] Another SteamLibrary updater instance holds {lock_path}. Exiting.", file=sys.stderr)
         return EXIT_ERROR
 
+    def _handle_term_signal(signum: int, _frame: Any) -> None:
+        raise SystemExit(128 + signum)
+
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, _handle_term_signal)
+    prev_sighup = None
+    if hasattr(signal, "SIGHUP"):
+        prev_sighup = signal.getsignal(signal.SIGHUP)
+        if prev_sighup != signal.SIG_IGN:
+            signal.signal(signal.SIGHUP, _handle_term_signal)
+
     try:
         steamapps_dir = resolve_steamapps_dir(
             Path(args.library_path).expanduser(),
@@ -3084,6 +3640,10 @@ def main(argv: list[str] | None = None) -> int:
             if not apps:
                 print("[INFO] No appmanifest_*.acf files matched in SteamLibrary.")
                 return EXIT_OK_NO_UPDATES
+            if args.language:
+                explicit_lang = _validate_steam_language(args.language)
+                for app in apps:
+                    app.explicit_language = explicit_lang
 
         steamcmd_bin, _steamcmd_root_hint, steam_user = _resolve_steamcmd_and_user(args)
 
@@ -3099,6 +3659,7 @@ def main(argv: list[str] | None = None) -> int:
                 exclude_appids=exclude_ids,
                 explicit_branch=bool(getattr(args, "branch_explicit", False)),
                 beta_password=beta_password,
+                language=args.language,
             )
             if not apps:
                 print("[INFO] No AppIDs left to install after filtering.")
@@ -3174,10 +3735,20 @@ def main(argv: list[str] | None = None) -> int:
 
         return args.changed_exit_code if (args.changed_exit_code and install_ids is None) else EXIT_OK_UPDATED
 
+    except (SystemExit, KeyboardInterrupt) as exc:
+        code = exc.code if isinstance(exc, SystemExit) and isinstance(exc.code, int) else 130
+        print(f"\n[WARN] Interrupted by signal (exit={code}); aborting cleanly.", file=sys.stderr)
+        return code if code else 143
     except Exception as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return EXIT_ERROR
     finally:
+        try:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+            if prev_sighup is not None:
+                signal.signal(signal.SIGHUP, prev_sighup)
+        except (ValueError, OSError):
+            pass
         try:
             fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
         except OSError:

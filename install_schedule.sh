@@ -704,6 +704,7 @@ Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/
 EnvironmentFile=-${SCRIPT_DIR}/.env
 EnvironmentFile=-${CONFIG_PATH}
 ExecStart=${PYTHON_BIN} ${ORCHESTRATOR} ${args} --run-as ${RUN_AS_USER}${EXTRA_SUFFIX}
+KillMode=mixed
 TimeoutStartSec=infinity
 StandardOutput=journal
 StandardError=journal

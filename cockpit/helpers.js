@@ -788,6 +788,271 @@
         return list.filter((d) => Boolean(d && d.is_free === true));
     }
 
+    const STEAM_LANGUAGE_LABELS = {
+        english: "English (english)",
+        tchinese: "Traditional Chinese (tchinese)",
+        schinese: "Simplified Chinese (schinese)",
+        japanese: "Japanese (japanese)",
+        koreana: "Korean (koreana)",
+        french: "French (french)",
+        german: "German (german)",
+        spanish: "Spanish (spanish)",
+        latam: "Spanish - Latin America (latam)",
+        brazilian: "Portuguese - Brazil (brazilian)",
+        portuguese: "Portuguese (portuguese)",
+        russian: "Russian (russian)",
+        thai: "Thai (thai)",
+        vietnamese: "Vietnamese (vietnamese)",
+        indonesian: "Indonesian (indonesian)",
+    };
+
+    function validateSteamLanguage(raw) {
+        const cleaned = String(raw || "").trim().toLowerCase();
+        if (!cleaned) {
+            return "";
+        }
+        if (!/^[a-z0-9_-]{1,32}$/.test(cleaned)) {
+            throw new Error(
+                `Invalid Steam language "${raw}". Expected letters, digits, '-' or '_' (e.g. english, japanese, tchinese).`
+            );
+        }
+        return cleaned;
+    }
+
+    function formatSteamLanguageLabel(code) {
+        const norm = String(code || "").trim().toLowerCase();
+        if (!norm) {
+            return "Auto / Default";
+        }
+        return STEAM_LANGUAGE_LABELS[norm] || norm;
+    }
+
+    function formatJobDurationCompact(seconds) {
+        if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) {
+            return "";
+        }
+        const total = Math.floor(seconds);
+        const h = Math.floor(total / 3600);
+        const m = Math.floor((total % 3600) / 60);
+        const s = total % 60;
+        if (h > 0) {
+            return `${h}h ${m}m ${s}s`;
+        }
+        if (m > 0) {
+            return `${m}m ${s}s`;
+        }
+        return `${s}s`;
+    }
+
+    const JOB_STAGE_LABELS = {
+        starting: "Starting",
+        preflight: "Preflight checks",
+        quiescing: "Detaching iSCSI",
+        mounting: "Mounting drive",
+        checking: "Checking updates",
+        bootstrapping: "Updating SteamCMD",
+        authenticating: "Signing in",
+        preparing: "Preparing",
+        reconfiguring: "Reconfiguring",
+        preallocating: "Preallocating disk",
+        downloading: "Downloading",
+        verifying: "Verifying files",
+        committing: "Committing",
+        patching: "Applying patches",
+        extracting: "Extracting files",
+        refreshing: "Refreshing clones",
+        booting_vm: "Starting VM",
+        waiting_vm: "Waiting for VM",
+        updating: "Updating",
+        stopping_vm: "Stopping VM",
+        uninstalling: "Removing",
+        unmounting: "Syncing & unmounting",
+        finalizing: "Finalizing",
+        cancelling: "Cancelling & unmounting",
+        done: "Done",
+        cancelled: "Cancelled",
+        failed: "Failed",
+    };
+
+    function buildJobProgressModel(activeJob, rawProgress) {
+        const job = activeJob && typeof activeJob === "object" ? activeJob : {};
+        const prog = (rawProgress && typeof rawProgress === "object")
+            ? rawProgress
+            : (job.progress && typeof job.progress === "object" ? job.progress : null);
+        const active = Boolean(job.running);
+        if (!active && !prog) {
+            return {
+                active: false,
+                cancelling: false,
+                action: "",
+                phase: "",
+                stage: "",
+                stageLabel: "",
+                targetType: "",
+                targetId: "",
+                targetIds: [],
+                targetName: "",
+                title: "",
+                determinate: false,
+                percent: null,
+                percentText: "",
+                bytesText: "",
+                elapsedText: "",
+                message: "",
+                metaText: "",
+                cancellable: false,
+                unit: "",
+            };
+        }
+
+        const progState = String((prog && prog.state) || (job.active_state === "deactivating" ? "cancelling" : "running")).toLowerCase();
+        const cancelling = progState === "cancelling" || job.active_state === "deactivating";
+        const action = String((prog && prog.action) || job.kind || "");
+        const phase = String((prog && prog.phase) || "");
+        const stage = cancelling ? "cancelling" : String((prog && prog.stage) || "starting").toLowerCase();
+        const stageLabel = JOB_STAGE_LABELS[stage] || stage.replace(/_/g, " ");
+        const targetType = String((prog && prog.target_type) || "");
+        const targetId = String((prog && prog.target_id) || "");
+        const targetIds = targetId
+            ? targetId.split(",").map((s) => s.trim()).filter(Boolean)
+            : [];
+        const targetName = String((prog && prog.target_name) || "");
+        const unit = String((prog && prog.unit) || job.unit || "");
+
+        const rawPct = prog && prog.percent;
+        const determinate = typeof rawPct === "number" && Number.isFinite(rawPct);
+        const percent = determinate ? Math.max(0, Math.min(100, Math.round(rawPct * 10) / 10)) : null;
+        const percentText = determinate ? `${percent.toFixed(1).replace(/\.0$/, "")}%` : "";
+
+        const bDone = prog && prog.bytes_done;
+        const bTotal = prog && prog.bytes_total;
+        let bytesText = "";
+        if (typeof bTotal === "number" && Number.isFinite(bTotal) && bTotal > 0) {
+            const doneSafe = (typeof bDone === "number" && Number.isFinite(bDone) && bDone >= 0) ? bDone : 0;
+            bytesText = `${formatBytes(doneSafe)} / ${formatBytes(bTotal)}`;
+        }
+
+        const elapsedText = prog && typeof prog.elapsed_sec === "number"
+            ? formatJobDurationCompact(prog.elapsed_sec)
+            : "";
+
+        let title = targetName;
+        if (!title) {
+            if (action === "force-refresh" || job.kind === "refresh") {
+                title = "Refreshing Thin Clones";
+            } else if (action === "force-update" || job.kind === "update") {
+                title = "Auto Update";
+            } else if (action === "install-steam") {
+                title = targetId ? `Steam App ${targetId}` : "Steam Install";
+            } else if (action === "uninstall-steam") {
+                title = targetId ? `Remove Steam App ${targetId}` : "Steam Uninstall";
+            } else if (action === "install-hoyo") {
+                title = targetId ? `HoYo ${targetId}` : "HoYoPlay Install";
+            } else if (action === "uninstall-hoyo") {
+                title = targetId ? `Remove HoYo ${targetId}` : "HoYoPlay Uninstall";
+            } else {
+                title = unit || "Job in progress";
+            }
+        } else if (action === "install-steam" || action === "install-hoyo") {
+            title = `${cancelling ? "Cancelling" : "Installing"}: ${targetName}`;
+        } else if (action === "uninstall-steam" || action === "uninstall-hoyo") {
+            title = `Removing: ${targetName}`;
+        }
+
+        const message = String((prog && prog.message) || "");
+        const metaParts = [stageLabel];
+        if (percentText) {
+            metaParts.push(percentText);
+        }
+        if (bytesText) {
+            metaParts.push(bytesText);
+        }
+        if (elapsedText) {
+            metaParts.push(elapsedText);
+        }
+        if (message && !metaParts.some((p) => p.toLowerCase() === message.toLowerCase())) {
+            metaParts.push(message);
+        }
+
+        return {
+            active,
+            cancelling,
+            action,
+            phase,
+            stage,
+            stageLabel,
+            targetType,
+            targetId,
+            targetIds,
+            targetName,
+            title,
+            determinate,
+            percent,
+            percentText,
+            bytesText,
+            elapsedText,
+            message,
+            metaText: metaParts.filter(Boolean).join(" · "),
+            cancellable: Boolean(
+                active &&
+                !cancelling &&
+                (job.cancellable !== false) &&
+                (!prog || prog.cancellable !== false)
+            ),
+            unit,
+        };
+    }
+
+    function isSteamAppTargetedByJob(appid, jobModel) {
+        if (!jobModel || !jobModel.active) {
+            return false;
+        }
+        const idStr = String(appid || "").trim();
+        if (!idStr) {
+            return false;
+        }
+        if (jobModel.targetType === "steam" && Array.isArray(jobModel.targetIds)) {
+            return jobModel.targetIds.includes(idStr);
+        }
+        return false;
+    }
+
+    function classifySteamRowState(app, jobModel) {
+        if (app && isSteamAppTargetedByJob(app.appid, jobModel)) {
+            return jobModel.cancelling ? "cancelling" : "installing";
+        }
+        if (app && (app.incomplete || app.clean_state === false)) {
+            return "incomplete";
+        }
+        return "installed";
+    }
+
+    function isHoyoGameTargetedByJob(game, jobModel) {
+        if (!jobModel || !jobModel.active || jobModel.targetType !== "hoyo") {
+            return false;
+        }
+        const target = String(jobModel.targetId || "").trim().toLowerCase();
+        if (!target || !game) {
+            return false;
+        }
+        return [game.biz, game.short_id, game.game_id]
+            .filter(Boolean)
+            .some((v) => String(v).trim().toLowerCase() === target);
+    }
+
+    function classifyHoyoRowState(game, jobModel) {
+        if (isHoyoGameTargetedByJob(game, jobModel)) {
+            return jobModel.cancelling ? "cancelling" : "installing";
+        }
+        if (game && (game.incomplete || game.action === "INCOMPLETE")) {
+            return "incomplete";
+        }
+        if (game && game.installed) {
+            return "installed";
+        }
+        return "available";
+    }
+
     return {
         WATCHER_SLIDER_MIN_SEC,
         WATCHER_SLIDER_MAX_SEC,
@@ -813,6 +1078,8 @@
         parseSteamAppIds,
         validateSteamBranch,
         validateSteamBetaPassword,
+        validateSteamLanguage,
+        formatSteamLanguageLabel,
         extractPrimarySteamAppId,
         formatSteamBranchOptionLabel,
         formatSteamBranchSummary,
@@ -823,5 +1090,10 @@
         validateSteamBrowseOptions,
         buildSteamModifyAppIds,
         filterSteamDlcs,
+        buildJobProgressModel,
+        isSteamAppTargetedByJob,
+        classifySteamRowState,
+        isHoyoGameTargetedByJob,
+        classifyHoyoRowState,
     };
 }));

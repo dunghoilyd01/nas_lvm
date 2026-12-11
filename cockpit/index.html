@@ -48,13 +48,23 @@
       <div id="banner-active-job" class="alert alert-active" hidden>
         <div class="alert-row">
           <div>
-            <strong>Job in progress:</strong>
+            <strong id="banner-active-job-title">Job in progress:</strong>
             <span id="banner-active-job-text"></span>
           </div>
-          <button id="btn-jump-logs" type="button" class="btn btn-sm btn-secondary">
-            View Live Logs
-          </button>
+          <div class="btn-row">
+            <button id="btn-cancel-active-job" type="button" class="btn btn-sm btn-danger">
+              Cancel Job
+            </button>
+            <button id="btn-jump-logs" type="button" class="btn btn-sm btn-secondary">
+              View Live Logs
+            </button>
+          </div>
         </div>
+        <div class="job-progress-wrap">
+          <progress id="banner-active-job-progress" class="job-progress-bar is-indeterminate" max="100"></progress>
+          <span id="banner-active-job-pct" class="job-progress-pct"></span>
+        </div>
+        <div id="banner-active-job-detail" class="job-progress-detail"></div>
       </div>
     </section>
 
@@ -509,6 +519,16 @@
                   autocomplete="off"
                   placeholder="Enter beta access password"
                 >
+              </div>
+
+              <div id="steam-install-language-row" class="form-row" hidden>
+                <label for="steam-install-language" class="form-label">Depot Language</label>
+                <select
+                  id="steam-install-language"
+                  class="form-control"
+                  aria-label="Select Steam depot language"
+                ></select>
+                <p id="steam-install-language-hint" class="helper-text"></p>
               </div>
 
               <label class="check-label">
@@ -1424,6 +1444,15 @@
             autocomplete="off"
             placeholder="Enter beta access password"
           >
+        </div>
+        <div id="steam-modify-language-row" class="form-row steam-modify-field" hidden>
+          <label for="steam-modify-language" class="form-label">Depot Language</label>
+          <select
+            id="steam-modify-language"
+            class="form-control"
+            aria-label="Select Steam depot language"
+          ></select>
+          <p id="steam-modify-language-hint" class="helper-text"></p>
         </div>
         <div class="form-row steam-modify-field">
           <label for="steam-modify-extra-dlcs" class="form-label">Additional DLC AppID(s) (optional, comma-separated)</label>

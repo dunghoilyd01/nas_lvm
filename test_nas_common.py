@@ -328,6 +328,51 @@ class TestNasCommon(unittest.TestCase):
             nc.load_dotenv(override=True)
             self.assertEqual(os.environ["STEAM_USER"], "steam_from_env")
 
+    def test_progress_tracker_atomic_io_and_line_parsing(self) -> None:
+        custom_lock = self.tmp_path / "custom.lock"
+        derived = nc.progress_file_for_lock(custom_lock)
+        self.assertEqual(derived, self.tmp_path / "custom.lock.progress.json")
+
+        tracker = nc.ProgressTracker(
+            derived,
+            action="install-steam",
+            target_type="steam",
+            target_id="4125930",
+            target_name="Punishing: Gray Raven",
+            unit="nas-game-manager-manual.service",
+            min_write_interval_sec=0.05,
+        )
+        tracker.start("Starting Steam install...")
+        self.assertEqual(os.stat(derived).st_mode & 0o777, 0o644)
+
+        # SteamCMD indeterminate reconfiguring -> determinate download bytes
+        tracker.feed_line("Update state (0x3) reconfiguring, progress: 0.00 (0 / 0)")
+        self.assertIsNone(tracker.data["percent"])
+        self.assertEqual(tracker.data["stage"], "reconfiguring")
+
+        tracker.feed_line("Update state (0x61) downloading, progress: 42.50 (1024 / 2048)")
+        self.assertEqual(tracker.data["stage"], "downloading")
+        self.assertEqual(tracker.data["percent"], 42.5)
+        self.assertEqual(tracker.data["bytes_done"], 1024)
+        self.assertEqual(tracker.data["bytes_total"], 2048)
+
+        # HoYo multi-package weighted percentage (package 2 of 2 at 50% -> 75.0%)
+        tracker.feed_line("[HoYo] [PROGRESS] hoyo 2/2 pkg=ja-jp biz=nap_global name=Zenless Zone Zero")
+        self.assertEqual(tracker.data["phase"], "hoyo")
+        self.assertEqual(tracker.data["items_done"], 1)
+        self.assertEqual(tracker.data["items_total"], 2)
+        tracker.feed_line("[HoYo] Downloading 50.0% (1.0 GiB / 2.0 GiB)")
+        self.assertEqual(tracker.data["percent"], 75.0)
+        self.assertEqual(tracker.data["bytes_total"], 2 * 1024**3)
+
+        # Finish cancelled writes terminal metadata cleanly
+        tracker.finish("cancelled", message="Stopped safely")
+        loaded = nc.read_progress_file(derived)
+        assert loaded is not None
+        self.assertEqual(loaded["state"], "cancelled")
+        self.assertFalse(loaded["cancellable"])
+        self.assertEqual(loaded["message"], "Stopped safely")
+
 
 if __name__ == "__main__":
     unittest.main()

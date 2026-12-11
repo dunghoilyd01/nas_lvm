@@ -179,6 +179,149 @@ code {
   flex-wrap: wrap;
 }
 
+.job-progress-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.job-progress-bar {
+  flex: 1 1 auto;
+  width: 100%;
+  height: 9px;
+  border: none;
+  border-radius: 999px;
+  overflow: hidden;
+  background-color: var(--bg-surface);
+  accent-color: var(--accent);
+  appearance: none;
+}
+
+.job-progress-bar::-webkit-progress-bar {
+  background-color: var(--bg-surface);
+  border-radius: 999px;
+}
+
+.job-progress-bar::-webkit-progress-value {
+  background-color: var(--accent);
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+
+.job-progress-bar::-moz-progress-bar {
+  background-color: var(--accent);
+  border-radius: 999px;
+}
+
+.job-progress-bar.is-indeterminate {
+  background: linear-gradient(
+    90deg,
+    var(--bg-surface) 0%,
+    var(--accent) 45%,
+    var(--bg-surface) 90%
+  );
+  background-size: 220% 100%;
+  animation: job-bar-indeterminate 1.5s linear infinite;
+}
+
+.job-progress-bar.is-indeterminate::-webkit-progress-bar {
+  background: transparent;
+}
+
+.job-progress-bar.is-cancelling::-webkit-progress-value {
+  background-color: #d9822b;
+}
+
+.job-progress-bar.is-cancelling::-moz-progress-bar {
+  background-color: #d9822b;
+}
+
+.job-progress-bar.is-cancelling.is-indeterminate {
+  background: linear-gradient(
+    90deg,
+    var(--bg-surface) 0%,
+    #d9822b 45%,
+    var(--bg-surface) 90%
+  );
+  background-size: 220% 100%;
+}
+
+@keyframes job-bar-indeterminate {
+  0% { background-position: 180% 0; }
+  100% { background-position: -40% 0; }
+}
+
+.job-progress-pct {
+  font-size: 12.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--info-fg);
+}
+
+.job-progress-detail {
+  margin-top: 4px;
+  font-size: 12.5px;
+  color: var(--fg-secondary);
+}
+
+.job-inline-box {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-width: 340px;
+}
+
+.job-inline-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.job-progress-inline {
+  height: 7px;
+  background-color: var(--bg-subtle);
+}
+
+.job-progress-inline::-webkit-progress-bar {
+  background-color: var(--bg-subtle);
+}
+
+.job-inline-meta {
+  font-size: 11.5px;
+  color: var(--info-fg);
+}
+
+.data-table tbody tr.row-installing td {
+  background-color: var(--accent-soft);
+}
+
+.data-table tbody tr.row-installing td:first-child {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.data-table tbody tr.row-cancelling td {
+  background-color: var(--warn-bg);
+}
+
+.data-table tbody tr.row-cancelling td:first-child {
+  box-shadow: inset 3px 0 0 #d9822b;
+}
+
+.data-table tbody tr.row-incomplete td {
+  background-color: rgba(217, 130, 43, 0.09);
+}
+
+.data-table tbody tr.row-incomplete td:first-child {
+  box-shadow: inset 3px 0 0 #d9822b;
+}
+
+.data-table tbody tr.row-incomplete strong {
+  color: var(--warn-fg);
+}
+
 /* Tabs */
 .tabs-bar {
   display: flex;

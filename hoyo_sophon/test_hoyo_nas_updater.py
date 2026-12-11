@@ -1097,6 +1097,72 @@ print(f"Mock downloaded {{mode}} {{game_id}} {{pkg}} -> {{ver}}")
             )
             self.assertEqual(rc_noop, EXIT_OK)
 
+    def test_incomplete_install_marker_progress_and_uninstall_cleanup(self) -> None:
+        from hoyo_nas.scanner import find_incomplete_game_dirs, read_game_meta
+
+        fake_api = FakeApiClient(make_catalog(genshin_live="5.5.0", genshin_pre=None, hsr_pre=None))
+        logs: list[str] = []
+
+        # Interrupted fresh install leaves incomplete metadata marker
+        with (
+            patch("hoyo_nas_updater.HoyoApiClient", return_value=fake_api),
+            patch.object(
+                self.fake_sd,
+                "unlink",
+                side_effect=AssertionError("should not unlink"),
+            ) if False else patch("hoyo_nas.backends.run_streaming_command", side_effect=BackendError("interrupted")),
+        ):
+            rc_fail = hoyo_nas_updater.main(
+                [
+                    "--install",
+                    "hk4e_global",
+                    "--audio",
+                    "ja-jp",
+                    "--backend",
+                    "sophon-downloader",
+                    "--sophon-bin",
+                    str(self.fake_sd),
+                    str(self.root),
+                ]
+            )
+        self.assertEqual(rc_fail, 1)
+        inc_list = find_incomplete_game_dirs(self.root)
+        self.assertEqual(len(inc_list), 1)
+        self.assertEqual(inc_list[0][1]["biz"], "hk4e_global")
+        self.assertEqual(inc_list[0][1]["install_status"], "incomplete")
+
+        # --uninstall removes the incomplete folder cleanly
+        with patch("hoyo_nas_updater.HoyoApiClient", return_value=fake_api):
+            rc_un = hoyo_nas_updater.main(["--uninstall", "hk4e_global", "--yes", str(self.root)])
+        self.assertEqual(rc_un, EXIT_OK)
+        self.assertEqual(find_incomplete_game_dirs(self.root), [])
+
+        # Complete install emits [PROGRESS] hoyo lines and sets install_status='installed'
+        from io import StringIO
+        from contextlib import redirect_stdout
+        buf = StringIO()
+        with patch("hoyo_nas_updater.HoyoApiClient", return_value=fake_api), redirect_stdout(buf):
+            rc_ok = hoyo_nas_updater.main(
+                [
+                    "--install",
+                    "hk4e_global",
+                    "--audio",
+                    "ja-jp",
+                    "--backend",
+                    "sophon-downloader",
+                    "--sophon-bin",
+                    str(self.fake_sd),
+                    str(self.root),
+                ]
+            )
+        self.assertEqual(rc_ok, EXIT_OK)
+        out_text = buf.getvalue()
+        self.assertIn("[PROGRESS] hoyo 1/2 pkg=game biz=hk4e_global", out_text)
+        self.assertIn("[PROGRESS] hoyo 2/2 pkg=ja-jp biz=hk4e_global", out_text)
+        meta = read_game_meta(self.root / "Genshin Impact game")
+        self.assertEqual(meta.get("install_status"), "installed")
+        self.assertEqual(find_incomplete_game_dirs(self.root), [])
+
 
 if __name__ == "__main__":
     unittest.main()

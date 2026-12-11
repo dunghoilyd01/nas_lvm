@@ -21,6 +21,17 @@ class BackendError(RuntimeError):
     """Raised when a Sophon backend binary is missing or exits non-zero."""
 
 
+def _emit_hoyo_package_progress(
+    log_cb: LogCallback,
+    entry: RemoteGameCatalogEntry,
+    pkg: str,
+    idx: int,
+    total: int,
+) -> None:
+    """Emit structured package progress marker consumed by ProgressTracker."""
+    log_cb(f"[PROGRESS] hoyo {idx}/{total} pkg={pkg.lower()} biz={entry.biz} name={entry.name}")
+
+
 def run_streaming_command(
     cmd: list[str],
     log_cb: LogCallback,
@@ -330,7 +341,8 @@ class SophonToolsBackend(SophonBackend):
     ) -> None:
         game_dir.mkdir(parents=True, exist_ok=True)
         cache_dir.mkdir(parents=True, exist_ok=True)
-        for pkg in packages:
+        for idx, pkg in enumerate(packages, start=1):
+            _emit_hoyo_package_progress(log_cb, entry, pkg, idx, len(packages))
             cmd = self._format_cmd(
                 self.download_template,
                 region=entry.region,
@@ -372,7 +384,8 @@ class SophonToolsBackend(SophonBackend):
         cache_dir.mkdir(parents=True, exist_ok=True)
         cores = core_packages if core_packages is not None else default_core_packages(entry.biz)
         packages = [*cores, *(lang.lower() for lang in audio_langs)]
-        for pkg in packages:
+        for idx, pkg in enumerate(packages, start=1):
+            _emit_hoyo_package_progress(log_cb, entry, pkg, idx, len(packages))
             cmd = self._format_cmd(
                 self.update_template,
                 region=entry.region,
@@ -403,7 +416,8 @@ class SophonToolsBackend(SophonBackend):
         cache_dir.mkdir(parents=True, exist_ok=True)
         cores = core_packages if core_packages is not None else default_core_packages(entry.biz)
         packages = [*cores, *(lang.lower() for lang in audio_langs)]
-        for pkg in packages:
+        for idx, pkg in enumerate(packages, start=1):
+            _emit_hoyo_package_progress(log_cb, entry, pkg, idx, len(packages))
             cmd = self._format_cmd(
                 self.predownload_template,
                 region=entry.region,
@@ -481,7 +495,8 @@ class SophonDownloaderBackend(SophonBackend):
         log_cb: LogCallback,
     ) -> None:
         game_dir.mkdir(parents=True, exist_ok=True)
-        for pkg in packages:
+        for idx, pkg in enumerate(packages, start=1):
+            _emit_hoyo_package_progress(log_cb, entry, pkg, idx, len(packages))
             cmd = [
                 *self.cmd_prefix,
                 "full",
@@ -516,7 +531,8 @@ class SophonDownloaderBackend(SophonBackend):
 
         cores = core_packages if core_packages is not None else default_core_packages(entry.biz)
         packages = [*cores, *(lang.lower() for lang in audio_langs)]
-        for pkg in packages:
+        for idx, pkg in enumerate(packages, start=1):
+            _emit_hoyo_package_progress(log_cb, entry, pkg, idx, len(packages))
             cmd = [
                 *self.cmd_prefix,
                 "update",
@@ -567,7 +583,8 @@ class SophonDownloaderBackend(SophonBackend):
         _collect_manifest_lines(hdiff_path, merged_hdiff)
         _collect_manifest_lines(delete_path, merged_delete)
         try:
-            for pkg in packages:
+            for idx, pkg in enumerate(packages, start=1):
+                _emit_hoyo_package_progress(log_cb, entry, pkg, idx, len(packages))
                 if use_full:
                     cmd = [
                         *self.cmd_prefix,

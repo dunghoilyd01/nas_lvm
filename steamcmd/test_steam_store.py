@@ -707,6 +707,32 @@ class TestSteamStore(unittest.TestCase):
             with self.assertRaises(ss.SteamStoreError):
                 ss.fetch_steam_game_branches("999999")
 
+    def test_fetch_steam_game_branches_extracts_language_requirements(self) -> None:
+        def fake_get(url: str, timeout_sec: int = 12):
+            if "4125930" in url:
+                return {
+                    "data": {
+                        "4125930": {
+                            "common": {
+                                "name": "Punishing: Gray Raven",
+                                "oslist": "windows",
+                                "baselanguages": "english,koreana,tchinese,japanese",
+                            },
+                            "depots": {
+                                "branches": {"public": {"buildid": "26260993"}},
+                                "4125931": {"config": {"oslist": "windows", "language": "english"}},
+                                "4125932": {"config": {"oslist": "windows", "language": "tchinese"}},
+                            },
+                        }
+                    }
+                }
+            raise AssertionError(url)
+
+        with patch.object(ss, "_http_get_json", side_effect=fake_get):
+            res = ss.fetch_steam_game_branches("4125930")
+        self.assertTrue(res["requires_language"])
+        self.assertEqual(res["languages"], ["english", "tchinese", "koreana", "japanese"])
+
 
 if __name__ == "__main__":
     unittest.main()

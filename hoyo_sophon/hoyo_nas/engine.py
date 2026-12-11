@@ -19,10 +19,12 @@ from .scanner import (
     PredownloadState,
     clear_predownload_state,
     normalize_audio_langs,
+    read_game_meta,
     refresh_armed_marker,
     save_predownload_state,
     scan_installed_games,
     write_game_meta,
+    write_incomplete_game_meta,
     write_or_update_config_ini,
 )
 
@@ -466,6 +468,10 @@ class HoyoNasEngine:
             f"[core: {', '.join(core_pkgs)} | audio: {audio_label}]"
         )
         self.games_root.mkdir(parents=True, exist_ok=True)
+        cfg_path = target_dir / "config.ini"
+        existing_meta = read_game_meta(target_dir)
+        if not cfg_path.is_file() or existing_meta.get("install_status") in (None, "incomplete", "installing"):
+            write_incomplete_game_meta(target_dir, entry, langs, target_version=main_b.tag)
         backend.download_full(
             entry=entry,
             branch=main_b,
@@ -541,22 +547,35 @@ class HoyoNasEngine:
         log_cb(f"==> [{entry.name}] Active voice pack(s): {', '.join(final_langs)}")
         return inst.install_path
 
+    def _remove_game_dir(self, target_dir: Path) -> None:
+        root_resolved = self.games_root.resolve()
+        target_resolved = target_dir.resolve()
+        if target_resolved == root_resolved or root_resolved not in target_resolved.parents:
+            raise ValueError(
+                f"Refusing to delete {target_resolved}: not strictly inside {root_resolved}"
+            )
+        shutil.rmtree(target_dir)
+
+    def uninstall_incomplete_dir(
+        self,
+        target_dir: Path,
+        label: str,
+        log_cb: Callable[[str], None],
+    ) -> None:
+        """Safely remove an incomplete/cancelled HoYo game directory inside games_root."""
+        log_cb(f"==> Uninstalling incomplete {label} from {target_dir}...")
+        self._remove_game_dir(target_dir)
+        refresh_armed_marker(self.games_root)
+        log_cb(f"==> Removed incomplete directory {target_dir}.")
+
     def uninstall_game(
         self,
         inst: InstalledGame,
         log_cb: Callable[[str], None],
     ) -> None:
         """Safely remove an installed HoYoverse game folder and its predownload cache."""
-        root_resolved = self.games_root.resolve()
-        target_resolved = inst.install_path.resolve()
-
-        if target_resolved == root_resolved or root_resolved not in target_resolved.parents:
-            raise ValueError(
-                f"Refusing to delete {target_resolved}: not strictly inside {root_resolved}"
-            )
-
         log_cb(f"==> Uninstalling {inst.name} ({inst.biz}) from {inst.install_path}...")
-        shutil.rmtree(inst.install_path)
+        self._remove_game_dir(inst.install_path)
         clear_predownload_state(self.games_root, inst.biz)
         refresh_armed_marker(self.games_root)
         log_cb(f"==> Removed {inst.name} ({inst.biz}).")

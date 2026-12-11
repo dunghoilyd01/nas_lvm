@@ -199,7 +199,9 @@ def refresh_all_clones(
 
     rtslib_mod = cs._import_rtslib()
     results: list[nc.StepResult] = []
-    for clone_lv in cfg.clones:
+    total_clones = len(cfg.clones)
+    for idx, clone_lv in enumerate(cfg.clones, start=1):
+        logger.log(f"[PROGRESS] clones {idx}/{total_clones} lv={clone_lv}")
         results.append(
             refresh_single_clone(
                 cfg,
@@ -216,6 +218,45 @@ def refresh_all_clones(
 def run_refresh(cfg: RefreshConfig, logger: nc.RunLogger) -> int:
     """Run standalone preflight, master iSCSI quiesce, idle clone refreshes, and summary."""
     start_ts = time.monotonic()
+    tracker = getattr(logger, "_progress_tracker", None)
+    owns_tracker = tracker is None and not cfg.dry_run
+    if owns_tracker:
+        tracker = nc.ProgressTracker(
+            nc.progress_file_for_lock(cfg.lock_file),
+            action="force-refresh",
+            target_type="clones",
+            target_id="clones",
+            target_name="Refresh Idle Clones",
+        )
+        logger.set_progress_tracker(tracker)
+        tracker.start("Starting thin-clone refresh...")
+    finished_progress = False
+    try:
+        rc = _run_refresh_inner(cfg, logger, start_ts)
+        if owns_tracker and tracker is not None:
+            tracker.finish(
+                "completed" if rc == 0 else "failed",
+                message="Clone refresh complete" if rc == 0 else "Clone refresh failed",
+                error=None if rc == 0 else "One or more clone refreshes failed",
+            )
+            finished_progress = True
+        return rc
+    except (SystemExit, KeyboardInterrupt):
+        if owns_tracker and tracker is not None and not finished_progress:
+            tracker.finish("cancelled", message="Cancelled by user")
+            finished_progress = True
+        raise
+    except Exception as exc:
+        if owns_tracker and tracker is not None and not finished_progress:
+            tracker.finish("failed", error=str(exc))
+            finished_progress = True
+        raise
+    finally:
+        if owns_tracker:
+            logger.set_progress_tracker(None)
+
+
+def _run_refresh_inner(cfg: RefreshConfig, logger: nc.RunLogger, start_ts: float) -> int:
     logger.log(
         f"Starting LVM thin-clone refresh "
         f"(vg={cfg.vg}, master={cfg.master_lv}, clones={','.join(cfg.clones)}, "

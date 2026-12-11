@@ -19,6 +19,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -146,9 +147,14 @@ class ApiPaths:
     python_bin: str
     master_lio_backup: Path = cs.DEFAULT_MASTER_LIO_BACKUP_FILE
     vm_status_log: Path = Path("/tmp/fco_vm_status.log")
+    progress_file: Path | None = None
+
+    def resolved_progress_file(self) -> Path:
+        return self.progress_file or nc.progress_file_for_lock(self.lock_file)
 
     @classmethod
     def from_env(cls) -> ApiPaths:
+        lock_file = Path(nc.resolve_env_value("NAS_LOCK_FILE", nc.DEFAULT_LOCK_FILE))
         return cls(
             repo_dir=REPO_DIR,
             schedule_config=Path(
@@ -160,7 +166,7 @@ class ApiPaths:
             systemd_dir=Path(
                 nc.resolve_env_value("NAS_SYSTEMD_DIR", "/etc/systemd/system")
             ),
-            lock_file=Path(nc.resolve_env_value("NAS_LOCK_FILE", nc.DEFAULT_LOCK_FILE)),
+            lock_file=lock_file,
             log_dir=Path(
                 nc.resolve_env_value("NAS_LOG_DIR", str(REPO_DIR / "logs"))
             ),
@@ -182,6 +188,7 @@ class ApiPaths:
             vm_status_log=Path(
                 nc.resolve_env_value("NAS_VM_STATUS_LOG", "/tmp/fco_vm_status.log")
             ),
+            progress_file=nc.progress_file_for_lock(lock_file),
         )
 
 
@@ -333,6 +340,16 @@ def validate_steam_beta_password(raw: str) -> str:
             exit_code=2,
         )
     return cleaned
+
+
+def validate_steam_language(raw: str) -> str:
+    cleaned = (raw or "").strip().lower()
+    if not cleaned:
+        return ""
+    try:
+        return usl._validate_steam_language(cleaned)
+    except ValueError as exc:
+        raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
 
 
 def validate_hoyo_biz(raw: str) -> str:
@@ -817,6 +834,64 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
     lock_pid = read_lock_pid(paths.lock_file) if lock_busy else None
     active_job = detect_active_job(units, lock_busy, lock_pid)
 
+    raw_progress = nc.read_progress_file(paths.resolved_progress_file())
+    job_progress: dict[str, Any] | None = None
+    last_job_progress: dict[str, Any] | None = None
+    now_epoch = time.time()
+    if active_job["running"]:
+        is_deactivating = active_job.get("active_state") == "deactivating"
+        if (
+            raw_progress is not None
+            and (
+                raw_progress.get("state") in {"running", "cancelling", "starting"}
+                or not active_job.get("unit")
+                or raw_progress.get("unit") == active_job.get("unit")
+            )
+        ):
+            job_progress = dict(raw_progress)
+            if is_deactivating:
+                job_progress["state"] = "cancelling"
+                job_progress["stage"] = "cancelling"
+                job_progress["cancellable"] = False
+        else:
+            job_progress = {
+                "unit": active_job.get("unit"),
+                "action": active_job.get("kind") or "running",
+                "target_type": "",
+                "target_id": "",
+                "target_name": "",
+                "state": "cancelling" if is_deactivating else "running",
+                "phase": "preparing",
+                "stage": "cancelling" if is_deactivating else "starting",
+                "message": "Cancelling job and unmounting safely..." if is_deactivating else "Running...",
+                "percent": None,
+                "bytes_done": None,
+                "bytes_total": None,
+                "items_done": None,
+                "items_total": None,
+                "started_at": now_epoch,
+                "updated_at": now_epoch,
+                "finished_at": None,
+                "cancellable": not is_deactivating,
+                "error": None,
+            }
+        started_at = job_progress.get("started_at")
+        if isinstance(started_at, (int, float)) and started_at > 0:
+            job_progress["elapsed_sec"] = max(0, int(now_epoch - float(started_at)))
+        elif active_job.get("started_epoch_ms"):
+            job_progress["elapsed_sec"] = max(
+                0, int(now_epoch - float(active_job["started_epoch_ms"]) / 1000.0)
+            )
+        active_job["cancellable"] = bool(job_progress.get("cancellable", True)) and not is_deactivating
+        active_job["progress"] = job_progress
+    else:
+        active_job["cancellable"] = False
+        active_job["progress"] = None
+        if raw_progress is not None and raw_progress.get("state") in {"completed", "cancelled", "failed"}:
+            finished_at = raw_progress.get("finished_at") or raw_progress.get("updated_at")
+            if isinstance(finished_at, (int, float)) and (now_epoch - float(finished_at)) <= 600.0:
+                last_job_progress = dict(raw_progress)
+
     thinpool_info = _safe_get_lv_info(paths.vg, paths.thinpool_lv, config_warnings)
     master_info = _safe_get_lv_info(paths.vg, paths.master_lv, config_warnings)
     vm_state = nc.get_incus_vm_state(paths.vm_name, paths.run_as_user)
@@ -991,6 +1066,8 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
             "pid": lock_pid,
         },
         "active_job": active_job,
+        "job_progress": job_progress,
+        "last_job_progress": last_job_progress,
         "thinpool": {
             "vg": paths.vg,
             "lv": paths.thinpool_lv,
@@ -1406,6 +1483,47 @@ def _parse_only_phases_safe(raw: str | None) -> list[str] | None:
     return deduped
 
 
+def _seed_initial_progress(
+    paths: ApiPaths,
+    *,
+    unit: str,
+    action: str,
+    target_type: str,
+    target_id: str,
+    target_name: str,
+    message: str,
+) -> None:
+    """Write initial running progress.json immediately before starting an async systemd unit."""
+    now = time.time()
+    payload = {
+        "job_id": f"{action or 'job'}-{int(now * 1000)}",
+        "pid": None,
+        "unit": unit,
+        "action": action,
+        "target_type": target_type,
+        "target_id": target_id,
+        "target_name": target_name,
+        "state": "running",
+        "phase": "preparing",
+        "stage": "starting",
+        "message": message,
+        "percent": None,
+        "bytes_done": None,
+        "bytes_total": None,
+        "items_done": None,
+        "items_total": None,
+        "started_at": now,
+        "updated_at": now,
+        "finished_at": None,
+        "cancellable": True,
+        "error": None,
+    }
+    try:
+        nc.write_progress_file(paths.resolved_progress_file(), payload)
+    except OSError:
+        pass
+
+
 def cmd_force_update(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
     only_phases = _parse_only_phases_safe(args.only)
     require_privileged("start a game update run")
@@ -1447,6 +1565,7 @@ def cmd_force_update(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any
         f"--setenv=PATH={nc.ENRICHED_PATH}",
         f"--setenv=AUTO_REFRESH_CLONES={auto_refresh_str}",
         "--property=TimeoutStartSec=infinity",
+        "--property=KillMode=mixed",
         "--property=StandardOutput=journal",
         "--property=StandardError=journal",
         paths.python_bin,
@@ -1481,6 +1600,15 @@ def cmd_force_update(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any
     if args.no_refresh_on_error:
         cmd.append("--no-refresh-on-error")
 
+    _seed_initial_progress(
+        paths,
+        unit=UPDATER_MANUAL_UNIT,
+        action="force-refresh" if only_phases == ["clones"] else "force-update",
+        target_type="clones" if only_phases == ["clones"] else "all",
+        target_id="clones" if only_phases == ["clones"] else "all",
+        target_name="Refresh Idle Clones" if only_phases == ["clones"] else "Auto Update",
+        message="Starting NAS game updater...",
+    )
     _run_helper_command(cmd, env=nc.build_base_env({"PYTHONDONTWRITEBYTECODE": "1"}))
     return {
         "ok": True,
@@ -1535,6 +1663,7 @@ def cmd_force_refresh(paths: ApiPaths, args: argparse.Namespace) -> dict[str, An
         "--setenv=PYTHONDONTWRITEBYTECODE=1",
         f"--setenv=PATH={nc.ENRICHED_PATH}",
         "--property=TimeoutStartSec=infinity",
+        "--property=KillMode=mixed",
         "--property=StandardOutput=journal",
         "--property=StandardError=journal",
         paths.python_bin,
@@ -1561,6 +1690,15 @@ def cmd_force_refresh(paths: ApiPaths, args: argparse.Namespace) -> dict[str, An
     if args.dry_run:
         cmd.append("--dry-run")
 
+    _seed_initial_progress(
+        paths,
+        unit=REFRESH_MANUAL_UNIT,
+        action="force-refresh",
+        target_type="clones",
+        target_id="clones",
+        target_name="Refresh Idle Clones",
+        message="Starting thin-clone refresh...",
+    )
     _run_helper_command(cmd, env=nc.build_base_env({"PYTHONDONTWRITEBYTECODE": "1"}))
     return {
         "ok": True,
@@ -1741,6 +1879,20 @@ def _scan_steam_games_mounted(mnt: Path, steam_subdir: str) -> list[dict[str, An
             | set(app.installed_dlc_appids),
             key=int,
         )
+        clean_state = usl.is_clean_installed_state(app.state_flags)
+        incomplete = False
+        incomplete_reason = ""
+        if not clean_state:
+            incomplete = True
+            incomplete_reason = f"StateFlags={app.state_flags} (incomplete installation)"
+        elif (
+            app.appid not in usl.SHARED_REDIST_APPIDS
+            and app.has_explicit_zero_size
+            and not app.installed_depots
+            and not usl._installdir_has_files(steamapps, app)
+        ):
+            incomplete = True
+            incomplete_reason = "No game files downloaded (0 bytes / 0 depots)"
         rows.append(
             {
                 "appid": app.appid,
@@ -1748,8 +1900,11 @@ def _scan_steam_games_mounted(mnt: Path, steam_subdir: str) -> list[dict[str, An
                 "installdir": app.installdir,
                 "local_buildid": app.local_buildid,
                 "state_flags": app.state_flags,
-                "clean_state": usl.is_clean_installed_state(app.state_flags),
+                "clean_state": clean_state,
+                "incomplete": incomplete,
+                "incomplete_reason": incomplete_reason,
                 "branch": app.branch,
+                "language": app.language,
                 "size_on_disk": app.size_on_disk,
                 "dlcs": dlcs,
             }
@@ -1764,6 +1919,13 @@ def _scan_hoyo_games_mounted(
     catalog: list[Any] | None,
 ) -> list[dict[str, Any]]:
     hoyo_dir = uag.resolve_case_insensitive_subdir(mnt, hoyo_subdir)
+    incomplete_by_biz: dict[str, tuple[Path, dict[str, Any]]] = {}
+    if hoyo_dir.is_dir():
+        for inc_dir, inc_meta in hoyo_scanner.find_incomplete_game_dirs(hoyo_dir):
+            inc_biz = str(inc_meta.get("biz") or "").strip().lower()
+            if inc_biz and inc_biz not in incomplete_by_biz:
+                incomplete_by_biz[inc_biz] = (inc_dir, inc_meta)
+
     if catalog is not None:
         engine = HoyoNasEngine(
             games_root=hoyo_dir,
@@ -1771,33 +1933,49 @@ def _scan_hoyo_games_mounted(
             regions=list(regions),
         )
         plans = engine.build_status_plans()
-        return [
-            {
-                "biz": plan.catalog.biz,
-                "game_id": plan.catalog.game_id,
-                "short_id": plan.catalog.short_id,
-                "region": plan.catalog.region,
-                "name": plan.catalog.name,
-                "installed": plan.installed is not None,
-                "local_version": plan.installed.local_version if plan.installed else None,
-                "live_version": plan.catalog.main_branch.tag if plan.catalog.main_branch else None,
-                "predownload_version": (
-                    plan.catalog.pre_download_branch.tag
-                    if plan.catalog.pre_download_branch
-                    else None
-                ),
-                "action": plan.action.value,
-                "detail": plan.detail,
-                "audio_langs": list(plan.installed.audio_langs) if plan.installed else [],
-                "supports_voice_packs": plan.catalog.supports_voice_packs,
-                "install_folder": (
-                    plan.installed.install_path.name
-                    if plan.installed
-                    else plan.catalog.default_install_dir
-                ),
-            }
-            for plan in plans
-        ]
+        out_rows: list[dict[str, Any]] = []
+        for plan in plans:
+            inc_entry = incomplete_by_biz.get(plan.catalog.biz.lower()) if plan.installed is None else None
+            is_incomplete = inc_entry is not None
+            inc_meta = inc_entry[1] if inc_entry else {}
+            inc_langs = list(inc_meta.get("audio_langs") or []) if is_incomplete else []
+            out_rows.append(
+                {
+                    "biz": plan.catalog.biz,
+                    "game_id": plan.catalog.game_id,
+                    "short_id": plan.catalog.short_id,
+                    "region": plan.catalog.region,
+                    "name": plan.catalog.name,
+                    "installed": plan.installed is not None,
+                    "incomplete": is_incomplete,
+                    "incomplete_reason": (
+                        f"Incomplete install ({inc_meta.get('target_version') or 'interrupted'})"
+                        if is_incomplete
+                        else ""
+                    ),
+                    "local_version": plan.installed.local_version if plan.installed else None,
+                    "live_version": plan.catalog.main_branch.tag if plan.catalog.main_branch else None,
+                    "predownload_version": (
+                        plan.catalog.pre_download_branch.tag
+                        if plan.catalog.pre_download_branch
+                        else None
+                    ),
+                    "action": "INCOMPLETE" if is_incomplete else plan.action.value,
+                    "detail": (
+                        f"Incomplete installation in {inc_entry[0].name}"
+                        if inc_entry is not None
+                        else plan.detail
+                    ),
+                    "audio_langs": list(plan.installed.audio_langs) if plan.installed else inc_langs,
+                    "supports_voice_packs": plan.catalog.supports_voice_packs,
+                    "install_folder": (
+                        plan.installed.install_path.name
+                        if plan.installed
+                        else (inc_entry[0].name if inc_entry is not None else plan.catalog.default_install_dir)
+                    ),
+                }
+            )
+        return out_rows
 
     # Offline fallback: inspect local HoYo game directories without remote catalog
     if not hoyo_dir.is_dir():
@@ -1809,13 +1987,19 @@ def _scan_hoyo_games_mounted(
         meta = hoyo_scanner.read_game_meta(cand)
         general = ini_data.get("general") or ini_data.get("") or {}
         local_ver = general.get("game_version") or str(meta.get("game_version") or "")
-        if not local_ver:
+        install_status = str(meta.get("install_status") or "").strip().lower()
+        is_incomplete = install_status in {"incomplete", "installing"} or (not local_ver and bool(meta))
+        if not local_ver and not is_incomplete:
             continue
         biz = str(meta.get("biz") or general.get("game_biz") or general.get("biz") or cand.name).strip()
         name = str(meta.get("name") or cand.name).strip()
         region = str(meta.get("region") or ("CNREL" if "_cn" in biz.lower() else "OSREL")).strip()
         supports_voice = not biz.lower().startswith("bh3")
-        audio_langs = hoyo_scanner.detect_audio_packs(cand) if supports_voice else []
+        audio_langs = (
+            hoyo_scanner.detect_audio_packs(cand)
+            if (supports_voice and local_ver)
+            else list(meta.get("audio_langs") or [])
+        )
         rows.append(
             {
                 "biz": biz,
@@ -1823,12 +2007,18 @@ def _scan_hoyo_games_mounted(
                 "short_id": biz.split("_", 1)[0],
                 "region": region,
                 "name": name,
-                "installed": True,
-                "local_version": local_ver,
+                "installed": bool(local_ver and not is_incomplete),
+                "incomplete": is_incomplete,
+                "incomplete_reason": "Incomplete installation (interrupted)" if is_incomplete else "",
+                "local_version": local_ver or None,
                 "live_version": None,
                 "predownload_version": None,
-                "action": "OFFLINE",
-                "detail": f"Installed v{local_ver} (catalog unavailable)",
+                "action": "INCOMPLETE" if is_incomplete else "OFFLINE",
+                "detail": (
+                    "Incomplete installation (interrupted)"
+                    if is_incomplete
+                    else f"Installed v{local_ver} (catalog unavailable)"
+                ),
                 "audio_langs": audio_langs,
                 "supports_voice_packs": supports_voice,
                 "install_folder": cand.name,
@@ -1918,6 +2108,7 @@ def _launch_manage_games(
     *,
     action_label: str,
     extra_env: dict[str, str] | None = None,
+    progress_seed: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     require_privileged(action_label)
 
@@ -1955,6 +2146,7 @@ def _launch_manage_games(
         f"--working-directory={paths.repo_dir}",
         *env_args,
         "--property=TimeoutStartSec=infinity",
+        "--property=KillMode=mixed",
         "--property=StandardOutput=journal",
         "--property=StandardError=journal",
         paths.python_bin,
@@ -1977,6 +2169,16 @@ def _launch_manage_games(
         str(paths.mount_dir),
         *extra_args,
     ]
+    if progress_seed:
+        _seed_initial_progress(
+            paths,
+            unit=MANAGER_MANUAL_UNIT,
+            action=progress_seed.get("action", ""),
+            target_type=progress_seed.get("target_type", ""),
+            target_id=progress_seed.get("target_id", ""),
+            target_name=progress_seed.get("target_name", ""),
+            message=progress_seed.get("message", f"Starting {action_label}..."),
+        )
     _run_helper_command(cmd, env=nc.build_base_env({"PYTHONDONTWRITEBYTECODE": "1"}))
     payload = {
         "ok": True,
@@ -1991,6 +2193,8 @@ def cmd_install_steam(paths: ApiPaths, args: argparse.Namespace) -> dict[str, An
     appids = validate_steam_appids(args.appid, single=False)
     branch = validate_steam_branch(args.branch)
     beta_password = validate_steam_beta_password(getattr(args, "beta_password", "") or "")
+    language = validate_steam_language(getattr(args, "language", "") or "")
+    game_name = str(getattr(args, "name", "") or "").strip()
     refresh_flag = "--refresh-clones" if args.refresh_clones is True else "--no-refresh-clones"
     extra = [
         "--install-steam",
@@ -2001,27 +2205,40 @@ def cmd_install_steam(paths: ApiPaths, args: argparse.Namespace) -> dict[str, An
     ]
     if args.validate:
         extra.append("--validate")
+    if language:
+        extra.extend(["--language", language])
 
     extra_env = {"STEAM_BETA_PASSWORD": beta_password} if beta_password else None
+    appids_csv = ",".join(appids)
+    verb = "Validating" if args.validate else "Installing"
     return _launch_manage_games(
         paths,
         extra,
-        f"NAS Game Manager (Install Steam AppID {','.join(appids)})",
+        f"NAS Game Manager (Install Steam AppID {appids_csv})",
         {
             "action": "install-steam",
             "appids": list(appids),
             "branch": branch,
+            "language": language,
             "validate": bool(args.validate),
             "has_beta_password": bool(beta_password),
             "refresh_clones": bool(args.refresh_clones is True),
         },
         action_label="install Steam games",
         extra_env=extra_env,
+        progress_seed={
+            "action": "install-steam",
+            "target_type": "steam",
+            "target_id": appids_csv,
+            "target_name": game_name or f"Steam App {appids_csv}",
+            "message": f"{verb} {game_name or f'AppID {appids_csv}'}...",
+        },
     )
 
 
 def cmd_uninstall_steam(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
     (appid,) = validate_steam_appids(args.appid, single=True)
+    game_name = str(getattr(args, "name", "") or "").strip()
     refresh_flag = "--refresh-clones" if args.refresh_clones is True else "--no-refresh-clones"
     extra = ["--uninstall-steam", appid, refresh_flag]
 
@@ -2035,6 +2252,13 @@ def cmd_uninstall_steam(paths: ApiPaths, args: argparse.Namespace) -> dict[str, 
             "refresh_clones": bool(args.refresh_clones is True),
         },
         action_label="uninstall a Steam game",
+        progress_seed={
+            "action": "uninstall-steam",
+            "target_type": "steam",
+            "target_id": appid,
+            "target_name": game_name or f"Steam App {appid}",
+            "message": f"Removing {game_name or f'AppID {appid}'}...",
+        },
     )
 
 
@@ -2042,6 +2266,7 @@ def cmd_install_hoyo(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any
     biz = validate_hoyo_biz(args.biz)
     audio_langs = validate_hoyo_audio(args.audio)
     regions = validate_hoyo_regions(args.regions)
+    game_name = str(getattr(args, "name", "") or "").strip()
     refresh_flag = "--refresh-clones" if args.refresh_clones is True else "--no-refresh-clones"
     extra = [
         "--install-hoyo",
@@ -2065,12 +2290,20 @@ def cmd_install_hoyo(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any
             "refresh_clones": bool(args.refresh_clones is True),
         },
         action_label="install HoYoPlay games",
+        progress_seed={
+            "action": "install-hoyo",
+            "target_type": "hoyo",
+            "target_id": biz,
+            "target_name": game_name or biz,
+            "message": f"Installing {game_name or biz}...",
+        },
     )
 
 
 def cmd_uninstall_hoyo(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
     biz = validate_hoyo_biz(args.biz)
     regions = validate_hoyo_regions(args.regions)
+    game_name = str(getattr(args, "name", "") or "").strip()
     refresh_flag = "--refresh-clones" if args.refresh_clones is True else "--no-refresh-clones"
     extra = [
         "--uninstall-hoyo",
@@ -2091,7 +2324,105 @@ def cmd_uninstall_hoyo(paths: ApiPaths, args: argparse.Namespace) -> dict[str, A
             "refresh_clones": bool(args.refresh_clones is True),
         },
         action_label="uninstall a HoYoPlay game",
+        progress_seed={
+            "action": "uninstall-hoyo",
+            "target_type": "hoyo",
+            "target_id": biz,
+            "target_name": game_name or biz,
+            "message": f"Removing {game_name or biz}...",
+        },
     )
+
+
+def cmd_cancel_job(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    """Safely request cancellation of the active updater/manager systemd unit or lock PID."""
+    require_privileged("cancel the current game installation or update job")
+
+    units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+    lock_busy = nc.is_lock_busy(paths.lock_file)
+    lock_pid = read_lock_pid(paths.lock_file) if lock_busy else None
+    active = detect_active_job(units, lock_busy, lock_pid)
+
+    if not active["running"]:
+        return {
+            "ok": True,
+            "cancelled": False,
+            "already_stopped": True,
+            "unit": None,
+            "message": "No active installation or update job is running.",
+        }
+
+    unit = active.get("unit")
+    expected_unit = str(getattr(args, "unit", "") or "").strip()
+    if expected_unit and unit and expected_unit != unit:
+        raise ApiError(
+            "UNIT_MISMATCH",
+            f"Requested unit {expected_unit} is not the active job ({unit}).",
+            exit_code=1,
+        )
+
+    prog_path = paths.resolved_progress_file()
+    existing_prog = nc.read_progress_file(prog_path) or {}
+    now = time.time()
+    cancelling_payload = {
+        **existing_prog,
+        "unit": unit or existing_prog.get("unit") or "",
+        "state": "cancelling",
+        "stage": "cancelling",
+        "message": "Cancelling job and unmounting cleanly...",
+        "cancellable": False,
+        "updated_at": now,
+    }
+    try:
+        nc.write_progress_file(prog_path, cancelling_payload)
+    except OSError:
+        pass
+
+    if unit:
+        if unit not in ALL_STATUS_UNITS:
+            raise ApiError("VALIDATION_ERROR", f"Unsupported unit for cancellation: {unit}", exit_code=2)
+        _run_helper_command(
+            ["systemctl", "stop", "--no-block", unit],
+            env=nc.build_base_env({"PYTHONDONTWRITEBYTECODE": "1"}),
+        )
+        return {
+            "ok": True,
+            "cancelled": True,
+            "already_stopped": False,
+            "unit": unit,
+            "method": "systemctl-stop",
+            "message": f"Cancellation requested for {unit}; cleaning up & unmounting safely...",
+        }
+
+    pid = active.get("pid")
+    if not isinstance(pid, int) or pid <= 1:
+        raise ApiError(
+            "CANCEL_UNAVAILABLE",
+            "Active updater lock is held by an external process whose PID could not be determined.",
+        )
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return {
+            "ok": True,
+            "cancelled": False,
+            "already_stopped": True,
+            "unit": None,
+            "pid": pid,
+            "message": f"Process {pid} already exited.",
+        }
+    except OSError as exc:
+        raise ApiError("CANCEL_FAILED", f"Failed to signal PID {pid}: {exc}") from exc
+
+    return {
+        "ok": True,
+        "cancelled": True,
+        "already_stopped": False,
+        "unit": None,
+        "pid": pid,
+        "method": "sigterm",
+        "message": f"Sent SIGTERM to PID {pid}; cleaning up & unmounting safely...",
+    }
 
 
 def cmd_set_master_expose(paths: ApiPaths, expose_raw: str) -> dict[str, Any]:
@@ -2682,27 +3013,42 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_inst_steam.add_argument("--appid", required=True, help="Steam AppID or comma-separated AppIDs")
     p_inst_steam.add_argument("--branch", default="public", help="Steam branch (default: public)")
     p_inst_steam.add_argument(
+        "--language",
+        default="",
+        help="Optional Steam depot language (e.g. english, japanese, tchinese)",
+    )
+    p_inst_steam.add_argument(
         "--beta-password",
         default="",
         help="Optional beta access password for password-protected branches",
     )
+    p_inst_steam.add_argument("--name", default="", help="Optional display name for progress banner")
     p_inst_steam.add_argument("--validate", action="store_true", help="Verify existing files during install")
     _add_refresh_toggle(p_inst_steam)
 
     p_uninst_steam = subparsers.add_parser("uninstall-steam", help="Uninstall a Steam AppID asynchronously")
     p_uninst_steam.add_argument("--appid", required=True, help="Single Steam AppID to uninstall")
+    p_uninst_steam.add_argument("--name", default="", help="Optional display name for progress banner")
     _add_refresh_toggle(p_uninst_steam)
 
     p_inst_hoyo = subparsers.add_parser("install-hoyo", help="Install a HoYoPlay game or voice packs asynchronously")
     p_inst_hoyo.add_argument("--biz", required=True, help="HoYoPlay biz/short ID (e.g. nap_global)")
     p_inst_hoyo.add_argument("--audio", default="ja-jp", help="Comma-separated voice packs (default: ja-jp)")
     p_inst_hoyo.add_argument("--regions", default="OSREL", help="Comma-separated HoYo regions (default: OSREL)")
+    p_inst_hoyo.add_argument("--name", default="", help="Optional display name for progress banner")
     _add_refresh_toggle(p_inst_hoyo)
 
     p_uninst_hoyo = subparsers.add_parser("uninstall-hoyo", help="Uninstall a HoYoPlay game asynchronously")
     p_uninst_hoyo.add_argument("--biz", required=True, help="HoYoPlay biz/short ID (e.g. nap_global)")
     p_uninst_hoyo.add_argument("--regions", default="OSREL", help="Comma-separated HoYo regions (default: OSREL)")
+    p_uninst_hoyo.add_argument("--name", default="", help="Optional display name for progress banner")
     _add_refresh_toggle(p_uninst_hoyo)
+
+    p_cancel = subparsers.add_parser(
+        "cancel-job",
+        help="Safely cancel the currently running updater/manager unit and unmount",
+    )
+    p_cancel.add_argument("--unit", default="", help="Optional expected systemd unit name")
 
     p_master_exp = subparsers.add_parser(
         "set-master-expose",
@@ -2792,6 +3138,8 @@ def dispatch(args: argparse.Namespace, paths: ApiPaths) -> dict[str, Any]:
         return cmd_install_hoyo(paths, args)
     if cmd == "uninstall-hoyo":
         return cmd_uninstall_hoyo(paths, args)
+    if cmd == "cancel-job":
+        return cmd_cancel_job(paths, args)
     if cmd == "set-master-expose":
         return cmd_set_master_expose(paths, args.expose)
     if cmd == "vm-power":

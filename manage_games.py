@@ -273,6 +273,7 @@ def run_steam_install_cli(
     branch: str | None = "public",
     validate: bool = False,
     beta_password: str = "",
+    language: str | None = None,
 ) -> int:
     updater = cfg.repo_dir / "steamcmd" / "update_steam_library.py"
     ensure_user_writable_dir(steam_dir, cfg.run_as_user)
@@ -289,6 +290,8 @@ def run_steam_install_cli(
         cmd.extend(["--branch", branch])
     if validate:
         cmd.append("--validate")
+    if language:
+        cmd.extend(["--language", str(language).strip().lower()])
     extra_env = {"STEAM_BETA_PASSWORD": beta_password} if beta_password else None
     return run_user_interactive(cmd, run_as_user=cfg.run_as_user, extra_env=extra_env)
 
@@ -1037,6 +1040,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Verify files when using --install-steam",
     )
     parser.add_argument(
+        "--language",
+        default=None,
+        help="Steam depot language (e.g. english, japanese, tchinese) used with --install-steam",
+    )
+    parser.add_argument(
         "--audio",
         default="ja-jp",
         help="Voice pack(s) used with --install-hoyo (default: ja-jp)",
@@ -1151,6 +1159,27 @@ def run_manager(
     prev_stream_logger = _ACTIVE_STREAM_LOGGER
     _ACTIVE_STREAM_LOGGER = logger
 
+    if normalized_install_steam:
+        prog_action, prog_type, prog_id = "install-steam", "steam", normalized_install_steam
+    elif normalized_uninstall_steam:
+        prog_action, prog_type, prog_id = "uninstall-steam", "steam", normalized_uninstall_steam
+    elif normalized_install_hoyo:
+        prog_action, prog_type, prog_id = "install-hoyo", "hoyo", normalized_install_hoyo
+    elif normalized_uninstall_hoyo:
+        prog_action, prog_type, prog_id = "uninstall-hoyo", "hoyo", normalized_uninstall_hoyo
+    else:
+        prog_action, prog_type, prog_id = "manage-interactive", "", ""
+
+    tracker = nc.ProgressTracker(
+        nc.progress_file_for_lock(cfg.lock_file),
+        action=prog_action,
+        target_type=prog_type,
+        target_id=prog_id,
+        unit="nas-cockpit-manager.service",
+    )
+    logger.set_progress_tracker(tracker)
+    tracker.start("Preparing master volume...")
+
     beta_password = getattr(args, "beta_password", None)
     if beta_password is None:
         beta_password = os.environ.get("STEAM_BETA_PASSWORD", "")
@@ -1159,22 +1188,29 @@ def run_manager(
         if getattr(args, "branch_explicit", False) or args.branch != "public"
         else None
     )
+    steam_language: str | None = getattr(args, "language", None)
 
     rc = 0
     changed = False
+    finished_progress = False
     try:
         with cs.MasterIscsiQuiesce(cfg, logger) as master_iscsi:
             try:
                 with uag.MasterVolumeMount(cfg, logger) as mnt:
                     if normalized_install_steam:
                         steam_dir = uag.resolve_case_insensitive_subdir(mnt, cfg.steam_subdir)
+                        install_kwargs: dict[str, Any] = {
+                            "branch": explicit_install_branch,
+                            "validate": args.validate,
+                            "beta_password": beta_password,
+                        }
+                        if steam_language:
+                            install_kwargs["language"] = steam_language
                         rc = run_steam_install_cli(
                             cfg,
                             steam_dir,
                             normalized_install_steam,
-                            branch=explicit_install_branch,
-                            validate=args.validate,
-                            beta_password=beta_password,
+                            **install_kwargs,
                         )
                         changed = rc == 0
                     elif normalized_uninstall_steam:
@@ -1210,6 +1246,8 @@ def run_manager(
             except KeyboardInterrupt:
                 logger.log("\n[WARN] Interrupted — drive safely unmounted.")
                 rc = 130
+                tracker.finish("cancelled", message="Cancelled by user")
+                finished_progress = True
 
             # Confirm master LV is completely unmounted and closed after exiting MasterVolumeMount
             try:
@@ -1233,6 +1271,8 @@ def run_manager(
                 except KeyboardInterrupt:
                     logger.log("\n[WARN] Interrupted before clone refresh.")
                     rc = 130
+                    tracker.finish("cancelled", message="Cancelled by user")
+                    finished_progress = True
                     should_refresh = False
 
             if should_refresh:
@@ -1246,13 +1286,37 @@ def run_manager(
                     master_iscsi.mark_lio_save_needed()
                 if any(r.status == "FAILED" for r in results):
                     rc = 1
+        if not finished_progress:
+            tracker.finish(
+                "completed" if rc == 0 else ("cancelled" if rc in (130, 143) else "failed"),
+                message="Completed" if rc == 0 else "Operation failed",
+                error=None if rc == 0 else f"Exited with code {rc}",
+            )
+            finished_progress = True
+    except SystemExit:
+        if not finished_progress:
+            tracker.finish("cancelled", message="Cancelled by user")
+            finished_progress = True
+        raise
     except nc.SafetyAbortError as exc:
         logger.log(f"[ABORT] {exc}")
+        if not finished_progress:
+            tracker.finish("failed", error=str(exc))
+            finished_progress = True
         return 1
     except RuntimeError as exc:
         logger.log(f"[ERROR] {exc}")
+        if not finished_progress:
+            tracker.finish("failed", error=str(exc))
+            finished_progress = True
         return 1
+    except Exception as exc:
+        if not finished_progress:
+            tracker.finish("failed", error=str(exc))
+            finished_progress = True
+        raise
     finally:
+        logger.set_progress_tracker(None)
         _ACTIVE_STREAM_LOGGER = prev_stream_logger
         signal.signal(signal.SIGTERM, prev_sigterm)
         if install_sighup and prev_sighup is not None:

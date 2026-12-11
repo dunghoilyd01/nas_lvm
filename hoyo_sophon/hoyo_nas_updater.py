@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import signal
 import sys
 import time
 
@@ -38,6 +39,7 @@ from hoyo_nas.scanner import (
     CACHE_DIRNAME,
     DEFAULT_AUDIO_LANG,
     clear_predownload_state,
+    find_incomplete_game_dirs,
     normalize_audio_langs,
     refresh_armed_marker,
 )
@@ -257,6 +259,17 @@ def main(argv: list[str] | None = None) -> int:
         except KeyboardInterrupt:
             return 130
 
+    def _handle_term_signal(signum: int, _frame) -> None:
+        raise SystemExit(128 + signum)
+
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, _handle_term_signal)
+    prev_sighup = None
+    if hasattr(signal, "SIGHUP"):
+        prev_sighup = signal.getsignal(signal.SIGHUP)
+        if prev_sighup != signal.SIG_IGN:
+            signal.signal(signal.SIGHUP, _handle_term_signal)
+
     try:
         with FileLock(games_root):
             # Headless --install (fresh game install OR adding selected voice packs to installed game)
@@ -297,8 +310,46 @@ def main(argv: list[str] | None = None) -> int:
                     None,
                 )
                 if not match_plan or match_plan.installed is None:
-                    print(f"Error: Installed game '{args.uninstall}' not found in {games_root}.", file=sys.stderr)
-                    return EXIT_ERROR
+                    # Also allow cleaning up incomplete/cancelled installs matching biz/game_id.
+                    incomplete_match = next(
+                        (
+                            (d, meta)
+                            for d, meta in find_incomplete_game_dirs(games_root)
+                            if target_key
+                            in (
+                                str(meta.get("biz") or "").lower(),
+                                str(meta.get("game_id") or "").lower(),
+                                d.name.lower(),
+                            )
+                        ),
+                        None,
+                    )
+                    if incomplete_match is None:
+                        print(
+                            f"Error: Installed game '{args.uninstall}' not found in {games_root}.",
+                            file=sys.stderr,
+                        )
+                        return EXIT_ERROR
+                    inc_dir, inc_meta = incomplete_match
+                    inc_name = str(inc_meta.get("name") or inc_dir.name)
+                    inc_biz = str(inc_meta.get("biz") or args.uninstall)
+                    if not args.yes:
+                        try:
+                            ans = input(
+                                f"Delete incomplete '{inc_name}' at {inc_dir}? [y/N]: "
+                            ).strip().lower()
+                        except EOFError:
+                            print(
+                                "Aborted (non-interactive stdin; pass --yes to confirm).",
+                                file=sys.stderr,
+                            )
+                            return EXIT_ERROR
+                        if ans != "y":
+                            print("Aborted.")
+                            return EXIT_OK
+                    engine.uninstall_incomplete_dir(inc_dir, inc_name, log_stdout)
+                    clear_predownload_state(games_root, inc_biz)
+                    return EXIT_OK
                 inst = match_plan.installed
                 if not args.yes:
                     try:
@@ -367,12 +418,20 @@ def main(argv: list[str] | None = None) -> int:
                 return args.changed_exit_code
             return EXIT_OK
 
-    except KeyboardInterrupt:
-        print("\nInterrupted.", file=sys.stderr)
-        return 130
+    except (KeyboardInterrupt, SystemExit) as exc:
+        code = exc.code if isinstance(exc, SystemExit) and isinstance(exc.code, int) else 130
+        print(f"\nInterrupted (exit={code}).", file=sys.stderr)
+        return code if code else 143
     except (HoyoApiError, BackendError, RuntimeError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return EXIT_ERROR
+    finally:
+        try:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+            if prev_sighup is not None:
+                signal.signal(signal.SIGHUP, prev_sighup)
+        except (ValueError, OSError):
+            pass
 
 
 if __name__ == "__main__":

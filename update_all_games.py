@@ -463,6 +463,7 @@ def run_hoyo_update(cfg: OrchestratorConfig, mount_dir: Path, logger: nc.RunLogg
             str(hoyo_dir),
         ],
         run_as_user=cfg.run_as_user,
+        extra_env={"PYTHONUNBUFFERED": "1"},
     )
     rc = nc.run_streaming(cmd, logger, prefix="[HoYo]", env=env)
     if rc == CHANGED_EXIT_CODE:
@@ -496,6 +497,7 @@ def run_steam_update(cfg: OrchestratorConfig, mount_dir: Path, logger: nc.RunLog
             cfg.steam_user,
         ],
         run_as_user=cfg.run_as_user,
+        extra_env={"PYTHONUNBUFFERED": "1"},
     )
     rc = nc.run_streaming(cmd, logger, prefix="[Steam]", env=env)
     if rc == CHANGED_EXIT_CODE:
@@ -765,6 +767,48 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def orchestrate(cfg: OrchestratorConfig, logger: nc.RunLogger) -> int:
     """Execute the serialized game update workflow and delegate idle-clone refresh."""
     start_ts = time.monotonic()
+    is_refresh_only = bool(cfg.run_clones and not (cfg.run_hoyo or cfg.run_steam or cfg.run_fco))
+    tracker = getattr(logger, "_progress_tracker", None)
+    owns_tracker = tracker is None and not cfg.dry_run
+    if owns_tracker:
+        tracker = nc.ProgressTracker(
+            nc.progress_file_for_lock(cfg.lock_file),
+            action="force-refresh" if is_refresh_only else "force-update",
+            target_type="clones" if is_refresh_only else "all",
+            target_id="clones" if is_refresh_only else "all",
+            target_name="Refresh Idle Clones" if is_refresh_only else "Auto Update",
+            unit="nas-game-updater.service",
+        )
+        logger.set_progress_tracker(tracker)
+        tracker.start("Starting clone refresh..." if is_refresh_only else "Starting NAS game update...")
+
+    finished_progress = False
+    try:
+        rc = _orchestrate_inner(cfg, logger, start_ts)
+        if owns_tracker and tracker is not None:
+            tracker.finish(
+                "completed" if rc == 0 else "failed",
+                message="Completed" if rc == 0 else "Update completed with errors",
+                error=None if rc == 0 else "One or more update steps failed",
+            )
+            finished_progress = True
+        return rc
+    except (SystemExit, KeyboardInterrupt):
+        if owns_tracker and tracker is not None and not finished_progress:
+            tracker.finish("cancelled", message="Cancelled by user")
+            finished_progress = True
+        raise
+    except Exception as exc:
+        if owns_tracker and tracker is not None and not finished_progress:
+            tracker.finish("failed", error=str(exc))
+            finished_progress = True
+        raise
+    finally:
+        if owns_tracker:
+            logger.set_progress_tracker(None)
+
+
+def _orchestrate_inner(cfg: OrchestratorConfig, logger: nc.RunLogger, start_ts: float) -> int:
     logger.log(
         f"Starting NAS game update orchestration "
         f"(vg={cfg.vg}, master={cfg.master_lv}, vm={cfg.vm_name}, "

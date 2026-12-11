@@ -109,6 +109,7 @@
         vmLogReqId: 0,
         prevManagerRunning: false,
         prevUpdaterRunning: false,
+        cancelInFlight: false,
     };
 
     const dom = {};
@@ -122,7 +123,9 @@
             "hdr-timezone", "hdr-last-updated", "hdr-lock-badge", "hdr-lock-text",
             "btn-hdr-force-update", "btn-hdr-force-refresh", "btn-hdr-reload",
             "banner-admin", "banner-warnings", "banner-warnings-text",
-            "banner-active-job", "banner-active-job-text", "btn-jump-logs",
+            "banner-active-job", "banner-active-job-title", "banner-active-job-text",
+            "btn-cancel-active-job", "btn-jump-logs",
+            "banner-active-job-progress", "banner-active-job-pct", "banner-active-job-detail",
             "tab-clones", "tab-steam", "tab-hoyo", "tab-vm", "tab-updates", "tab-settings",
             "panel-clones", "panel-steam", "panel-hoyo", "panel-vm", "panel-updates", "panel-settings",
             "steam-master-badge", "steam-iscsi-badge", "steam-toggle-master-expose",
@@ -133,6 +136,7 @@
             "steam-install-branch-select", "steam-install-branch-info",
             "steam-install-custom-branch-row", "steam-install-branch",
             "steam-install-password-row", "steam-install-beta-password",
+            "steam-install-language-row", "steam-install-language", "steam-install-language-hint",
             "steam-install-validate", "btn-steam-install", "btn-steam-check-dlcs",
             "steam-browse-count-badge", "steam-browse-query", "steam-browse-tag",
             "steam-browse-sort", "steam-browse-free-only", "btn-steam-browse",
@@ -148,6 +152,7 @@
             "steam-modify-branch-info", "steam-modify-custom-branch-row",
             "steam-modify-branch", "steam-modify-password-row",
             "steam-modify-beta-password", "steam-modify-extra-dlcs",
+            "steam-modify-language-row", "steam-modify-language", "steam-modify-language-hint",
             "steam-modify-validate", "btn-steam-modify-cancel", "btn-steam-modify-ok",
             "hoyo-master-badge", "hoyo-iscsi-badge", "hoyo-toggle-master-expose",
             "hoyo-last-scanned", "hoyo-refresh-clones",
@@ -417,10 +422,111 @@
         if (document.hidden) {
             return;
         }
-        const delayMs = isJobRunning() ? 3000 : 10000;
+        const delayMs = isJobRunning() ? 1500 : 10000;
         state.pollTimer = window.setTimeout(() => {
             refreshStatus({ quiet: true });
         }, delayMs);
+    }
+
+    function applyJobProgressBar(progressEl, pctEl, jobModel) {
+        if (!progressEl) {
+            return;
+        }
+        progressEl.max = 100;
+        progressEl.classList.toggle("is-cancelling", Boolean(jobModel && jobModel.cancelling));
+        if (jobModel && jobModel.determinate) {
+            progressEl.classList.remove("is-indeterminate");
+            progressEl.value = jobModel.percent;
+            if (pctEl) {
+                pctEl.textContent = jobModel.percentText;
+            }
+        } else {
+            progressEl.removeAttribute("value");
+            progressEl.classList.add("is-indeterminate");
+            if (pctEl) {
+                pctEl.textContent = (jobModel && jobModel.stageLabel) ? jobModel.stageLabel : "";
+            }
+        }
+    }
+
+    function buildInlineJobProgressEl(jobModel) {
+        const box = document.createElement("div");
+        box.className = "job-inline-box";
+
+        const row = document.createElement("div");
+        row.className = "job-inline-row";
+        const bar = document.createElement("progress");
+        bar.className = "job-progress-bar job-progress-inline";
+        bar.max = 100;
+        const pct = document.createElement("span");
+        pct.className = "job-progress-pct";
+        applyJobProgressBar(bar, pct, jobModel);
+        row.appendChild(bar);
+        row.appendChild(pct);
+        box.appendChild(row);
+
+        const meta = document.createElement("div");
+        meta.className = "job-inline-meta";
+        meta.textContent = jobModel.metaText || jobModel.stageLabel || "In progress...";
+        box.appendChild(meta);
+        return box;
+    }
+
+    function createCancelJobButton(jobModel, canEdit) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn btn-sm btn-danger";
+        const busyCancel = Boolean(jobModel.cancelling || state.cancelInFlight);
+        btn.textContent = busyCancel ? "Cancelling..." : "Cancel";
+        btn.disabled = !canEdit || !jobModel.cancellable || busyCancel;
+        btn.title = "Safely cancel the active job and unmount the master drive";
+        btn.addEventListener("click", () => {
+            confirmCancelActiveJob(jobModel);
+        });
+        return btn;
+    }
+
+    function confirmCancelActiveJob(jobModel) {
+        if (!hasAdminAccess()) {
+            showToast("Administrative access is required to cancel an active job.", "warn");
+            return;
+        }
+        const label = (jobModel && jobModel.title) || "the current job";
+        openConfirmModal(
+            "Cancel Active Job",
+            `Safely cancel "${label}"?\n\nThe updater will terminate active downloads, unmount the master game volume cleanly, restore iSCSI targets if needed, and leave incomplete items marked so you can resume or remove them later.`,
+            "Stop & Unmount Safely",
+            () => {
+                executeCancelActiveJob(jobModel);
+            },
+            true
+        );
+    }
+
+    async function executeCancelActiveJob(jobModel) {
+        if (state.cancelInFlight) {
+            return;
+        }
+        state.cancelInFlight = true;
+        if (state.status) {
+            renderAll();
+        }
+        const args = ["cancel-job"];
+        if (jobModel && jobModel.unit) {
+            args.push("--unit", jobModel.unit);
+        }
+        try {
+            const res = await runApi(args, { requireAdmin: true });
+            showToast(res.message || "Cancellation requested; unmounting safely...", "warn");
+            await refreshStatus({ quiet: true });
+        } catch (err) {
+            showToast(`Failed to cancel job: ${H.formatCockpitError(err)}`, "error");
+        } finally {
+            state.cancelInFlight = false;
+            if (state.status) {
+                renderAll();
+            }
+        }
     }
 
     async function refreshStatus(options) {
@@ -436,10 +542,27 @@
                     mgrUnit &&
                         ["active", "activating", "deactivating"].includes(mgrUnit.active_state)
                 );
+                const lastProg = data.last_job_progress || null;
                 if (state.prevManagerRunning && !mgrRunning) {
                     state.gamesStale = true;
                     state.steamDlcCache = Object.create(null);
-                    if (mgrUnit && (mgrUnit.result === "success" || mgrUnit.exec_main_status === 0)) {
+                    state.cancelInFlight = false;
+                    if (lastProg && lastProg.state === "cancelled") {
+                        showToast(
+                            lastProg.message || "Operation cancelled cleanly and drive unmounted.",
+                            "warn"
+                        );
+                    } else if (lastProg && lastProg.state === "completed") {
+                        showToast(
+                            `${lastProg.target_name || "Game operation"} completed.`,
+                            "ok"
+                        );
+                    } else if (lastProg && lastProg.state === "failed") {
+                        showToast(
+                            `${lastProg.target_name || "Game operation"} failed: ${lastProg.error || "check logs"}`,
+                            "error"
+                        );
+                    } else if (mgrUnit && (mgrUnit.result === "success" || mgrUnit.exec_main_status === 0)) {
                         showToast("Game install/remove operation completed.", "ok");
                     } else if (mgrUnit) {
                         const exitDesc =
@@ -467,6 +590,19 @@
                 if (state.prevUpdaterRunning && !updRunning) {
                     state.gamesStale = true;
                     state.steamDlcCache = Object.create(null);
+                    state.cancelInFlight = false;
+                    if (!mgrRunning && lastProg) {
+                        if (lastProg.state === "cancelled") {
+                            showToast("Updater cancelled cleanly and drive unmounted.", "warn");
+                        } else if (lastProg.state === "completed") {
+                            showToast(`${lastProg.target_name || "Update"} completed.`, "ok");
+                        } else if (lastProg.state === "failed") {
+                            showToast(
+                                `${lastProg.target_name || "Update"} failed: ${lastProg.error || "check logs"}`,
+                                "error"
+                            );
+                        }
+                    }
                     if (state.activeTab === "vm") {
                         loadVmLog({ quiet: true });
                     }
@@ -564,6 +700,8 @@
         dom["banner-warnings-text"].textContent = warnings.join(" | ");
 
         if (job.running) {
+            const jobModel = H.buildJobProgressModel(job, st.job_progress);
+            dom["banner-active-job-title"].textContent = `${jobModel.title}:`;
             const parts = [];
             if (job.unit) {
                 parts.push(job.unit);
@@ -573,10 +711,24 @@
             if (job.pid) {
                 parts.push(`PID ${job.pid}`);
             }
-            if (job.started_iso) {
+            if (jobModel.elapsedText) {
+                parts.push(`elapsed ${jobModel.elapsedText}`);
+            } else if (job.started_iso) {
                 parts.push(`started ${job.started_iso}`);
             }
             dom["banner-active-job-text"].textContent = parts.join(" · ");
+            applyJobProgressBar(
+                dom["banner-active-job-progress"],
+                dom["banner-active-job-pct"],
+                jobModel
+            );
+            dom["banner-active-job-detail"].textContent = jobModel.metaText || "Working...";
+            dom["btn-cancel-active-job"].hidden = false;
+            dom["btn-cancel-active-job"].textContent = (jobModel.cancelling || state.cancelInFlight)
+                ? "Cancelling..."
+                : "Cancel Job";
+            dom["btn-cancel-active-job"].disabled =
+                !canEdit || !jobModel.cancellable || state.cancelInFlight;
             dom["banner-active-job"].hidden = false;
         } else {
             dom["banner-active-job"].hidden = true;
@@ -975,20 +1127,31 @@
             const group = document.createElement("div");
             group.className = "action-group";
             const phaseName = game.phase || "fco";
+            const jobModel = H.buildJobProgressModel(st.active_job, st.job_progress);
+            const vmRunningJob = Boolean(jobModel.active && jobModel.phase === phaseName);
+            if (vmRunningJob) {
+                tr.className = jobModel.cancelling ? "row-cancelling" : "row-installing";
+                tdPhase.appendChild(buildInlineJobProgressEl(jobModel));
+            }
 
-            const btnUpdate = document.createElement("button");
-            btnUpdate.type = "button";
-            btnUpdate.className = "btn btn-sm btn-primary";
-            btnUpdate.textContent = "Update Now";
-            btnUpdate.disabled = mutatingDisabled;
-            btnUpdate.addEventListener("click", () => {
-                triggerForceUpdate({
-                    phases: [phaseName],
-                    dryRun: false,
-                    noFstrim: false,
-                    cloneMode: state.refreshClonesAfterOp ? "refresh" : "skip",
+            if (vmRunningJob) {
+                group.appendChild(createCancelJobButton(jobModel, canEdit));
+            } else {
+                const btnUpdate = document.createElement("button");
+                btnUpdate.type = "button";
+                btnUpdate.className = "btn btn-sm btn-primary";
+                btnUpdate.textContent = "Update Now";
+                btnUpdate.disabled = mutatingDisabled;
+                btnUpdate.addEventListener("click", () => {
+                    triggerForceUpdate({
+                        phases: [phaseName],
+                        dryRun: false,
+                        noFstrim: false,
+                        cloneMode: state.refreshClonesAfterOp ? "refresh" : "skip",
+                    });
                 });
-            });
+                group.appendChild(btnUpdate);
+            }
 
             const btnDry = document.createElement("button");
             btnDry.type = "button";
@@ -1162,9 +1325,40 @@
     function renderSteamInstalledTable(canEdit, busy) {
         const tbody = dom["steam-installed-tbody"];
         const apps = state.steamGames || [];
+        const st = state.status || {};
+        const jobModel = H.buildJobProgressModel(st.active_job, st.job_progress);
+        const existingIds = new Set(apps.map((a) => String(a.appid)));
+        const syntheticPending = [];
+        if (
+            jobModel.active &&
+            jobModel.targetType === "steam" &&
+            jobModel.action === "install-steam"
+        ) {
+            for (const aid of jobModel.targetIds) {
+                if (!existingIds.has(aid)) {
+                    syntheticPending.push({
+                        appid: aid,
+                        name: (jobModel.targetIds.length === 1 && jobModel.targetName)
+                            ? jobModel.targetName
+                            : `App ${aid}`,
+                        installdir: "",
+                        local_buildid: "-",
+                        state_flags: "0",
+                        clean_state: false,
+                        incomplete: true,
+                        incomplete_reason: "",
+                        branch: "public",
+                        size_on_disk: 0,
+                        dlcs: [],
+                        _syntheticPending: true,
+                    });
+                }
+            }
+        }
+        const displayApps = [...syntheticPending, ...apps];
         dom["steam-count-badge"].textContent = `${apps.length} game${apps.length === 1 ? "" : "s"}`;
 
-        if (!state.gamesScannedOnce) {
+        if (!state.gamesScannedOnce && !syntheticPending.length) {
             const tr = document.createElement("tr");
             const td = document.createElement("td");
             td.colSpan = 5;
@@ -1177,7 +1371,7 @@
             return;
         }
 
-        if (!apps.length) {
+        if (!displayApps.length) {
             const tr = document.createElement("tr");
             const td = document.createElement("td");
             td.colSpan = 5;
@@ -1189,8 +1383,16 @@
         }
 
         const mutatingDisabled = !canEdit || busy || state.gamesScanning;
-        const rows = apps.map((app) => {
+        const rows = displayApps.map((app) => {
             const tr = document.createElement("tr");
+            const rowState = H.classifySteamRowState(app, jobModel);
+            if (rowState === "installing") {
+                tr.className = "row-installing";
+            } else if (rowState === "cancelling") {
+                tr.className = "row-cancelling";
+            } else if (rowState === "incomplete") {
+                tr.className = "row-incomplete";
+            }
 
             const tdId = document.createElement("td");
             const codeId = document.createElement("code");
@@ -1208,8 +1410,27 @@
                 folderDiv.textContent = `common/${app.installdir}`;
                 tdName.appendChild(folderDiv);
             }
-            if (!app.clean_state) {
-                tdName.appendChild(createPill(`StateFlags=${app.state_flags}`, "warn"));
+            if (rowState === "installing" || rowState === "cancelling") {
+                tdName.appendChild(
+                    createPill(
+                        rowState === "cancelling" ? "Cancelling..." : `${jobModel.stageLabel}...`,
+                        rowState === "cancelling" ? "warn" : "info"
+                    )
+                );
+                tdName.appendChild(buildInlineJobProgressEl(jobModel));
+            } else if (rowState === "incomplete") {
+                tdName.appendChild(
+                    createPill(
+                        !app.clean_state && app.state_flags ? `Incomplete (${app.state_flags})` : "Incomplete",
+                        "warn"
+                    )
+                );
+                if (app.incomplete_reason) {
+                    const reasonDiv = document.createElement("div");
+                    reasonDiv.className = "helper-text";
+                    reasonDiv.textContent = app.incomplete_reason;
+                    tdName.appendChild(reasonDiv);
+                }
             }
             tr.appendChild(tdName);
 
@@ -1217,6 +1438,12 @@
             const branchLine = document.createElement("div");
             branchLine.textContent = `${app.branch || "public"} · build ${app.local_buildid || "0"}`;
             tdBuild.appendChild(branchLine);
+            if (app.language) {
+                const langDiv = document.createElement("div");
+                langDiv.className = "helper-text";
+                langDiv.textContent = `Language: ${app.language}`;
+                tdBuild.appendChild(langDiv);
+            }
             if (Array.isArray(app.dlcs) && app.dlcs.length > 0) {
                 const dlcDiv = document.createElement("div");
                 dlcDiv.className = "helper-text";
@@ -1234,55 +1461,70 @@
             const group = document.createElement("div");
             group.className = "action-group";
 
-            const btnDlcs = document.createElement("button");
-            btnDlcs.type = "button";
-            btnDlcs.className = "btn btn-sm btn-secondary";
-            btnDlcs.textContent = "Free DLCs";
-            btnDlcs.title = `Browse & install free DLCs for ${app.name} (${app.appid})`;
-            btnDlcs.addEventListener("click", () => {
-                openSteamDlcModal({
-                    appid: app.appid,
-                    name: app.name,
-                    branch: app.branch || "public",
-                    installed: true,
-                    installedDlcs: Array.isArray(app.dlcs) ? app.dlcs : [],
+            if (rowState === "installing" || rowState === "cancelling") {
+                group.appendChild(createCancelJobButton(jobModel, canEdit));
+            }
+
+            if (!app._syntheticPending) {
+                const btnDlcs = document.createElement("button");
+                btnDlcs.type = "button";
+                btnDlcs.className = "btn btn-sm btn-secondary";
+                btnDlcs.textContent = "Free DLCs";
+                btnDlcs.title = `Browse & install free DLCs for ${app.name} (${app.appid})`;
+                btnDlcs.addEventListener("click", () => {
+                    openSteamDlcModal({
+                        appid: app.appid,
+                        name: app.name,
+                        branch: app.branch || "public",
+                        installed: true,
+                        installedDlcs: Array.isArray(app.dlcs) ? app.dlcs : [],
+                    });
                 });
-            });
 
-            const btnModify = document.createElement("button");
-            btnModify.type = "button";
-            btnModify.className = "btn btn-sm btn-secondary";
-            btnModify.textContent = "Modify";
-            btnModify.disabled = mutatingDisabled;
-            btnModify.title = `Modify branch, DLCs, or validate ${app.name} (${app.appid})`;
-            btnModify.addEventListener("click", () => {
-                openSteamModifyModal(app);
-            });
+                const btnModify = document.createElement("button");
+                btnModify.type = "button";
+                btnModify.className = "btn btn-sm btn-secondary";
+                btnModify.textContent = "Modify";
+                btnModify.disabled = mutatingDisabled;
+                btnModify.title = `Modify branch, language, DLCs, or validate ${app.name} (${app.appid})`;
+                btnModify.addEventListener("click", () => {
+                    openSteamModifyModal(app);
+                });
 
-            const btnValidate = document.createElement("button");
-            btnValidate.type = "button";
-            btnValidate.className = "btn btn-sm btn-secondary";
-            btnValidate.textContent = "Validate";
-            btnValidate.disabled = mutatingDisabled;
-            btnValidate.title = `Verify files for ${app.name} (${app.appid})`;
-            btnValidate.addEventListener("click", () => {
-                confirmInstallSteam(app.appid, app.branch || "public", true, app.name);
-            });
+                const btnValidate = document.createElement("button");
+                btnValidate.type = "button";
+                btnValidate.className = rowState === "incomplete"
+                    ? "btn btn-sm btn-primary"
+                    : "btn btn-sm btn-secondary";
+                btnValidate.textContent = rowState === "incomplete" ? "Resume / Repair" : "Validate";
+                btnValidate.disabled = mutatingDisabled;
+                btnValidate.title = `Verify or repair files for ${app.name} (${app.appid})`;
+                btnValidate.addEventListener("click", () => {
+                    confirmInstallSteam(
+                        app.appid,
+                        app.branch || "public",
+                        true,
+                        app.name,
+                        "",
+                        app.language || ""
+                    );
+                });
 
-            const btnRemove = document.createElement("button");
-            btnRemove.type = "button";
-            btnRemove.className = "btn btn-sm btn-danger";
-            btnRemove.textContent = "Remove";
-            btnRemove.disabled = mutatingDisabled;
-            btnRemove.title = `Uninstall ${app.name} (${app.appid})`;
-            btnRemove.addEventListener("click", () => {
-                confirmUninstallSteam(app);
-            });
+                const btnRemove = document.createElement("button");
+                btnRemove.type = "button";
+                btnRemove.className = "btn btn-sm btn-danger";
+                btnRemove.textContent = "Remove";
+                btnRemove.disabled = mutatingDisabled;
+                btnRemove.title = `Uninstall ${app.name} (${app.appid})`;
+                btnRemove.addEventListener("click", () => {
+                    confirmUninstallSteam(app);
+                });
 
-            group.appendChild(btnDlcs);
-            group.appendChild(btnModify);
-            group.appendChild(btnValidate);
-            group.appendChild(btnRemove);
+                group.appendChild(btnDlcs);
+                group.appendChild(btnModify);
+                group.appendChild(btnValidate);
+                group.appendChild(btnRemove);
+            }
             tdAct.appendChild(group);
             tr.appendChild(tdAct);
             return tr;
@@ -1337,10 +1579,23 @@
         const installedById = new Map(
             (state.steamGames || []).map((a) => [String(a.appid), a])
         );
+        const st = state.status || {};
+        const jobModel = H.buildJobProgressModel(st.active_job, st.job_progress);
         const rows = items.map((item) => {
             const appid = String(item.appid);
             const installedApp = installedById.get(appid) || null;
+            const rowState = H.classifySteamRowState(
+                installedApp || { appid, incomplete: false, clean_state: true },
+                jobModel
+            );
             const tr = document.createElement("tr");
+            if (rowState === "installing") {
+                tr.className = "row-installing";
+            } else if (rowState === "cancelling") {
+                tr.className = "row-cancelling";
+            } else if (rowState === "incomplete") {
+                tr.className = "row-incomplete";
+            }
 
             const tdGame = document.createElement("td");
             const titleRow = document.createElement("div");
@@ -1348,7 +1603,16 @@
             const strong = document.createElement("strong");
             strong.textContent = item.name || `App ${appid}`;
             titleRow.appendChild(strong);
-            if (installedApp) {
+            if (rowState === "installing" || rowState === "cancelling") {
+                titleRow.appendChild(
+                    createPill(
+                        rowState === "cancelling" ? "Cancelling..." : "Installing...",
+                        rowState === "cancelling" ? "warn" : "info"
+                    )
+                );
+            } else if (rowState === "incomplete") {
+                titleRow.appendChild(createPill("Incomplete", "warn"));
+            } else if (installedApp) {
                 titleRow.appendChild(createPill("Installed", "ok"));
             }
             tdGame.appendChild(titleRow);
@@ -1359,6 +1623,9 @@
             code.textContent = appid;
             idLine.append("AppID: ", code);
             tdGame.appendChild(idLine);
+            if (rowState === "installing" || rowState === "cancelling") {
+                tdGame.appendChild(buildInlineJobProgressEl(jobModel));
+            }
             tr.appendChild(tdGame);
 
             const tdPrice = document.createElement("td");
@@ -1380,19 +1647,31 @@
             const group = document.createElement("div");
             group.className = "action-group";
 
-            const btnInstall = document.createElement("button");
-            btnInstall.type = "button";
-            btnInstall.className = installedApp ? "btn btn-sm btn-secondary" : "btn btn-sm btn-primary";
-            btnInstall.textContent = installedApp ? "Validate" : "Install";
-            btnInstall.disabled = mutatingDisabled;
-            btnInstall.addEventListener("click", () => {
-                confirmInstallSteam(
-                    appid,
-                    installedApp ? (installedApp.branch || "public") : "public",
-                    Boolean(installedApp),
-                    item.name
-                );
-            });
+            if (rowState === "installing" || rowState === "cancelling") {
+                group.appendChild(createCancelJobButton(jobModel, canEdit));
+            } else {
+                const isIncomplete = rowState === "incomplete";
+                const btnInstall = document.createElement("button");
+                btnInstall.type = "button";
+                btnInstall.className = (installedApp && !isIncomplete)
+                    ? "btn btn-sm btn-secondary"
+                    : "btn btn-sm btn-primary";
+                btnInstall.textContent = isIncomplete
+                    ? "Resume / Repair"
+                    : (installedApp ? "Validate" : "Install");
+                btnInstall.disabled = mutatingDisabled;
+                btnInstall.addEventListener("click", () => {
+                    confirmInstallSteam(
+                        appid,
+                        installedApp ? (installedApp.branch || "public") : "public",
+                        Boolean(installedApp),
+                        item.name,
+                        "",
+                        installedApp ? (installedApp.language || "") : ""
+                    );
+                });
+                group.appendChild(btnInstall);
+            }
 
             const btnBranch = document.createElement("button");
             btnBranch.type = "button";
@@ -1441,10 +1720,11 @@
                 dom["steam-install-appid"].focus();
             });
 
-            group.appendChild(btnInstall);
-            group.appendChild(btnBranch);
-            group.appendChild(btnDlcs);
-            group.appendChild(btnUse);
+            if (!(rowState === "installing" || rowState === "cancelling")) {
+                group.appendChild(btnBranch);
+                group.appendChild(btnDlcs);
+                group.appendChild(btnUse);
+            }
             tdAct.appendChild(group);
             tr.appendChild(tdAct);
             return tr;
@@ -1460,7 +1740,16 @@
         dom["btn-steam-browse-next"].disabled = state.steamBrowsing || !state.steamBrowseHasMore;
     }
 
-    function formatHoyoActionBadge(game) {
+    function formatHoyoActionBadge(game, rowState, jobModel) {
+        if (rowState === "cancelling") {
+            return createPill("Cancelling...", "warn");
+        }
+        if (rowState === "installing") {
+            return createPill(`${(jobModel && jobModel.stageLabel) || "Installing"}...`, "info");
+        }
+        if (rowState === "incomplete") {
+            return createPill("Incomplete", "warn");
+        }
         if (!game.installed) {
             return createPill("Available", "neutral");
         }
@@ -1479,7 +1768,28 @@
 
     function renderHoyoGamesTable(canEdit, busy) {
         const tbody = dom["hoyo-games-tbody"];
-        const games = state.hoyoGames || [];
+        const rawGames = state.hoyoGames || [];
+        const st = state.status || {};
+        const jobModel = H.buildJobProgressModel(st.active_job, st.job_progress);
+        const synthetic = [];
+        if (jobModel.active && jobModel.targetType === "hoyo" && jobModel.targetId) {
+            const existsInCatalog = rawGames.some((g) => H.isHoyoGameTargetedByJob(g, jobModel));
+            if (!existsInCatalog) {
+                synthetic.push({
+                    biz: jobModel.targetId,
+                    name: jobModel.targetName || jobModel.targetId,
+                    region: "OSREL",
+                    installed: false,
+                    incomplete: true,
+                    local_version: "-",
+                    live_version: "-",
+                    audio_langs: [],
+                    supports_voice_packs: !jobModel.targetId.toLowerCase().startsWith("bh3"),
+                    _syntheticPending: true,
+                });
+            }
+        }
+        const games = [...synthetic, ...rawGames];
         if (!games.length) {
             const tr = document.createElement("tr");
             const td = document.createElement("td");
@@ -1496,6 +1806,14 @@
         const mutatingDisabled = !canEdit || busy || state.gamesScanning;
         const rows = games.map((game) => {
             const tr = document.createElement("tr");
+            const rowState = H.classifyHoyoRowState(game, jobModel);
+            if (rowState === "installing") {
+                tr.className = "row-installing";
+            } else if (rowState === "cancelling") {
+                tr.className = "row-cancelling";
+            } else if (rowState === "incomplete") {
+                tr.className = "row-incomplete";
+            }
 
             const tdName = document.createElement("td");
             const strong = document.createElement("strong");
@@ -1513,10 +1831,18 @@
             }
             sub.appendChild(regionSpan);
             tdName.appendChild(sub);
+            if (rowState === "installing" || rowState === "cancelling") {
+                tdName.appendChild(buildInlineJobProgressEl(jobModel));
+            } else if (rowState === "incomplete" && game.incomplete_reason) {
+                const reasonDiv = document.createElement("div");
+                reasonDiv.className = "helper-text";
+                reasonDiv.textContent = game.incomplete_reason;
+                tdName.appendChild(reasonDiv);
+            }
             tr.appendChild(tdName);
 
             const tdStatus = document.createElement("td");
-            tdStatus.appendChild(formatHoyoActionBadge(game));
+            tdStatus.appendChild(formatHoyoActionBadge(game, rowState, jobModel));
             tr.appendChild(tdStatus);
 
             const tdVer = document.createElement("td");
@@ -1552,7 +1878,34 @@
             const group = document.createElement("div");
             group.className = "action-group";
 
-            if (game.installed) {
+            if (rowState === "installing" || rowState === "cancelling") {
+                group.appendChild(createCancelJobButton(jobModel, canEdit));
+            } else if (rowState === "incomplete") {
+                const btnResume = document.createElement("button");
+                btnResume.type = "button";
+                btnResume.className = "btn btn-sm btn-primary";
+                btnResume.textContent = "Resume Install";
+                btnResume.disabled = mutatingDisabled;
+                btnResume.addEventListener("click", () => {
+                    openHoyoInstallModal({
+                        biz: game.biz,
+                        name: game.name,
+                        supportsVoicePacks: Boolean(game.supports_voice_packs),
+                        installed: false,
+                        existingLangs: game.audio_langs || [],
+                    });
+                });
+                const btnRemove = document.createElement("button");
+                btnRemove.type = "button";
+                btnRemove.className = "btn btn-sm btn-danger";
+                btnRemove.textContent = "Remove";
+                btnRemove.disabled = mutatingDisabled;
+                btnRemove.addEventListener("click", () => {
+                    confirmUninstallHoyo(game);
+                });
+                group.appendChild(btnResume);
+                group.appendChild(btnRemove);
+            } else if (game.installed) {
                 if (game.supports_voice_packs) {
                     const btnVoice = document.createElement("button");
                     btnVoice.type = "button";
@@ -2108,6 +2461,9 @@
             branch,
             refreshAfter ? "--refresh-clones" : "--no-refresh-clones",
         ];
+        if (state.steamDlcParentName) {
+            args.push("--name", state.steamDlcParentName);
+        }
         runGameManagerAction("Steam DLC Install", args);
     }
 
@@ -2191,6 +2547,44 @@
         cfg.infoEl.textContent = parts.filter(Boolean).join(" · ");
     }
 
+    function renderSteamLanguageSelector(cfg) {
+        const languages = (cfg.data && Array.isArray(cfg.data.languages)) ? cfg.data.languages : [];
+        const requiresLang = Boolean(cfg.data && cfg.data.requires_language);
+        if (!languages.length) {
+            cfg.rowEl.hidden = true;
+            cfg.selectEl.replaceChildren();
+            cfg.hintEl.textContent = "";
+            return;
+        }
+        cfg.rowEl.hidden = false;
+        const prevVal = (cfg.selectEl.value || cfg.currentLang || "").trim().toLowerCase();
+        const opts = [];
+        if (!requiresLang) {
+            const autoOpt = document.createElement("option");
+            autoOpt.value = "";
+            autoOpt.textContent = "Auto / Default";
+            opts.push(autoOpt);
+        }
+        for (const lang of languages) {
+            const o = document.createElement("option");
+            o.value = lang;
+            o.textContent = H.formatSteamLanguageLabel(lang);
+            opts.push(o);
+        }
+        cfg.selectEl.replaceChildren(...opts);
+        const lowerSet = new Set(languages.map((l) => String(l).toLowerCase()));
+        if (prevVal && lowerSet.has(prevVal)) {
+            cfg.selectEl.value = prevVal;
+        } else if (requiresLang) {
+            cfg.selectEl.value = lowerSet.has("english") ? "english" : languages[0];
+        } else {
+            cfg.selectEl.value = "";
+        }
+        cfg.hintEl.textContent = requiresLang
+            ? "Required: this game separates depots by language and needs one selected to download."
+            : "Optional: choose a specific depot language if needed.";
+    }
+
     function renderDirectInstallBranches() {
         renderSteamBranchSelector({
             selectEl: dom["steam-install-branch-select"],
@@ -2205,6 +2599,13 @@
             loading: state.steamInstallBranchLoading,
             error: state.steamInstallBranchError,
             idleHint: "Enter an AppID and click \"Load Branches\" to view available branches & build IDs.",
+        });
+        renderSteamLanguageSelector({
+            rowEl: dom["steam-install-language-row"],
+            selectEl: dom["steam-install-language"],
+            hintEl: dom["steam-install-language-hint"],
+            data: state.steamInstallBranchData,
+            currentLang: "",
         });
         dom["btn-steam-load-branches"].disabled = state.steamInstallBranchLoading;
     }
@@ -2267,6 +2668,13 @@
             error: state.steamModifyBranchError,
             idleHint: "Select branch or enter a custom branch name.",
         });
+        renderSteamLanguageSelector({
+            rowEl: dom["steam-modify-language-row"],
+            selectEl: dom["steam-modify-language"],
+            hintEl: dom["steam-modify-language-hint"],
+            data: state.steamModifyBranchData,
+            currentLang: app.language || "",
+        });
         dom["btn-steam-modify-reload-branches"].disabled = state.steamModifyBranchLoading;
     }
 
@@ -2324,6 +2732,8 @@
         dom["steam-modify-branch"].value = normalizedApp.branch || "public";
         dom["steam-modify-beta-password"].value = "";
         dom["steam-modify-extra-dlcs"].value = "";
+        dom["steam-modify-language"].replaceChildren();
+        dom["steam-modify-language-row"].hidden = true;
         dom["steam-modify-validate"].checked = isInstalled;
         dom["btn-steam-modify-ok"].textContent = isInstalled ? "Apply Changes" : "Start Install";
         dom["steam-modify-modal"].hidden = false;
@@ -2348,6 +2758,7 @@
         let appids;
         let branch;
         let betaPassword = "";
+        let language = "";
         try {
             appids = H.buildSteamModifyAppIds(app.appid, dom["steam-modify-extra-dlcs"].value);
             const selVal = dom["steam-modify-branch-select"].value;
@@ -2360,6 +2771,9 @@
                     dom["steam-modify-beta-password"].value
                 );
             }
+            if (!dom["steam-modify-language-row"].hidden) {
+                language = H.validateSteamLanguage(dom["steam-modify-language"].value);
+            }
         } catch (err) {
             showToast(err.message, "warn");
             return;
@@ -2367,6 +2781,7 @@
         const validate = dom["steam-modify-validate"].checked;
         const refreshAfter = state.refreshClonesAfterOp;
         const jobLabel = app.installed ? "Steam Modify" : "Steam Install";
+        const displayName = (state.steamModifyBranchData && state.steamModifyBranchData.game_name) || app.name || "";
         closeSteamModifyModal();
 
         const args = [
@@ -2377,8 +2792,14 @@
             branch,
             refreshAfter ? "--refresh-clones" : "--no-refresh-clones",
         ];
+        if (language) {
+            args.push("--language", language);
+        }
         if (betaPassword) {
             args.push("--beta-password", betaPassword);
+        }
+        if (displayName) {
+            args.push("--name", displayName);
         }
         if (validate) {
             args.push("--validate");
@@ -2501,14 +2922,23 @@
         });
     }
 
-    function confirmInstallSteam(rawAppids, rawBranch, validateFlag, displayLabel, rawBetaPassword) {
+    function confirmInstallSteam(
+        rawAppids,
+        rawBranch,
+        validateFlag,
+        displayLabel,
+        rawBetaPassword,
+        rawLanguage
+    ) {
         let appids;
         let branch;
         let betaPassword = "";
+        let language = "";
         try {
             appids = H.parseSteamAppIds(rawAppids, { single: false });
             branch = H.validateSteamBranch(rawBranch || "public");
             betaPassword = H.validateSteamBetaPassword(rawBetaPassword || "");
+            language = H.validateSteamLanguage(rawLanguage || "");
         } catch (err) {
             showToast(err.message, "error");
             return;
@@ -2522,17 +2952,24 @@
             branch,
             refreshAfter ? "--refresh-clones" : "--no-refresh-clones",
         ];
+        if (language) {
+            args.push("--language", language);
+        }
         if (betaPassword) {
             args.push("--beta-password", betaPassword);
+        }
+        if (displayLabel) {
+            args.push("--name", displayLabel);
         }
         if (validateFlag) {
             args.push("--validate");
         }
         const label = displayLabel ? `${displayLabel} (AppID ${appids.join(",")})` : `AppID ${appids.join(",")}`;
         const pwLine = betaPassword ? "\nBeta password: Provided" : "";
+        const langLine = language ? `\nLanguage: ${language}` : "";
         openConfirmModal(
             validateFlag ? "Install / Validate Steam AppID" : "Install Steam AppID",
-            `Launch asynchronous SteamCMD job for ${label}?\n\nBranch: ${branch}${pwLine}\nValidate files: ${validateFlag ? "Yes" : "No"}\nRefresh idle clones afterward: ${refreshAfter ? "Yes" : "No"}`,
+            `Launch asynchronous SteamCMD job for ${label}?\n\nBranch: ${branch}${langLine}${pwLine}\nValidate files: ${validateFlag ? "Yes" : "No"}\nRefresh idle clones afterward: ${refreshAfter ? "Yes" : "No"}`,
             validateFlag ? "Start Validate" : "Start Install",
             () => {
                 runGameManagerAction("Steam Install", args);
@@ -2555,6 +2992,9 @@
             app.appid,
             refreshAfter ? "--refresh-clones" : "--no-refresh-clones",
         ];
+        if (app.name) {
+            args.push("--name", app.name);
+        }
         openConfirmModal(
             "Remove Steam Game",
             `Permanently uninstall "${app.name}" (AppID ${app.appid}) from SteamLibrary?\n\nDeletes appmanifest_${app.appid}.acf and unshared common/${app.installdir || "(none)"} on master LV.\nRefresh idle clones afterward: ${refreshAfter ? "Yes" : "No"}`,
@@ -2636,6 +3076,9 @@
             regions,
             refreshAfter ? "--refresh-clones" : "--no-refresh-clones",
         ];
+        if (state.hoyoModalName) {
+            args.push("--name", state.hoyoModalName);
+        }
         runGameManagerAction("HoYoPlay Install", args);
     }
 
@@ -2650,6 +3093,9 @@
             regions,
             refreshAfter ? "--refresh-clones" : "--no-refresh-clones",
         ];
+        if (game.name) {
+            args.push("--name", game.name);
+        }
         openConfirmModal(
             "Remove HoYoPlay Game",
             `Permanently delete "${game.name}" (${game.biz}) from ${game.install_folder || "hoyo/"} and clear its Sophon cache?\n\nRefresh idle clones afterward: ${refreshAfter ? "Yes" : "No"}`,
@@ -4025,12 +4471,22 @@
             const rawPwd = dom["steam-install-password-row"].hidden
                 ? ""
                 : dom["steam-install-beta-password"].value;
+            const rawLang = dom["steam-install-language-row"].hidden
+                ? ""
+                : dom["steam-install-language"].value;
+            const primaryId = H.extractPrimarySteamAppId(dom["steam-install-appid"].value);
+            const branchMetaName = (
+                state.steamInstallBranchData &&
+                state.steamInstallBranchAppid === primaryId &&
+                state.steamInstallBranchData.game_name
+            ) ? state.steamInstallBranchData.game_name : null;
             confirmInstallSteam(
                 dom["steam-install-appid"].value,
                 rawBranch,
                 dom["steam-install-validate"].checked,
-                null,
-                rawPwd
+                branchMetaName,
+                rawPwd,
+                rawLang
             );
         });
         dom["btn-steam-check-dlcs"].addEventListener("click", () => {
@@ -4133,6 +4589,10 @@
         });
         dom["btn-hdr-force-refresh"].addEventListener("click", () => {
             confirmForceRefresh(null, false);
+        });
+        dom["btn-cancel-active-job"].addEventListener("click", () => {
+            const st = state.status || {};
+            confirmCancelActiveJob(H.buildJobProgressModel(st.active_job, st.job_progress));
         });
         dom["btn-jump-logs"].addEventListener("click", () => {
             switchTab("updates", true);

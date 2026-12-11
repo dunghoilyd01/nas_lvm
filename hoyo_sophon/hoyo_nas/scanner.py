@@ -196,6 +196,8 @@ def write_game_meta(
     game_dir: Path,
     entry: RemoteGameCatalogEntry,
     audio_langs: list[str],
+    *,
+    install_status: str = "installed",
 ) -> None:
     game_dir.mkdir(parents=True, exist_ok=True)
     normalized_langs = normalize_audio_langs(audio_langs)
@@ -207,6 +209,7 @@ def write_game_meta(
         "name": entry.name,
         "exe_file_name": entry.exe_file_name,
         "audio_langs": normalized_langs,
+        "install_status": install_status,
     }
     tmp_path = game_dir / f"{GAME_META_FILENAME}.tmp"
     try:
@@ -598,6 +601,54 @@ def scan_installed_games(
         has_meta_match[matched.biz] = explicit
 
     return installed
+
+
+def write_incomplete_game_meta(
+    game_dir: Path,
+    entry: RemoteGameCatalogEntry,
+    audio_langs: list[str],
+    *,
+    target_version: str = "",
+) -> None:
+    """Persist an in-progress/incomplete metadata marker before downloading files."""
+    game_dir.mkdir(parents=True, exist_ok=True)
+    normalized_langs = normalize_audio_langs(audio_langs)
+    meta_path = game_dir / GAME_META_FILENAME
+    payload: dict[str, Any] = {
+        "biz": entry.biz,
+        "region": entry.region,
+        "game_id": entry.game_id,
+        "name": entry.name,
+        "exe_file_name": entry.exe_file_name,
+        "audio_langs": normalized_langs,
+        "install_status": "incomplete",
+    }
+    if target_version:
+        payload["target_version"] = target_version
+    tmp_path = game_dir / f"{GAME_META_FILENAME}.tmp"
+    try:
+        tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp_path, meta_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def find_incomplete_game_dirs(games_root: Path) -> list[tuple[Path, dict[str, Any]]]:
+    """Return [(dir_path, meta)] for HoYo directories marked incomplete or missing config version."""
+    found: list[tuple[Path, dict[str, Any]]] = []
+    for cand in _candidate_game_dirs(games_root):
+        meta = read_game_meta(cand)
+        if not meta:
+            continue
+        status = str(meta.get("install_status") or "").strip().lower()
+        cfg_path = cand / "config.ini"
+        ini_data = parse_ini_simple(cfg_path) if cfg_path.is_file() else {}
+        general = ini_data.get("general") or ini_data.get("") or {}
+        local_ver = general.get("game_version") or str(meta.get("game_version") or "")
+        if status in ("incomplete", "installing") or not local_ver:
+            found.append((cand, meta))
+    return found
 
 
 def directory_size_bytes(path: Path) -> int:

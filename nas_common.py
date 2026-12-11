@@ -14,9 +14,10 @@ update schedules (systemd `OnCalendar=` and cron lines) consistently.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import fcntl
+import json
 import math
 import os
 from pathlib import Path
@@ -26,6 +27,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -48,6 +50,7 @@ DEFAULT_STEAM_SUBDIR = "SteamLibrary"
 DEFAULT_VM_NAME = "tiny10"
 DEFAULT_RUN_AS = ""
 DEFAULT_LOCK_FILE = "/run/lock/nas-game-updater.lock"
+DEFAULT_PROGRESS_FILE = "/run/lock/nas-game-updater.progress.json"
 DEFAULT_MAX_POOL_DATA_PCT = 95.0
 DEFAULT_MAX_POOL_META_PCT = 95.0
 DEFAULT_LOG_RETENTION = 30
@@ -138,6 +141,11 @@ class RunLogger:
         self.file_prefix = file_prefix or "update"
         self.log_file: Path | None = None
         self._fp = None
+        self._progress_tracker: Any = None
+
+    def set_progress_tracker(self, tracker: Any) -> None:
+        """Attach (or clear) a live ProgressTracker that receives every logged line."""
+        self._progress_tracker = tracker
 
     def open(self) -> Path | None:
         try:
@@ -176,6 +184,7 @@ class RunLogger:
 
     def log(self, message: str) -> None:
         stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        tracker = self._progress_tracker
         for line in str(message).splitlines() or [""]:
             formatted = f"[{stamp}] {line}"
             print(formatted, flush=True)
@@ -183,6 +192,11 @@ class RunLogger:
                 try:
                     self._fp.write(formatted + "\n")
                 except OSError:
+                    pass
+            if tracker is not None:
+                try:
+                    tracker.feed_line(line)
+                except Exception:
                     pass
 
     def close(self) -> None:
@@ -293,6 +307,426 @@ def is_lock_busy(lock_file: Path) -> bool:
         lock.release()
         return False
     return True
+
+
+def progress_file_for_lock(lock_file: Path | str | None = None) -> Path:
+    """Return the atomic job-progress JSON path paired with `lock_file`."""
+    if lock_file is not None:
+        lock_path = Path(lock_file).expanduser()
+        if str(lock_path) != DEFAULT_LOCK_FILE:
+            return lock_path.parent / f"{lock_path.name}.progress.json"
+    env_override = os.environ.get("NAS_PROGRESS_FILE", "").strip()
+    if env_override:
+        return Path(env_override).expanduser()
+    return Path(DEFAULT_PROGRESS_FILE)
+
+
+def write_progress_file(path: Path, payload: Mapping[str, Any]) -> None:
+    """Atomically write job progress JSON with world-readable (0644) permissions."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fp:
+            tmp_path = Path(fp.name)
+            fp.write(json.dumps(dict(payload), indent=2) + "\n")
+            fp.flush()
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def read_progress_file(path: Path) -> dict[str, Any] | None:
+    """Safely read and parse job progress JSON, returning None when missing/unreadable."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return dict(data) if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        return None
+
+
+_STEAM_UPDATE_STATE_RE = re.compile(
+    r"Update\s+state\s+\(0x[0-9a-fA-F]+\)\s+([A-Za-z][A-Za-z ]*?),\s*"
+    r"progress:\s*(\d+(?:\.\d+)?)\s*\((\d+)\s*/\s*(\d+)\)",
+    re.IGNORECASE,
+)
+_STEAM_SELF_UPDATE_RE = re.compile(
+    r"Downloading\s+update\s+\(\s*(\d+)\s*/\s*(\d+)\s*KB\s*\)",
+    re.IGNORECASE,
+)
+_STEAM_SUCCESS_APP_RE = re.compile(
+    r"Success!\s+App\s+'(\d+)'\s+(fully installed|already up to date)",
+    re.IGNORECASE,
+)
+_HOYO_PROGRESS_RE = re.compile(
+    r"^\[PROGRESS\]\s+hoyo\s+(\d+)/(\d+)\s+pkg=(\S+)\s+biz=(\S+)\s+name=(.+)$"
+)
+_STEAM_PROGRESS_RE = re.compile(
+    r"^\[PROGRESS\]\s+steam\s+(\d+)/(\d+)\s+appid=(\S+)(?:\s+expected_bytes=(\d+))?\s+name=(.+)$"
+)
+_CLONE_PROGRESS_RE = re.compile(
+    r"^\[PROGRESS\]\s+clones\s+(\d+)/(\d+)\s+lv=(\S+)$"
+)
+_PCT_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
+_BYTE_PAIR_RE = re.compile(
+    r"(\d+(?:\.\d+)?)\s*(B|KB|KiB|MB|MiB|GB|GiB|TB|TiB)\s*/\s*"
+    r"(\d+(?:\.\d+)?)\s*(B|KB|KiB|MB|MiB|GB|GiB|TB|TiB)",
+    re.IGNORECASE,
+)
+_UNIT_MULT = {
+    "b": 1,
+    "kb": 1000,
+    "kib": 1024,
+    "mb": 1000**2,
+    "mib": 1024**2,
+    "gb": 1000**3,
+    "gib": 1024**3,
+    "tb": 1000**4,
+    "tib": 1024**4,
+}
+
+
+def _strip_log_prefix(line: str) -> tuple[str, str]:
+    """Strip known tool prefixes (`[Steam]`, `[HoYo]`, `[FCO]`) returning (hint_phase, rest)."""
+    stripped = line.strip()
+    for prefix, phase in (("[HoYo]", "hoyo"), ("[Steam]", "steam"), ("[FCO]", "fco"), ("[CLONE]", "clones")):
+        if stripped.startswith(prefix):
+            return phase, stripped[len(prefix) :].strip()
+    return "", stripped
+
+
+class ProgressTracker:
+    """Parses live updater output lines and writes throttled atomic progress JSON."""
+
+    def __init__(
+        self,
+        progress_path: Path | None,
+        *,
+        action: str = "",
+        target_type: str = "",
+        target_id: str = "",
+        target_name: str = "",
+        unit: str = "",
+        job_id: str = "",
+        cancellable: bool = True,
+        min_write_interval_sec: float = 0.5,
+    ) -> None:
+        self.progress_path = progress_path
+        self.min_write_interval_sec = max(0.05, float(min_write_interval_sec))
+        now = time.time()
+
+        # Inherit friendly display metadata if a UI launcher just pre-seeded this job.
+        if progress_path is not None and not target_name:
+            prev = read_progress_file(progress_path)
+            if (
+                prev is not None
+                and prev.get("state") in ("running", "starting")
+                and (not action or prev.get("action") == action)
+                and (not target_id or str(prev.get("target_id") or "") == str(target_id))
+                and abs(now - float(prev.get("started_at") or now)) < 60.0
+            ):
+                target_name = str(prev.get("target_name") or "")
+                job_id = job_id or str(prev.get("job_id") or "")
+                unit = unit or str(prev.get("unit") or "")
+
+        self._last_write_mono = 0.0
+        self._pkg_pct: float | None = None
+        self.data: dict[str, Any] = {
+            "job_id": job_id or f"job-{int(now)}-{os.getpid()}",
+            "pid": os.getpid(),
+            "unit": unit,
+            "action": action,
+            "target_type": target_type,
+            "target_id": target_id,
+            "target_name": target_name,
+            "state": "running",
+            "phase": target_type or "preparing",
+            "stage": "starting",
+            "message": "Starting job...",
+            "percent": None,
+            "bytes_done": None,
+            "bytes_total": None,
+            "items_done": None,
+            "items_total": None,
+            "started_at": now,
+            "updated_at": now,
+            "finished_at": None,
+            "cancellable": bool(cancellable),
+            "error": None,
+        }
+
+    def start(self, message: str | None = None) -> None:
+        if message:
+            self.data["message"] = message
+        self.flush(force=True)
+
+    def _maybe_write(self, *, significant: bool) -> None:
+        now_mono = time.monotonic()
+        if not significant and (now_mono - self._last_write_mono) < self.min_write_interval_sec:
+            return
+        self.flush(force=True)
+
+    def flush(self, *, force: bool = False) -> None:
+        if self.progress_path is None:
+            return
+        now_mono = time.monotonic()
+        if not force and (now_mono - self._last_write_mono) < self.min_write_interval_sec:
+            return
+        self.data["updated_at"] = time.time()
+        try:
+            write_progress_file(self.progress_path, self.data)
+            self._last_write_mono = now_mono
+        except OSError:
+            pass
+
+    def finish(
+        self,
+        status: str,
+        *,
+        message: str | None = None,
+        error: str | None = None,
+    ) -> None:
+        now = time.time()
+        self.data["state"] = status
+        if status == "completed":
+            self.data["stage"] = "done"
+            self.data["percent"] = 100.0
+            self.data["error"] = None
+            if message:
+                self.data["message"] = message
+            elif not self.data.get("message"):
+                self.data["message"] = "Completed"
+        elif status == "cancelled":
+            self.data["stage"] = "cancelled"
+            self.data["error"] = error or "Cancelled by user"
+            self.data["message"] = message or "Cancelled by user"
+        else:
+            self.data["stage"] = "failed"
+            self.data["error"] = error or message or "Job failed"
+            if message:
+                self.data["message"] = message
+        self.data["cancellable"] = False
+        self.data["finished_at"] = now
+        self.flush(force=True)
+
+    def _compute_weighted_pct(self, item_pct: float) -> float:
+        items_total = self.data.get("items_total")
+        items_done = self.data.get("items_done")
+        if isinstance(items_total, int) and items_total > 1 and isinstance(items_done, int):
+            done = max(0, min(items_total - 1, items_done))
+            pct = ((done + max(0.0, min(100.0, item_pct)) / 100.0) / items_total) * 100.0
+            return round(max(0.0, min(100.0, pct)), 1)
+        return round(max(0.0, min(100.0, item_pct)), 1)
+
+    def feed_line(self, raw_line: str) -> None:
+        """Update progress state from a raw stdout/log line."""
+        hint_phase, text = _strip_log_prefix(str(raw_line or ""))
+        if not text:
+            return
+
+        if hint_phase and self.data.get("phase") in ("preparing", "", "mounting", "quiescing"):
+            self.data["phase"] = hint_phase
+
+        # 1) Explicit structured progress markers
+        m_hoyo = _HOYO_PROGRESS_RE.match(text)
+        if m_hoyo:
+            idx, total, pkg, biz, name = (
+                int(m_hoyo.group(1)),
+                max(1, int(m_hoyo.group(2))),
+                m_hoyo.group(3),
+                m_hoyo.group(4),
+                m_hoyo.group(5).strip(),
+            )
+            self.data["phase"] = "hoyo"
+            self.data["target_type"] = self.data.get("target_type") or "hoyo"
+            self.data["target_id"] = biz
+            if name:
+                self.data["target_name"] = name
+            self.data["stage"] = "downloading"
+            self.data["items_done"] = max(0, idx - 1)
+            self.data["items_total"] = total
+            self.data["bytes_done"] = None
+            self.data["bytes_total"] = None
+            self._pkg_pct = 0.0
+            self.data["percent"] = self._compute_weighted_pct(0.0)
+            self.data["message"] = f"{name} — Downloading package {pkg} ({idx}/{total})"
+            self._maybe_write(significant=True)
+            return
+
+        m_steam = _STEAM_PROGRESS_RE.match(text)
+        if m_steam:
+            idx, total, appid, exp_bytes_raw, name = (
+                int(m_steam.group(1)),
+                max(1, int(m_steam.group(2))),
+                m_steam.group(3),
+                m_steam.group(4),
+                m_steam.group(5).strip(),
+            )
+            self.data["phase"] = "steam"
+            self.data["target_type"] = self.data.get("target_type") or "steam"
+            if not self.data.get("target_id") or "," in str(self.data.get("target_id")):
+                self.data["target_id"] = appid
+            if name:
+                self.data["target_name"] = name
+            self.data["stage"] = "preparing"
+            self.data["items_done"] = max(0, idx - 1)
+            self.data["items_total"] = total
+            self.data["bytes_done"] = None
+            self.data["bytes_total"] = int(exp_bytes_raw) if exp_bytes_raw else None
+            self.data["message"] = f"Updating {name} ({idx}/{total})..." if total > 1 else f"Updating {name}..."
+            self._maybe_write(significant=True)
+            return
+
+        m_clone = _CLONE_PROGRESS_RE.match(text)
+        if m_clone:
+            idx, total, lv = int(m_clone.group(1)), max(1, int(m_clone.group(2))), m_clone.group(3)
+            self.data["phase"] = "clones"
+            self.data["stage"] = "refreshing"
+            self.data["items_done"] = max(0, idx - 1)
+            self.data["items_total"] = total
+            self.data["bytes_done"] = None
+            self.data["bytes_total"] = None
+            self.data["percent"] = round(((idx - 1) / total) * 100.0, 1)
+            self.data["message"] = f"Refreshing thin clone {lv} ({idx}/{total})..."
+            self._maybe_write(significant=True)
+            return
+
+        # 2) SteamCMD native progress lines
+        m_st = _STEAM_UPDATE_STATE_RE.search(text)
+        if m_st:
+            state_word = m_st.group(1).strip().lower()
+            raw_pct = float(m_st.group(2))
+            b_done = int(m_st.group(3))
+            b_total = int(m_st.group(4))
+            self.data["phase"] = "steam"
+            stage_map = {
+                "reconfiguring": "reconfiguring",
+                "preallocating": "preallocating",
+                "downloading": "downloading",
+                "verifying": "verifying",
+                "verifying update": "verifying",
+                "committing": "committing",
+                "staging": "committing",
+            }
+            new_stage = stage_map.get(state_word, state_word.replace(" ", "_"))
+            prev_stage = self.data.get("stage")
+            self.data["stage"] = new_stage
+            self.data["bytes_done"] = b_done if b_total > 0 else None
+            self.data["bytes_total"] = b_total if b_total > 0 else None
+            if new_stage == "reconfiguring" and b_total == 0 and raw_pct <= 0.0:
+                self.data["percent"] = None
+            else:
+                self.data["percent"] = self._compute_weighted_pct(raw_pct)
+            label = new_stage.replace("_", " ").capitalize()
+            pct_str = f"{raw_pct:.1f}%" if self.data["percent"] is not None else "..."
+            self.data["message"] = f"SteamCMD {label}: {pct_str}"
+            significant = (new_stage != prev_stage) or raw_pct >= 100.0
+            self._maybe_write(significant=significant)
+            return
+
+        m_self = _STEAM_SELF_UPDATE_RE.search(text)
+        if m_self:
+            done_kb, total_kb = int(m_self.group(1)), int(m_self.group(2))
+            self.data["phase"] = "steam"
+            self.data["stage"] = "bootstrapping"
+            if total_kb > 0:
+                self.data["bytes_done"] = done_kb * 1024
+                self.data["bytes_total"] = total_kb * 1024
+                pct = round((done_kb / total_kb) * 100.0, 1)
+                self.data["percent"] = pct
+                self.data["message"] = f"Updating SteamCMD runtime ({pct:.1f}%)"
+            self._maybe_write(significant=(done_kb >= total_kb and total_kb > 0))
+            return
+
+        m_succ = _STEAM_SUCCESS_APP_RE.search(text)
+        if m_succ:
+            self.data["phase"] = "steam"
+            self.data["stage"] = "finalizing"
+            if not isinstance(self.data.get("items_total"), int) or self.data["items_total"] <= 1:
+                self.data["percent"] = 100.0
+            self.data["message"] = f"Verified App {m_succ.group(1)} ({m_succ.group(2)})"
+            self._maybe_write(significant=True)
+            return
+
+        # 3) Byte/Percentage tokens in Sophon (HoYo) or VM/tool lines
+        m_bytes = _BYTE_PAIR_RE.search(text)
+        m_pct = _PCT_TOKEN_RE.search(text)
+        if (m_pct or m_bytes) and hint_phase != "clones":
+            if m_bytes:
+                d_val, d_unit = float(m_bytes.group(1)), m_bytes.group(2).lower()
+                t_val, t_unit = float(m_bytes.group(3)), m_bytes.group(4).lower()
+                b_done = int(d_val * _UNIT_MULT.get(d_unit, 1))
+                b_total = int(t_val * _UNIT_MULT.get(t_unit, 1))
+                if b_total > 0:
+                    self.data["bytes_done"] = b_done
+                    self.data["bytes_total"] = b_total
+            item_pct: float | None = float(m_pct.group(1)) if m_pct else None
+            if item_pct is None and m_bytes and self.data.get("bytes_total"):
+                item_pct = (self.data["bytes_done"] / self.data["bytes_total"]) * 100.0
+            if item_pct is not None and 0.0 <= item_pct <= 100.0:
+                if self.data.get("stage") in ("starting", "checking", "mounting", "preparing", "preflight"):
+                    self.data["stage"] = "downloading"
+                self.data["percent"] = self._compute_weighted_pct(item_pct)
+                self.data["message"] = text[:160]
+                self._maybe_write(significant=(item_pct >= 100.0))
+                return
+
+        # 4) Lifecycle milestone detection
+        low = text.lower()
+        milestone: tuple[str | None, str, str, float | None] | None = None
+        if "=== [phase 1a] updating hoyo" in low:
+            milestone = ("hoyo", "checking", "Checking HoYoPlay updates...", None)
+        elif "=== [phase 1b] updating steam" in low:
+            milestone = ("steam", "checking", "Checking SteamLibrary updates...", None)
+        elif "=== [phase 2] updating fc online" in low:
+            milestone = ("fco", "booting_vm", "Starting Windows VM for FC Online...", 5.0)
+        elif "=== [phase 3]" in low or "=== [clone refresh]" in low:
+            milestone = ("clones", "refreshing", "Refreshing idle PC thin clones...", None)
+        elif "quiescing master" in low or "detaching lio" in low:
+            milestone = (None, "quiescing", "Detaching iSCSI target cleanly...", None)
+        elif text.startswith("Mounting /dev/"):
+            milestone = (None, "mounting", "Mounting master game volume...", None)
+        elif "scanning steamlibrary" in low or "querying valve servers" in low or "querying api.steamcmd.net" in low:
+            milestone = ("steam", "checking", "Checking Steam build metadata...", None)
+        elif "retrying with 'validate'" in low:
+            self.data["bytes_done"] = None
+            self.data["bytes_total"] = None
+            milestone = ("steam", "verifying", "Verifying files with SteamCMD...", 0.0)
+        elif "applying hdiff" in low or "hpatchz" in low:
+            milestone = ("hoyo", "patching", "Applying delta patches...", None)
+        elif "extracting predownload" in low or "overlaying staged" in low:
+            milestone = ("hoyo", "extracting", "Extracting predownloaded update...", None)
+        elif "uninstalling steam game" in low or text.startswith("==> Uninstalling "):
+            milestone = (None, "uninstalling", text[:140], None)
+        elif "running fstrim" in low or "unmounting /mnt/" in low:
+            milestone = (None, "unmounting", "Flushing & unmounting master volume...", None)
+        elif "waiting for qemu guest agent" in low:
+            milestone = ("fco", "waiting_vm", "Waiting for Windows VM guest agent...", 15.0)
+        elif self.data.get("phase") == "fco" and ("launching" in low or "updating" in low):
+            milestone = ("fco", "updating", text[:140], 45.0)
+        elif self.data.get("phase") == "fco" and ("shutting down" in low or "powering off" in low):
+            milestone = ("fco", "stopping_vm", "Shutting down Windows VM...", 90.0)
+
+        if milestone is not None:
+            phase, stage, msg, pct = milestone
+            if phase is not None:
+                self.data["phase"] = phase
+            self.data["stage"] = stage
+            self.data["message"] = msg
+            if pct is not None or stage in ("checking", "unmounting", "quiescing", "mounting"):
+                self.data["percent"] = pct
+            self._maybe_write(significant=True)
 
 
 # ---------------------------------------------------------------------------
@@ -480,6 +914,8 @@ def run_streaming(
     logger: RunLogger,
     prefix: str = "",
     env: dict[str, str] | None = None,
+    line_callback: Callable[[str], None] | None = None,
+    term_grace_sec: float = 10.0,
 ) -> int:
     """Run subprocess while streaming combined stdout/stderr lines to logger."""
     proc = subprocess.Popen(
@@ -496,16 +932,19 @@ def run_streaming(
     try:
         for line in proc.stdout:
             text = line.rstrip("\r\n")
-            if prefix:
-                logger.log(f"{prefix} {text}")
-            else:
-                logger.log(text)
+            formatted = f"{prefix} {text}" if prefix else text
+            logger.log(formatted)
+            if line_callback is not None:
+                try:
+                    line_callback(formatted)
+                except Exception:
+                    pass
         return proc.wait()
     except BaseException:
         if proc.poll() is None:
             try:
                 proc.terminate()
-                proc.wait(timeout=5)
+                proc.wait(timeout=term_grace_sec)
             except (subprocess.TimeoutExpired, OSError):
                 try:
                     proc.kill()
