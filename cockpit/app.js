@@ -660,13 +660,23 @@
         if (!st) {
             return;
         }
-        renderHeaderAndBanners(st);
-        renderTabClones(st);
-        renderTabSteam(st);
-        renderTabHoyo(st);
-        renderTabVm(st);
-        renderTabUpdates(st);
-        renderTabSettings(st);
+        const renderers = [
+            ["header", () => renderHeaderAndBanners(st)],
+            ["clones", () => renderTabClones(st)],
+            ["steam", () => renderTabSteam(st)],
+            ["hoyo", () => renderTabHoyo(st)],
+            ["vm", () => renderTabVm(st)],
+            ["updates", () => renderTabUpdates(st)],
+            ["settings", () => renderTabSettings(st)],
+        ];
+        for (const [name, render] of renderers) {
+            try {
+                render();
+            } catch (err) {
+                // One broken panel must not block the rest of the UI or mutating actions.
+                console.error(`Failed to render ${name} panel:`, err);
+            }
+        }
     }
 
     function renderHeaderAndBanners(st) {
@@ -1167,7 +1177,6 @@
                 });
             });
 
-            group.appendChild(btnUpdate);
             group.appendChild(btnDry);
 
             if (game.last_log && game.last_log.name) {
@@ -3754,8 +3763,8 @@
 
     async function runMutatingAction(label, args, onSuccess) {
         state.busyAction = true;
-        renderAll();
         try {
+            renderAll();
             const payload = await runApi(args, { requireAdmin: true });
             if (typeof onSuccess === "function") {
                 onSuccess(payload);
