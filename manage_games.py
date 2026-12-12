@@ -292,8 +292,15 @@ def run_steam_install_cli(
         cmd.append("--validate")
     if language and str(language).strip().lower() not in ("", "auto", "default", "none"):
         cmd.extend(["--language", str(language).strip().lower()])
-    extra_env = {"STEAM_BETA_PASSWORD": beta_password} if beta_password else None
-    return run_user_interactive(cmd, run_as_user=cfg.run_as_user, extra_env=extra_env)
+    extra_env: dict[str, str] = {}
+    if beta_password:
+        extra_env["STEAM_BETA_PASSWORD"] = beta_password
+    staging = nc.resolve_env_value("STEAM_DOWNLOAD_STAGING", "")
+    if staging:
+        extra_env["STEAM_DOWNLOAD_STAGING"] = staging
+    return run_user_interactive(
+        cmd, run_as_user=cfg.run_as_user, extra_env=extra_env or None
+    )
 
 
 def fetch_steam_branches_best_effort(

@@ -60,6 +60,8 @@ Exit with code `10` when updates are available (useful for wrapper scripts decid
 | `--exclude-appids 228980` | Skip specific comma-separated AppIDs. |
 | `--steamcmd /path/to/steamcmd.sh` | Explicit path to `steamcmd` binary/script. |
 | `--steamcmd-root /path/to/dir` | Explicit SteamCMD runtime directory whose `steamapps` symlink is managed. |
+| `--download-staging <dir>` | Put SteamCMD's `downloading`/`temp` folders on a fast case-sensitive filesystem (e.g. ext4) while committing finished files to the NTFS library. Also read from `STEAM_DOWNLOAD_STAGING`. |
+| `--no-download-staging` | Disable `STEAM_DOWNLOAD_STAGING` for this run. |
 
 ## Language Depots and Free-to-Play Licenses
 

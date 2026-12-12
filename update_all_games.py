@@ -605,6 +605,10 @@ def run_steam_update(cfg: OrchestratorConfig, mount_dir: Path, logger: nc.RunLog
         f"=== [Phase 1b] Updating Steam games in {steam_dir} "
         f"(steam-user={cfg.steam_user}) ==="
     )
+    extra_env = {"PYTHONUNBUFFERED": "1"}
+    staging = nc.resolve_env_value("STEAM_DOWNLOAD_STAGING", "")
+    if staging:
+        extra_env["STEAM_DOWNLOAD_STAGING"] = staging
     cmd, env = nc.build_user_command(
         [
             cfg.python_bin,
@@ -616,7 +620,7 @@ def run_steam_update(cfg: OrchestratorConfig, mount_dir: Path, logger: nc.RunLog
             cfg.steam_user,
         ],
         run_as_user=cfg.run_as_user,
-        extra_env={"PYTHONUNBUFFERED": "1"},
+        extra_env=extra_env,
     )
     rc = nc.run_streaming(cmd, logger, prefix="[Steam]", env=env)
     if rc == CHANGED_EXIT_CODE:

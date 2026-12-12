@@ -32,7 +32,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
-from typing import Any
+from typing import Any, Iterable
 
 # Exit codes
 EXIT_OK_NO_UPDATES = 0
@@ -57,6 +57,8 @@ APP_STATE_FULLY_INSTALLED = 4
 APP_STATE_SHARED_ONLY = 64
 
 _ENV_LINE_RE = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
+
+DOWNLOAD_STAGING_ENV = "STEAM_DOWNLOAD_STAGING"
 
 
 def _read_dotenv_var(key: str, default: str = "") -> str:
@@ -678,6 +680,33 @@ def _find_child_ci(parent: Path, name: str) -> Path | None:
     return None
 
 
+def _resolve_managed_subdir(
+    steamapps_dir: Path,
+    name: str,
+    *,
+    staging_root: Path | None = None,
+) -> Path | None:
+    """Locate a staging/temp subdir, following a symlink only inside `staging_root`."""
+    path = _find_child_ci(steamapps_dir, name)
+    if path is None:
+        return None
+    if path.is_symlink():
+        if staging_root is None:
+            return None
+        try:
+            resolved = path.resolve()
+            base = steamapps_dir.resolve()
+            allowed = staging_root.expanduser().resolve()
+        except OSError:
+            return None
+        if resolved == base or not resolved.is_dir() or allowed not in resolved.parents:
+            return None
+        return resolved
+    if path.is_dir():
+        return path
+    return None
+
+
 def _safe_remove_inside(root: Path, target: Path, removed_paths: list[str]) -> bool:
     """Remove a file or directory only if it is not a symlink and resolves strictly inside `root`."""
     if target.is_symlink() or not target.exists():
@@ -699,6 +728,7 @@ def uninstall_app(
     appid: str,
     *,
     allow_shared_redist: bool = False,
+    staging_root: Path | None = None,
 ) -> dict[str, Any]:
     """
     Safely uninstall an installed Steam AppID from `steamapps_dir`.
@@ -766,23 +796,28 @@ def uninstall_app(
                 if game_dir.is_dir():
                     removed_game_dir = _safe_remove_inside(common_dir, game_dir, removed_paths)
 
-    # Clean per-AppID staging / temp / shadercache / workshop artifacts inside steamapps_dir
-    downloading_dir = _find_child_ci(steamapps_dir, "downloading")
-    if downloading_dir is not None and downloading_dir.is_dir() and not downloading_dir.is_symlink():
+    # Clean per-AppID staging / temp / shadercache / workshop artifacts inside steamapps_dir.
+    # `downloading`/`temp` may be symlinks into a fast filesystem (STEAM_DOWNLOAD_STAGING).
+    downloading_dir = _resolve_managed_subdir(
+        steamapps_dir, "downloading", staging_root=staging_root
+    )
+    if downloading_dir is not None:
         app_dl = downloading_dir / cleaned_id
         if app_dl.is_dir():
-            _safe_remove_inside(steamapps_dir, app_dl, removed_paths)
+            _safe_remove_inside(downloading_dir, app_dl, removed_paths)
         patch_re = re.compile(rf"^state_{re.escape(cleaned_id)}_.*\.patch$", re.IGNORECASE)
         for child in list(downloading_dir.iterdir()):
             if child.is_file() and patch_re.match(child.name):
-                _safe_remove_inside(steamapps_dir, child, removed_paths)
+                _safe_remove_inside(downloading_dir, child, removed_paths)
 
     for folder_name in ("temp", "shadercache"):
-        sub_dir = _find_child_ci(steamapps_dir, folder_name)
-        if sub_dir is not None and sub_dir.is_dir() and not sub_dir.is_symlink():
+        sub_dir = _resolve_managed_subdir(
+            steamapps_dir, folder_name, staging_root=staging_root
+        )
+        if sub_dir is not None:
             target = sub_dir / cleaned_id
             if target.is_dir():
-                _safe_remove_inside(steamapps_dir, target, removed_paths)
+                _safe_remove_inside(sub_dir, target, removed_paths)
 
     workshop_dir = _find_child_ci(steamapps_dir, "workshop")
     if workshop_dir is not None and workshop_dir.is_dir() and not workshop_dir.is_symlink():
@@ -2384,6 +2419,240 @@ def unlink_steamcmd_steamapps(
         pass
 
 
+class DownloadStaging:
+    """
+    Redirect SteamCMD's per-app staging directories (`steamapps/downloading` and
+    `steamapps/temp`) to a fast, case-sensitive filesystem while the SteamLibrary
+    itself stays on NTFS.
+
+    SteamCMD commits a finished download by moving files from
+    `downloading/<appid>` into `steamapps/common/<installdir>`.  Pointing the
+    staging directories at a symlink on another filesystem still works: Steam
+    copies across filesystems during the commit instead of relying on a
+    same-filesystem rename (verified with a real SteamCMD install).
+    """
+
+    MANAGED_NAMES = ("downloading", "temp")
+
+    def __init__(self, steamapps_dir: Path, staging_root: Path | None) -> None:
+        self.steamapps_dir = steamapps_dir
+        self.staging_root = staging_root
+        self._links: dict[str, tuple[Path, Path]] = {}
+        self._prepared = False
+
+    @property
+    def enabled(self) -> bool:
+        return self.staging_root is not None
+
+    def prepare(self) -> None:
+        """Create the staging tree and point `downloading`/`temp` at it.
+
+        Existing (partial) Steam data on the NTFS volume is migrated into the
+        staging directory first so the download can resume instead of restarting.
+        """
+        if self.staging_root is None:
+            return
+
+        root = self.staging_root.expanduser().resolve()
+        self.staging_root = root
+        steamapps_resolved = self.steamapps_dir.resolve()
+        if root == steamapps_resolved or steamapps_resolved in root.parents:
+            raise RuntimeError(
+                f"{DOWNLOAD_STAGING_ENV} must be outside the SteamLibrary: {root}"
+            )
+
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise RuntimeError(f"Cannot create download staging directory {root}: {exc}") from exc
+
+        probe = root / f".steam-staging-probe-{os.getpid()}"
+        try:
+            probe.touch()
+            probe.unlink()
+        except OSError as exc:
+            raise RuntimeError(f"Download staging directory is not writable: {root}: {exc}") from exc
+
+        try:
+            same_device = os.stat(root).st_dev == os.stat(steamapps_resolved).st_dev
+            usage = shutil.disk_usage(root)
+        except OSError:
+            same_device = False
+            usage = None
+        if usage is not None:
+            print(
+                f"[INFO] Steam download staging: {root} "
+                f"({usage.free / (1024 ** 3):.1f} GiB free)"
+            )
+        if same_device:
+            print(
+                f"[WARN] {DOWNLOAD_STAGING_ENV} is on the same filesystem as the "
+                "SteamLibrary; this will not avoid NTFS directory scans.",
+                file=sys.stderr,
+            )
+
+        for name in self.MANAGED_NAMES:
+            link_path = self.steamapps_dir / name
+            target = root / name
+            try:
+                target.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise RuntimeError(f"Cannot create staging directory {target}: {exc}") from exc
+
+            if link_path.is_symlink():
+                current = self._link_target(link_path)
+                if current != target:
+                    raise RuntimeError(
+                        f"Refusing to replace existing symlink {link_path} -> {current}; "
+                        f"expected {target}. Remove it manually or update {DOWNLOAD_STAGING_ENV}."
+                    )
+            elif link_path.is_dir():
+                moved = self._migrate_existing(link_path, target)
+                if moved:
+                    print(
+                        f"[INFO] Migrated {moved} existing staging entr"
+                        f"{'y' if moved == 1 else 'ies'}: {link_path} -> {target}"
+                    )
+                link_path.rmdir()
+                os.symlink(str(target), str(link_path))
+                print(f"[INFO] Linked {link_path} -> {target}")
+            elif link_path.exists():
+                raise RuntimeError(f"Refusing to replace non-directory download path: {link_path}")
+            else:
+                os.symlink(str(target), str(link_path))
+                print(f"[INFO] Linked {link_path} -> {target}")
+
+            self._links[name] = (link_path, target)
+            self._prepared = True
+
+    @staticmethod
+    def _link_target(link_path: Path) -> Path:
+        raw = Path(os.readlink(link_path))
+        return (link_path.parent / raw).resolve() if not raw.is_absolute() else raw.resolve()
+
+    @classmethod
+    def _migrate_existing(cls, source: Path, target: Path) -> int:
+        moved = 0
+        for entry in list(source.iterdir()):
+            dest = target / entry.name
+            if dest.exists() or dest.is_symlink():
+                raise RuntimeError(
+                    f"Cannot migrate {entry} to {dest}: destination already exists. "
+                    "Clean the staging directory and retry."
+                )
+            shutil.move(str(entry), str(dest))
+            moved += 1
+        return moved
+
+    def finalize(self, *, success: bool, appids: Iterable[str] = ()) -> None:
+        """Detach the staging links after a run, deleting data only when it is safe.
+
+        Staged data is kept on the fast filesystem after a failure so the next run
+        can resume. The symlinks themselves are always removed and empty real
+        `downloading`/`temp` directories are restored, so a Windows clone never
+        sees Linux-only links inside the NTFS library.
+        """
+        if not self._prepared or self.staging_root is None:
+            return
+
+        cleaned_ids = {str(appid).strip() for appid in appids if str(appid).strip().isdigit()}
+        patch_re = (
+            re.compile(
+                rf"^state_(?:{'|'.join(re.escape(aid) for aid in sorted(cleaned_ids))})_.*\.patch$",
+                re.IGNORECASE,
+            )
+            if cleaned_ids
+            else None
+        )
+
+        leftovers = False
+        for name in self.MANAGED_NAMES:
+            link_info = self._links.get(name)
+            if link_info is None:
+                continue
+            link_path, target = link_info
+
+            # After a fully successful run, drop any residual artifacts for the
+            # apps that completed. Anything left belongs to another app (for
+            # example a partial download from an earlier failed run).
+            if success and target.is_dir():
+                for appid in cleaned_ids:
+                    app_entry = target / appid
+                    if app_entry.is_symlink():
+                        try:
+                            app_entry.unlink()
+                        except OSError:
+                            pass
+                    elif app_entry.is_dir():
+                        shutil.rmtree(app_entry, ignore_errors=True)
+                    elif app_entry.is_file():
+                        try:
+                            app_entry.unlink()
+                        except OSError:
+                            pass
+                if patch_re is not None:
+                    for child in list(target.iterdir()):
+                        if child.is_file() and patch_re.match(child.name):
+                            try:
+                                child.unlink()
+                            except OSError:
+                                pass
+
+            try:
+                non_empty = target.is_dir() and any(target.iterdir())
+            except OSError as exc:
+                print(
+                    f"[WARN] Could not inspect {target} ({exc}); keeping its data.",
+                    file=sys.stderr,
+                )
+                non_empty = True
+            if non_empty:
+                leftovers = True
+            else:
+                shutil.rmtree(target, ignore_errors=True)
+
+            if link_path.is_symlink():
+                try:
+                    current = self._link_target(link_path)
+                except OSError:
+                    current = None
+                if current != target:
+                    print(
+                        f"[WARN] Leaving {link_path}: it no longer points at {target}.",
+                        file=sys.stderr,
+                    )
+                    continue
+                try:
+                    link_path.unlink()
+                except OSError as exc:
+                    print(f"[WARN] Could not remove {link_path}: {exc}", file=sys.stderr)
+                    continue
+            elif link_path.exists() and not link_path.is_dir():
+                print(
+                    f"[WARN] Leaving {link_path}: it is no longer a directory.",
+                    file=sys.stderr,
+                )
+                continue
+
+            try:
+                link_path.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                print(f"[WARN] Could not recreate {link_path}: {exc}", file=sys.stderr)
+
+        if not leftovers:
+            try:
+                self.staging_root.rmdir()
+            except OSError:
+                pass
+            print(f"[INFO] Removed Steam download staging data from {self.staging_root}")
+        else:
+            print(
+                f"[INFO] Kept staged download data in {self.staging_root} so the next "
+                "run can resume; it is removed after a successful run."
+            )
+        self._prepared = False
+
+
 def snapshot_optional_file(path: Path) -> bytes | None:
     """Read file bytes if it exists so it can be restored after SteamCMD runs."""
     if path.is_file():
@@ -3567,6 +3836,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="SteamCMD runtime root directory where its 'steamapps' symlink will be placed.",
     )
     parser.add_argument(
+        "--download-staging",
+        default=_read_dotenv_var(DOWNLOAD_STAGING_ENV) or None,
+        metavar="DIR",
+        help=(
+            "Fast filesystem directory (for example an ext4 path) used for SteamCMD's "
+            "'downloading' and 'temp' folders. Finished files are still committed to the "
+            "NTFS SteamLibrary, but large installs avoid NTFS directory-scan stalls "
+            f"(or set {DOWNLOAD_STAGING_ENV} in env/.env)."
+        ),
+    )
+    parser.add_argument(
+        "--no-download-staging",
+        action="store_true",
+        help=f"Disable {DOWNLOAD_STAGING_ENV} for this run.",
+    )
+    parser.add_argument(
         "--platform",
         default="windows",
         choices=["windows", "linux", "macos"],
@@ -3716,6 +4001,9 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
+    if args.no_download_staging:
+        args.download_staging = None
+
     if args.changed_exit_code != 0 and (
         args.changed_exit_code < 2
         or args.changed_exit_code > 125
@@ -3816,7 +4104,15 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[INFO] Scanning SteamLibrary manifests in: {steamapps_dir}")
 
         if uninstall_appid is not None:
-            summary = uninstall_app(steamapps_dir, uninstall_appid)
+            summary = uninstall_app(
+                steamapps_dir,
+                uninstall_appid,
+                staging_root=(
+                    Path(args.download_staging).expanduser()
+                    if args.download_staging
+                    else None
+                ),
+            )
             print(
                 f"[INFO] Uninstalled Steam game '{summary['name']}' (AppID {summary['appid']})."
             )
@@ -3914,15 +4210,29 @@ def main(argv: list[str] | None = None) -> int:
             steamcmd_bin = find_steamcmd_binary(args.steamcmd)
         steamcmd_root = resolve_steamcmd_root(steamcmd_bin, args.steamcmd_root)
 
-        succeeded, failed = update_outdated_apps(
-            steamcmd_bin=steamcmd_bin,
-            steamcmd_root=steamcmd_root,
-            steamapps_dir=steamapps_dir,
-            outdated=outdated,
-            steam_user=steam_user,
-            platform=args.platform,
-            validate=args.validate,
+        staging = DownloadStaging(
+            steamapps_dir,
+            Path(args.download_staging).expanduser() if args.download_staging else None,
         )
+        update_ok = False
+        succeeded: list[CheckResult] = []
+        try:
+            staging.prepare()
+            succeeded, failed = update_outdated_apps(
+                steamcmd_bin=steamcmd_bin,
+                steamcmd_root=steamcmd_root,
+                steamapps_dir=steamapps_dir,
+                outdated=outdated,
+                steam_user=steam_user,
+                platform=args.platform,
+                validate=args.validate,
+            )
+            update_ok = not failed
+        finally:
+            staging.finalize(
+                success=update_ok,
+                appids=[item.app.appid for item in succeeded],
+            )
 
         print(
             f"\n[RESULT] Updated successfully: {len(succeeded)}/{len(outdated)} | "

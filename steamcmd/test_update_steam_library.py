@@ -4,6 +4,7 @@
 import os
 from pathlib import Path
 import shlex
+import shutil
 import stat
 import sys
 import tempfile
@@ -1077,24 +1078,31 @@ class TestSteamLibraryUpdater(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             dot_env = Path(tmpdir) / ".env"
             dot_env.write_text(
-                'STEAM_USER="dotenv_steam"\nSTEAM_LIBRARY_PATH=/mnt/test/SteamLibrary\n',
+                'STEAM_USER="dotenv_steam"\nSTEAM_LIBRARY_PATH=/mnt/test/SteamLibrary\n'
+                "STEAM_DOWNLOAD_STAGING=/mnt/steam-staging\n",
                 encoding="utf-8",
             )
             with patch.dict(os.environ, {"NAS_ENV_FILE": str(dot_env)}, clear=False):
                 os.environ.pop("STEAM_USER", None)
                 os.environ.pop("STEAM_LIBRARY_PATH", None)
+                os.environ.pop("STEAM_DOWNLOAD_STAGING", None)
                 args_dotenv = usl.build_arg_parser().parse_args([])
                 self.assertEqual(args_dotenv.steam_user, "dotenv_steam")
                 self.assertEqual(args_dotenv.library_path, "/mnt/test/SteamLibrary")
+                self.assertEqual(args_dotenv.download_staging, "/mnt/steam-staging")
 
                 os.environ["STEAM_USER"] = "process_steam"
+                os.environ["STEAM_DOWNLOAD_STAGING"] = "/mnt/override-staging"
                 args_env = usl.build_arg_parser().parse_args([])
                 self.assertEqual(args_env.steam_user, "process_steam")
+                self.assertEqual(args_env.download_staging, "/mnt/override-staging")
 
             with patch.dict(os.environ, {"NAS_ENV_FILE": ""}, clear=False):
                 os.environ.pop("STEAM_USER", None)
+                os.environ.pop("STEAM_DOWNLOAD_STAGING", None)
                 args_none = usl.build_arg_parser().parse_args(["/tmp/lib"])
                 self.assertEqual(args_none.steam_user, "auto")
+                self.assertIsNone(args_none.download_staging)
 
     def test_size_on_disk_and_safe_uninstall_app(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1181,6 +1189,224 @@ class TestSteamLibraryUpdater(unittest.TestCase):
             with self.assertRaises(ValueError):
                 usl.uninstall_app(steamapps, "999")
             self.assertTrue((steamapps / "appmanifest_999.acf").exists())
+
+    def test_download_staging_redirects_and_cleans_after_success(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            steamapps = root / "ntfs" / "SteamLibrary" / "steamapps"
+            steamapps.mkdir(parents=True)
+            (steamapps / "downloading").mkdir()
+            (steamapps / "temp").mkdir()
+            staging = root / "ext4" / "steam-staging"
+
+            ctl = usl.DownloadStaging(steamapps, staging)
+            ctl.prepare()
+            self.assertTrue((steamapps / "downloading").is_symlink())
+            self.assertTrue((steamapps / "temp").is_symlink())
+            self.assertEqual(
+                (steamapps / "downloading").resolve(),
+                (staging / "downloading").resolve(),
+            )
+
+            ctl.finalize(success=True)
+            self.assertFalse((steamapps / "downloading").is_symlink())
+            self.assertFalse((steamapps / "temp").is_symlink())
+            self.assertTrue((steamapps / "downloading").is_dir())
+            self.assertTrue((steamapps / "temp").is_dir())
+            self.assertFalse(staging.exists())
+
+    def test_download_staging_keeps_partial_data_on_failure_and_resumes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            steamapps = root / "SteamLibrary" / "steamapps"
+            steamapps.mkdir(parents=True)
+            (steamapps / "downloading").mkdir()
+            (steamapps / "temp").mkdir()
+            staging = root / "ext4" / "steam-staging"
+
+            ctl = usl.DownloadStaging(steamapps, staging)
+            ctl.prepare()
+            chunk = staging / "downloading" / "4125930" / "chunk.bin"
+            chunk.parent.mkdir(parents=True)
+            chunk.write_text("partial", encoding="utf-8")
+            ctl.finalize(success=False)
+
+            # Staged data stays on ext4, but the NTFS library is restored to a
+            # normal real directory so Windows clients never see the symlink.
+            self.assertFalse((steamapps / "downloading").is_symlink())
+            self.assertTrue((steamapps / "downloading").is_dir())
+            self.assertTrue(chunk.is_file())
+            self.assertTrue((staging / "downloading").is_dir())
+
+            # The next run re-links the same staging root and can resume.
+            ctl2 = usl.DownloadStaging(steamapps, staging)
+            ctl2.prepare()
+            self.assertTrue((steamapps / "downloading").is_symlink())
+            self.assertEqual(
+                (steamapps / "downloading" / "4125930" / "chunk.bin").read_text(
+                    encoding="utf-8"
+                ),
+                "partial",
+            )
+
+            other = staging / "downloading" / "99999" / "chunk.bin"
+            other.parent.mkdir(parents=True)
+            other.write_text("other-app", encoding="utf-8")
+            ctl2.finalize(success=True, appids=["4125930"])
+            self.assertFalse((staging / "downloading" / "4125930").exists())
+            self.assertTrue(other.is_file())
+            self.assertFalse((steamapps / "downloading").is_symlink())
+
+            ctl2.prepare()
+            shutil.rmtree(staging / "downloading" / "99999")
+            ctl2.finalize(success=True, appids=["4125930"])
+            self.assertFalse((steamapps / "downloading").is_symlink())
+            self.assertFalse(staging.exists())
+
+    def test_download_staging_migrates_existing_partial_data(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            steamapps = root / "SteamLibrary" / "steamapps"
+            steamapps.mkdir(parents=True)
+            (steamapps / "downloading" / "730").mkdir(parents=True)
+            (steamapps / "downloading" / "730" / "chunk.bin").write_text(
+                "on-ntfs", encoding="utf-8"
+            )
+            (steamapps / "temp").mkdir()
+            staging = root / "ext4" / "steam-staging"
+
+            ctl = usl.DownloadStaging(steamapps, staging)
+            ctl.prepare()
+            self.assertTrue((steamapps / "downloading").is_symlink())
+            self.assertEqual(
+                (staging / "downloading" / "730" / "chunk.bin").read_text(encoding="utf-8"),
+                "on-ntfs",
+            )
+
+    def test_download_staging_rejects_foreign_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            steamapps = root / "SteamLibrary" / "steamapps"
+            steamapps.mkdir(parents=True)
+            (steamapps / "temp").mkdir()
+            other = root / "elsewhere"
+            other.mkdir()
+            (steamapps / "downloading").symlink_to(other, target_is_directory=True)
+
+            ctl = usl.DownloadStaging(steamapps, root / "ext4" / "steam-staging")
+            with self.assertRaises(RuntimeError):
+                ctl.prepare()
+            self.assertEqual((steamapps / "downloading").resolve(), other.resolve())
+
+    def test_uninstall_cleans_symlinked_download_staging(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            steamapps = root / "SteamLibrary" / "steamapps"
+            (steamapps / "common" / "CS2").mkdir(parents=True)
+            (steamapps / "appmanifest_730.acf").write_text(
+                '"AppState"\n{\n\t"appid"\t\t"730"\n\t"name"\t\t"CS2"\n'
+                '\t"installdir"\t\t"CS2"\n\t"StateFlags"\t\t"4"\n\t"buildid"\t\t"100"\n}\n',
+                encoding="utf-8",
+            )
+            ext = root / "ext4" / "downloading"
+            (ext / "730").mkdir(parents=True)
+            (ext / "730" / "chunk.bin").write_text("x", encoding="utf-8")
+            (ext / "state_730_1.patch").write_text("p", encoding="utf-8")
+            (steamapps / "downloading").symlink_to(ext, target_is_directory=True)
+            (steamapps / "temp").mkdir()
+
+            summary = usl.uninstall_app(steamapps, "730", staging_root=root / "ext4")
+            self.assertEqual(summary["appid"], "730")
+            self.assertFalse((ext / "730").exists())
+            self.assertFalse((ext / "state_730_1.patch").exists())
+            self.assertFalse((steamapps / "common" / "CS2").exists())
+            # Uninstall must not break the active staging redirection.
+            self.assertTrue((steamapps / "downloading").is_symlink())
+
+    def test_uninstall_does_not_follow_staging_symlink_without_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            steamapps = root / "SteamLibrary" / "steamapps"
+            (steamapps / "common" / "CS2").mkdir(parents=True)
+            (steamapps / "appmanifest_730.acf").write_text(
+                '"AppState"\n{\n\t"appid"\t\t"730"\n\t"name"\t\t"CS2"\n'
+                '\t"installdir"\t\t"CS2"\n\t"StateFlags"\t\t"4"\n\t"buildid"\t\t"100"\n}\n',
+                encoding="utf-8",
+            )
+            ext = root / "ext4" / "downloading"
+            (ext / "730").mkdir(parents=True)
+            (ext / "730" / "chunk.bin").write_text("x", encoding="utf-8")
+            (steamapps / "downloading").symlink_to(ext, target_is_directory=True)
+            (steamapps / "temp").mkdir()
+
+            # Without an explicit staging root, external symlinks are not followed.
+            usl.uninstall_app(steamapps, "730")
+            self.assertTrue((ext / "730" / "chunk.bin").is_file())
+            self.assertFalse((steamapps / "common" / "CS2").exists())
+
+    def test_main_uses_download_staging_and_cleans_up(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib_dir = root / "SteamLibrary"
+            steamapps = lib_dir / "steamapps"
+            steamapps.mkdir(parents=True)
+            (steamapps / "appmanifest_730.acf").write_text(
+                '"AppState"\n{\n\t"appid"\t\t"730"\n\t"name"\t\t"CS2"\n'
+                '\t"installdir"\t\t"CS2"\n\t"StateFlags"\t\t"4"\n\t"buildid"\t\t"100"\n}\n',
+                encoding="utf-8",
+            )
+            fake_steamcmd = root / "steamcmd_home" / "steamcmd.sh"
+            (root / "steamcmd_home" / "linux32").mkdir(parents=True)
+            (root / "steamcmd_home" / "linux32" / "steamcmd").write_text("", encoding="utf-8")
+            fake_steamcmd.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+            fake_steamcmd.chmod(fake_steamcmd.stat().st_mode | stat.S_IXUSR)
+            staging = root / "ext4" / "steam-staging"
+
+            app = usl.parse_manifest_file(steamapps / "appmanifest_730.acf")
+            assert app is not None
+            outdated_res = [
+                usl.CheckResult(
+                    app=app,
+                    remote_buildid="200",
+                    source="webapi",
+                    needs_update=True,
+                    reason="buildid 100 -> 200",
+                )
+            ]
+            seen: dict[str, object] = {}
+
+            def fake_update(**kwargs):
+                downloading = kwargs["steamapps_dir"] / "downloading"
+                seen["is_symlink"] = downloading.is_symlink()
+                seen["target"] = downloading.resolve()
+                return (kwargs["outdated"], [])
+
+            with (
+                patch.object(usl, "evaluate_updates", return_value=outdated_res),
+                patch.object(usl, "update_outdated_apps", side_effect=fake_update),
+            ):
+                rc = usl.main(
+                    [
+                        str(lib_dir),
+                        "--steamcmd",
+                        str(fake_steamcmd),
+                        "--steam-user",
+                        "steamuser",
+                        "--check-method",
+                        "webapi",
+                        "--download-staging",
+                        str(staging),
+                        "--lock-file",
+                        str(root / "steam.lock"),
+                    ]
+                )
+
+            self.assertEqual(rc, usl.EXIT_OK_UPDATED)
+            self.assertTrue(seen["is_symlink"])
+            self.assertEqual(seen["target"], (staging / "downloading").resolve())
+            self.assertFalse((steamapps / "downloading").is_symlink())
+            self.assertTrue((steamapps / "downloading").is_dir())
+            self.assertFalse(staging.exists())
 
     def test_extract_branches_and_list_branches_cli(self) -> None:
         import io
