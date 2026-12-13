@@ -13,6 +13,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import merge_clone_changes as mcc
 import nas_common as nc
 import watch_clones as wc
 
@@ -29,12 +30,21 @@ class FakeClock:
 
 
 class WatcherStateMachineTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name) / "clone-state"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
     def _make_cfg(self, clones=("lv_game_pc1", "lv_game_pc2"), debounce=5.0, retry=15.0):
         return wc.WatcherConfig(
             clones=clones,
             poll_interval=2.0,
             debounce_sec=debounce,
             lock_retry_sec=retry,
+            clone_state_dir=self.state_dir,
+            hold_seconds=1800.0,
         )
 
     def test_idle_at_startup_does_not_refresh(self):
@@ -242,6 +252,276 @@ class WatcherStateMachineTests(unittest.TestCase):
         self.assertEqual(refreshes, ["lv_game_pc1"])
 
 
+    def test_protection_holds_clone_for_full_review_window(self) -> None:
+        clock = FakeClock()
+        cfg = self._make_cfg(clones=("lv_game_pc1",), debounce=5.0)
+        current = {"lv_game_pc1": ["iqn.pc1/tpg1 (dynamic:iqn.win1)"]}
+        refreshes: list[str] = []
+
+        watcher = wc.CloneDisconnectWatcher(
+            cfg,
+            query_fn=lambda _c: dict(current),
+            refresh_fn=lambda _c, lv: (refreshes.append(lv) or "OK"),
+            clock_fn=clock,
+            logger_fn=lambda _m: None,
+        )
+
+        with mock.patch.object(mcc, "_now", clock):
+            mcc.set_protection("lv_game_pc1", True, self.state_dir)
+            watcher.step()
+            self.assertEqual(watcher.states["lv_game_pc1"].state, "ACTIVE")
+
+            current["lv_game_pc1"] = []
+            clock.advance(2.0)
+            self.assertEqual(watcher.step(), [])
+            self.assertEqual(watcher.states["lv_game_pc1"].state, "HOLD_WAIT")
+            self.assertEqual(refreshes, [])
+            hold = mcc.get_hold("lv_game_pc1", self.state_dir)
+            self.assertTrue(hold["active"])
+
+            # The old 5s debounce must not refresh while the hold is active.
+            clock.advance(cfg.debounce_sec + 60.0)
+            self.assertEqual(watcher.step(), [])
+            self.assertEqual(watcher.states["lv_game_pc1"].state, "HOLD_WAIT")
+            self.assertEqual(refreshes, [])
+
+            # 28 minutes after disconnect: still held.
+            clock.advance(28 * 60.0)
+            self.assertEqual(watcher.step(), [])
+            self.assertEqual(refreshes, [])
+
+            # Hold expires -> refresh exactly once.
+            clock.advance(3 * 60.0)
+            self.assertEqual(watcher.step(), [("lv_game_pc1", "OK")])
+            self.assertEqual(refreshes, ["lv_game_pc1"])
+            self.assertEqual(watcher.states["lv_game_pc1"].state, "IDLE")
+            self.assertFalse(mcc.get_hold("lv_game_pc1", self.state_dir)["exists"])
+
+    def test_scan_extension_restarts_review_window(self) -> None:
+        clock = FakeClock()
+        cfg = self._make_cfg(clones=("lv_game_pc1",), debounce=5.0)
+        current = {"lv_game_pc1": ["iqn.pc1/tpg1 (dynamic:iqn.win1)"]}
+        refreshes: list[str] = []
+
+        watcher = wc.CloneDisconnectWatcher(
+            cfg,
+            query_fn=lambda _c: dict(current),
+            refresh_fn=lambda _c, lv: (refreshes.append(lv) or "OK"),
+            clock_fn=clock,
+            logger_fn=lambda _m: None,
+        )
+
+        with mock.patch.object(mcc, "_now", clock):
+            mcc.set_protection("lv_game_pc1", True, self.state_dir)
+            watcher.step()
+            current["lv_game_pc1"] = []
+            clock.advance(2.0)
+            watcher.step()
+            self.assertEqual(watcher.states["lv_game_pc1"].state, "HOLD_WAIT")
+
+            # Simulate a scan 20 minutes in; it re-arms a full 30 minutes.
+            clock.advance(20 * 60.0)
+            mcc.extend_hold("lv_game_pc1", cfg.hold_seconds, base=self.state_dir)
+
+            clock.advance(11 * 60.0)
+            self.assertEqual(watcher.step(), [])
+            self.assertEqual(refreshes, [])
+
+            clock.advance(20 * 60.0)
+            self.assertEqual(watcher.step(), [("lv_game_pc1", "OK")])
+            self.assertEqual(refreshes, ["lv_game_pc1"])
+
+    def test_lock_busy_retry_respects_hold_renewed_by_scan(self) -> None:
+        clock = FakeClock()
+        cfg = self._make_cfg(clones=("lv_game_pc1",), debounce=5.0, retry=15.0)
+        current = {"lv_game_pc1": ["iqn.pc1/tpg1 (dynamic:iqn.win1)"]}
+        refreshes: list[str] = []
+        busy_once = {"value": True}
+
+        def refresh(_cfg, lv):
+            refreshes.append(lv)
+            if busy_once["value"]:
+                busy_once["value"] = False
+                return "LOCK_BUSY"
+            return "OK"
+
+        watcher = wc.CloneDisconnectWatcher(
+            cfg,
+            query_fn=lambda _c: dict(current),
+            refresh_fn=refresh,
+            clock_fn=clock,
+            logger_fn=lambda _m: None,
+        )
+
+        with mock.patch.object(mcc, "_now", clock):
+            mcc.set_protection("lv_game_pc1", True, self.state_dir)
+            watcher.step()
+            current["lv_game_pc1"] = []
+            clock.advance(2.0)
+            watcher.step()
+            self.assertEqual(watcher.states["lv_game_pc1"].state, "HOLD_WAIT")
+
+            # Hold expires while a scan holds the shared lock.
+            clock.advance(1800.0)
+            self.assertEqual(watcher.step(), [("lv_game_pc1", "LOCK_BUSY")])
+            self.assertEqual(watcher.states["lv_game_pc1"].state, "RETRY_WAIT")
+            self.assertEqual(refreshes, ["lv_game_pc1"])
+
+            # The scan completes and re-arms a full review window.
+            mcc.extend_hold("lv_game_pc1", cfg.hold_seconds, base=self.state_dir)
+
+            clock.advance(20.0)
+            self.assertEqual(watcher.step(), [])
+            self.assertEqual(watcher.states["lv_game_pc1"].state, "HOLD_WAIT")
+            self.assertEqual(refreshes, ["lv_game_pc1"])
+
+            # New hold expires -> refresh once.
+            clock.advance(1800.0)
+            self.assertEqual(watcher.step(), [("lv_game_pc1", "OK")])
+            self.assertEqual(refreshes, ["lv_game_pc1", "lv_game_pc1"])
+
+    def test_disabling_protection_during_hold_refreshes_immediately(self) -> None:
+        clock = FakeClock()
+        cfg = self._make_cfg(clones=("lv_game_pc1",), debounce=5.0)
+        current = {"lv_game_pc1": ["iqn.pc1/tpg1 (dynamic:iqn.win1)"]}
+        refreshes: list[str] = []
+
+        watcher = wc.CloneDisconnectWatcher(
+            cfg,
+            query_fn=lambda _c: dict(current),
+            refresh_fn=lambda _c, lv: (refreshes.append(lv) or "OK"),
+            clock_fn=clock,
+            logger_fn=lambda _m: None,
+        )
+
+        with mock.patch.object(mcc, "_now", clock):
+            mcc.set_protection("lv_game_pc1", True, self.state_dir)
+            watcher.step()
+            current["lv_game_pc1"] = []
+            clock.advance(2.0)
+            watcher.step()
+            self.assertEqual(watcher.states["lv_game_pc1"].state, "HOLD_WAIT")
+
+            mcc.set_protection("lv_game_pc1", False, self.state_dir)
+            clock.advance(2.0)
+            self.assertEqual(watcher.step(), [("lv_game_pc1", "OK")])
+            self.assertEqual(refreshes, ["lv_game_pc1"])
+
+    def test_discard_clears_hold_so_watcher_refreshes(self) -> None:
+        clock = FakeClock()
+        cfg = self._make_cfg(clones=("lv_game_pc1",), debounce=5.0)
+        current = {"lv_game_pc1": ["iqn.pc1/tpg1 (dynamic:iqn.win1)"]}
+        refreshes: list[str] = []
+
+        watcher = wc.CloneDisconnectWatcher(
+            cfg,
+            query_fn=lambda _c: dict(current),
+            refresh_fn=lambda _c, lv: (refreshes.append(lv) or "OK"),
+            clock_fn=clock,
+            logger_fn=lambda _m: None,
+        )
+
+        with mock.patch.object(mcc, "_now", clock):
+            mcc.set_protection("lv_game_pc1", True, self.state_dir)
+            watcher.step()
+            current["lv_game_pc1"] = []
+            clock.advance(2.0)
+            watcher.step()
+            self.assertEqual(watcher.states["lv_game_pc1"].state, "HOLD_WAIT")
+
+            mcc.clear_hold("lv_game_pc1", self.state_dir)
+            clock.advance(2.0)
+            self.assertEqual(watcher.step(), [("lv_game_pc1", "OK")])
+            self.assertEqual(refreshes, ["lv_game_pc1"])
+
+    def test_reconnect_during_hold_cancels_hold_and_rearms_on_next_disconnect(self) -> None:
+        clock = FakeClock()
+        cfg = self._make_cfg(clones=("lv_game_pc1",), debounce=5.0)
+        current = {"lv_game_pc1": ["iqn.pc1/tpg1 (dynamic:iqn.win1)"]}
+        refreshes: list[str] = []
+
+        watcher = wc.CloneDisconnectWatcher(
+            cfg,
+            query_fn=lambda _c: dict(current),
+            refresh_fn=lambda _c, lv: (refreshes.append(lv) or "OK"),
+            clock_fn=clock,
+            logger_fn=lambda _m: None,
+        )
+
+        with mock.patch.object(mcc, "_now", clock):
+            mcc.set_protection("lv_game_pc1", True, self.state_dir)
+            watcher.step()
+            current["lv_game_pc1"] = []
+            clock.advance(2.0)
+            watcher.step()
+            self.assertEqual(watcher.states["lv_game_pc1"].state, "HOLD_WAIT")
+
+            current["lv_game_pc1"] = ["iqn.pc1/tpg1 (dynamic:iqn.win1)"]
+            clock.advance(5.0)
+            watcher.step()
+            self.assertEqual(watcher.states["lv_game_pc1"].state, "ACTIVE")
+            self.assertFalse(mcc.get_hold("lv_game_pc1", self.state_dir)["exists"])
+
+            current["lv_game_pc1"] = []
+            clock.advance(2.0)
+            watcher.step()
+            self.assertEqual(watcher.states["lv_game_pc1"].state, "HOLD_WAIT")
+            self.assertEqual(refreshes, [])
+
+    def test_startup_with_persisted_hold_does_not_refresh_early(self) -> None:
+        clock = FakeClock()
+        cfg = self._make_cfg(clones=("lv_game_pc1",), debounce=5.0)
+        refreshes: list[str] = []
+
+        with mock.patch.object(mcc, "_now", clock):
+            mcc.set_protection("lv_game_pc1", True, self.state_dir)
+            mcc.ensure_hold("lv_game_pc1", cfg.hold_seconds, base=self.state_dir)
+
+        watcher = wc.CloneDisconnectWatcher(
+            cfg,
+            query_fn=lambda _c: {"lv_game_pc1": []},
+            refresh_fn=lambda _c, lv: (refreshes.append(lv) or "OK"),
+            clock_fn=clock,
+            logger_fn=lambda _m: None,
+        )
+
+        with mock.patch.object(mcc, "_now", clock):
+            watcher.step()
+            self.assertEqual(watcher.states["lv_game_pc1"].state, "HOLD_WAIT")
+            self.assertEqual(refreshes, [])
+
+            clock.advance(29 * 60.0)
+            watcher.step()
+            self.assertEqual(refreshes, [])
+
+            clock.advance(2 * 60.0)
+            self.assertEqual(watcher.step(), [("lv_game_pc1", "OK")])
+            self.assertEqual(refreshes, ["lv_game_pc1"])
+
+    def test_protection_off_preserves_default_debounce_behavior(self) -> None:
+        clock = FakeClock()
+        cfg = self._make_cfg(clones=("lv_game_pc1",), debounce=5.0)
+        current = {"lv_game_pc1": ["iqn.pc1/tpg1 (dynamic:iqn.win1)"]}
+        refreshes: list[str] = []
+
+        watcher = wc.CloneDisconnectWatcher(
+            cfg,
+            query_fn=lambda _c: dict(current),
+            refresh_fn=lambda _c, lv: (refreshes.append(lv) or "OK"),
+            clock_fn=clock,
+            logger_fn=lambda _m: None,
+        )
+
+        watcher.step()
+        current["lv_game_pc1"] = []
+        clock.advance(2.0)
+        watcher.step()
+        self.assertEqual(watcher.states["lv_game_pc1"].state, "DISCONNECTING")
+        clock.advance(5.0)
+        self.assertEqual(watcher.step(), [("lv_game_pc1", "OK")])
+        self.assertEqual(refreshes, ["lv_game_pc1"])
+
+
 class SessionQueryAndLockTests(unittest.TestCase):
     def test_query_clone_sessions_lio_detects_active_tpg(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -342,6 +622,9 @@ class SessionQueryAndLockTests(unittest.TestCase):
         args_debounce = parser.parse_args(["--debounce", "3"])
         cfg_debounce = wc.resolve_watcher_config(args_debounce, env=env)
         self.assertEqual(cfg_debounce.debounce_sec, 3.0)
+
+        with self.assertRaises(ValueError):
+            wc.resolve_watcher_config(parser.parse_args(["--clones", "../escape"]), env=env)
 
     def test_install_watcher_print_flags_and_config_only_lifecycle(self):
         script = Path(__file__).resolve().parent / "install_watcher.sh"

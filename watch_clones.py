@@ -48,6 +48,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import clone_serving as cs
+import merge_clone_changes as mcc
 import nas_common as nc
 
 REFRESHER_PATH = SCRIPT_DIR / "refresh_clones.py"
@@ -80,15 +81,18 @@ class WatcherConfig:
     dry_run: bool = False
     refresher_path: Path = REFRESHER_PATH
     python_bin: str = sys.executable
+    clone_state_dir: Path = field(default_factory=mcc.state_dir)
+    hold_seconds: float = mcc.DEFAULT_HOLD_SECONDS
 
 
 @dataclass
 class CloneWatchState:
     """Per-clone connection & pending-refresh state."""
 
-    state: str = cs.CLONE_STATE_IDLE  # "IDLE" | "ACTIVE" | "DISCONNECTING" | "RETRY_WAIT"
+    state: str = cs.CLONE_STATE_IDLE  # "IDLE" | "ACTIVE" | "DISCONNECTING" | "RETRY_WAIT" | "HOLD_WAIT"
     disconnected_at: float | None = None
     next_retry_at: float | None = None
+    hold_until: float | None = None
     last_sessions: tuple[str, ...] = ()
 
 
@@ -156,6 +160,8 @@ def trigger_clone_refresh(cfg: WatcherConfig, clone_lv: str) -> str:
         str(cfg.lock_file),
         "--log-dir",
         str(cfg.log_dir),
+        "--state-dir",
+        str(cfg.clone_state_dir),
     ]
     if cfg.dry_run:
         cmd.append("--dry-run")
@@ -219,6 +225,27 @@ class CloneDisconnectWatcher:
         self.states: dict[str, CloneWatchState] = {c: CloneWatchState() for c in cfg.clones}
         self._initialized = False
 
+    def _attempt_refresh(
+        self,
+        clone_lv: str,
+        st: CloneWatchState,
+        now: float,
+        outcomes: list[tuple[str, str]],
+    ) -> None:
+        """Clear any hold and invoke the refresher once, updating state/retry metadata."""
+        mcc.clear_hold(clone_lv, self.cfg.clone_state_dir)
+        st.hold_until = None
+        outcome = self.refresh_fn(self.cfg, clone_lv)
+        outcomes.append((clone_lv, outcome))
+        if outcome == "LOCK_BUSY":
+            st.state = "RETRY_WAIT"
+            st.next_retry_at = now + self.cfg.lock_retry_sec
+            return
+        st.state = cs.CLONE_STATE_IDLE
+        st.disconnected_at = None
+        st.next_retry_at = None
+        st.last_sessions = ()
+
     def step(self) -> list[tuple[str, str]]:
         """
         Execute one poll & transition cycle.
@@ -237,10 +264,22 @@ class CloneDisconnectWatcher:
                 if is_connected:
                     st.state = cs.CLONE_STATE_ACTIVE
                     st.last_sessions = active
+                    mcc.clear_hold(clone_lv, self.cfg.clone_state_dir)
                     self.log(f"[WATCH] Initial state: {clone_lv} is ACTIVE ({'; '.join(active)})")
                 else:
-                    st.state = cs.CLONE_STATE_IDLE
-                    self.log(f"[WATCH] Initial state: {clone_lv} is IDLE")
+                    hold = mcc.get_hold(clone_lv, self.cfg.clone_state_dir, now=now)
+                    if hold.get("exists") and (hold.get("active") or hold.get("expired")):
+                        st.state = "HOLD_WAIT"
+                        st.disconnected_at = now
+                        st.hold_until = hold.get("hold_until")
+                        until = hold.get("hold_until_iso") or "unknown"
+                        self.log(
+                            f"[WATCH] Initial state: {clone_lv} is IDLE with a change-review "
+                            f"hold until {until}; preserving client changes."
+                        )
+                    else:
+                        st.state = cs.CLONE_STATE_IDLE
+                        self.log(f"[WATCH] Initial state: {clone_lv} is IDLE")
                 continue
 
             if is_connected:
@@ -254,49 +293,94 @@ class CloneDisconnectWatcher:
                         f"[WATCH] {clone_lv} reconnected before deferred refresh ran "
                         f"({'; '.join(active)}); cancelling retry."
                     )
+                elif st.state == "HOLD_WAIT":
+                    self.log(
+                        f"[WATCH] {clone_lv} reconnected while a change-review hold was active "
+                        f"({'; '.join(active)}); cancelling hold."
+                    )
+                    mcc.clear_hold(clone_lv, self.cfg.clone_state_dir)
                 elif st.state == cs.CLONE_STATE_IDLE:
                     self.log(f"[WATCH] {clone_lv} connected ({'; '.join(active)}).")
 
                 st.state = cs.CLONE_STATE_ACTIVE
                 st.disconnected_at = None
                 st.next_retry_at = None
+                st.hold_until = None
                 st.last_sessions = active
                 continue
 
             # Not connected:
             if st.state == cs.CLONE_STATE_ACTIVE:
-                st.state = "DISCONNECTING"
-                st.disconnected_at = now
-                st.next_retry_at = None
-                self.log(
-                    f"[WATCH] {clone_lv} disconnected; waiting "
-                    f"{format_duration_sec(self.cfg.debounce_sec)} before refreshing."
-                )
+                if mcc.protection_enabled(clone_lv, self.cfg.clone_state_dir):
+                    hold = mcc.ensure_hold(
+                        clone_lv,
+                        self.cfg.hold_seconds,
+                        base=self.cfg.clone_state_dir,
+                    )
+                    st.state = "HOLD_WAIT"
+                    st.disconnected_at = now
+                    st.hold_until = hold.get("hold_until")
+                    until = hold.get("hold_until_iso") or "unknown"
+                    self.log(
+                        f"[WATCH] {clone_lv} disconnected; change-review protection is ON. "
+                        f"Deferring refresh until {until} "
+                        f"({format_duration_sec(self.cfg.hold_seconds)}), a scan, or Discard."
+                    )
+                else:
+                    st.state = "DISCONNECTING"
+                    st.disconnected_at = now
+                    st.next_retry_at = None
+                    st.hold_until = None
+                    self.log(
+                        f"[WATCH] {clone_lv} disconnected; waiting "
+                        f"{format_duration_sec(self.cfg.debounce_sec)} before refreshing."
+                    )
             elif st.state == "DISCONNECTING":
                 assert st.disconnected_at is not None
                 if (now - st.disconnected_at) >= self.cfg.debounce_sec:
-                    outcome = self.refresh_fn(self.cfg, clone_lv)
-                    outcomes.append((clone_lv, outcome))
-                    if outcome == "LOCK_BUSY":
-                        st.state = "RETRY_WAIT"
-                        st.next_retry_at = now + self.cfg.lock_retry_sec
+                    self._attempt_refresh(clone_lv, st, now, outcomes)
+            elif st.state == "HOLD_WAIT":
+                hold = mcc.get_hold(clone_lv, self.cfg.clone_state_dir, now=now)
+                if not mcc.protection_enabled(clone_lv, self.cfg.clone_state_dir):
+                    self.log(
+                        f"[WATCH] {clone_lv} change-review protection was turned OFF; "
+                        "refreshing now."
+                    )
+                    self._attempt_refresh(clone_lv, st, now, outcomes)
+                elif hold.get("active"):
+                    st.hold_until = hold.get("hold_until")
+                else:
+                    if hold.get("exists"):
+                        self.log(
+                            f"[WATCH] {clone_lv} review hold ended; refreshing clone from master."
+                        )
                     else:
-                        st.state = cs.CLONE_STATE_IDLE
-                        st.disconnected_at = None
-                        st.next_retry_at = None
-                        st.last_sessions = ()
+                        self.log(
+                            f"[WATCH] {clone_lv} review hold was cleared (Discard); "
+                            "refreshing clone from master."
+                        )
+                    self._attempt_refresh(clone_lv, st, now, outcomes)
             elif st.state == "RETRY_WAIT":
                 assert st.next_retry_at is not None
                 if now >= st.next_retry_at:
-                    outcome = self.refresh_fn(self.cfg, clone_lv)
-                    outcomes.append((clone_lv, outcome))
-                    if outcome == "LOCK_BUSY":
-                        st.next_retry_at = now + self.cfg.lock_retry_sec
-                    else:
-                        st.state = cs.CLONE_STATE_IDLE
-                        st.disconnected_at = None
+                    # A scan may have completed while the retry was waiting (for
+                    # example, because the first refresh attempt hit the shared
+                    # lock). Respect the fresh hold instead of discarding it.
+                    hold = mcc.get_hold(clone_lv, self.cfg.clone_state_dir, now=now)
+                    if (
+                        mcc.protection_enabled(clone_lv, self.cfg.clone_state_dir)
+                        and hold.get("active")
+                    ):
+                        st.state = "HOLD_WAIT"
+                        st.hold_until = hold.get("hold_until")
                         st.next_retry_at = None
-                        st.last_sessions = ()
+                        until = hold.get("hold_until_iso") or "unknown"
+                        self.log(
+                            f"[WATCH] {clone_lv} has a renewed change-review hold until "
+                            f"{until}; deferring the pending refresh."
+                        )
+                    else:
+                        self._attempt_refresh(clone_lv, st, now, outcomes)
 
         if not self._initialized:
             self._initialized = True
@@ -382,6 +466,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Pass --dry-run to refresh_clones.py when a disconnect triggers a refresh",
     )
     parser.add_argument(
+        "--state-dir",
+        default=str(mcc.state_dir()),
+        help=f"Clone change/hold state directory (default: {mcc.state_dir()})",
+    )
+    parser.add_argument(
+        "--hold-minutes",
+        type=float,
+        default=float(nc.parse_env_float(("CLONE_CHANGE_HOLD_MIN",), mcc.DEFAULT_HOLD_MINUTES)),
+        help="Review hold duration in minutes (default: CLONE_CHANGE_HOLD_MIN or 30)",
+    )
+    parser.add_argument(
         "--once",
         action="store_true",
         help="Run a single status poll and exit (useful for diagnostics)",
@@ -407,6 +502,9 @@ def resolve_watcher_config(
     clones = tuple(c.strip() for c in raw_clones.split(",") if c.strip())
     if not clones:
         raise ValueError("--clones must specify at least one LV name.")
+    invalid = [c for c in clones if not mcc.valid_clone_name(c)]
+    if invalid:
+        raise ValueError(f"Invalid clone LV name(s): {', '.join(invalid)}")
 
     poll_interval = (
         args.poll_interval
@@ -447,6 +545,8 @@ def resolve_watcher_config(
         debounce_sec=debounce_sec,
         lock_retry_sec=lock_retry_sec,
         dry_run=args.dry_run,
+        clone_state_dir=Path(args.state_dir),
+        hold_seconds=max(0.0, float(args.hold_minutes) * 60.0),
     )
 
 
