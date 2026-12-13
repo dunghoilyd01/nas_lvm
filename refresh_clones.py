@@ -22,6 +22,7 @@ Invoked automatically by `watch_clones.py` after a client disconnects, by
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 import os
 from pathlib import Path
@@ -39,6 +40,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import clone_serving as cs
+import merge_clone_changes as mcc
 import nas_common as nc
 
 _UNSET_RTSLIB: Any = object()
@@ -59,6 +61,10 @@ class RefreshConfig:
     max_pool_data_pct: float = nc.DEFAULT_MAX_POOL_DATA_PCT
     max_pool_meta_pct: float = nc.DEFAULT_MAX_POOL_META_PCT
     dry_run: bool = False
+    force: bool = False
+    discard: bool = False
+    disconnect_clients: bool = False
+    clone_state_dir: Path = field(default_factory=mcc.state_dir)
 
     @property
     def master_dev_path(self) -> str:
@@ -136,23 +142,34 @@ def refresh_single_clone(
         defer_lio_save=defer_lio_save,
     )
 
+    disconnect_cm: Any = nullcontext()
+    if getattr(cfg, "disconnect_clients", False) and not is_dry_run:
+        disconnect_cm = cs.CloneClientDisconnect(
+            cfg.vg,
+            clone_lv,
+            logger,
+            rtslib_mod=resolved_rtslib,
+            configfs_root=configfs_root,
+        )
+
     lvm_err: Exception | None = None
     try:
-        with lease:
-            if lease.skipped_reason is not None:
-                return nc.StepResult(clone_lv, "SKIPPED", lease.skipped_reason)
-            if is_dry_run:
-                if lease.backend == "standalone":
+        with disconnect_cm:
+            with lease:
+                if lease.skipped_reason is not None:
+                    return nc.StepResult(clone_lv, "SKIPPED", lease.skipped_reason)
+                if is_dry_run:
+                    if lease.backend == "standalone":
+                        recreate_thin_snapshot(
+                            cfg.vg, cfg.master_lv, clone_lv, logger, dry_run=True
+                        )
+                    return nc.StepResult(clone_lv, "DRY_RUN", lease.dry_run_detail or "")
+                try:
                     recreate_thin_snapshot(
-                        cfg.vg, cfg.master_lv, clone_lv, logger, dry_run=True
+                        cfg.vg, cfg.master_lv, clone_lv, logger, dry_run=False
                     )
-                return nc.StepResult(clone_lv, "DRY_RUN", lease.dry_run_detail or "")
-            try:
-                recreate_thin_snapshot(
-                    cfg.vg, cfg.master_lv, clone_lv, logger, dry_run=False
-                )
-            except Exception as exc:
-                lvm_err = exc
+                except Exception as exc:
+                    lvm_err = exc
     except Exception as exc:
         if lvm_err is None:
             lvm_err = exc
@@ -186,6 +203,11 @@ def refresh_single_clone(
     return nc.StepResult(clone_lv, "OK", "Refreshed LVM thin snapshot")
 
 
+def _clone_state_dir(cfg: Any) -> Path:
+    explicit = getattr(cfg, "clone_state_dir", None)
+    return Path(explicit) if explicit is not None else mcc.state_dir()
+
+
 def refresh_all_clones(
     cfg: Any,
     logger: nc.RunLogger,
@@ -197,21 +219,57 @@ def refresh_all_clones(
     logger.log(f"=== [Clone Refresh] Refreshing LVM thin clones: {', '.join(cfg.clones)} ===")
     cs.verify_master_quiescent(cfg, allow_dry_run_lio_open=allow_dry_run_lio_open)
 
+    state_base = _clone_state_dir(cfg)
+    force = bool(getattr(cfg, "force", False))
+    discard = bool(getattr(cfg, "discard", False))
+    is_dry_run = bool(getattr(cfg, "dry_run", False))
+
     rtslib_mod = cs._import_rtslib()
     results: list[nc.StepResult] = []
     total_clones = len(cfg.clones)
     for idx, clone_lv in enumerate(cfg.clones, start=1):
         logger.log(f"[PROGRESS] clones {idx}/{total_clones} lv={clone_lv}")
-        results.append(
-            refresh_single_clone(
-                cfg,
-                clone_lv,
-                logger,
-                rtslib_mod=rtslib_mod,
-                configfs_root=configfs_root,
-                defer_lio_save=defer_lio_save,
-            )
+
+        if not force:
+            if discard:
+                if mcc.clear_hold(clone_lv, state_base):
+                    logger.log(
+                        f"[CLONE] Discarding review hold for {cfg.vg}/{clone_lv} "
+                        "and refreshing from master."
+                    )
+            else:
+                hold = mcc.get_hold(clone_lv, state_base)
+                if hold["active"]:
+                    until = hold.get("hold_until_iso") or "unknown"
+                    remaining = int(round(float(hold.get("remaining_sec") or 0.0)))
+                    logger.log(
+                        f"[CLONE] SKIP {cfg.vg}/{clone_lv}: change-review hold active until "
+                        f"{until} (~{remaining}s remaining). Scan/merge or discard changes first."
+                    )
+                    results.append(
+                        nc.StepResult(
+                            clone_lv,
+                            "SKIPPED",
+                            f"Review hold active until {until}",
+                        )
+                    )
+                    continue
+
+        result = refresh_single_clone(
+            cfg,
+            clone_lv,
+            logger,
+            rtslib_mod=rtslib_mod,
+            configfs_root=configfs_root,
+            defer_lio_save=defer_lio_save,
         )
+        results.append(result)
+        if result.status in {"OK", "DRY_RUN"} and not is_dry_run:
+            # A successful refresh (including explicit force-refresh) replaces
+            # the clone snapshot, so any pending review hold and stale change
+            # report are obsolete.
+            mcc.clear_hold(clone_lv, state_base)
+            mcc.clear_report(clone_lv, state_base)
     return results
 
 
@@ -391,6 +449,32 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Check preconditions, LVM state, VM state, and iSCSI sessions without modifying anything",
     )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Refresh even if a change-review hold is active (explicit force-refresh)",
+    )
+    parser.add_argument(
+        "--discard",
+        action="store_true",
+        help=(
+            "Discard any change-review hold for the selected clones and refresh them, "
+            "disconnecting an active client first if needed"
+        ),
+    )
+    parser.add_argument(
+        "--disconnect-clients",
+        action="store_true",
+        help=(
+            "Disconnect active iSCSI clients from selected clones before refreshing "
+            "and re-enable serving afterwards (explicit force-refresh)"
+        ),
+    )
+    parser.add_argument(
+        "--state-dir",
+        default=str(mcc.state_dir()),
+        help=f"Clone change/hold state directory (default: {mcc.state_dir()})",
+    )
     return parser
 
 
@@ -401,6 +485,9 @@ def main(argv: list[str] | None = None) -> int:
     clones = tuple(c.strip() for c in args.clones.split(",") if c.strip())
     if not clones:
         parser.error("--clones must specify at least one LV name.")
+    invalid = [c for c in clones if not mcc.valid_clone_name(c)]
+    if invalid:
+        parser.error(f"Invalid clone LV name(s): {', '.join(invalid)}")
 
     cfg = RefreshConfig(
         vg=args.vg,
@@ -415,6 +502,10 @@ def main(argv: list[str] | None = None) -> int:
         max_pool_data_pct=args.max_pool_data_pct,
         max_pool_meta_pct=args.max_pool_meta_pct,
         dry_run=args.dry_run,
+        force=args.force,
+        discard=args.discard,
+        disconnect_clients=args.disconnect_clients or args.discard,
+        clone_state_dir=Path(args.state_dir),
     )
 
     lock = nc.ExclusiveLock(cfg.lock_file)
