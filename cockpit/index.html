@@ -185,6 +185,14 @@
                 </label>
                 <div id="master-iscsi-target" class="helper-text">-</div>
               </div>
+              <div class="master-expose-row">
+                <label class="toggle-switch">
+                  <input id="toggle-master-maintenance" type="checkbox">
+                  <span class="toggle-slider" aria-hidden="true"></span>
+                  <span>Maintenance mount on host</span>
+                </label>
+                <div id="master-maintenance-target" class="helper-text">-</div>
+              </div>
               <p id="master-detail" class="helper-text">-</p>
             </div>
           </article>
@@ -334,12 +342,13 @@
                   <th>LV Status</th>
                   <th>iSCSI Targets</th>
                   <th>Connected Sessions</th>
+                  <th>Maintenance Mount</th>
                   <th class="col-actions">Actions</th>
                 </tr>
               </thead>
               <tbody id="clones-tbody">
                 <tr>
-                  <td colspan="7" class="empty-cell">Loading clone status...</td>
+                  <td colspan="8" class="empty-cell">Loading clone status...</td>
                 </tr>
               </tbody>
             </table>

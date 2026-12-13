@@ -95,6 +95,19 @@ sudo ./refresh_clones.py --clones lv_game_pc1 --force --disconnect-clients
 sudo ./refresh_clones.py --clones lv_game_pc1 --discard   # Clear hold, disconnect, and refresh
 ```
 
+### Maintenance Mounts (`maintenance_mount.py` / Cockpit switches)
+Mount the master or one clone read-write on the host for direct file maintenance (inspect/copy/repair files from Linux), then unmount and restore serving:
+```bash
+sudo ./maintenance_mount.py mount --target master        # Mount vg_raid0/lv_game_master at /mnt/game_master
+sudo ./maintenance_mount.py mount --target lv_game_pc1   # Mount one clone at /mnt/game_pc1
+sudo ./maintenance_mount.py status                       # JSON: mounted/managed/stale state
+sudo ./maintenance_mount.py unmount --target lv_game_pc1 # Unmount, detach maps, restore iSCSI export
+```
+- In Cockpit, use the **Maintenance mount on host** switch on the master card and the per-clone switch in the **iSCSI Thin Clones** table. ON mounts, OFF unmounts and re-exposes.
+- Master mounting requires `tiny10` **STOPPED**; clone mounting requires **no connected client session**. The module refuses otherwise and holds the shared updater lock while switching.
+- Idle LIO/tgt exports are detached and recorded (WWN, ACL/MappedLUN, tgt SCSI ID/SN) so they are restored exactly on unmount. Updates, refreshes, scans, and VM starts are blocked while a maintenance mount is active.
+- Clone mountpoints default to `/mnt/game_<suffix>` (`NAS_MAINTENANCE_MOUNT_ROOT`); persistent restore state lives in `NAS_MAINTENANCE_STATE_DIR` (default `/var/lib/nas-game-updater/maintenance`).
+
 ### Review & Cherry-Pick Client Changes (`merge_clone_changes.py`)
 When a client changes game data inside its thin clone (voice packs, hotfixes, mods, etc.), enable review protection and scan the clone instead of letting the watcher discard it:
 ```bash
@@ -130,3 +143,5 @@ Defaults: `vg_raid0`, `lv_game_master`, `thinpool_game`, `lv_game_pc1..3`, `tiny
 Override via CLI flags (`--vg`, `--master-lv`, `--thinpool`, `--clones`, `--vm-name`, `--mount-dir`, `--hoyo-subdir`, `--steam-subdir`, `--run-as`), `EXTRA_ARGS` in `install_*.sh`, `/etc/default/nas-*`, or `.env` (for `NAS_RUN_AS_USER`, `STEAM_USER`, `STEAM_DOWNLOAD_STAGING`, `steamcmd/`, and Cockpit).
 
 Clone change review additionally honors `CLONE_CHANGE_HOLD_MIN` (default `30`), `MERGE_SCAN_ROOTS` (comma-separated clone-relative folders), and `NAS_CLONE_STATE_DIR` (default `/var/lib/nas-game-updater`).
+
+Host maintenance mounts additionally honor `NAS_MAINTENANCE_MOUNT_ROOT` (default `/mnt`, clone mountpoints become `/mnt/game_<suffix>`) and `NAS_MAINTENANCE_STATE_DIR` (default `/var/lib/nas-game-updater/maintenance`).

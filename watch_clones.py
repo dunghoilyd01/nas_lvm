@@ -48,6 +48,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import clone_serving as cs
+import maintenance_mount as mm
 import merge_clone_changes as mcc
 import nas_common as nc
 
@@ -82,6 +83,7 @@ class WatcherConfig:
     refresher_path: Path = REFRESHER_PATH
     python_bin: str = sys.executable
     clone_state_dir: Path = field(default_factory=mcc.state_dir)
+    maintenance_state_dir: Path = field(default_factory=mm.default_state_dir)
     hold_seconds: float = mcc.DEFAULT_HOLD_SECONDS
 
 
@@ -162,6 +164,8 @@ def trigger_clone_refresh(cfg: WatcherConfig, clone_lv: str) -> str:
         str(cfg.log_dir),
         "--state-dir",
         str(cfg.clone_state_dir),
+        "--maintenance-state-dir",
+        str(cfg.maintenance_state_dir),
     ]
     if cfg.dry_run:
         cmd.append("--dry-run")
@@ -233,6 +237,21 @@ class CloneDisconnectWatcher:
         outcomes: list[tuple[str, str]],
     ) -> None:
         """Clear any hold and invoke the refresher once, updating state/retry metadata."""
+        master_managed = mm.is_managed(
+            mm.MASTER_TARGET, self.cfg.vg, self.cfg.maintenance_state_dir
+        )
+        clone_managed = mm.is_managed(
+            clone_lv, self.cfg.vg, self.cfg.maintenance_state_dir
+        )
+        if master_managed or clone_managed:
+            st.state = "RETRY_WAIT"
+            st.next_retry_at = now + max(self.cfg.lock_retry_sec, 30.0)
+            target = "master" if master_managed else clone_lv
+            self.log(
+                f"[WATCH] {target} is maintenance-mounted on the host; "
+                f"deferring refresh for {clone_lv} until it is unmounted."
+            )
+            return
         mcc.clear_hold(clone_lv, self.cfg.clone_state_dir)
         st.hold_until = None
         outcome = self.refresh_fn(self.cfg, clone_lv)
@@ -471,6 +490,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=f"Clone change/hold state directory (default: {mcc.state_dir()})",
     )
     parser.add_argument(
+        "--maintenance-state-dir",
+        default=str(mm.default_state_dir()),
+        help=(
+            "Maintenance mount state directory; mounted clones are deferred "
+            f"(default: {mm.default_state_dir()})"
+        ),
+    )
+    parser.add_argument(
         "--hold-minutes",
         type=float,
         default=float(nc.parse_env_float(("CLONE_CHANGE_HOLD_MIN",), mcc.DEFAULT_HOLD_MINUTES)),
@@ -546,6 +573,7 @@ def resolve_watcher_config(
         lock_retry_sec=lock_retry_sec,
         dry_run=args.dry_run,
         clone_state_dir=Path(args.state_dir),
+        maintenance_state_dir=Path(args.maintenance_state_dir),
         hold_seconds=max(0.0, float(args.hold_minutes) * 60.0),
     )
 

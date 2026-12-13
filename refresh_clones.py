@@ -40,6 +40,7 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import clone_serving as cs
+import maintenance_mount as mm
 import merge_clone_changes as mcc
 import nas_common as nc
 
@@ -65,6 +66,7 @@ class RefreshConfig:
     discard: bool = False
     disconnect_clients: bool = False
     clone_state_dir: Path = field(default_factory=mcc.state_dir)
+    maintenance_state_dir: Path = field(default_factory=mm.default_state_dir)
 
     @property
     def master_dev_path(self) -> str:
@@ -217,9 +219,16 @@ def refresh_all_clones(
 ) -> list[nc.StepResult]:
     """Verify master is quiescent and independently refresh all idle clones in `cfg.clones`."""
     logger.log(f"=== [Clone Refresh] Refreshing LVM thin clones: {', '.join(cfg.clones)} ===")
+    state_base = _clone_state_dir(cfg)
+    maintenance_state = Path(
+        getattr(cfg, "maintenance_state_dir", mm.default_state_dir())
+    )
+    if mm.is_managed(mm.MASTER_TARGET, cfg.vg, maintenance_state):
+        detail = "Master maintenance mount active; unmount it before refreshing clones"
+        logger.log(f"[CLONE] SKIP all clones: {detail}.")
+        return [nc.StepResult(clone_lv, "SKIPPED", detail) for clone_lv in cfg.clones]
     cs.verify_master_quiescent(cfg, allow_dry_run_lio_open=allow_dry_run_lio_open)
 
-    state_base = _clone_state_dir(cfg)
     force = bool(getattr(cfg, "force", False))
     discard = bool(getattr(cfg, "discard", False))
     is_dry_run = bool(getattr(cfg, "dry_run", False))
@@ -229,6 +238,12 @@ def refresh_all_clones(
     total_clones = len(cfg.clones)
     for idx, clone_lv in enumerate(cfg.clones, start=1):
         logger.log(f"[PROGRESS] clones {idx}/{total_clones} lv={clone_lv}")
+
+        if mm.is_managed(clone_lv, cfg.vg, maintenance_state):
+            detail = "Clone maintenance mount active; unmount it before refreshing"
+            logger.log(f"[CLONE] SKIP {cfg.vg}/{clone_lv}: {detail}.")
+            results.append(nc.StepResult(clone_lv, "SKIPPED", detail))
+            continue
 
         if not force:
             if discard:
@@ -475,6 +490,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=str(mcc.state_dir()),
         help=f"Clone change/hold state directory (default: {mcc.state_dir()})",
     )
+    parser.add_argument(
+        "--maintenance-state-dir",
+        default=str(mm.default_state_dir()),
+        help=(
+            "Maintenance mount state directory; managed clones/master are skipped "
+            f"(default: {mm.default_state_dir()})"
+        ),
+    )
     return parser
 
 
@@ -506,6 +529,7 @@ def main(argv: list[str] | None = None) -> int:
         discard=args.discard,
         disconnect_clients=args.disconnect_clients or args.discard,
         clone_state_dir=Path(args.state_dir),
+        maintenance_state_dir=Path(args.maintenance_state_dir),
     )
 
     lock = nc.ExclusiveLock(cfg.lock_file)

@@ -92,6 +92,7 @@ class TestCockpitApi(unittest.TestCase):
             run_as_user="nasuser",
             python_bin=sys.executable,
             clone_state_dir=self.tmp_path / "clone-state",
+            maintenance_state_dir=self.tmp_path / "maintenance-state",
         )
 
     def tearDown(self) -> None:
@@ -106,6 +107,7 @@ class TestCockpitApi(unittest.TestCase):
             "NAS_LOG_DIR": str(self.log_dir),
             "NAS_MOUNT_DIR": str(self.paths.mount_dir),
             "NAS_CLONE_STATE_DIR": str(self.paths.clone_state_dir),
+            "NAS_MAINTENANCE_STATE_DIR": str(self.paths.maintenance_state_dir),
             "NAS_RUN_AS_USER": "nasuser",
             "NAS_ENV_FILE": "",
         }
@@ -691,6 +693,64 @@ class TestCockpitApi(unittest.TestCase):
         self.assertEqual(rc_r, 0)
         self.assertFalse(p_r["ok"])
         self.assertEqual(p_r["code"], "LOCK_BUSY")
+
+    def test_maintenance_mount_command_and_guard(self) -> None:
+        calls: list[tuple[str, str, bool]] = []
+
+        def fake_mount(target, cfg, _logger):
+            calls.append(("mount", target, cfg.read_only))
+            return {"changed": True, "message": f"Mounted {target}"}
+
+        def fake_unmount(target, cfg, _logger):
+            calls.append(("unmount", target, cfg.read_only))
+            return {"changed": True, "message": f"Unmounted {target}"}
+
+        with (
+            patch.object(api.mm, "mount_target", side_effect=fake_mount),
+            patch.object(api.mm, "unmount_target", side_effect=fake_unmount),
+            patch.object(api.mm, "collect_status", return_value={"master": {}, "clones": []}),
+        ):
+            rc, payload = self._run_cli(
+                ["maintenance-mount", "--target", "master", "--enabled", "true"]
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["action"], "mount")
+            self.assertEqual(payload["kind"], "master")
+            self.assertEqual(payload["mount"]["message"], "Mounted master")
+
+            rc, payload = self._run_cli(
+                ["maintenance-mount", "--target", "lv_game_pc2", "--enabled", "false"]
+            )
+            self.assertEqual(rc, 0)
+            self.assertEqual(payload["action"], "unmount")
+            self.assertEqual(payload["target"], "lv_game_pc2")
+            self.assertEqual(payload["kind"], "clone")
+        self.assertEqual(
+            calls, [("mount", "master", False), ("unmount", "lv_game_pc2", False)]
+        )
+
+        # Invalid targets are rejected before touching the host.
+        rc, payload = self._run_cli(
+            ["--cockpit", "maintenance-mount", "--target", "vg/lv", "--enabled", "true"]
+        )
+        self.assertEqual(rc, 0)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["code"], "VALIDATION_ERROR")
+
+        # Active maintenance state blocks update/refresh/scan launches.
+        self.paths.maintenance_state_dir.mkdir(parents=True, exist_ok=True)
+        (self.paths.maintenance_state_dir / "master.json").write_text(
+            json.dumps({"version": 1, "vg": "vg_raid0", "lv": "lv_game_master"}),
+            encoding="utf-8",
+        )
+        rc, payload = self._run_cli(["--cockpit", "force-update"])
+        self.assertEqual(rc, 0)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["code"], "MAINTENANCE_MOUNTED")
+        rc, payload = self._run_cli(["--cockpit", "force-refresh"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(payload["code"], "MAINTENANCE_MOUNTED")
 
     def test_clone_changes_commands_state_and_launch_units(self) -> None:
         recorded: list[list[str]] = []
@@ -1545,6 +1605,7 @@ class TestCockpitApi(unittest.TestCase):
             run_as_user="nasuser",
             python_bin=sys.executable,
             clone_state_dir=self.tmp_path / "clone-state",
+            maintenance_state_dir=self.tmp_path / "maintenance-state",
             vm_status_log=serial_log,
         )
 

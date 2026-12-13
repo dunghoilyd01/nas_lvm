@@ -183,6 +183,7 @@
             "master-quiescent-badge", "master-lv-name", "master-lv-attr",
             "master-vm-badge", "master-mount-status", "master-detail",
             "master-iscsi-badge", "master-iscsi-target", "toggle-master-expose",
+            "toggle-master-maintenance", "master-maintenance-target",
             "pool-name", "pool-data-text", "pool-data-progress",
             "pool-meta-text", "pool-meta-progress", "pool-limit-note",
             "watcher-card-active-badge", "watcher-card-enabled-badge",
@@ -795,6 +796,7 @@
         }
         dom["master-detail"].textContent = m.detail || "";
         renderMasterIscsiControls(st);
+        renderMasterMaintenanceControl(st);
 
         // Thinpool card
         const tp = st.thinpool;
@@ -855,7 +857,7 @@
         // Clones table
         dom["btn-clones-force-refresh"].disabled = !canEdit || busy;
         dom["btn-clones-dry-refresh"].disabled = !canEdit || busy;
-        renderClonesTable(st.clones || [], canEdit, busy);
+        renderClonesTable(st, canEdit, busy);
     }
 
     function updateProgressMeter(progressEl, textEl, pct, limitPct) {
@@ -871,12 +873,19 @@
         textEl.textContent = `${val.toFixed(2)}%`;
     }
 
-    function renderClonesTable(clones, canEdit, busy) {
+    function renderClonesTable(st, canEdit, busy) {
         const tbody = dom["clones-tbody"];
+        const clones = (st && st.clones) || [];
+        const maintenanceByClone = Object.create(null);
+        for (const entry of ((st && st.maintenance_mounts) || {}).clones || []) {
+            if (entry && entry.target) {
+                maintenanceByClone[entry.target] = entry;
+            }
+        }
         if (!clones.length) {
             const tr = document.createElement("tr");
             const td = document.createElement("td");
-            td.colSpan = 7;
+            td.colSpan = 8;
             td.className = "empty-cell";
             td.textContent = "No clones configured.";
             tr.replaceChildren(td);
@@ -941,6 +950,38 @@
                 tdSessions.className = "muted";
             }
             tr.appendChild(tdSessions);
+
+            const maint = maintenanceByClone[clone.clone_lv] || {};
+            const tdMount = document.createElement("td");
+            const mountToggle = document.createElement("label");
+            mountToggle.className = "toggle-switch toggle-switch-sm";
+            const mountInput = document.createElement("input");
+            mountInput.type = "checkbox";
+            mountInput.checked = Boolean(maint.mounted || maint.managed);
+            mountInput.disabled =
+                !canEdit ||
+                busy ||
+                (!mountInput.checked && !maint.can_mount);
+            const mountSlider = document.createElement("span");
+            mountSlider.className = "toggle-slider";
+            mountSlider.setAttribute("aria-hidden", "true");
+            mountToggle.append(mountInput, mountSlider);
+            const mountReason = mountInput.checked
+                ? `Unmount ${clone.vg}/${clone.clone_lv} from ${maint.mount_dir || "the host"} and restore its iSCSI export`
+                : maint.reason || `Mount ${clone.vg}/${clone.clone_lv} on the host for maintenance`;
+            mountInput.title = !canEdit
+                ? "Enable Administrative Access in Cockpit to change the maintenance mount"
+                : mountReason;
+            mountToggle.title = mountInput.title;
+            mountInput.setAttribute(
+                "aria-label",
+                `Maintenance mount for ${clone.clone_lv}`
+            );
+            mountInput.addEventListener("change", () => {
+                handleMaintenanceMountToggle(clone.clone_lv, mountInput);
+            });
+            tdMount.appendChild(mountToggle);
+            tr.appendChild(tdMount);
 
             const tdAct = document.createElement("td");
             tdAct.className = "col-actions";
@@ -1869,6 +1910,43 @@
             if (toggleEl.parentElement) {
                 toggleEl.parentElement.title = reason;
             }
+        }
+    }
+
+    function renderMasterMaintenanceControl(st) {
+        const maint = ((st && st.maintenance_mounts) || {}).master || {};
+        const cb = dom["toggle-master-maintenance"];
+        if (!cb) {
+            return;
+        }
+        const canEdit = hasAdminAccess();
+        const busy =
+            state.busyAction ||
+            isJobRunning() ||
+            state.gamesScanning ||
+            state.cloneChangesBusy;
+        const active = Boolean(maint.mounted || maint.managed);
+        cb.checked = active;
+        cb.disabled = !canEdit || busy || (!active && !maint.can_mount);
+
+        let note = maint.reason || "";
+        if (maint.mounted) {
+            note = `Mounted at ${maint.mount_dir}${maint.read_only ? " (ro)" : " (rw)"}`;
+        } else if (maint.managed) {
+            note = "Stored export state found; switch OFF to restore it";
+        } else if (!maint.can_mount && maint.reason) {
+            note = maint.reason;
+        }
+        dom["master-maintenance-target"].textContent = note || "-";
+
+        const reason = active
+            ? `Unmount lv_game_master from ${maint.mount_dir || "the host"} and restore its iSCSI export`
+            : maint.reason || "Mount lv_game_master on the host for maintenance";
+        cb.title = !canEdit
+            ? "Enable Administrative Access in Cockpit to change the maintenance mount"
+            : reason;
+        if (cb.parentElement) {
+            cb.parentElement.title = cb.title;
         }
     }
 
@@ -3693,6 +3771,36 @@
         );
     }
 
+    function handleMaintenanceMountToggle(target, cb) {
+        const want = Boolean(cb.checked);
+        // Revert immediately; the next status refresh reflects the real state.
+        cb.checked = !want;
+        const label =
+            target === "master"
+                ? "Master maintenance mount"
+                : `Maintenance mount ${target}`;
+        runMutatingAction(
+            label,
+            [
+                "maintenance-mount",
+                "--target",
+                target,
+                "--enabled",
+                want ? "true" : "false",
+            ],
+            (payload) => {
+                const mount = (payload && payload.mount) || {};
+                showToast(
+                    mount.message ||
+                        (want
+                            ? "Maintenance mount enabled."
+                            : "Maintenance mount disabled."),
+                    "ok"
+                );
+            }
+        );
+    }
+
     function getScheduleTargetInfo(st, target) {
         const sched = (st && st.schedule) || {};
         const targets = sched.targets || {};
@@ -4833,6 +4941,10 @@
                 handleMasterExposeToggle(toggleEl);
             });
         }
+
+        dom["toggle-master-maintenance"].addEventListener("change", () => {
+            handleMaintenanceMountToggle("master", dom["toggle-master-maintenance"]);
+        });
 
         // Shared post-operation clone refresh toggle across Steam, HoYo, VM tabs
         for (const cb of [

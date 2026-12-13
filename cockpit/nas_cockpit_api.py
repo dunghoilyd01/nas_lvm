@@ -40,6 +40,7 @@ from hoyo_nas.api import REGIONS as HOYO_REGIONS, HoyoApiClient, HoyoApiError
 from hoyo_nas.engine import HoyoNasEngine
 from hoyo_nas import scanner as hoyo_scanner
 import manage_games as mg
+import maintenance_mount as mm
 import merge_clone_changes as mcc
 import nas_common as nc
 import steam_store
@@ -150,6 +151,7 @@ class ApiPaths:
     run_as_user: str
     python_bin: str
     clone_state_dir: Path = Path(str(mcc.DEFAULT_STATE_DIR))
+    maintenance_state_dir: Path = Path(str(mm.DEFAULT_STATE_DIR))
     master_lio_backup: Path = cs.DEFAULT_MASTER_LIO_BACKUP_FILE
     vm_status_log: Path = Path("/tmp/fco_vm_status.log")
     progress_file: Path | None = None
@@ -187,6 +189,11 @@ class ApiPaths:
             clone_state_dir=Path(
                 nc.resolve_env_value(
                     "NAS_CLONE_STATE_DIR", str(mcc.DEFAULT_STATE_DIR)
+                )
+            ),
+            maintenance_state_dir=Path(
+                nc.resolve_env_value(
+                    "NAS_MAINTENANCE_STATE_DIR", str(mm.DEFAULT_STATE_DIR)
                 )
             ),
             master_lio_backup=Path(
@@ -718,6 +725,19 @@ def _check_busy_or_raise(paths: ApiPaths, units: dict[str, dict[str, Any]]) -> N
 # ---------------------------------------------------------------------------
 
 
+def _maintenance_guard(paths: ApiPaths, action_label: str) -> None:
+    managed = mm.managed_targets(
+        paths.vg, _configured_clones(paths), paths.maintenance_state_dir
+    )
+    if managed:
+        labels = ", ".join("master" if t == mm.MASTER_TARGET else t for t in managed)
+        raise ApiError(
+            "MAINTENANCE_MOUNTED",
+            f"Cannot {action_label} while maintenance mount(s) are active: {labels}.",
+            "Switch the maintenance mount switch OFF for each target first.",
+        )
+
+
 def _safe_get_lv_info(vg: str, lv: str, warnings: list[str]) -> nc.LvInfo | None:
     try:
         return nc.get_lv_info(vg, lv)
@@ -1005,6 +1025,64 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
             c: cs.CloneServingStatus(clone_lv=c, vg=paths.vg) for c in clones
         }
 
+    maintenance_cfg = _maintenance_config(paths)
+    try:
+        maintenance_mounts = mm.collect_status(maintenance_cfg)
+    except (OSError, subprocess.TimeoutExpired, mm.MaintenanceMountError) as exc:
+        config_warnings.append(f"Unable to read maintenance mount state: {exc}")
+        maintenance_mounts = {"state_dir": str(paths.maintenance_state_dir), "master": None, "clones": []}
+
+    master_mount = maintenance_mounts.get("master") or {}
+    if master_mount.get("mounted") or master_mount.get("managed"):
+        master_mount["can_mount"] = bool(master_mount.get("mounted"))
+        master_mount["reason"] = (
+            "Unmount the maintenance volume to release it"
+            if master_mount.get("mounted")
+            else "A stale maintenance state will be repaired automatically"
+        )
+    elif master_info is None:
+        master_mount["can_mount"] = False
+        master_mount["reason"] = "Master LV is missing"
+    elif vm_state != "STOPPED":
+        master_mount["can_mount"] = False
+        master_mount["reason"] = f"Stop VM '{paths.vm_name}' before mounting the master"
+    elif host_mounted:
+        master_mount["can_mount"] = False
+        master_mount["reason"] = f"{paths.mount_dir} is already mounted by another process"
+    elif master_iscsi.get("active_sessions"):
+        master_mount["can_mount"] = False
+        master_mount["reason"] = "Disconnect the active master iSCSI client first"
+    else:
+        master_mount["can_mount"] = True
+        master_mount["reason"] = "Mount lv_game_master on the host for maintenance"
+    maintenance_mounts["master"] = master_mount
+
+    clone_mounts_by_lv = {
+        entry.get("target"): entry for entry in maintenance_mounts.get("clones") or []
+    }
+    for clone_lv in clones:
+        entry = clone_mounts_by_lv.get(clone_lv) or {}
+        st = clone_statuses.get(clone_lv)
+        if entry.get("mounted") or entry.get("managed"):
+            entry["can_mount"] = bool(entry.get("mounted"))
+            entry["reason"] = (
+                "Unmount to release the clone"
+                if entry.get("mounted")
+                else "A stale maintenance state will be repaired automatically"
+            )
+        elif st is None or not st.lv_exists:
+            entry["can_mount"] = False
+            entry["reason"] = "Clone LV is missing"
+        elif st.active_sessions or st.state == cs.CLONE_STATE_ACTIVE:
+            entry["can_mount"] = False
+            entry["reason"] = "Disconnect the client before mounting the clone"
+        else:
+            entry["can_mount"] = True
+            entry["reason"] = "Mount this clone on the host for maintenance"
+        entry["target"] = clone_lv
+        clone_mounts_by_lv[clone_lv] = entry
+    maintenance_mounts["clones"] = [clone_mounts_by_lv[c] for c in clones]
+
     legacy_timer_unit = units[LEGACY_TIMER_UNIT]
     legacy_timer_installed = bool(legacy_timer_unit["installed"])
     if legacy_timer_installed:
@@ -1120,6 +1198,7 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
             "detail": master_detail,
             "iscsi": master_iscsi,
         },
+        "maintenance_mounts": maintenance_mounts,
         "clones": [
             (
                 clone_statuses[c]
@@ -1571,6 +1650,7 @@ def cmd_force_update(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any
 
     units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
     _check_busy_or_raise(paths, units)
+    _maintenance_guard(paths, "start a game update run")
 
     if not shutil.which("systemd-run"):
         raise ApiError(
@@ -1675,6 +1755,7 @@ def _launch_refresh_unit(
 ) -> dict[str, Any]:
     units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
     _check_busy_or_raise(paths, units)
+    _maintenance_guard(paths, "refresh thin clones")
 
     if not shutil.which("systemd-run"):
         raise ApiError(
@@ -1712,6 +1793,8 @@ def _launch_refresh_unit(
         str(paths.log_dir),
         "--state-dir",
         str(paths.clone_state_dir),
+        "--maintenance-state-dir",
+        str(paths.maintenance_state_dir),
         "--vg",
         paths.vg,
         "--master-lv",
@@ -1884,6 +1967,7 @@ def _launch_clone_changes_unit(
 
     units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
     _check_busy_or_raise(paths, units)
+    _maintenance_guard(paths, f"{action} clone changes")
 
     if not shutil.which("systemd-run"):
         raise ApiError(
@@ -2037,6 +2121,20 @@ def _configured_clones(paths: ApiPaths) -> tuple[str, ...]:
         except ApiError:
             pass
     return nc.DEFAULT_CLONES
+
+
+def _maintenance_config(paths: ApiPaths) -> mm.MaintenanceConfig:
+    return mm.MaintenanceConfig(
+        vg=paths.vg,
+        master_lv=paths.master_lv,
+        clones=_configured_clones(paths),
+        master_mount_dir=paths.mount_dir,
+        clone_mount_root=mm.default_clone_mount_root(),
+        vm_name=paths.vm_name,
+        run_as_user=paths.run_as_user,
+        lock_file=paths.lock_file,
+        state_dir=paths.maintenance_state_dir,
+    )
 
 
 def cmd_search_steam(query: str) -> dict[str, Any]:
@@ -2327,6 +2425,7 @@ def cmd_scan_games(paths: ApiPaths, raw_regions: str) -> dict[str, Any]:
 
     units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
     _check_busy_or_raise(paths, units)
+    _maintenance_guard(paths, "scan installed games on the master volume")
 
     lock = nc.ExclusiveLock(paths.lock_file)
     if not lock.acquire():
@@ -2408,6 +2507,7 @@ def _launch_manage_games(
 
     units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
     _check_busy_or_raise(paths, units)
+    _maintenance_guard(paths, action_label)
 
     if not shutil.which("systemd-run"):
         raise ApiError(
@@ -2719,6 +2819,52 @@ def cmd_cancel_job(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def cmd_maintenance_mount(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    require_privileged("mount or unmount a maintenance volume")
+    try:
+        enabled = nc.parse_bool_flag(args.enabled, name="enabled")
+    except ValueError as exc:
+        raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+
+    cfg = _maintenance_config(paths)
+    try:
+        target_lv, kind = mm.resolve_target(args.target, cfg)
+    except mm.MaintenanceMountError as exc:
+        raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+
+    logger = _NullLogger(paths.log_dir)
+    try:
+        if enabled:
+            result = mm.mount_target(args.target, cfg, logger)
+        else:
+            result = mm.unmount_target(args.target, cfg, logger)
+    except mm.MaintenanceMountBusy as exc:
+        raise ApiError(
+            "LOCK_BUSY",
+            str(exc),
+            "Wait for the current operation to finish.",
+        ) from exc
+    except mm.MaintenanceMountError as exc:
+        raise ApiError(
+            "MAINTENANCE_MOUNT_FAILED",
+            str(exc),
+            "Check the host logs and `journalctl -u nas-game-updater-*` for details.",
+        ) from exc
+
+    try:
+        mounts = mm.collect_status(cfg)
+    except (OSError, subprocess.TimeoutExpired, mm.MaintenanceMountError):
+        mounts = None
+    return {
+        "ok": True,
+        "action": "mount" if enabled else "unmount",
+        "target": mm.MASTER_TARGET if kind == mm.MASTER_TARGET else target_lv,
+        "kind": kind,
+        "mount": result,
+        "mounts": mounts,
+    }
+
+
 def cmd_set_master_expose(paths: ApiPaths, expose_raw: str) -> dict[str, Any]:
     try:
         want_expose = nc.parse_bool_flag(expose_raw, name="expose")
@@ -2726,6 +2872,13 @@ def cmd_set_master_expose(paths: ApiPaths, expose_raw: str) -> dict[str, Any]:
         raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
 
     require_privileged("change master LV iSCSI exposure")
+
+    if mm.is_managed(mm.MASTER_TARGET, paths.vg, paths.maintenance_state_dir):
+        raise ApiError(
+            "MAINTENANCE_MOUNTED",
+            "The master volume is currently maintenance-mounted on the host.",
+            "Switch the master maintenance mount OFF before changing iSCSI exposure.",
+        )
 
     units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
     _check_busy_or_raise(paths, units)
@@ -2978,6 +3131,12 @@ def cmd_vm_power(paths: ApiPaths, action: str) -> dict[str, Any]:
                     "vm_state": "RUNNING",
                     "message": f"VM '{paths.vm_name}' is already running.",
                 }
+            if mm.is_managed(mm.MASTER_TARGET, paths.vg, paths.maintenance_state_dir):
+                raise ApiError(
+                    "MAINTENANCE_MOUNTED",
+                    "The master volume is maintenance-mounted on the host.",
+                    "Switch the master maintenance mount OFF before starting the VM.",
+                )
             clones = _configured_clones(paths)
             serving_cfg = cs.ServingConfig(
                 vg=paths.vg,
@@ -3393,6 +3552,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="true to expose saved LIO target for lv_game_master, false to unexpose",
     )
 
+    p_maint = subparsers.add_parser(
+        "maintenance-mount",
+        help="Mount or unmount the master/clone on the host for maintenance",
+    )
+    p_maint.add_argument(
+        "--target",
+        required=True,
+        help="master (or lv_game_master) or a clone LV name",
+    )
+    p_maint.add_argument(
+        "--enabled",
+        required=True,
+        help="true to mount, false to unmount and restore exports",
+    )
+
     p_vm_pwr = subparsers.add_parser(
         "vm-power",
         help="Start, gracefully stop, or force-stop the Windows Updater VM (tiny10)",
@@ -3487,6 +3661,8 @@ def dispatch(args: argparse.Namespace, paths: ApiPaths) -> dict[str, Any]:
         return cmd_cancel_job(paths, args)
     if cmd == "set-master-expose":
         return cmd_set_master_expose(paths, args.expose)
+    if cmd == "maintenance-mount":
+        return cmd_maintenance_mount(paths, args)
     if cmd == "vm-power":
         return cmd_vm_power(paths, args.action)
     if cmd == "read-vm-log":

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from contextlib import redirect_stdout
 import io
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -385,6 +386,51 @@ class TestRefreshClones(unittest.TestCase):
             events,
             ["disconnect-enter", "lease-enter", "lease-exit", "disconnect-exit"],
         )
+
+    def test_refresh_all_clones_skips_master_and_clone_maintenance_mounts(self) -> None:
+        maintenance_dir = self.tmp_path / "maintenance"
+        maintenance_dir.mkdir()
+        cfg = rc_mod.RefreshConfig(
+            clones=("lv_game_pc1", "lv_game_pc2"),
+            log_dir=self.tmp_path / "logs",
+            maintenance_state_dir=maintenance_dir,
+        )
+
+        # Master maintenance mount blocks the whole refresh without touching exports.
+        (maintenance_dir / "master.json").write_text(
+            json.dumps({"version": 1, "vg": "vg_raid0", "lv": "lv_game_master"}),
+            encoding="utf-8",
+        )
+        with (
+            patch.object(cs, "verify_master_quiescent") as verify_master,
+            patch.object(rc_mod, "refresh_single_clone") as refresh_one,
+        ):
+            results = rc_mod.refresh_all_clones(cfg, self.logger)
+        self.assertEqual([r.status for r in results], ["SKIPPED", "SKIPPED"])
+        self.assertIn("Master maintenance mount active", results[0].detail)
+        verify_master.assert_not_called()
+        refresh_one.assert_not_called()
+
+        # Only the mounted clone is skipped; other clones still refresh.
+        (maintenance_dir / "master.json").unlink()
+        (maintenance_dir / "lv_game_pc1.json").write_text(
+            json.dumps({"version": 1, "vg": "vg_raid0", "lv": "lv_game_pc1"}),
+            encoding="utf-8",
+        )
+        seen: list[str] = []
+
+        def fake_refresh(_cfg, clone_lv, _logger, **_kwargs):
+            seen.append(clone_lv)
+            return nc.StepResult(clone_lv, "OK", "")
+
+        with (
+            patch.object(cs, "verify_master_quiescent"),
+            patch.object(rc_mod, "refresh_single_clone", side_effect=fake_refresh),
+        ):
+            results = rc_mod.refresh_all_clones(cfg, self.logger)
+        self.assertEqual([r.status for r in results], ["SKIPPED", "OK"])
+        self.assertIn("Clone maintenance mount active", results[0].detail)
+        self.assertEqual(seen, ["lv_game_pc2"])
 
     def test_cli_parses_force_discard_and_disconnect_flags(self) -> None:
         parser = rc_mod.build_arg_parser()

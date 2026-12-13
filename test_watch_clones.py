@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import os
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -33,6 +34,7 @@ class WatcherStateMachineTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.state_dir = Path(self.tmp.name) / "clone-state"
+        self.maintenance_state_dir = Path(self.tmp.name) / "maintenance-state"
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
@@ -44,6 +46,7 @@ class WatcherStateMachineTests(unittest.TestCase):
             debounce_sec=debounce,
             lock_retry_sec=retry,
             clone_state_dir=self.state_dir,
+            maintenance_state_dir=self.maintenance_state_dir,
             hold_seconds=1800.0,
         )
 
@@ -379,6 +382,75 @@ class WatcherStateMachineTests(unittest.TestCase):
             clock.advance(1800.0)
             self.assertEqual(watcher.step(), [("lv_game_pc1", "OK")])
             self.assertEqual(refreshes, ["lv_game_pc1", "lv_game_pc1"])
+
+    def test_maintenance_mount_defers_refresh_without_clearing_hold(self) -> None:
+        clock = FakeClock()
+        cfg = self._make_cfg(clones=("lv_game_pc1",), debounce=5.0, retry=15.0)
+        current = {"lv_game_pc1": ["iqn.pc1/tpg1 (dynamic:iqn.win1)"]}
+        refreshes: list[str] = []
+
+        self.maintenance_state_dir.mkdir(parents=True)
+        (self.maintenance_state_dir / "lv_game_pc1.json").write_text(
+            json.dumps({"version": 1, "vg": "vg_raid0", "lv": "lv_game_pc1"}),
+            encoding="utf-8",
+        )
+
+        watcher = wc.CloneDisconnectWatcher(
+            cfg,
+            query_fn=lambda _c: dict(current),
+            refresh_fn=lambda _c, lv: (refreshes.append(lv) or "OK"),
+            clock_fn=clock,
+            logger_fn=lambda _m: None,
+        )
+
+        with mock.patch.object(mcc, "_now", clock):
+            watcher.step()
+            current["lv_game_pc1"] = []
+            mcc.ensure_hold("lv_game_pc1", 1800.0, base=self.state_dir)
+            clock.advance(2.0)
+            watcher.step()
+            clock.advance(5.0)
+            watcher.step()
+        self.assertEqual(watcher.states["lv_game_pc1"].state, "RETRY_WAIT")
+        self.assertEqual(refreshes, [])
+        self.assertTrue(
+            mcc.get_hold("lv_game_pc1", self.state_dir, now=clock.now)["active"]
+        )
+
+        # Unmounting clears the deferral; the next retry refreshes normally.
+        (self.maintenance_state_dir / "lv_game_pc1.json").unlink()
+        clock.advance(40.0)
+        self.assertEqual(watcher.step(), [("lv_game_pc1", "OK")])
+        self.assertEqual(refreshes, ["lv_game_pc1"])
+
+    def test_master_maintenance_mount_defers_all_clone_refreshes(self) -> None:
+        clock = FakeClock()
+        cfg = self._make_cfg(clones=("lv_game_pc1",), debounce=5.0, retry=15.0)
+        current = {"lv_game_pc1": ["iqn.pc1/tpg1 (dynamic:iqn.win1)"]}
+        refreshes: list[str] = []
+
+        self.maintenance_state_dir.mkdir(parents=True)
+        (self.maintenance_state_dir / "master.json").write_text(
+            json.dumps({"version": 1, "vg": "vg_raid0", "lv": "lv_game_master"}),
+            encoding="utf-8",
+        )
+
+        watcher = wc.CloneDisconnectWatcher(
+            cfg,
+            query_fn=lambda _c: dict(current),
+            refresh_fn=lambda _c, lv: (refreshes.append(lv) or "OK"),
+            clock_fn=clock,
+            logger_fn=lambda _m: None,
+        )
+
+        watcher.step()
+        current["lv_game_pc1"] = []
+        clock.advance(2.0)
+        watcher.step()
+        clock.advance(5.0)
+        watcher.step()
+        self.assertEqual(watcher.states["lv_game_pc1"].state, "RETRY_WAIT")
+        self.assertEqual(refreshes, [])
 
     def test_disabling_protection_during_hold_refreshes_immediately(self) -> None:
         clock = FakeClock()
