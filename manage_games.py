@@ -465,8 +465,8 @@ def select_steam_language_interactive(
     """
     Let the user pick a depot language for games that split content by language.
 
-    Returns the chosen language, or "" to let the updater auto-pick a depot the
-    Steam account actually owns (recommended when the account is region-locked).
+    Returns the chosen language (English when the prompt is left blank), or ""
+    for "auto" to let the updater pick a depot the Steam account actually owns.
     """
     if info is None:
         info = fetch_steam_branches_best_effort(appid, cfg=cfg)
@@ -536,12 +536,14 @@ def select_steam_language_interactive(
         print(f"  {idx}) {_format_steam_language_label(lang):<24}{suffix}")
 
     hint = (
-        "blank = auto: pick a depot licensed to your account"
+        "blank = English by default; 'auto' = pick a depot licensed to your account"
         if requires_language
-        else "blank = keep the default language"
+        else "blank = English by default; 'auto' = keep the default language"
     )
     raw = prompt_input(f"Select depot language ({hint}): ", "").strip().lower()
-    if not raw or raw in ("a", "auto"):
+    if not raw:
+        return "english" if "english" in by_language else str(ordered[0]["language"])
+    if raw in ("a", "auto"):
         return ""
     if raw.isdigit():
         num = int(raw)

@@ -838,7 +838,8 @@
         return STEAM_LANGUAGE_LABELS[norm] || norm;
     }
 
-    function buildSteamLanguageChoices(data, currentLang) {
+    function buildSteamLanguageChoices(data, currentLang, settings) {
+        const opts = settings || {};
         const source = data || {};
         const requiresLang = Boolean(source.requires_language);
         const depots = Array.isArray(source.language_depots)
@@ -885,7 +886,14 @@
             }
         }
         const requested = String(currentLang || "").trim().toLowerCase();
-        const value = requested && languages.includes(requested) ? requested : "";
+        let value = "";
+        if (requested && languages.includes(requested)) {
+            value = requested;
+        } else if (!opts.hasSelection && show) {
+            // Default to English for language-gated games so the explicit
+            // selection is predictable; Auto remains available as an opt-in.
+            value = languages.includes("english") ? "english" : (languages[0] || "");
+        }
         return {
             show,
             requiresLang,
@@ -893,8 +901,8 @@
             options,
             value,
             hint: requiresLang
-                ? "This game ships one depot per language. Auto picks a depot your Steam account owns; choose a language to override."
-                : "Optional: choose a specific depot language if needed.",
+                ? "This game ships one depot per language. Defaults to English; choose Auto to let the launcher pick a depot your account owns."
+                : "Optional: choose a specific depot language (default: English).",
         };
     }
 

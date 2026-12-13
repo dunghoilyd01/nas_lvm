@@ -406,7 +406,7 @@ test("validateSteamLanguage, buildJobProgressModel, and row state classification
     );
 });
 
-test("buildSteamLanguageChoices lists real language depots and defaults to auto", () => {
+test("buildSteamLanguageChoices lists real language depots and defaults to English", () => {
     const model = H.buildSteamLanguageChoices({
         requires_language: true,
         languages: ["english", "japanese"],
@@ -416,7 +416,7 @@ test("buildSteamLanguageChoices lists real language depots and defaults to auto"
         ],
     }, "");
     assert.equal(model.show, true);
-    assert.equal(model.value, "");
+    assert.equal(model.value, "english");
     assert.equal(model.options.length, 3);
     assert.equal(model.options[0].value, "");
     assert.match(model.options[0].label, /licensed to this account/i);
@@ -431,6 +431,14 @@ test("buildSteamLanguageChoices lists real language depots and defaults to auto"
             { language: "japanese", depot: "4125934", size: 1 },
         ],
     }, "JAPANESE").value, "japanese");
+    // An explicit "Auto" choice is preserved across re-renders.
+    assert.equal(H.buildSteamLanguageChoices({
+        requires_language: true,
+        language_depots: [
+            { language: "english", depot: "4125931", size: 1 },
+            { language: "japanese", depot: "4125934", size: 1 },
+        ],
+    }, "", { hasSelection: true }).value, "");
 });
 
 test("buildSteamLanguageChoices hides the picker when there are no language depots", () => {

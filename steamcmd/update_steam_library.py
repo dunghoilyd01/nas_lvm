@@ -3099,6 +3099,23 @@ def _licensed_depot_languages(
     return tuple(languages)
 
 
+def _installed_base_depot_languages(
+    info: RemoteAppInfo | None,
+    installed_depots: frozenset[str],
+) -> tuple[str, ...]:
+    """Return the language tags of base depots present in `installed_depots`."""
+    if info is None or not installed_depots:
+        return ()
+    languages: list[str] = []
+    for depot_id, meta in info.platform_depots.items():
+        if meta.get("dlcappid"):
+            continue
+        lang = str(meta.get("language") or "").strip().lower()
+        if lang and depot_id in installed_depots and lang not in languages:
+            languages.append(lang)
+    return tuple(languages)
+
+
 def extract_language_depots(info: RemoteAppInfo | None) -> list[dict[str, Any]]:
     """
     Return one entry per base platform depot that carries a language tag.
@@ -3233,11 +3250,19 @@ def update_outdated_apps(
                 entry.had_manifest_before
                 and _item_missing_expected_content(entry, entry.app)
             )
+            target_lang = (entry.app.target_language or "").strip().lower()
+            language_switch = bool(
+                entry.had_manifest_before
+                and target_lang
+                and (entry.app.language or "").strip().lower() != target_lang
+            )
             script.extend(
                 _build_item_runscript_lines(
                     entry,
                     steam_user,
-                    validate=bool(use_validate or repair_empty_manifest),
+                    # SteamCMD often reports "already up to date" and keeps the
+                    # old language depot unless validate is passed.
+                    validate=bool(use_validate or repair_empty_manifest or language_switch),
                 )
             )
         script.append("quit")
@@ -3251,6 +3276,7 @@ def update_outdated_apps(
     login_err: str | None = None
     license_states: dict[str, str] = {}
     license_blocked_appids: set[str] = set()
+    explicit_language_blocked: dict[str, tuple[str, tuple[str, ...]]] = {}
     redact_patterns: list[str] = []
     for item in outdated:
         if item.app.beta_password:
@@ -3339,8 +3365,7 @@ def update_outdated_apps(
                 language_switched = False
                 # Region-split apps (e.g. AppID 4125930) publish one depot per language and
                 # only grant the depot for the account's region package. Asking SteamCMD for
-                # an unlicensed language silently installs 0 depots, so switch to a language
-                # the account actually owns before retrying.
+                # an unlicensed language silently installs 0 depots.
                 if (
                     missing_content
                     and not app_no_license
@@ -3348,29 +3373,52 @@ def update_outdated_apps(
                     and item.remote_info is not None
                     and item.remote_info.requires_language
                 ):
-                    chosen_lang, licensed_langs = _pick_licensed_language(
-                        item.remote_info, owned_depots, item.app.target_language
+                    explicit_lang = (item.app.explicit_language or "").strip().lower()
+                    licensed_langs = _licensed_depot_languages(
+                        item.remote_info, owned_depots
                     )
-                    if chosen_lang is None:
-                        license_blocked_appids.add(item.app.appid)
-                        print(
-                            f"[WARN] AppID {item.app.appid} ({item.app.name}): the Steam "
-                            f"account '{steam_user}' owns no base depot for this app "
-                            f"(target language '{item.app.target_language or 'unset'}'). "
-                            "The game may be region-locked or owned by another account.",
-                            file=sys.stderr,
+                    if explicit_lang:
+                        # Never silently replace a language the user explicitly
+                        # selected. Report the mismatch so they can pick a
+                        # licensed language (or Auto) themselves.
+                        if licensed_langs and explicit_lang not in licensed_langs:
+                            explicit_language_blocked[item.app.appid] = (
+                                explicit_lang,
+                                licensed_langs,
+                            )
+                            license_blocked_appids.add(item.app.appid)
+                            print(
+                                f"[ERROR] AppID {item.app.appid} ({item.app.name}): "
+                                f"you selected depot language '{explicit_lang}', but the "
+                                f"Steam account '{steam_user}' only licenses "
+                                f"{', '.join(licensed_langs)}. Not switching to a different "
+                                "language automatically; choose a licensed language or Auto.",
+                                file=sys.stderr,
+                            )
+                    else:
+                        chosen_lang, auto_licensed_langs = _pick_licensed_language(
+                            item.remote_info, owned_depots, item.app.target_language
                         )
-                    elif chosen_lang != (item.app.target_language or "").strip().lower():
-                        old_lang = item.app.target_language or "unset"
-                        print(
-                            f"[WARN] AppID {item.app.appid} ({item.app.name}): depot language "
-                            f"'{old_lang}' is not licensed on '{steam_user}'. Licensed "
-                            f"language(s): {', '.join(licensed_langs)}. Switching to "
-                            f"'{chosen_lang}'.",
-                            file=sys.stderr,
-                        )
-                        item.app.target_language = chosen_lang
-                        language_switched = True
+                        if chosen_lang is None:
+                            license_blocked_appids.add(item.app.appid)
+                            print(
+                                f"[WARN] AppID {item.app.appid} ({item.app.name}): the Steam "
+                                f"account '{steam_user}' owns no base depot for this app "
+                                f"(target language '{item.app.target_language or 'unset'}'). "
+                                "The game may be region-locked or owned by another account.",
+                                file=sys.stderr,
+                            )
+                        elif chosen_lang != (item.app.target_language or "").strip().lower():
+                            old_lang = item.app.target_language or "unset"
+                            print(
+                                f"[WARN] AppID {item.app.appid} ({item.app.name}): depot language "
+                                f"'{old_lang}' is not licensed on '{steam_user}'. Licensed "
+                                f"language(s): {', '.join(auto_licensed_langs)}. Switching to "
+                                f"'{chosen_lang}'.",
+                                file=sys.stderr,
+                            )
+                            item.app.target_language = chosen_lang
+                            language_switched = True
                 missing_dlcs = (
                     _missing_requested_dlcs(refreshed, item.requested_dlcs)
                     if item.requested_dlcs
@@ -3474,11 +3522,23 @@ def update_outdated_apps(
         branch_matches = refreshed.branch.lower() == item.app.branch.lower()
         content_missing = _item_missing_expected_content(item, refreshed)
         content_ok = not content_missing
+        target_lang = (item.app.target_language or "").strip().lower()
+        installed_langs = _installed_base_depot_languages(
+            item.remote_info, refreshed.installed_depots
+        )
+        language_not_applied = bool(
+            target_lang
+            and item.remote_info is not None
+            and item.remote_info.requires_language
+            and installed_langs
+            and target_lang not in installed_langs
+        )
         base_ok = (
             is_clean_installed_state(refreshed.state_flags)
             and build_matches
             and branch_matches
             and content_ok
+            and not language_not_applied
         )
         missing_dlcs = (
             _missing_requested_dlcs(refreshed, item.requested_dlcs)
@@ -3582,6 +3642,11 @@ def update_outdated_apps(
                     + (f", target_language={item.app.target_language}" if item.app.target_language else "")
                     + (" [no game files downloaded; removed empty manifest stub]" if removed_empty_stub else " [no game files downloaded]")
                 )
+            if language_not_applied:
+                detail += (
+                    f", installed_depot_language(s)={', '.join(installed_langs)}"
+                    f" (selected {target_lang})"
+                )
             lic_state = license_states.get(item.app.appid, "")
             if login_err:
                 detail += f" [Login failed: {login_err}]"
@@ -3603,6 +3668,19 @@ def update_outdated_apps(
                 for line in output_lines
             ):
                 detail += " [No subscription — check --steam-user account ownership]"
+            elif language_not_applied:
+                detail += (
+                    f" [Selected depot language '{target_lang}' was not installed; found "
+                    f"{', '.join(installed_langs)}. Not switching to a different language "
+                    "automatically — choose a licensed language or Auto]"
+                )
+            elif item.app.appid in explicit_language_blocked:
+                selected_lang, licensed_langs = explicit_language_blocked[item.app.appid]
+                detail += (
+                    f" [Selected depot language '{selected_lang}' is not licensed on "
+                    f"'{steam_user}' (licensed: {', '.join(licensed_langs)}); not switching "
+                    "automatically — choose a licensed language or Auto]"
+                )
             elif item.app.appid in license_blocked_appids:
                 detail += (
                     " [Account license grants no base depot for this app/region; "

@@ -3416,9 +3416,16 @@
     }
 
     function renderSteamLanguageSelector(cfg) {
+        // An empty select value is a valid "Auto" choice, so only fall back to
+        // currentLang while the picker has not been populated yet.
+        const hasSelection = Boolean(cfg.selectEl.options && cfg.selectEl.options.length);
+        const selectedLang = hasSelection
+            ? cfg.selectEl.value
+            : (cfg.currentLang || "");
         const model = H.buildSteamLanguageChoices(
             cfg.data,
-            cfg.selectEl.value || cfg.currentLang || ""
+            selectedLang,
+            { hasSelection }
         );
         if (!model.show) {
             cfg.rowEl.hidden = true;
@@ -3434,8 +3441,8 @@
             return o;
         });
         cfg.selectEl.replaceChildren(...opts);
-        // Default to Auto so regional accounts do not request an unlicensed
-        // depot and silently download nothing.
+        // Defaults to English for language-gated games; Auto remains selectable
+        // for accounts that only license a different regional depot.
         cfg.selectEl.value = model.value;
         cfg.hintEl.textContent = model.hint;
     }

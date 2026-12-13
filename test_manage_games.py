@@ -805,7 +805,7 @@ class TestSteamLanguageSelection(unittest.TestCase):
         self.assertEqual(self._select("2"), "japanese")
         self.assertEqual(self._select("japanese"), "japanese")
         self.assertEqual(self._select("4125931"), "english")
-        self.assertEqual(self._select(""), "")
+        self.assertEqual(self._select(""), "english")
         self.assertEqual(self._select("auto"), "")
 
     def test_non_language_gated_game_skips_prompt(self) -> None:
