@@ -970,6 +970,151 @@ def restore_lio_storage_object(
                     )
 
 
+class CloneClientDisconnect:
+    """
+    Best-effort target-side disconnect for a clone's active iSCSI clients.
+
+    LIO has no per-session force-logout configfs attribute, so its target portal
+    group `enable` flag is toggled off (which drops established sessions) and
+    restored on exit. For `tgt`, matching sessions are deleted with
+    `tgtadm --mode conn --op delete --force`. This is used only by the explicit
+    Cockpit "force refresh" action, never by the background watcher.
+    """
+
+    def __init__(
+        self,
+        vg: str,
+        clone_lv: str,
+        logger: nc.RunLogger,
+        *,
+        rtslib_mod: Any | None = None,
+        configfs_root: Path = DEFAULT_CONFIGFS_ROOT,
+    ) -> None:
+        self.vg = vg
+        self.clone_lv = clone_lv
+        self.logger = logger
+        self.rtslib_mod = rtslib_mod
+        self.configfs_root = configfs_root
+        self._lio_enable_paths: list[Path] = []
+        self._tgt_deleted: list[tuple[int, int]] = []
+
+    def __enter__(self) -> CloneClientDisconnect:
+        # LIO: disable the TPG(s) that expose this clone.
+        if self.rtslib_mod is not None and self.configfs_root.is_dir():
+            try:
+                backups, _reasons = collect_lio_backups_for_lv(
+                    self.vg,
+                    self.clone_lv,
+                    self.rtslib_mod,
+                    configfs_root=self.configfs_root,
+                )
+            except Exception as exc:
+                self.logger.log(f"[ISCSI] Could not inspect LIO targets for {self.clone_lv}: {exc}")
+                backups = []
+            seen: set[Path] = set()
+            for _so, _luns, spec in backups:
+                for lun in spec.luns:
+                    enable_path = (
+                        self.configfs_root
+                        / str(lun.fabric or "iscsi")
+                        / str(lun.target_wwn)
+                        / f"tpgt_{int(lun.tpg_tag)}"
+                        / "enable"
+                    )
+                    if enable_path in seen:
+                        continue
+                    seen.add(enable_path)
+                    try:
+                        if enable_path.read_text(encoding="ascii").strip() == "1":
+                            enable_path.write_text("0\n", encoding="ascii")
+                            self._lio_enable_paths.append(enable_path)
+                    except OSError as exc:
+                        self.logger.log(
+                            f"[ISCSI] Could not disable LIO target {enable_path}: {exc}"
+                        )
+            if self._lio_enable_paths:
+                self.logger.log(
+                    f"[ISCSI] Disabled {len(self._lio_enable_paths)} LIO target portal group(s) "
+                    f"to disconnect clients from {self.clone_lv}."
+                )
+
+        # tgt: delete established connections for the matching target.
+        if shutil.which("tgtadm"):
+            res = nc.run_capture(
+                ["tgtadm", "--lld", "iscsi", "--op", "show", "--mode", "target"],
+                timeout=30,
+            )
+            if res.returncode == 0:
+                target_ids = nc.clone_dev_identities(self.vg, self.clone_lv)
+                for spec in parse_tgtadm_targets(res.stdout):
+                    if not (target_ids & nc.canonical_dev_identities(spec.backing_store)):
+                        continue
+                    conn_res = nc.run_capture(
+                        [
+                            "tgtadm",
+                            "--lld",
+                            "iscsi",
+                            "--op",
+                            "show",
+                            "--mode",
+                            "conn",
+                            "--tid",
+                            str(spec.tid),
+                        ],
+                        timeout=30,
+                    )
+                    if conn_res.returncode != 0:
+                        continue
+                    for match in re.finditer(
+                        r"^\s*Connection:\s*(\d+)", conn_res.stdout, re.MULTILINE
+                    ):
+                        sid = int(match.group(1))
+                        del_res = nc.run_capture(
+                            [
+                                "tgtadm",
+                                "--lld",
+                                "iscsi",
+                                "--op",
+                                "delete",
+                                "--mode",
+                                "conn",
+                                "--tid",
+                                str(spec.tid),
+                                "--sid",
+                                str(sid),
+                                "--force",
+                            ],
+                            timeout=30,
+                        )
+                        if del_res.returncode == 0:
+                            self._tgt_deleted.append((spec.tid, sid))
+                        else:
+                            self.logger.log(
+                                f"[ISCSI] tgtadm delete connection tid={spec.tid} sid={sid} "
+                                f"failed: {(del_res.stderr or del_res.stdout).strip()}"
+                            )
+
+        if self._lio_enable_paths or self._tgt_deleted:
+            # Give the kernel/initiator a moment to notice the logout before
+            # CloneServingQuiesce checks for active sessions.
+            nc.udev_settle()
+            time.sleep(1.0)
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        for enable_path in self._lio_enable_paths:
+            try:
+                enable_path.write_text("1\n", encoding="ascii")
+            except OSError as exc:
+                self.logger.log(f"[ISCSI] Failed to re-enable LIO target {enable_path}: {exc}")
+        if self._lio_enable_paths:
+            self.logger.log(
+                f"[ISCSI] Re-enabled {len(self._lio_enable_paths)} LIO target portal group(s)."
+            )
+        self._lio_enable_paths.clear()
+        self._tgt_deleted.clear()
+
+
 class MasterIscsiQuiesce:
     """
     If `vg_raid0/lv_game_master` is exported via an LIO iSCSI backstore (for example,
