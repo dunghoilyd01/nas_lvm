@@ -594,6 +594,198 @@ class WatcherStateMachineTests(unittest.TestCase):
         self.assertEqual(refreshes, ["lv_game_pc1"])
 
 
+class AutoMergeWatcherTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name) / "clone-state"
+        self.maintenance_state_dir = Path(self.tmp.name) / "maintenance-state"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _make_cfg(self, debounce=5.0, retry=15.0):
+        return wc.WatcherConfig(
+            clones=("lv_game_pc1",),
+            poll_interval=2.0,
+            debounce_sec=debounce,
+            lock_retry_sec=retry,
+            clone_state_dir=self.state_dir,
+            maintenance_state_dir=self.maintenance_state_dir,
+            hold_seconds=1800.0,
+        )
+
+    def _disconnect(self, watcher, current, clock, *, protection=False, auto=True):
+        with mock.patch.object(mcc, "_now", clock):
+            mcc.set_protection("lv_game_pc1", protection, self.state_dir)
+            mcc.set_auto_merge("lv_game_pc1", auto, self.state_dir)
+            watcher.step()
+            current["lv_game_pc1"] = []
+            clock.advance(2.0)
+            watcher.step()
+            clock.advance(5.0)
+
+    def test_auto_merge_runs_after_debounce_then_refreshes_when_review_off(self):
+        clock = FakeClock()
+        current = {"lv_game_pc1": ["iqn.pc1/tpg1 (dynamic:iqn.win1)"]}
+        merged: list[str] = []
+        refreshes: list[str] = []
+        watcher = wc.CloneDisconnectWatcher(
+            self._make_cfg(),
+            query_fn=lambda _c: dict(current),
+            refresh_fn=lambda _c, lv: (refreshes.append(lv) or "OK"),
+            auto_merge_fn=lambda _c, lv: (merged.append(lv) or "OK"),
+            clock_fn=clock,
+            logger_fn=lambda _m: None,
+        )
+        self._disconnect(watcher, current, clock)
+        self.assertEqual(
+            watcher.step(),
+            [("lv_game_pc1", "AUTO_MERGE_OK"), ("lv_game_pc1", "OK")],
+        )
+        self.assertEqual(merged, ["lv_game_pc1"])
+        self.assertEqual(refreshes, ["lv_game_pc1"])
+        self.assertEqual(watcher.states["lv_game_pc1"].state, "IDLE")
+
+    def test_auto_merge_with_review_on_holds_instead_of_refreshing(self):
+        clock = FakeClock()
+        current = {"lv_game_pc1": ["iqn.pc1/tpg1 (dynamic:iqn.win1)"]}
+        merged: list[str] = []
+        refreshes: list[str] = []
+        watcher = wc.CloneDisconnectWatcher(
+            self._make_cfg(),
+            query_fn=lambda _c: dict(current),
+            refresh_fn=lambda _c, lv: (refreshes.append(lv) or "OK"),
+            auto_merge_fn=lambda _c, lv: (merged.append(lv) or "OK"),
+            clock_fn=clock,
+            logger_fn=lambda _m: None,
+        )
+        self._disconnect(watcher, current, clock, protection=True)
+        with mock.patch.object(mcc, "_now", clock):
+            outcomes = watcher.step()
+            self.assertEqual(outcomes, [("lv_game_pc1", "AUTO_MERGE_OK")])
+            self.assertEqual(merged, ["lv_game_pc1"])
+            self.assertEqual(refreshes, [])
+            self.assertEqual(watcher.states["lv_game_pc1"].state, "HOLD_WAIT")
+            self.assertTrue(mcc.get_hold("lv_game_pc1", self.state_dir)["active"])
+
+            clock.advance(1801.0)
+            self.assertEqual(watcher.step(), [("lv_game_pc1", "OK")])
+            self.assertEqual(refreshes, ["lv_game_pc1"])
+
+    def test_auto_merge_failure_is_retried_before_any_refresh(self):
+        clock = FakeClock()
+        current = {"lv_game_pc1": ["iqn.pc1/tpg1 (dynamic:iqn.win1)"]}
+        responses = iter(["FAILED", "OK"])
+        merged: list[str] = []
+        refreshes: list[str] = []
+        watcher = wc.CloneDisconnectWatcher(
+            self._make_cfg(),
+            query_fn=lambda _c: dict(current),
+            refresh_fn=lambda _c, lv: (refreshes.append(lv) or "OK"),
+            auto_merge_fn=lambda _c, lv: (merged.append(lv) or next(responses)),
+            clock_fn=clock,
+            logger_fn=lambda _m: None,
+        )
+        self._disconnect(watcher, current, clock)
+        self.assertEqual(
+            watcher.step(), [("lv_game_pc1", "AUTO_MERGE_FAILED")]
+        )
+        self.assertEqual(watcher.states["lv_game_pc1"].state, "RETRY_WAIT")
+        self.assertEqual(refreshes, [])
+
+        clock.advance(29.0)
+        self.assertEqual(watcher.step(), [])
+        self.assertEqual(refreshes, [])
+
+        clock.advance(1.0)
+        self.assertEqual(
+            watcher.step(),
+            [("lv_game_pc1", "AUTO_MERGE_OK"), ("lv_game_pc1", "OK")],
+        )
+        self.assertEqual(merged, ["lv_game_pc1", "lv_game_pc1"])
+        self.assertEqual(refreshes, ["lv_game_pc1"])
+
+    def test_auto_merge_failure_with_review_on_holds_for_review(self):
+        clock = FakeClock()
+        current = {"lv_game_pc1": ["iqn.pc1/tpg1 (dynamic:iqn.win1)"]}
+        refreshes: list[str] = []
+        watcher = wc.CloneDisconnectWatcher(
+            self._make_cfg(),
+            query_fn=lambda _c: dict(current),
+            refresh_fn=lambda _c, lv: (refreshes.append(lv) or "OK"),
+            auto_merge_fn=lambda _c, lv: "FAILED",
+            clock_fn=clock,
+            logger_fn=lambda _m: None,
+        )
+        self._disconnect(watcher, current, clock, protection=True)
+        with mock.patch.object(mcc, "_now", clock):
+            self.assertEqual(
+                watcher.step(), [("lv_game_pc1", "AUTO_MERGE_FAILED")]
+            )
+            self.assertEqual(watcher.states["lv_game_pc1"].state, "HOLD_WAIT")
+            self.assertTrue(mcc.get_hold("lv_game_pc1", self.state_dir)["active"])
+            self.assertEqual(refreshes, [])
+
+    def test_auto_merge_lock_busy_defers_then_retries(self):
+        clock = FakeClock()
+        current = {"lv_game_pc1": ["iqn.pc1/tpg1 (dynamic:iqn.win1)"]}
+        responses = iter(["LOCK_BUSY", "OK"])
+        refreshes: list[str] = []
+        watcher = wc.CloneDisconnectWatcher(
+            self._make_cfg(retry=15.0),
+            query_fn=lambda _c: dict(current),
+            refresh_fn=lambda _c, lv: (refreshes.append(lv) or "OK"),
+            auto_merge_fn=lambda _c, lv: next(responses),
+            clock_fn=clock,
+            logger_fn=lambda _m: None,
+        )
+        self._disconnect(watcher, current, clock)
+        self.assertEqual(
+            watcher.step(), [("lv_game_pc1", "AUTO_MERGE_LOCK_BUSY")]
+        )
+        self.assertEqual(watcher.states["lv_game_pc1"].state, "RETRY_WAIT")
+        self.assertEqual(refreshes, [])
+
+        clock.advance(15.0)
+        self.assertEqual(
+            watcher.step(),
+            [("lv_game_pc1", "AUTO_MERGE_OK"), ("lv_game_pc1", "OK")],
+        )
+        self.assertEqual(refreshes, ["lv_game_pc1"])
+
+    def test_trigger_clone_auto_merge_respects_busy_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp) / "updater.lock"
+            holder = nc.ExclusiveLock(lock_path)
+            self.assertTrue(holder.acquire())
+            try:
+                cfg = wc.WatcherConfig(lock_file=lock_path, clones=("lv_game_pc1",))
+                with mock.patch.object(wc.subprocess, "run") as mock_run:
+                    outcome = wc.trigger_clone_auto_merge(cfg, "lv_game_pc1")
+                self.assertEqual(outcome, "LOCK_BUSY")
+                mock_run.assert_not_called()
+            finally:
+                holder.release()
+
+    def test_trigger_clone_auto_merge_invokes_auto_merge_command(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp) / "updater.lock"
+            cfg = wc.WatcherConfig(
+                lock_file=lock_path,
+                clones=("lv_game_pc1",),
+                dry_run=True,
+            )
+            fake_proc = subprocess.CompletedProcess(args=[], returncode=0, stdout="OK", stderr="")
+            with mock.patch.object(wc.subprocess, "run", return_value=fake_proc) as mock_run:
+                outcome = wc.trigger_clone_auto_merge(cfg, "lv_game_pc1")
+            self.assertEqual(outcome, "OK")
+            called_cmd = mock_run.call_args.args[0]
+            self.assertTrue(called_cmd[1].endswith("merge_clone_changes.py"))
+            self.assertIn("auto-merge", called_cmd)
+            self.assertIn("--clone", called_cmd)
+            self.assertIn("--dry-run", called_cmd)
+
+
 class SessionQueryAndLockTests(unittest.TestCase):
     def test_query_clone_sessions_lio_detects_active_tpg(self):
         with tempfile.TemporaryDirectory() as tmp:

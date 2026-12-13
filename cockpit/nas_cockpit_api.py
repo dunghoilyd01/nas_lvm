@@ -1214,6 +1214,7 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
                 in {"active", "activating", "deactivating"}
             ),
             "unit": units[CLONE_CHANGES_MANUAL_UNIT],
+            "whitelist": mcc.get_whitelist(paths.clone_state_dir),
             "clones": mcc.collect_states(clones, paths.clone_state_dir),
         },
         "schedule": {
@@ -1928,6 +1929,76 @@ def cmd_set_clone_protection(paths: ApiPaths, args: argparse.Namespace) -> dict[
             "the configured review window (default 30 minutes) before auto-refresh."
             if enabled
             else f"Review protection disabled for {clone_lv}; the next disconnect refreshes normally."
+        ),
+    }
+
+
+def cmd_set_clone_auto_merge(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    clone_lv = _single_clone(args.clone)
+    require_privileged("change clone auto-merge")
+    try:
+        enabled = nc.parse_bool_flag(args.enabled, name="enabled")
+    except ValueError as exc:
+        raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+    auto_merge = mcc.set_auto_merge(clone_lv, enabled, paths.clone_state_dir)
+    return {
+        "ok": True,
+        "clone": clone_lv,
+        "auto_merge": auto_merge,
+        "message": (
+            f"Auto-merge enabled for {clone_lv}; the next disconnect merges "
+            "whitelisted game assets into the master."
+            if enabled
+            else f"Auto-merge disabled for {clone_lv}; disconnects no longer merge automatically."
+        ),
+    }
+
+
+def cmd_clone_whitelist(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "whitelist": mcc.get_whitelist(paths.clone_state_dir),
+        "defaults": list(mcc.DEFAULT_WHITELIST),
+        "enforce_extensions": sorted(mcc.ASSET_EXTENSIONS),
+        "blocked_extensions": sorted(mcc.BLOCKED_EXTENSIONS),
+    }
+
+
+def cmd_set_clone_whitelist(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    require_privileged("change the clone auto-merge whitelist")
+    if getattr(args, "reset", False):
+        entries = list(mcc.DEFAULT_WHITELIST)
+    else:
+        entries = list(getattr(args, "entry", None) or [])
+    try:
+        whitelist = mcc.set_whitelist(entries, paths.clone_state_dir)
+    except mcc.CloneChangesError as exc:
+        raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+    return {
+        "ok": True,
+        "whitelist": whitelist,
+        "defaults": list(mcc.DEFAULT_WHITELIST),
+        "message": (
+            f"Auto-merge whitelist updated ({len(whitelist['entries'])} entries)."
+            if not getattr(args, "reset", False)
+            else "Auto-merge whitelist reset to the built-in defaults."
+        ),
+    }
+
+
+def cmd_cancel_scan_clone_changes(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    clone_lv = _single_clone(args.clone)
+    require_privileged("stop a clone scan")
+    requested = mcc.request_scan_cancel(clone_lv, paths.clone_state_dir)
+    return {
+        "ok": True,
+        "clone": clone_lv,
+        "cancelled": requested,
+        "message": (
+            f"Stop requested for {clone_lv}; the scan will save a partial report "
+            "and release the clone safely."
+            if requested
+            else f"No scan is currently running for {clone_lv}."
         ),
     }
 
@@ -3404,11 +3475,43 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_cc_protect.add_argument("--clone", required=True)
     p_cc_protect.add_argument("--enabled", required=True, help="true or false")
 
+    p_cc_auto = subparsers.add_parser(
+        "set-clone-auto-merge",
+        help="Enable/disable automatic whitelist merge after a client disconnects",
+    )
+    p_cc_auto.add_argument("--clone", required=True)
+    p_cc_auto.add_argument("--enabled", required=True, help="true or false")
+
+    p_cc_wl = subparsers.add_parser(
+        "clone-whitelist", help="Read the editable auto-merge whitelist"
+    )
+
+    p_cc_wl_set = subparsers.add_parser(
+        "set-clone-whitelist", help="Replace or reset the auto-merge whitelist"
+    )
+    p_cc_wl_set.add_argument(
+        "--entry",
+        action="append",
+        default=[],
+        dest="entry",
+        help="Clone-relative file or folder to allow (repeatable)",
+    )
+    p_cc_wl_set.add_argument(
+        "--reset",
+        action="store_true",
+        help="Reset the whitelist to the built-in defaults",
+    )
+
     p_cc_scan = subparsers.add_parser(
         "scan-clone-changes", help="Scan a clone read-only for changed game assets"
     )
     p_cc_scan.add_argument("--clone", required=True)
     p_cc_scan.add_argument("--roots", default=None, help="Comma-separated clone-relative scan roots")
+
+    p_cc_cancel = subparsers.add_parser(
+        "cancel-scan-clone-changes", help="Request that a running clone scan stop"
+    )
+    p_cc_cancel.add_argument("--clone", required=True)
 
     p_cc_merge = subparsers.add_parser(
         "merge-clone-changes", help="Safely merge selected scanned files into master"
@@ -3625,8 +3728,16 @@ def dispatch(args: argparse.Namespace, paths: ApiPaths) -> dict[str, Any]:
         return cmd_clone_changes_report(paths, args)
     if cmd == "set-clone-protection":
         return cmd_set_clone_protection(paths, args)
+    if cmd == "set-clone-auto-merge":
+        return cmd_set_clone_auto_merge(paths, args)
+    if cmd == "clone-whitelist":
+        return cmd_clone_whitelist(paths, args)
+    if cmd == "set-clone-whitelist":
+        return cmd_set_clone_whitelist(paths, args)
     if cmd == "scan-clone-changes":
         return cmd_scan_clone_changes(paths, args)
+    if cmd == "cancel-scan-clone-changes":
+        return cmd_cancel_scan_clone_changes(paths, args)
     if cmd == "merge-clone-changes":
         return cmd_merge_clone_changes(paths, args)
     if cmd == "discard-clone-changes":

@@ -53,11 +53,13 @@ import merge_clone_changes as mcc
 import nas_common as nc
 
 REFRESHER_PATH = SCRIPT_DIR / "refresh_clones.py"
+AUTO_MERGER_PATH = SCRIPT_DIR / "merge_clone_changes.py"
 
 DEFAULT_POLL_INTERVAL = 2.0
 DEFAULT_DEBOUNCE_SEC = nc.DEFAULT_DISCONNECT_DEBOUNCE_SEC
 DEFAULT_LOCK_RETRY_SEC = 15.0
 DEFAULT_REFRESH_TIMEOUT_SEC = 180
+DEFAULT_AUTO_MERGE_TIMEOUT_SEC = 1800
 
 # Re-export serving session query helpers for tests/diagnostics
 query_clone_sessions_lio = cs.query_clone_sessions_lio
@@ -79,8 +81,10 @@ class WatcherConfig:
     debounce_sec: float = DEFAULT_DEBOUNCE_SEC
     lock_retry_sec: float = DEFAULT_LOCK_RETRY_SEC
     refresh_timeout_sec: int = DEFAULT_REFRESH_TIMEOUT_SEC
+    auto_merge_timeout_sec: int = DEFAULT_AUTO_MERGE_TIMEOUT_SEC
     dry_run: bool = False
     refresher_path: Path = REFRESHER_PATH
+    auto_merger_path: Path = AUTO_MERGER_PATH
     python_bin: str = sys.executable
     clone_state_dir: Path = field(default_factory=mcc.state_dir)
     maintenance_state_dir: Path = field(default_factory=mm.default_state_dir)
@@ -207,6 +211,86 @@ def trigger_clone_refresh(cfg: WatcherConfig, clone_lv: str) -> str:
     return "FAILED"
 
 
+def trigger_clone_auto_merge(cfg: WatcherConfig, clone_lv: str) -> str:
+    """Scan the clone whitelist and merge eligible changes into the master.
+
+    Returns ``"OK"``, ``"LOCK_BUSY"``, or ``"FAILED"`` (same contract as
+    :func:`trigger_clone_refresh`).
+    """
+    if nc.is_lock_busy(cfg.lock_file):
+        log_msg(
+            f"[WATCH] Lock {cfg.lock_file} is busy (another updater/scan is running); "
+            f"deferring auto-merge for {clone_lv}."
+        )
+        return "LOCK_BUSY"
+
+    cmd = [
+        cfg.python_bin,
+        str(cfg.auto_merger_path),
+        "--vg",
+        cfg.vg,
+        "--master-lv",
+        cfg.master_lv,
+        "--thinpool",
+        cfg.thinpool_lv,
+        "--vm-name",
+        cfg.vm_name,
+        "--run-as",
+        cfg.run_as_user,
+        "--lock-file",
+        str(cfg.lock_file),
+        "--log-dir",
+        str(cfg.log_dir),
+        "--state-dir",
+        str(cfg.clone_state_dir),
+        "--hold-minutes",
+        f"{cfg.hold_seconds / 60.0:g}",
+        "auto-merge",
+        "--clone",
+        clone_lv,
+    ]
+    if cfg.dry_run:
+        cmd.append("--dry-run")
+
+    log_msg(f"[WATCH] Auto-merging whitelisted changes from {cfg.vg}/{clone_lv} ...")
+    try:
+        proc = subprocess.run(
+            cmd,
+            text=True,
+            capture_output=True,
+            timeout=cfg.auto_merge_timeout_sec,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        log_msg(
+            f"[ERROR] Auto-merge for {cfg.vg}/{clone_lv} timed out after "
+            f"{cfg.auto_merge_timeout_sec}s."
+        )
+        return "FAILED"
+    except OSError as exc:
+        log_msg(f"[ERROR] Failed to launch auto-merge for {clone_lv}: {exc}")
+        return "FAILED"
+
+    combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
+    if "Skipping overlapping run" in combined:
+        log_msg(
+            f"[WATCH] Another run acquired {cfg.lock_file} concurrently; "
+            f"will retry auto-merge for {clone_lv} shortly."
+        )
+        return "LOCK_BUSY"
+
+    if proc.returncode == 0:
+        log_msg(f"[WATCH] Clone {cfg.vg}/{clone_lv} auto-merge completed successfully.")
+        return "OK"
+
+    tail = "\n".join(combined.splitlines()[-8:]) if combined else "(no output)"
+    log_msg(
+        f"[ERROR] Clone {cfg.vg}/{clone_lv} auto-merge exited with code "
+        f"{proc.returncode}:\n{tail}"
+    )
+    return "FAILED"
+
+
 class CloneDisconnectWatcher:
     """
     Stateful disconnect watcher for LVM/iSCSI thin clones.
@@ -218,16 +302,49 @@ class CloneDisconnectWatcher:
         cfg: WatcherConfig,
         query_fn: Callable[[WatcherConfig], dict[str, list[str]]] = query_all_clone_sessions,
         refresh_fn: Callable[[WatcherConfig, str], str] = trigger_clone_refresh,
+        auto_merge_fn: Callable[[WatcherConfig, str], str] = trigger_clone_auto_merge,
         clock_fn: Callable[[], float] = time.monotonic,
         logger_fn: Callable[[str], None] = log_msg,
     ) -> None:
         self.cfg = cfg
         self.query_fn = query_fn
         self.refresh_fn = refresh_fn
+        self.auto_merge_fn = auto_merge_fn
         self.clock_fn = clock_fn
         self.log = logger_fn
         self.states: dict[str, CloneWatchState] = {c: CloneWatchState() for c in cfg.clones}
         self._initialized = False
+
+    def _maintenance_target(self, clone_lv: str) -> str | None:
+        master_managed = mm.is_managed(
+            mm.MASTER_TARGET, self.cfg.vg, self.cfg.maintenance_state_dir
+        )
+        clone_managed = mm.is_managed(
+            clone_lv, self.cfg.vg, self.cfg.maintenance_state_dir
+        )
+        if master_managed:
+            return "master"
+        if clone_managed:
+            return clone_lv
+        return None
+
+    def _defer_for_maintenance(
+        self,
+        clone_lv: str,
+        st: CloneWatchState,
+        now: float,
+        action: str,
+    ) -> bool:
+        target = self._maintenance_target(clone_lv)
+        if target is None:
+            return False
+        st.state = "RETRY_WAIT"
+        st.next_retry_at = now + max(self.cfg.lock_retry_sec, 30.0)
+        self.log(
+            f"[WATCH] {target} is maintenance-mounted on the host; "
+            f"deferring {action} for {clone_lv} until it is unmounted."
+        )
+        return True
 
     def _attempt_refresh(
         self,
@@ -237,20 +354,7 @@ class CloneDisconnectWatcher:
         outcomes: list[tuple[str, str]],
     ) -> None:
         """Clear any hold and invoke the refresher once, updating state/retry metadata."""
-        master_managed = mm.is_managed(
-            mm.MASTER_TARGET, self.cfg.vg, self.cfg.maintenance_state_dir
-        )
-        clone_managed = mm.is_managed(
-            clone_lv, self.cfg.vg, self.cfg.maintenance_state_dir
-        )
-        if master_managed or clone_managed:
-            st.state = "RETRY_WAIT"
-            st.next_retry_at = now + max(self.cfg.lock_retry_sec, 30.0)
-            target = "master" if master_managed else clone_lv
-            self.log(
-                f"[WATCH] {target} is maintenance-mounted on the host; "
-                f"deferring refresh for {clone_lv} until it is unmounted."
-            )
+        if self._defer_for_maintenance(clone_lv, st, now, "refresh"):
             return
         mcc.clear_hold(clone_lv, self.cfg.clone_state_dir)
         st.hold_until = None
@@ -264,6 +368,69 @@ class CloneDisconnectWatcher:
         st.disconnected_at = None
         st.next_retry_at = None
         st.last_sessions = ()
+
+    def _attempt_auto_merge(
+        self,
+        clone_lv: str,
+        st: CloneWatchState,
+        now: float,
+        outcomes: list[tuple[str, str]],
+    ) -> None:
+        """Merge whitelisted clone changes, then hold or refresh per the switch."""
+        if self._defer_for_maintenance(clone_lv, st, now, "auto-merge"):
+            return
+        outcome = self.auto_merge_fn(self.cfg, clone_lv)
+        outcomes.append((clone_lv, f"AUTO_MERGE_{outcome}"))
+        if outcome == "LOCK_BUSY":
+            st.state = "RETRY_WAIT"
+            st.next_retry_at = now + self.cfg.lock_retry_sec
+            return
+        if outcome == "FAILED":
+            # Never discard client data after a failed merge. With review
+            # protection ON, expose a normal review countdown; otherwise keep
+            # retrying while the clone stays disconnected.
+            if mcc.protection_enabled(clone_lv, self.cfg.clone_state_dir):
+                hold = mcc.ensure_hold(
+                    clone_lv,
+                    self.cfg.hold_seconds,
+                    base=self.cfg.clone_state_dir,
+                    reason="auto-merge failed; review remaining changes",
+                )
+                st.state = "HOLD_WAIT"
+                st.hold_until = hold.get("hold_until")
+                st.next_retry_at = None
+                until = hold.get("hold_until_iso") or "unknown"
+                self.log(
+                    f"[WATCH] {clone_lv} auto-merge failed; holding until {until} "
+                    "for review instead of refreshing."
+                )
+                return
+            st.state = "RETRY_WAIT"
+            st.next_retry_at = now + max(self.cfg.lock_retry_sec, 30.0)
+            self.log(
+                f"[WATCH] {clone_lv} auto-merge failed; retrying before any refresh "
+                "so client changes are not discarded."
+            )
+            return
+
+        if mcc.protection_enabled(clone_lv, self.cfg.clone_state_dir):
+            hold = mcc.ensure_hold(
+                clone_lv,
+                self.cfg.hold_seconds,
+                base=self.cfg.clone_state_dir,
+                reason="auto-merge completed; review remaining changes",
+            )
+            st.state = "HOLD_WAIT"
+            st.hold_until = hold.get("hold_until")
+            st.next_retry_at = None
+            until = hold.get("hold_until_iso") or "unknown"
+            self.log(
+                f"[WATCH] {clone_lv} auto-merge complete; holding until {until} "
+                "for review before refresh."
+            )
+            return
+
+        self._attempt_refresh(clone_lv, st, now, outcomes)
 
     def step(self) -> list[tuple[str, str]]:
         """
@@ -330,7 +497,17 @@ class CloneDisconnectWatcher:
 
             # Not connected:
             if st.state == cs.CLONE_STATE_ACTIVE:
-                if mcc.protection_enabled(clone_lv, self.cfg.clone_state_dir):
+                if mcc.auto_merge_enabled(clone_lv, self.cfg.clone_state_dir):
+                    st.state = "DISCONNECTING"
+                    st.disconnected_at = now
+                    st.next_retry_at = None
+                    st.hold_until = None
+                    self.log(
+                        f"[WATCH] {clone_lv} disconnected; auto-merge is ON. Waiting "
+                        f"{format_duration_sec(self.cfg.debounce_sec)} to confirm the "
+                        "client is gone before scanning the whitelist."
+                    )
+                elif mcc.protection_enabled(clone_lv, self.cfg.clone_state_dir):
                     hold = mcc.ensure_hold(
                         clone_lv,
                         self.cfg.hold_seconds,
@@ -357,7 +534,10 @@ class CloneDisconnectWatcher:
             elif st.state == "DISCONNECTING":
                 assert st.disconnected_at is not None
                 if (now - st.disconnected_at) >= self.cfg.debounce_sec:
-                    self._attempt_refresh(clone_lv, st, now, outcomes)
+                    if mcc.auto_merge_enabled(clone_lv, self.cfg.clone_state_dir):
+                        self._attempt_auto_merge(clone_lv, st, now, outcomes)
+                    else:
+                        self._attempt_refresh(clone_lv, st, now, outcomes)
             elif st.state == "HOLD_WAIT":
                 hold = mcc.get_hold(clone_lv, self.cfg.clone_state_dir, now=now)
                 if not mcc.protection_enabled(clone_lv, self.cfg.clone_state_dir):
@@ -398,6 +578,8 @@ class CloneDisconnectWatcher:
                             f"[WATCH] {clone_lv} has a renewed change-review hold until "
                             f"{until}; deferring the pending refresh."
                         )
+                    elif mcc.auto_merge_enabled(clone_lv, self.cfg.clone_state_dir):
+                        self._attempt_auto_merge(clone_lv, st, now, outcomes)
                     else:
                         self._attempt_refresh(clone_lv, st, now, outcomes)
 

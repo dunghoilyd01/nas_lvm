@@ -31,7 +31,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 import fcntl
 import hashlib
@@ -66,15 +66,19 @@ DEFAULT_STATE_SUBDIR = "clones"
 DEFAULT_MAX_REPORT_FILES = 50000  # bound scan time and status/report JSON size
 _CLONE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 
-# Narrow defaults for Kuro titles. If MERGE_SCAN_ROOTS is empty the whole clone
-# is scanned (manual/opt-in) which is useful for other games but slower.
-DEFAULT_SCAN_ROOTS: tuple[str, ...] = (
+# Editable auto-merge whitelist. These clone-relative files/folders are the only
+# paths the disconnect watcher may merge automatically. The manual "Scan Changes"
+# action still scans the whole clone so root-level and out-of-whitelist files can
+# be reviewed and merged explicitly.
+DEFAULT_WHITELIST: tuple[str, ...] = (
     "SteamLibrary/steamapps/common/Wuthering Waves/Client/Saved/Resources",
     "SteamLibrary/steamapps/common/Wuthering Waves/Client/Content",
     "SteamLibrary/steamapps/common/Punishing Gray Raven/PGR_Data",
     "SteamLibrary/steamapps/common/PGR/PGR_Data",
     "hoyo",
 )
+# Backwards-compatible alias for older configs/tests.
+DEFAULT_SCAN_ROOTS: tuple[str, ...] = DEFAULT_WHITELIST
 
 # Extensions that are game data. Anything not listed is untouchable.
 ASSET_EXTENSIONS: frozenset[str] = frozenset(
@@ -466,6 +470,186 @@ def clear_report(clone_lv: str, base: Path | str | None = None) -> bool:
     return existed
 
 
+# -- Auto-merge switch ------------------------------------------------------
+
+
+def get_auto_merge(clone_lv: str, base: Path | str | None = None) -> dict[str, Any]:
+    root = state_dir(base)
+    raw = _read_json(_clone_path(root, clone_lv, "auto_merge")) or {}
+    return {
+        "enabled": bool(raw.get("enabled", False)),
+        "updated_at": raw.get("updated_at"),
+    }
+
+
+def set_auto_merge(
+    clone_lv: str,
+    enabled: bool,
+    base: Path | str | None = None,
+) -> dict[str, Any]:
+    root = state_dir(base)
+    with _state_lock(root):
+        payload = {
+            "clone": clone_lv,
+            "enabled": bool(enabled),
+            "updated_at": _now(),
+        }
+        _atomic_write_json(_clone_path(root, clone_lv, "auto_merge"), payload)
+    return {
+        "enabled": bool(enabled),
+        "updated_at": payload["updated_at"],
+        "updated_at_iso": _iso(payload["updated_at"]),
+    }
+
+
+def auto_merge_enabled(clone_lv: str, base: Path | str | None = None) -> bool:
+    return get_auto_merge(clone_lv, base)["enabled"]
+
+
+# -- Auto-merge whitelist ---------------------------------------------------
+
+
+def whitelist_path(base: Path | str | None = None) -> Path:
+    return state_dir(base) / "clone_whitelist.json"
+
+
+def normalize_whitelist(entries: Sequence[str]) -> list[str]:
+    """Validate, normalize, and deduplicate whitelist entries."""
+    if isinstance(entries, str):
+        entries = [entries]
+    normalized: list[str] = []
+    for raw in entries:
+        rel = normalize_rel_path(str(raw))
+        if rel not in normalized:
+            normalized.append(rel)
+    return normalized
+
+
+def get_whitelist(base: Path | str | None = None) -> dict[str, Any]:
+    """Return the persisted whitelist, or the built-in defaults when absent."""
+    root = state_dir(base)
+    raw = _read_json(whitelist_path(root)) or {}
+    raw_entries = raw.get("entries")
+    if not isinstance(raw_entries, list):
+        return {
+            "entries": list(DEFAULT_WHITELIST),
+            "updated_at": None,
+            "updated_at_iso": None,
+            "source": "default",
+        }
+    entries: list[str] = []
+    for item in raw_entries:
+        try:
+            rel = normalize_rel_path(str(item))
+        except CloneChangesError:
+            continue
+        if rel not in entries:
+            entries.append(rel)
+    return {
+        "entries": entries,
+        "updated_at": raw.get("updated_at"),
+        "updated_at_iso": _iso(raw.get("updated_at")),
+        "source": "custom",
+    }
+
+
+def whitelist_entries(base: Path | str | None = None) -> list[str]:
+    return list(get_whitelist(base)["entries"])
+
+
+def set_whitelist(
+    entries: Sequence[str],
+    base: Path | str | None = None,
+) -> dict[str, Any]:
+    root = state_dir(base)
+    normalized = normalize_whitelist(entries)
+    with _state_lock(root):
+        payload = {
+            "version": 1,
+            "entries": normalized,
+            "updated_at": _now(),
+        }
+        _atomic_write_json(whitelist_path(root), payload)
+    return get_whitelist(root)
+
+
+def is_whitelisted(rel_path: str, entries: Sequence[str]) -> bool:
+    """True when `rel_path` is exactly a whitelist entry or inside one."""
+    try:
+        rel = normalize_rel_path(rel_path)
+    except CloneChangesError:
+        return False
+    folded = rel.casefold()
+    for raw in entries:
+        try:
+            entry = normalize_rel_path(str(raw))
+        except CloneChangesError:
+            continue
+        folded_entry = entry.casefold().rstrip("/")
+        if folded == folded_entry or folded.startswith(folded_entry + "/"):
+            return True
+    return False
+
+
+# -- Scan cancellation ------------------------------------------------------
+
+
+def request_scan_cancel(
+    clone_lv: str,
+    base: Path | str | None = None,
+) -> bool:
+    """Ask a running scan to stop. Returns False when no scan is running."""
+    root = state_dir(base)
+    with _state_lock(root):
+        run = _read_json(_clone_path(root, clone_lv, "scan-run"))
+        if not run:
+            return False
+        token = str(run.get("token") or "")
+        if not token:
+            return False
+        _atomic_write_json(
+            _clone_path(root, clone_lv, "scan-cancel"),
+            {
+                "clone": clone_lv,
+                "token": token,
+                "requested_at": _now(),
+            },
+        )
+    return True
+
+
+def scan_cancel_requested(
+    clone_lv: str,
+    token: str,
+    base: Path | str | None = None,
+) -> bool:
+    root = state_dir(base)
+    raw = _read_json(_clone_path(root, clone_lv, "scan-cancel"))
+    return bool(raw) and str(raw.get("token") or "") == str(token)
+
+
+@contextmanager
+def scan_run(
+    clone_lv: str,
+    base: Path | str | None = None,
+) -> Iterator[str]:
+    """Register a scan run token so the UI can request cancellation safely."""
+    root = state_dir(base)
+    token = f"{time.time_ns()}-{os.getpid()}"
+    with _state_lock(root):
+        _atomic_write_json(
+            _clone_path(root, clone_lv, "scan-run"),
+            {"clone": clone_lv, "token": token, "started_at": _now()},
+        )
+        _clone_path(root, clone_lv, "scan-cancel").unlink(missing_ok=True)
+    try:
+        yield token
+    finally:
+        with _state_lock(root):
+            _clone_path(root, clone_lv, "scan-run").unlink(missing_ok=True)
+            _clone_path(root, clone_lv, "scan-cancel").unlink(missing_ok=True)
+
+
 # -- Reports & history ------------------------------------------------------
 
 
@@ -558,6 +742,7 @@ def report_summary(report: Mapping[str, Any] | None) -> dict[str, Any] | None:
         "merged_count": merged,
         "total_bytes": total_bytes,
         "truncated": bool(report.get("truncated", False)),
+        "cancelled": bool(report.get("cancelled", False)),
         "error": report.get("error"),
     }
 
@@ -592,12 +777,14 @@ def collect_states(
     states: list[dict[str, Any]] = []
     for clone_lv in clones:
         protection = get_protection(clone_lv, root)
+        auto_merge = get_auto_merge(clone_lv, root)
         hold = get_hold(clone_lv, root)
         summary = _cached_report_summary(clone_lv, root)
         states.append(
             {
                 "clone": clone_lv,
                 "protection": protection,
+                "auto_merge": auto_merge,
                 "hold": hold,
                 "report": summary,
             }
@@ -608,6 +795,11 @@ def collect_states(
 # ---------------------------------------------------------------------------
 # Path / file policy
 # ---------------------------------------------------------------------------
+
+
+def _is_blocked_top_level(name: str) -> bool:
+    folded = name.casefold()
+    return folded in BLOCKED_TOP_LEVEL or folded.startswith("program files")
 
 
 def normalize_rel_path(raw: str) -> str:
@@ -647,7 +839,7 @@ def normalize_rel_path(raw: str) -> str:
         clean_parts.append(part)
     if not clean_parts:
         raise CloneChangesError("path has no components")
-    if clean_parts[0].lower() in BLOCKED_TOP_LEVEL:
+    if _is_blocked_top_level(clean_parts[0]):
         raise CloneChangesError(f"system path {clean_parts[0]!r} is not mergeable")
     return "/".join(clean_parts)
 
@@ -674,6 +866,7 @@ def classify_candidate(
     *,
     exists_in_master: bool,
     verified_hash: bool = False,
+    allow_overwrite: bool = False,
 ) -> tuple[str, str]:
     """Return `(status, reason)` where status is `eligible` or `blocked`."""
     try:
@@ -689,7 +882,7 @@ def classify_candidate(
     if not exists_in_master:
         # New files are allowed even when unverified, but still must be data.
         pass
-    elif not verified_hash:
+    elif not allow_overwrite and not verified_hash:
         return "blocked", "unverified file would overwrite an existing master file (add-only policy)"
 
     try:
@@ -712,6 +905,7 @@ def classify_candidate(
 def _iter_files(
     root: Path,
     skip_top_level: frozenset[str] | None = None,
+    cancel_check: Any = None,
 ) -> Iterator[tuple[str, Path]]:
     """Yield `(relative_posix_path, path)` for regular files without following links."""
     skipped = skip_top_level or frozenset()
@@ -719,22 +913,27 @@ def _iter_files(
     while stack:
         directory, rel_dir = stack.pop()
         try:
-            entries = list(os.scandir(directory))
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if cancel_check is not None and cancel_check():
+                        return
+                    rel = f"{rel_dir}/{entry.name}" if rel_dir else entry.name
+                    try:
+                        if not rel_dir and (
+                            entry.name.lower() in skipped
+                            or (skipped and _is_blocked_top_level(entry.name))
+                        ):
+                            continue
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append((Path(entry.path), rel))
+                        elif entry.is_file(follow_symlinks=False):
+                            yield rel, Path(entry.path)
+                    except OSError:
+                        continue
         except OSError:
             continue
-        for entry in entries:
-            rel = f"{rel_dir}/{entry.name}" if rel_dir else entry.name
-            try:
-                if not rel_dir and entry.name.lower() in skipped:
-                    continue
-                if entry.is_symlink():
-                    continue
-                if entry.is_dir(follow_symlinks=False):
-                    stack.append((Path(entry.path), rel))
-                elif entry.is_file(follow_symlinks=False):
-                    yield rel, Path(entry.path)
-            except OSError:
-                continue
 
 
 def _load_vendor_hashes(base: Path) -> dict[str, str]:
@@ -772,25 +971,33 @@ def _sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
 
 
 def resolve_scan_roots(clones_root: Path, raw_roots: Sequence[str] | None = None) -> list[str]:
+    """Resolve scan roots. No configured roots means a whole-clone scan."""
     configured = list(raw_roots or [])
     if not configured:
         env_roots = nc.resolve_env_value("MERGE_SCAN_ROOTS", "")
         if env_roots:
             configured = [p.strip() for p in env_roots.split(",") if p.strip()]
     if not configured:
-        configured = list(DEFAULT_SCAN_ROOTS)
+        return [""]
+
     roots: list[str] = []
+    whole_volume = False
     for raw in configured:
+        text = str(raw).strip()
+        if text in ("", ".", "/", "./"):
+            whole_volume = True
+            continue
         try:
-            rel = normalize_rel_path(raw)
+            rel = normalize_rel_path(text)
         except CloneChangesError:
             continue
         if rel not in roots:
             roots.append(rel)
-    # Keep only roots that actually exist in the clone; if none do, fall back to
-    # a whole-volume scan so an unusual layout is still reviewable.
-    existing = [r for r in roots if (clones_root / r).exists()]
-    return existing or [""]
+    if whole_volume:
+        return [""]
+    # Explicit roots must exist. Never silently widen an explicit/whitelist scan
+    # to the whole volume; that could auto-merge files the operator never listed.
+    return [r for r in roots if (clones_root / r).exists()]
 
 
 # ---------------------------------------------------------------------------
@@ -847,7 +1054,32 @@ def _import_mount_class() -> Any:
     return uag.MasterVolumeMount
 
 
-def scan_clone(cfg: CloneChangeConfig, clone_lv: str, logger: nc.RunLogger) -> dict[str, Any]:
+def scan_clone(
+    cfg: CloneChangeConfig,
+    clone_lv: str,
+    logger: nc.RunLogger,
+    *,
+    allow_overwrite: bool = False,
+) -> dict[str, Any]:
+    """Scan `<clone>` read-only, registering a cancellable run token."""
+    with scan_run(clone_lv, cfg.state_dir_path) as token:
+        return _scan_clone_impl(
+            cfg,
+            clone_lv,
+            logger,
+            token=token,
+            allow_overwrite=allow_overwrite,
+        )
+
+
+def _scan_clone_impl(
+    cfg: CloneChangeConfig,
+    clone_lv: str,
+    logger: nc.RunLogger,
+    *,
+    token: str,
+    allow_overwrite: bool = False,
+) -> dict[str, Any]:
     """Scan `<clone>` read-only and return a persisted change report."""
     lv_info = nc.get_lv_info(cfg.vg, clone_lv)
     if lv_info is None:
@@ -856,6 +1088,11 @@ def scan_clone(cfg: CloneChangeConfig, clone_lv: str, logger: nc.RunLogger) -> d
         raise CloneChangesError(
             f"Clone LV {cfg.vg}/{clone_lv} is inactive (attr={lv_info.attr})."
         )
+
+    def cancel_requested() -> bool:
+        return scan_cancel_requested(clone_lv, token, cfg.state_dir_path)
+
+    whitelist = whitelist_entries(cfg.state_dir_path)
 
     report: dict[str, Any] = {
         "version": 1,
@@ -866,6 +1103,8 @@ def scan_clone(cfg: CloneChangeConfig, clone_lv: str, logger: nc.RunLogger) -> d
         "roots": [],
         "files": [],
         "truncated": False,
+        "cancelled": False,
+        "cancel_requested_at": None,
         "error": None,
         "data_percent_before": lv_info.data_percent,
     }
@@ -886,6 +1125,7 @@ def scan_clone(cfg: CloneChangeConfig, clone_lv: str, logger: nc.RunLogger) -> d
 
     rtslib_mod = cs._import_rtslib()
     changed_records: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
     vendor_hashes = _load_vendor_hashes(cfg.state_dir_path)
     cleanup_dirs = {clone_cfg_mount.mount_dir, master_cfg_mount.mount_dir}
 
@@ -910,22 +1150,41 @@ def scan_clone(cfg: CloneChangeConfig, clone_lv: str, logger: nc.RunLogger) -> d
                     with MountClass(master_cfg_mount, logger, read_only=True) as master_root:
                         roots = resolve_scan_roots(clone_root, cfg.scan_roots)
                         report["roots"] = roots
+                        if not roots:
+                            report["error"] = (
+                                "None of the configured scan roots exist on this clone."
+                            )
+                            logger.log(f"[SCAN] {clone_lv}: {report['error']}")
                         logger.log(
                             f"[SCAN] Comparing {clone_lv} against {cfg.master_lv} "
                             f"under roots: {', '.join(r or '/' for r in roots)}"
                         )
                         for root in roots:
+                            if cancel_requested():
+                                report["cancelled"] = True
+                                report["cancel_requested_at"] = _now()
+                                break
                             src_root = clone_root / root if root else clone_root
                             dst_root = master_root / root if root else master_root
-                            if not src_root.is_dir():
+                            if src_root.is_dir() and not src_root.is_symlink():
+                                file_iter: Iterable[tuple[str, Path]] = _iter_files(
+                                    src_root,
+                                    skip_top_level=(
+                                        BLOCKED_TOP_LEVEL if not root else None
+                                    ),
+                                    cancel_check=cancel_requested,
+                                )
+                            elif src_root.is_file() and not src_root.is_symlink():
+                                # Whitelist entries may name a single file.
+                                file_iter = iter([("", src_root)])
+                            else:
                                 logger.log(f"[SCAN] Skipping missing root {root or '/'}")
                                 continue
-                            for rel_under_root, source in _iter_files(
-                                src_root,
-                                skip_top_level=(
-                                    BLOCKED_TOP_LEVEL if not root else None
-                                ),
-                            ):
+                            for rel_under_root, source in file_iter:
+                                if cancel_requested():
+                                    report["cancelled"] = True
+                                    report["cancel_requested_at"] = _now()
+                                    break
                                 rel = (
                                     f"{root}/{rel_under_root}"
                                     if root
@@ -935,6 +1194,9 @@ def scan_clone(cfg: CloneChangeConfig, clone_lv: str, logger: nc.RunLogger) -> d
                                     rel = normalize_rel_path(rel)
                                 except CloneChangesError:
                                     continue
+                                if rel in seen_paths:
+                                    continue
+                                seen_paths.add(rel)
                                 destination = dst_root / rel_under_root
                                 try:
                                     src_st = source.lstat()
@@ -966,6 +1228,9 @@ def scan_clone(cfg: CloneChangeConfig, clone_lv: str, logger: nc.RunLogger) -> d
                                     source,
                                     exists_in_master=exists,
                                     verified_hash=verified,
+                                    allow_overwrite=(
+                                        allow_overwrite or is_whitelisted(rel, whitelist)
+                                    ),
                                 )
                                 record = {
                                     "path": rel,
@@ -974,6 +1239,7 @@ def scan_clone(cfg: CloneChangeConfig, clone_lv: str, logger: nc.RunLogger) -> d
                                     "change": "modified" if exists else "new",
                                     "exists_in_master": exists,
                                     "verified": verified,
+                                    "whitelisted": is_whitelisted(rel, whitelist),
                                     "status": status,
                                     "reason": reason,
                                 }
@@ -992,11 +1258,16 @@ def scan_clone(cfg: CloneChangeConfig, clone_lv: str, logger: nc.RunLogger) -> d
                                     logger.log(
                                         f"[SCAN] {clone_lv}: reached the "
                                         f"{DEFAULT_MAX_REPORT_FILES}-file report limit; "
-                                        "narrow MERGE_SCAN_ROOTS for a complete report."
+                                        "narrow the scan roots for a complete report."
                                     )
                                     break
-                            if report["truncated"]:
+                            if report["truncated"] or report["cancelled"]:
                                 break
+                        if report["cancelled"]:
+                            logger.log(
+                                f"[SCAN] {clone_lv}: stop requested; saving partial report "
+                                f"({len(changed_records)} file(s))."
+                            )
                 if master_iscsi.has_detached:
                     master_iscsi.mark_lio_save_needed()
     finally:
@@ -1018,7 +1289,8 @@ def scan_clone(cfg: CloneChangeConfig, clone_lv: str, logger: nc.RunLogger) -> d
     blocked = len(changed_records) - eligible
     logger.log(
         f"[SCAN] {clone_lv}: {len(changed_records)} changed file(s), "
-        f"{eligible} mergeable, {blocked} blocked."
+        f"{eligible} mergeable, {blocked} blocked"
+        + (" (scan stopped early)." if report["cancelled"] else ".")
     )
     return report
 
@@ -1208,6 +1480,8 @@ def merge_selection(
     clone_lv: str,
     selection: Sequence[str],
     logger: nc.RunLogger,
+    *,
+    allow_overwrite: bool = False,
 ) -> dict[str, Any]:
     report = load_report(clone_lv, cfg.state_dir_path)
     if report is None:
@@ -1216,6 +1490,7 @@ def merge_selection(
         )
     chosen = _expand_selection(report, selection)
     vendor_hashes = _load_vendor_hashes(cfg.state_dir_path)
+    whitelist = whitelist_entries(cfg.state_dir_path)
     if cfg.dry_run:
         planned = [str(item["path"]) for item in chosen]
         for rel in planned:
@@ -1261,12 +1536,14 @@ def merge_selection(
                             rel = str(item["path"])
                             source = clone_root / rel
                             destination = master_root / rel
+                            allow = allow_overwrite or is_whitelisted(rel, whitelist)
                             try:
                                 status, reason = classify_candidate(
                                     rel,
                                     source,
                                     exists_in_master=os.path.lexists(destination),
                                     verified_hash=rel in vendor_hashes,
+                                    allow_overwrite=allow,
                                 )
                                 if status != "eligible":
                                     raise CloneChangesError(reason)
@@ -1306,14 +1583,18 @@ def merge_selection(
                                         raise CloneChangesError(
                                             "destination is not a regular file"
                                         )
-                                    if rel not in vendor_hashes:
+                                    if not allow and rel not in vendor_hashes:
                                         raise CloneChangesError(
                                             "unverified overwrite is not allowed (add-only policy)"
                                         )
                                 digest = _copy_to_master(
                                     source,
                                     destination,
-                                    expected_sha256=vendor_hashes.get(rel),
+                                    expected_sha256=(
+                                        None
+                                        if allow
+                                        else vendor_hashes.get(rel)
+                                    ),
                                 )
                                 merged.append(
                                     {
@@ -1381,6 +1662,74 @@ def merge_selection(
         "failed": failed,
         "report": report,
     }
+
+
+def auto_merge_clone(
+    cfg: CloneChangeConfig,
+    clone_lv: str,
+    logger: nc.RunLogger,
+) -> dict[str, Any]:
+    """Scan the whitelist and merge every eligible change into the master.
+
+    Used by the disconnect watcher. Only paths under the editable whitelist are
+    scanned or copied, so unrelated client files are never touched. Existing
+    master files may be overwritten for whitelisted assets, but the extension
+    allowlist, executable/content checks, and atomic copy path still apply.
+    """
+    entries = whitelist_entries(cfg.state_dir_path)
+    if not entries:
+        logger.log(
+            f"[AUTO-MERGE] {clone_lv}: whitelist is empty; refusing to refresh so "
+            "client changes are not discarded. Add a whitelist entry or disable "
+            "auto-merge."
+        )
+        raise CloneChangesError(
+            "auto-merge whitelist is empty; holding the clone for review"
+        )
+
+    scan_cfg = replace(cfg, scan_roots=tuple(entries))
+    report = scan_clone(scan_cfg, clone_lv, logger, allow_overwrite=True)
+    if report.get("cancelled"):
+        logger.log(
+            f"[AUTO-MERGE] {clone_lv}: scan was stopped; holding the clone for review."
+        )
+        raise CloneChangesError(
+            "auto-merge scan was stopped; holding the clone for review"
+        )
+
+    eligible = [
+        str(item.get("path"))
+        for item in (report.get("files") or [])
+        if isinstance(item, Mapping)
+        and item.get("status") == "eligible"
+        and item.get("path")
+    ]
+    if not eligible:
+        logger.log(
+            f"[AUTO-MERGE] {clone_lv}: no eligible whitelist changes to merge."
+        )
+        return {
+            "clone": clone_lv,
+            "merged": [],
+            "failed": [],
+            "report": report,
+            "skipped": True,
+            "reason": "no eligible whitelist changes",
+        }
+
+    logger.log(
+        f"[AUTO-MERGE] {clone_lv}: merging {len(eligible)} whitelisted change(s)."
+    )
+    result = merge_selection(
+        cfg,
+        clone_lv,
+        eligible,
+        logger,
+        allow_overwrite=True,
+    )
+    result["skipped"] = False
+    return result
+
 
 
 # ---------------------------------------------------------------------------
@@ -1488,17 +1837,36 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_protect.add_argument("--clone", required=True)
     p_protect.add_argument("--enabled", required=True)
 
-    p_scan = sub.add_parser("scan", help="Scan a clone read-only for changed game assets")
+    p_auto_switch = sub.add_parser(
+        "set-auto-merge",
+        help="Enable/disable automatic whitelist merge after a disconnect",
+    )
+    p_auto_switch.add_argument("--clone", required=True)
+    p_auto_switch.add_argument("--enabled", required=True)
+
+    p_scan = sub.add_parser("scan", help="Scan the whole clone read-only for changed game assets")
     p_scan.add_argument("--clone", required=True)
     p_scan.add_argument(
         "--roots",
         default=None,
-        help="Comma-separated clone-relative scan roots (default: MERGE_SCAN_ROOTS or built-in Kuro paths)",
+        help=(
+            "Comma-separated clone-relative scan roots (default: whole clone; "
+            "MERGE_SCAN_ROOTS still overrides when set)"
+        ),
     )
 
     p_merge = sub.add_parser("merge", help="Merge selected paths from the last scan")
     p_merge.add_argument("--clone", required=True)
     p_merge.add_argument("--path", action="append", default=[], dest="paths")
+
+    p_auto = sub.add_parser(
+        "auto-merge",
+        help="Scan the whitelist and merge eligible changes (used by the watcher)",
+    )
+    p_auto.add_argument("--clone", required=True)
+
+    p_cancel = sub.add_parser("cancel-scan", help="Ask a running scan to stop")
+    p_cancel.add_argument("--clone", required=True)
 
     p_hold = sub.add_parser("hold", help="Create or extend the review hold")
     p_hold.add_argument("--clone", required=True)
@@ -1532,6 +1900,28 @@ def main(argv: list[str] | None = None) -> int:
         result = set_protection(args.clone, enabled, cfg.state_dir_path)
         print(json.dumps({"ok": True, "clone": args.clone, "protection": result}, indent=2))
         return 0
+    if args.command == "set-auto-merge":
+        try:
+            enabled = nc.parse_bool_flag(args.enabled, name="enabled")
+        except ValueError as exc:
+            parser.error(str(exc))
+        result = set_auto_merge(args.clone, enabled, cfg.state_dir_path)
+        print(
+            json.dumps(
+                {"ok": True, "clone": args.clone, "auto_merge": result},
+                indent=2,
+            )
+        )
+        return 0
+    if args.command == "cancel-scan":
+        requested = request_scan_cancel(args.clone, cfg.state_dir_path)
+        print(
+            json.dumps(
+                {"ok": True, "clone": args.clone, "requested": requested},
+                indent=2,
+            )
+        )
+        return 0
     if args.command == "hold":
         result = extend_hold(args.clone, cfg.hold_seconds, base=cfg.state_dir_path)
         print(json.dumps({"ok": True, "clone": args.clone, "hold": result}, indent=2))
@@ -1540,7 +1930,11 @@ def main(argv: list[str] | None = None) -> int:
         cleared = clear_hold(args.clone, cfg.state_dir_path)
         print(json.dumps({"ok": True, "clone": args.clone, "cleared": cleared}, indent=2))
         return 0
-    if args.command in {"scan", "merge"} and not cfg.dry_run and os.geteuid() != 0:
+    if (
+        args.command in {"scan", "merge", "auto-merge"}
+        and not cfg.dry_run
+        and os.geteuid() != 0
+    ):
         print("[ERROR] Must run as root (via sudo or systemd service).", flush=True)
         return 1
 
@@ -1558,6 +1952,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "merge":
             result = merge_selection(cfg, args.clone, args.paths, logger)
             return bool(result["merged"]) or bool(result.get("dry_run"))
+        if args.command == "auto-merge":
+            result = auto_merge_clone(cfg, args.clone, logger)
+            return not result.get("failed")
         return False
 
     log_path = logger.open()

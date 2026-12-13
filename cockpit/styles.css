@@ -1308,6 +1308,61 @@ select:focus-visible {
   gap: 14px;
 }
 
+.clone-whitelist-panel {
+  border: 1px solid var(--border-color);
+  border-radius: 8px;
+  background-color: var(--bg-subtle);
+  padding: 12px;
+  margin-top: 12px;
+}
+
+.clone-whitelist-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.clone-whitelist-header h3 {
+  margin: 0;
+  font-size: 1rem;
+}
+
+.clone-whitelist-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 10px 0;
+}
+
+.clone-whitelist-entry {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 4px 8px;
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  background-color: var(--bg-color);
+}
+
+.clone-whitelist-entry code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.clone-whitelist-add {
+  align-items: center;
+}
+
+.clone-whitelist-add .form-control {
+  flex: 1 1 320px;
+  min-width: 180px;
+}
+
 .clone-change-card .card-header {
   align-items: flex-start;
   gap: 12px;
@@ -1325,6 +1380,12 @@ select:focus-visible {
 
 .clone-change-toggle {
   margin: 0;
+}
+
+.clone-change-toggles {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
 .clone-change-group {

@@ -108,21 +108,27 @@ sudo ./maintenance_mount.py unmount --target lv_game_pc1 # Unmount, detach maps,
 - Idle LIO/tgt exports are detached and recorded (WWN, ACL/MappedLUN, tgt SCSI ID/SN) so they are restored exactly on unmount. Updates, refreshes, scans, and VM starts are blocked while a maintenance mount is active.
 - Clone mountpoints default to `/mnt/game_<suffix>` (`NAS_MAINTENANCE_MOUNT_ROOT`); persistent restore state lives in `NAS_MAINTENANCE_STATE_DIR` (default `/var/lib/nas-game-updater/maintenance`).
 
-### Review & Cherry-Pick Client Changes (`merge_clone_changes.py`)
-When a client changes game data inside its thin clone (voice packs, hotfixes, mods, etc.), enable review protection and scan the clone instead of letting the watcher discard it:
+### Review, Auto-Merge & Cherry-Pick Client Changes (`merge_clone_changes.py`)
+When a client changes game data inside its thin clone (voice packs, hotfixes, mods, etc.), either review it manually or let a per-clone auto-merge copy whitelisted assets back after the client disconnects:
 ```bash
-sudo ./merge_clone_changes.py set-protection --clone lv_game_pc1 --enabled true
-sudo ./merge_clone_changes.py state --clone lv_game_pc1   # protection, hold countdown, report summary
-sudo ./merge_clone_changes.py scan --clone lv_game_pc1    # read-only; persists a change report
+# Manual review: whole-clone read-only scan, then merge selected files
+sudo ./merge_clone_changes.py scan --clone lv_game_pc1    # scans the whole clone; stop from Cockpit
 sudo ./merge_clone_changes.py merge --clone lv_game_pc1 \
   --path 'SteamLibrary/steamapps/common/Wuthering Waves/Client/Saved/Resources'
+
+# Auto-merge after disconnect (whitelist-only, no whole-disk fallback)
+sudo ./merge_clone_changes.py set-auto-merge --clone lv_game_pc1 --enabled true
+sudo ./merge_clone_changes.py auto-merge --clone lv_game_pc1
+sudo ./merge_clone_changes.py state --clone lv_game_pc1   # protection, auto-merge, hold, report summary
 sudo ./merge_clone_changes.py clear-hold --clone lv_game_pc1   # refresh at the next watcher poll
 ```
-- **Detection** compares the clone against `lv_game_master` under `MERGE_SCAN_ROOTS` (defaults to Kuro `Wuthering Waves` / `PGR_Data` / `hoyo`, falling back to the whole volume).
-- **Merge** is always an explicit server-filtered subset: extension allowlist + executable magic-byte denylist, no symlinks/ADS/traversal, temp-copy + SHA-256 + atomic rename, and **no deletes**.
-- Unverified assets are **add-only**. An existing master file can only be replaced when its path matches a trusted SHA-256 in `<state_dir>/vendor_hashes.json`; clone-provided manifests are not trusted.
-- The scan resets the hold to a full review window. Turning protection OFF, clicking **Discard**, or using `--discard` releases the hold and refreshes the clone.
-- All state lives in `NAS_CLONE_STATE_DIR` (default `/var/lib/nas-game-updater`, per-clone JSON in `clones/`).
+- **Detection** (`scan`) covers the whole clone and skips system top-level folders (`Windows`, `Program Files*`, `$Recycle.Bin`, etc.). `MERGE_SCAN_ROOTS`/`--roots` narrows a manual scan when needed. A scan can be stopped; the partial report is marked `cancelled` and remains reviewable.
+- **Auto-merge whitelist** is editable in Cockpit or stored in `<state_dir>/clone_whitelist.json` (seeded from the Kuro `Wuthering Waves` / `PGR_Data` / `hoyo` paths). Only whitelisted files/folders are scanned and merged; if no whitelist path exists nothing is merged (there is no whole-volume fallback).
+- **Merge** is always an explicit server-filtered subset: extension allowlist + executable magic-byte denylist, no symlinks/ADS/traversal, temp-copy + SHA-256 + atomic rename, and **no deletes**. Whitelisted paths may overwrite existing master files; manual merges of non-whitelisted files stay add-only.
+- Without a whitelist match, an existing master file can only be replaced when its path matches a trusted SHA-256 in `<state_dir>/vendor_hashes.json`; clone-provided manifests are not trusted.
+- After auto-merge, **Hold disconnected clone for review** keeps the clone for the review window; otherwise it is refreshed from the master. A failed auto-merge holds/retries instead of discarding client data.
+- A completed manual scan resets the hold to a full review window. Turning protection OFF, clicking **Discard**, or using `--discard` releases the hold and refreshes the clone.
+- All state lives in `NAS_CLONE_STATE_DIR` (default `/var/lib/nas-game-updater`, per-clone JSON in `clones/`, whitelist in `clone_whitelist.json`).
 
 ### Schedule, Watcher & Logs
 ```bash
@@ -142,6 +148,6 @@ sudo ./install_watcher.sh --config-only --disconnect-delay 10
 Defaults: `vg_raid0`, `lv_game_master`, `thinpool_game`, `lv_game_pc1..3`, `tiny10`, `/mnt/game_master`, `hoyo/`, `SteamLibrary/`.  
 Override via CLI flags (`--vg`, `--master-lv`, `--thinpool`, `--clones`, `--vm-name`, `--mount-dir`, `--hoyo-subdir`, `--steam-subdir`, `--run-as`), `EXTRA_ARGS` in `install_*.sh`, `/etc/default/nas-*`, or `.env` (for `NAS_RUN_AS_USER`, `STEAM_USER`, `STEAM_DOWNLOAD_STAGING`, `steamcmd/`, and Cockpit).
 
-Clone change review additionally honors `CLONE_CHANGE_HOLD_MIN` (default `30`), `MERGE_SCAN_ROOTS` (comma-separated clone-relative folders), and `NAS_CLONE_STATE_DIR` (default `/var/lib/nas-game-updater`).
+Clone change review additionally honors `CLONE_CHANGE_HOLD_MIN` (default `30`), `MERGE_SCAN_ROOTS` (optional comma-separated manual-scan roots; default whole clone), and `NAS_CLONE_STATE_DIR` (default `/var/lib/nas-game-updater`; the editable auto-merge whitelist lives in `clone_whitelist.json`).
 
 Host maintenance mounts additionally honor `NAS_MAINTENANCE_MOUNT_ROOT` (default `/mnt`, clone mountpoints become `/mnt/game_<suffix>`) and `NAS_MAINTENANCE_STATE_DIR` (default `/var/lib/nas-game-updater/maintenance`).

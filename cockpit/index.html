@@ -369,9 +369,10 @@
             <div>
               <h2>Cherry-Pick Clone Changes</h2>
               <p class="helper-text">
-                Review files a client added or changed inside its thin clone, then merge only
-                selected game-data files back into <code>lv_game_master</code>. Executables,
-                scripts, symlinks and unverified overwrites are always blocked.
+                Review files a client added or changed inside its thin clone, then merge game-data
+                files back into <code>lv_game_master</code>. <strong>Scan Changes</strong> covers
+                the whole clone and can be stopped. Executables, scripts and symlinks are always
+                blocked.
               </p>
             </div>
             <div class="btn-row">
@@ -382,14 +383,47 @@
           </div>
           <div class="card-body">
             <div id="clone-changes-notice" class="log-status-bar muted">
-              Enable the per-clone review switch to hold a disconnected clone for the review
-              window (default 30 minutes) before it is refreshed.
+              Enable the per-clone <strong>Hold disconnected clone for review</strong> switch or
+              <strong>Auto-merge whitelist changes</strong> before the client disconnects.
             </div>
             <p class="helper-text">
               Detection is read-only and temporarily detaches the clone/master iSCSI LUNs.
               Merging never deletes files and never copies a whole folder blindly: each selected
               file is re-validated and atomically renamed into place.
             </p>
+
+            <div class="clone-whitelist-panel">
+              <div class="clone-whitelist-header">
+                <h3>Auto-merge whitelist</h3>
+                <span id="clone-whitelist-source" class="pill pill-neutral">defaults</span>
+              </div>
+              <p class="helper-text">
+                A clone with <strong>Auto-merge whitelist changes</strong> enabled merges only
+                files under these clone-relative paths right after a client disconnects. Approved
+                game-data extensions only; <code>.exe</code> and other executables are always
+                skipped. Manual scans still cover the whole clone.
+              </p>
+              <div id="clone-whitelist-list" class="clone-whitelist-list"></div>
+              <div class="inline-input-row clone-whitelist-add">
+                <input
+                  id="clone-whitelist-input"
+                  type="text"
+                  class="form-control form-control-sm"
+                  placeholder="SteamLibrary/steamapps/common/... or hoyo"
+                  aria-label="Add an auto-merge whitelist entry"
+                >
+                <button id="btn-clone-whitelist-add" type="button" class="btn btn-sm btn-secondary">
+                  Add
+                </button>
+                <button id="btn-clone-whitelist-save" type="button" class="btn btn-sm btn-primary">
+                  Save Whitelist
+                </button>
+                <button id="btn-clone-whitelist-reset" type="button" class="btn btn-sm btn-ghost">
+                  Reset Defaults
+                </button>
+              </div>
+              <p id="clone-whitelist-msg" class="helper-text"></p>
+            </div>
           </div>
         </article>
         <div id="clone-changes-sections" class="clone-changes-sections">

@@ -157,6 +157,155 @@ class HoldStateTests(unittest.TestCase):
         self.assertEqual(states[0]["report"]["last_merge_at"], self.clock.now)
 
 
+class WhitelistAndAutoMergeStateTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_default_whitelist_is_seeded_when_nothing_persisted(self) -> None:
+        whitelist = mcc.get_whitelist(self.base)
+        self.assertEqual(whitelist["entries"], list(mcc.DEFAULT_WHITELIST))
+        self.assertEqual(whitelist["source"], "default")
+        self.assertFalse(mcc.whitelist_path(self.base).exists())
+
+    def test_set_whitelist_validates_deduplicates_and_persists(self) -> None:
+        result = mcc.set_whitelist(
+            [" Data/Mods ", "Data/Mods", "hoyo", "./Data/Other"],
+            self.base,
+        )
+        self.assertEqual(result["entries"], ["Data/Mods", "hoyo", "Data/Other"])
+        self.assertEqual(result["source"], "custom")
+        self.assertEqual(
+            mcc.whitelist_entries(self.base), ["Data/Mods", "hoyo", "Data/Other"]
+        )
+        with self.assertRaises(mcc.CloneChangesError):
+            mcc.set_whitelist(["../escape"], self.base)
+        self.assertEqual(
+            mcc.whitelist_entries(self.base), ["Data/Mods", "hoyo", "Data/Other"]
+        )
+
+    def test_empty_whitelist_is_preserved_and_means_merge_nothing(self) -> None:
+        mcc.set_whitelist([], self.base)
+        self.assertEqual(mcc.whitelist_entries(self.base), [])
+        self.assertEqual(mcc.get_whitelist(self.base)["source"], "custom")
+
+    def test_is_whitelisted_matches_exact_path_and_children(self) -> None:
+        entries = ["Data/Mods", "hoyo"]
+        self.assertTrue(mcc.is_whitelisted("Data/Mods", entries))
+        self.assertTrue(mcc.is_whitelisted("Data/Mods/sub/a.pak", entries))
+        self.assertTrue(mcc.is_whitelisted("hoyo/a.pak", entries))
+        self.assertTrue(mcc.is_whitelisted("data/mods/a.pak", entries))
+        self.assertFalse(mcc.is_whitelisted("Data/ModsX/a.pak", entries))
+        self.assertFalse(mcc.is_whitelisted("Data/Other/a.pak", entries))
+        self.assertFalse(mcc.is_whitelisted("../escape/a.pak", entries))
+
+    def test_auto_merge_switch_defaults_off_and_persists(self) -> None:
+        self.assertFalse(mcc.get_auto_merge("lv_game_pc1", self.base)["enabled"])
+        self.assertFalse(mcc.auto_merge_enabled("lv_game_pc1", self.base))
+        mcc.set_auto_merge("lv_game_pc1", True, self.base)
+        self.assertTrue(mcc.auto_merge_enabled("lv_game_pc1", self.base))
+        states = mcc.collect_states(["lv_game_pc1"], self.base)
+        self.assertTrue(states[0]["auto_merge"]["enabled"])
+
+    def test_resolve_scan_roots_defaults_to_whole_volume_without_widening_explicit_roots(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Data").mkdir()
+            self.assertEqual(mcc.resolve_scan_roots(root, ()), [""])
+            self.assertEqual(mcc.resolve_scan_roots(root, ("Data",)), ["Data"])
+            self.assertEqual(mcc.resolve_scan_roots(root, ("Missing",)), [])
+            self.assertEqual(mcc.resolve_scan_roots(root, ("",)), [""])
+
+    def test_classify_candidate_allows_explicit_overwrite_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            asset = Path(tmp) / "voice.pak"
+            asset.write_bytes(b"client replacement")
+            status, reason = mcc.classify_candidate(
+                "Data/voice.pak",
+                asset,
+                exists_in_master=True,
+                verified_hash=False,
+                allow_overwrite=True,
+            )
+            self.assertEqual((status, reason), ("eligible", ""))
+            exe = Path(tmp) / "payload.pak"
+            exe.write_bytes(b"MZ\x90\x00executable")
+            status, reason = mcc.classify_candidate(
+                "Data/payload.pak",
+                exe,
+                exists_in_master=True,
+                allow_overwrite=True,
+            )
+            self.assertEqual(status, "blocked")
+            self.assertIn("executable", reason)
+
+    def test_scan_cancel_token_round_trip(self) -> None:
+        self.assertFalse(mcc.request_scan_cancel("lv_game_pc1", self.base))
+        with mcc.scan_run("lv_game_pc1", self.base) as token:
+            self.assertFalse(mcc.scan_cancel_requested("lv_game_pc1", token, self.base))
+            self.assertTrue(mcc.request_scan_cancel("lv_game_pc1", self.base))
+            self.assertTrue(mcc.scan_cancel_requested("lv_game_pc1", token, self.base))
+        # The run token and any pending cancel marker are cleaned up.
+        self.assertFalse(mcc.request_scan_cancel("lv_game_pc1", self.base))
+
+    def test_iter_files_stops_when_cancel_check_trips(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("a.pak", "b.pak", "c.pak"):
+                (root / name).write_bytes(b"x")
+            seen = list(mcc._iter_files(root, cancel_check=lambda: True))
+            self.assertEqual(seen, [])
+
+    def test_auto_merge_clone_refuses_empty_whitelist_and_cancelled_scan(self) -> None:
+        logger = _SilentLogger(self.base / "logs")
+        cfg = mcc.CloneChangeConfig(state_dir_path=self.base / "state")
+        mcc.set_whitelist([], self.base / "state")
+        with mock.patch.object(mcc, "scan_clone") as scan:
+            with self.assertRaises(mcc.CloneChangesError):
+                mcc.auto_merge_clone(cfg, "lv_game_pc1", logger)
+        scan.assert_not_called()
+
+        mcc.set_whitelist(["Data"], self.base / "state")
+        with mock.patch.object(
+            mcc, "scan_clone", return_value={"files": [], "cancelled": True}
+        ), mock.patch.object(mcc, "merge_selection") as merge:
+            with self.assertRaises(mcc.CloneChangesError):
+                mcc.auto_merge_clone(cfg, "lv_game_pc1", logger)
+        merge.assert_not_called()
+
+    def test_auto_merge_clone_merges_eligible_whitelist_files(self) -> None:
+        logger = _SilentLogger(self.base / "logs")
+        cfg = mcc.CloneChangeConfig(state_dir_path=self.base / "state")
+        mcc.set_whitelist(["Data"], self.base / "state")
+        with mock.patch.object(
+            mcc, "scan_clone", return_value={"files": [], "cancelled": False}
+        ), mock.patch.object(mcc, "merge_selection") as merge:
+            result = mcc.auto_merge_clone(cfg, "lv_game_pc1", logger)
+        merge.assert_not_called()
+        self.assertTrue(result["skipped"])
+        self.assertEqual(result["reason"], "no eligible whitelist changes")
+
+        with mock.patch.object(
+            mcc,
+            "scan_clone",
+            return_value={
+                "files": [{"path": "Data/a.pak", "status": "eligible"}],
+                "cancelled": False,
+            },
+        ), mock.patch.object(
+            mcc, "merge_selection", return_value={"merged": ["Data/a.pak"], "failed": []}
+        ) as merge:
+            result = mcc.auto_merge_clone(cfg, "lv_game_pc1", logger)
+        self.assertFalse(result["skipped"])
+        merge.assert_called_once()
+        self.assertTrue(merge.call_args.kwargs["allow_overwrite"])
+
+
 class PathAndPolicyTests(unittest.TestCase):
     def test_normalize_rel_path_accepts_safe_paths(self) -> None:
         self.assertEqual(
@@ -182,6 +331,7 @@ class PathAndPolicyTests(unittest.TestCase):
             "trailing /file.pak",
             "bad\x01name.pak",
             "Windows/System32/x.pak",
+            "Program Files Old/x.pak",
             "$Recycle.Bin/x.pak",
             "System Volume Information/x.pak",
         ]
@@ -199,6 +349,8 @@ class PathAndPolicyTests(unittest.TestCase):
             (root / "Windows" / "system.pak").write_bytes(b"x")
             (root / "System Volume Information").mkdir()
             (root / "System Volume Information" / "x.pak").write_bytes(b"x")
+            (root / "Program Files Old").mkdir()
+            (root / "Program Files Old" / "y.pak").write_bytes(b"x")
 
             seen = [
                 rel
@@ -524,6 +676,86 @@ class MergeSafetyTests(unittest.TestCase):
             mcc.merge_selection(cfg, "lv_game_pc1", ["Data/voice.pak"], self.logger)
         self.assertEqual(master_file.read_bytes(), b"original master")
 
+    def test_merge_selection_allows_whitelisted_overwrite_of_existing_asset(self) -> None:
+        clone_root = self.base / "wl-clone-root"
+        master_root = self.base / "wl-master-root"
+        (clone_root / "Data").mkdir(parents=True)
+        (master_root / "Data").mkdir(parents=True)
+        source = clone_root / "Data" / "voice.pak"
+        source.write_bytes(b"client replacement")
+        master_file = master_root / "Data" / "voice.pak"
+        master_file.write_bytes(b"original master")
+        st = source.stat()
+        state = self.base / "wl-state"
+        mcc.set_whitelist(["Data"], state)
+
+        mcc.save_report(
+            "lv_game_pc1",
+            self._report(
+                [
+                    {
+                        "path": "Data/voice.pak",
+                        "size": st.st_size,
+                        "mtime_ns": st.st_mtime_ns,
+                        "change": "modified",
+                        "exists_in_master": True,
+                        "verified": False,
+                        "whitelisted": True,
+                        "status": "eligible",
+                        "reason": "",
+                    }
+                ]
+            ),
+            state,
+        )
+
+        class FakeMount:
+            def __init__(self, cfg, logger, read_only=False) -> None:
+                self.cfg = cfg
+
+            def __enter__(self) -> Path:
+                if self.cfg.master_lv == "lv_game_pc1":
+                    return clone_root
+                return master_root
+
+            def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                return None
+
+        class NullCtx:
+            has_detached = False
+            skipped_reason = None
+
+            def __init__(self, *args, **kwargs) -> None:
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                return None
+
+            def mark_lio_save_needed(self) -> None:
+                pass
+
+        cfg = mcc.CloneChangeConfig(
+            state_dir_path=state,
+            scan_work_dir=self.base / "wl-work-scan",
+            merge_work_dir=self.base / "wl-work-merge",
+        )
+        with (
+            mock.patch.object(mcc.cs, "verify_master_quiescent"),
+            mock.patch.object(mcc.cs, "MasterIscsiQuiesce", NullCtx),
+            mock.patch.object(mcc.cs, "CloneServingQuiesce", NullCtx),
+            mock.patch.object(mcc.cs, "_import_rtslib", return_value=object()),
+            mock.patch.object(mcc, "_import_mount_class", return_value=FakeMount),
+        ):
+            result = mcc.merge_selection(
+                cfg, "lv_game_pc1", ["Data/voice.pak"], self.logger
+            )
+        self.assertEqual(result["failed"], [])
+        self.assertEqual(len(result["merged"]), 1)
+        self.assertEqual(master_file.read_bytes(), b"client replacement")
+
     def test_scan_detects_changes_even_when_data_percent_rounds_to_zero(self) -> None:
         state = self.base / "state"
         clock = FakeClock()
@@ -696,6 +928,83 @@ class MergeSafetyTests(unittest.TestCase):
         self.assertTrue(mcc.load_report("lv_game_pc1", state)["truncated"])
 
 
+    def test_scan_cancel_saves_partial_report_and_releases_run_token(self) -> None:
+        clone_root = self.base / "cancel-clone"
+        master_root = self.base / "cancel-master"
+        (clone_root / "Data").mkdir(parents=True)
+        (master_root / "Data").mkdir(parents=True)
+        first = clone_root / "Data" / "a.pak"
+        first.write_bytes(b"first")
+        second = clone_root / "Data" / "b.pak"
+        second.write_bytes(b"second")
+        state = self.base / "cancel-state"
+
+        class FakeMount:
+            def __init__(self, cfg, logger, read_only=False) -> None:
+                self.cfg = cfg
+
+            def __enter__(self) -> Path:
+                if self.cfg.master_lv == "lv_game_pc1":
+                    return clone_root
+                return master_root
+
+            def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                return None
+
+        class NullCtx:
+            has_detached = False
+            skipped_reason = None
+
+            def __init__(self, *args, **kwargs) -> None:
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                return None
+
+            def mark_lio_save_needed(self) -> None:
+                pass
+
+        def cancelling_iter(*_args, **_kwargs):
+            yield "a.pak", first
+            mcc.request_scan_cancel("lv_game_pc1", state)
+            yield "b.pak", second
+
+        lv = nc.LvInfo(
+            vg="vg_raid0",
+            lv="lv_game_pc1",
+            attr="Vwi-a-tz--",
+            origin="lv_game_master",
+            pool_lv="thinpool_game",
+            data_percent=1.0,
+        )
+        cfg = mcc.CloneChangeConfig(
+            state_dir_path=state,
+            scan_roots=("Data",),
+            scan_work_dir=self.base / "cancel-work-scan",
+            merge_work_dir=self.base / "cancel-work-merge",
+        )
+        with (
+            mock.patch.object(mcc, "_iter_files", side_effect=cancelling_iter),
+            mock.patch.object(mcc.nc, "get_lv_info", return_value=lv),
+            mock.patch.object(mcc.cs, "verify_master_quiescent"),
+            mock.patch.object(mcc.cs, "MasterIscsiQuiesce", NullCtx),
+            mock.patch.object(mcc.cs, "CloneServingQuiesce", NullCtx),
+            mock.patch.object(mcc.cs, "_import_rtslib", return_value=object()),
+            mock.patch.object(mcc, "_import_mount_class", return_value=FakeMount),
+        ):
+            report = mcc.scan_clone(cfg, "lv_game_pc1", self.logger)
+
+        self.assertTrue(report["cancelled"])
+        self.assertEqual([item["path"] for item in report["files"]], ["Data/a.pak"])
+        saved = mcc.load_report("lv_game_pc1", state)
+        self.assertTrue(saved["cancelled"])
+        self.assertTrue(mcc.report_summary(saved)["cancelled"])
+        self.assertFalse(mcc.request_scan_cancel("lv_game_pc1", state))
+
+
 class CliTests(unittest.TestCase):
     def test_state_and_protection_cli_emit_json(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -724,6 +1033,49 @@ class CliTests(unittest.TestCase):
             payload = json.loads(buf.getvalue())
             self.assertTrue(payload["protection"]["enabled"])
             self.assertFalse(payload["hold"]["active"])
+
+    def test_auto_merge_and_cancel_scan_subcommands(self) -> None:
+        parser = mcc.build_arg_parser()
+        args = parser.parse_args(
+            ["--state-dir", "/tmp/x", "auto-merge", "--clone", "lv_game_pc1"]
+        )
+        self.assertEqual(args.command, "auto-merge")
+        self.assertEqual(args.clone, "lv_game_pc1")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = mcc.main(
+                    [
+                        "--state-dir",
+                        tmp,
+                        "set-auto-merge",
+                        "--clone",
+                        "lv_game_pc1",
+                        "--enabled",
+                        "true",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertTrue(payload["auto_merge"]["enabled"])
+            self.assertTrue(mcc.auto_merge_enabled("lv_game_pc1", Path(tmp)))
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = mcc.main(
+                    ["--state-dir", tmp, "cancel-scan", "--clone", "lv_game_pc1"]
+                )
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertFalse(payload["requested"])
+
+    def test_scan_without_roots_defaults_to_whole_clone(self) -> None:
+        parser = mcc.build_arg_parser()
+        args = parser.parse_args(["--state-dir", "/tmp/x", "scan", "--clone", "lv_game_pc1"])
+        self.assertEqual(args.roots, None)
+        cfg = mcc._build_config(args)
+        self.assertEqual(cfg.scan_roots, ())
 
     def test_scan_subcommand_accepts_roots_after_action(self) -> None:
         parser = mcc.build_arg_parser()

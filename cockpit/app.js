@@ -117,6 +117,10 @@
         cloneChangesCollapsed: Object.create(null),
         cloneChangesStates: [],
         cloneChangesBusy: false,
+        cloneWhitelistDraft: [],
+        cloneWhitelistStamp: null,
+        cloneWhitelistSource: "default",
+        cloneWhitelistLoaded: false,
     };
 
     const dom = {};
@@ -138,6 +142,9 @@
             "panel-clones", "panel-steam", "panel-hoyo", "panel-vm", "panel-updates", "panel-settings",
             "tab-clone-changes", "panel-clone-changes", "clone-changes-sections",
             "clone-changes-notice", "btn-clone-changes-reload",
+            "clone-whitelist-list", "clone-whitelist-source", "clone-whitelist-input",
+            "btn-clone-whitelist-add", "btn-clone-whitelist-save",
+            "btn-clone-whitelist-reset", "clone-whitelist-msg",
             "steam-master-badge", "steam-iscsi-badge", "steam-toggle-master-expose",
             "steam-last-scanned", "steam-refresh-clones",
             "btn-steam-scan", "btn-steam-update-all", "steam-status-notice",
@@ -1019,6 +1026,149 @@
     // Clone Changes (scan / review / cherry-pick merge)
     // -----------------------------------------------------------------------
 
+    function setCloneWhitelistMessage(message, kind) {
+        const el = dom["clone-whitelist-msg"];
+        if (!el) {
+            return;
+        }
+        el.textContent = message || "";
+        el.className =
+            kind === "error"
+                ? "validation-msg is-error"
+                : kind === "ok"
+                  ? "validation-msg is-ok"
+                  : "helper-text";
+    }
+
+    function renderCloneWhitelistList() {
+        const list = dom["clone-whitelist-list"];
+        if (!list) {
+            return;
+        }
+        const canEdit = hasAdminAccess();
+        const entries = state.cloneWhitelistDraft || [];
+        const rows = entries.map((entry) => {
+            const row = document.createElement("div");
+            row.className = "clone-whitelist-entry";
+            const code = document.createElement("code");
+            code.textContent = entry;
+            code.title = entry;
+            const remove = document.createElement("button");
+            remove.type = "button";
+            remove.className = "btn btn-sm btn-ghost";
+            remove.textContent = "Remove";
+            remove.disabled = !canEdit;
+            remove.addEventListener("click", () => {
+                state.cloneWhitelistDraft = entries.filter((item) => item !== entry);
+                renderCloneWhitelistList();
+            });
+            row.append(code, remove);
+            return row;
+        });
+        if (!entries.length) {
+            const empty = document.createElement("p");
+            empty.className = "muted";
+            empty.textContent =
+                "Whitelist is empty. Auto-merge will not copy any files.";
+            rows.push(empty);
+        }
+        list.replaceChildren(...rows);
+
+        const source = dom["clone-whitelist-source"];
+        if (source) {
+            const custom = state.cloneWhitelistSource === "custom";
+            source.textContent = custom ? "custom" : "defaults";
+            source.className = `pill ${custom ? "pill-info" : "pill-neutral"}`;
+        }
+        const save = dom["btn-clone-whitelist-save"];
+        if (save) {
+            save.disabled = !canEdit;
+        }
+        const reset = dom["btn-clone-whitelist-reset"];
+        if (reset) {
+            reset.disabled = !canEdit;
+        }
+        const add = dom["btn-clone-whitelist-add"];
+        if (add) {
+            add.disabled = !canEdit;
+        }
+        const input = dom["clone-whitelist-input"];
+        if (input) {
+            input.disabled = !canEdit;
+        }
+    }
+
+    function syncCloneWhitelist(serverWhitelist) {
+        if (!serverWhitelist) {
+            return;
+        }
+        const stamp = serverWhitelist.updated_at || null;
+        if (!state.cloneWhitelistLoaded || stamp !== state.cloneWhitelistStamp) {
+            state.cloneWhitelistDraft = Array.isArray(serverWhitelist.entries)
+                ? serverWhitelist.entries.slice()
+                : [];
+            state.cloneWhitelistStamp = stamp;
+            state.cloneWhitelistSource = serverWhitelist.source || "custom";
+            state.cloneWhitelistLoaded = true;
+        }
+        renderCloneWhitelistList();
+    }
+
+    function addCloneWhitelistEntry() {
+        const input = dom["clone-whitelist-input"];
+        if (!input) {
+            return;
+        }
+        const value = String(input.value || "").trim();
+        if (!value) {
+            return;
+        }
+        const entries = state.cloneWhitelistDraft || [];
+        if (!entries.includes(value)) {
+            state.cloneWhitelistDraft = [...entries, value];
+        }
+        input.value = "";
+        setCloneWhitelistMessage("");
+        renderCloneWhitelistList();
+    }
+
+    async function saveCloneWhitelist() {
+        const entries = state.cloneWhitelistDraft || [];
+        const args = ["set-clone-whitelist"];
+        for (const entry of entries) {
+            args.push("--entry", entry);
+        }
+        try {
+            const payload = await runApi(args, { requireAdmin: true });
+            state.cloneWhitelistLoaded = false;
+            syncCloneWhitelist(payload.whitelist);
+            setCloneWhitelistMessage(payload.message || "Whitelist saved.", "ok");
+            showToast(payload.message || "Whitelist saved.", "ok");
+        } catch (err) {
+            setCloneWhitelistMessage(
+                `Save failed: ${H.formatCockpitError(err)}`,
+                "error"
+            );
+        }
+    }
+
+    async function resetCloneWhitelist() {
+        try {
+            const payload = await runApi(["set-clone-whitelist", "--reset"], {
+                requireAdmin: true,
+            });
+            state.cloneWhitelistLoaded = false;
+            syncCloneWhitelist(payload.whitelist);
+            setCloneWhitelistMessage(payload.message || "Whitelist reset.", "ok");
+            showToast(payload.message || "Whitelist reset.", "ok");
+        } catch (err) {
+            setCloneWhitelistMessage(
+                `Reset failed: ${H.formatCockpitError(err)}`,
+                "error"
+            );
+        }
+    }
+
     function cloneChangeSelection(clone) {
         if (!state.cloneChangesSelected[clone]) {
             state.cloneChangesSelected[clone] = new Set();
@@ -1031,6 +1181,10 @@
             maybeFetchCloneChangesReport(item);
         }
         if (state.status) {
+            const cc = state.status.clone_changes || {};
+            if (cc.whitelist) {
+                syncCloneWhitelist(cc.whitelist);
+            }
             renderTabCloneChanges(state.status);
         }
     }
@@ -1242,6 +1396,7 @@
         const report = state.cloneChangesReports[clone];
         const summary = item.report || null;
         const protection = item.protection || {};
+        const autoMerge = item.auto_merge || {};
         const hold = item.hold || {};
         if (report && Array.isArray(report.files)) {
             const mergeable = new Set(
@@ -1274,6 +1429,10 @@
         note.className = "helper-text";
         if (hold.active) {
             note.textContent = `Review hold active — auto-refresh in ${formatHoldRemaining(item)} (until ${hold.hold_until_iso || "?"}).`;
+        } else if (autoMerge.enabled && protection.enabled) {
+            note.textContent = "Auto-merge is ON: the next disconnect merges whitelisted assets, then holds the clone for review.";
+        } else if (autoMerge.enabled) {
+            note.textContent = "Auto-merge is ON: the next disconnect merges whitelisted assets, then refreshes the clone from the master.";
         } else if (protection.enabled) {
             note.textContent = "Review protection is ON: the next client disconnect is held for the configured review window (default 30 minutes).";
         } else {
@@ -1285,6 +1444,7 @@
         const pills = document.createElement("div");
         pills.className = "pill-group";
         pills.appendChild(createPill(protection.enabled ? "review ON" : "review OFF", protection.enabled ? "ok" : "neutral"));
+        pills.appendChild(createPill(autoMerge.enabled ? "auto-merge ON" : "auto-merge OFF", autoMerge.enabled ? "info" : "neutral"));
         if (hold.active) {
             pills.appendChild(createPill(`HOLD ${formatHoldRemaining(item)}`, "warn"));
         }
@@ -1304,6 +1464,9 @@
 
         const toolbar = document.createElement("div");
         toolbar.className = "clone-change-toolbar";
+
+        const toggleRow = document.createElement("div");
+        toggleRow.className = "clone-change-toggles";
 
         const toggleLabel = document.createElement("label");
         toggleLabel.className = "switch-row clone-change-toggle";
@@ -1337,7 +1500,43 @@
         const toggleText = document.createElement("span");
         toggleText.textContent = "Hold disconnected clone for review";
         toggleLabel.appendChild(toggleText);
-        toolbar.appendChild(toggleLabel);
+        toggleRow.appendChild(toggleLabel);
+
+        const autoLabel = document.createElement("label");
+        autoLabel.className = "switch-row clone-change-toggle";
+        const autoToggle = document.createElement("input");
+        autoToggle.type = "checkbox";
+        autoToggle.checked = Boolean(autoMerge.enabled);
+        autoToggle.disabled = !canEdit;
+        autoToggle.addEventListener("change", async () => {
+            try {
+                await runApi(
+                    [
+                        "set-clone-auto-merge",
+                        "--clone",
+                        clone,
+                        "--enabled",
+                        autoToggle.checked ? "true" : "false",
+                    ],
+                    { requireAdmin: true }
+                );
+                showToast(
+                    `Auto-merge ${autoToggle.checked ? "enabled" : "disabled"} for ${clone}.`,
+                    "ok"
+                );
+                refreshCloneChangesSoon();
+            } catch (err) {
+                autoToggle.checked = !autoToggle.checked;
+                showToast(`Failed to change auto-merge: ${H.formatCockpitError(err)}`, "error");
+            }
+        });
+        autoLabel.appendChild(autoToggle);
+        const autoText = document.createElement("span");
+        autoText.textContent = "Auto-merge whitelist changes after disconnect";
+        autoLabel.appendChild(autoText);
+        toggleRow.appendChild(autoLabel);
+
+        toolbar.appendChild(toggleRow);
 
         const buttonRow = document.createElement("div");
         buttonRow.className = "btn-row";
@@ -1351,7 +1550,7 @@
             scanBtn.disabled = true;
             try {
                 await runApi(["scan-clone-changes", "--clone", clone], { requireAdmin: true });
-                showToast(`Scan started for ${clone}.`, "ok");
+                showToast(`Whole-clone scan started for ${clone}.`, "ok");
                 refreshCloneChangesSoon();
             } catch (err) {
                 showToast(`Scan failed to start: ${H.formatCockpitError(err)}`, "error");
@@ -1360,6 +1559,27 @@
             }
         });
         buttonRow.appendChild(scanBtn);
+
+        const stopBtn = document.createElement("button");
+        stopBtn.type = "button";
+        stopBtn.className = "btn btn-sm btn-danger";
+        stopBtn.textContent = "Stop Scan";
+        stopBtn.disabled = !canEdit || !state.cloneChangesBusy;
+        stopBtn.addEventListener("click", async () => {
+            stopBtn.disabled = true;
+            try {
+                const payload = await runApi(
+                    ["cancel-scan-clone-changes", "--clone", clone],
+                    { requireAdmin: true }
+                );
+                showToast(payload.message || `Stop requested for ${clone}.`, "warn");
+                refreshCloneChangesSoon();
+            } catch (err) {
+                showToast(`Stop request failed: ${H.formatCockpitError(err)}`, "error");
+                stopBtn.disabled = false;
+            }
+        });
+        buttonRow.appendChild(stopBtn);
 
         const selectBtn = document.createElement("button");
         selectBtn.type = "button";
@@ -1394,7 +1614,7 @@
             }
             openConfirmModal(
                 `Merge ${selected.length} File(s) From ${clone}?`,
-                "Only policy-approved game data is copied. Existing master files are never overwritten unless a trusted vendor hash matches. No files are deleted.",
+                "Only policy-approved game data is copied. Whitelisted paths may overwrite existing master files; other existing files are never overwritten unless a trusted vendor hash matches. No files are deleted.",
                 "Merge Safely",
                 () => {
                     const args = ["merge-clone-changes", "--clone", clone];
@@ -1450,8 +1670,15 @@
             const truncated = document.createElement("div");
             truncated.className = "alert alert-warning";
             truncated.textContent =
-                "The change report hit the server file cap. Narrow MERGE_SCAN_ROOTS and re-scan to review every change.";
+                "The change report hit the server file cap. The scan stopped collecting new entries; narrow the scan roots or review the listed files first.";
             body.appendChild(truncated);
+        }
+        if (summary && summary.cancelled) {
+            const cancelled = document.createElement("div");
+            cancelled.className = "alert alert-warning";
+            cancelled.textContent =
+                "The last scan was stopped early. The partial report below is safe to review, but it may not include every change.";
+            body.appendChild(cancelled);
         }
 
         if (!summary) {
@@ -1467,7 +1694,7 @@
         } else if (!(report.files || []).length) {
             const empty = document.createElement("p");
             empty.className = "muted";
-            empty.textContent = "No changed files were found in the scanned roots.";
+            empty.textContent = summary.error || "No changed files were found.";
             body.appendChild(empty);
         } else {
             const groups = new Map();
@@ -1500,6 +1727,7 @@
         const cc = st.clone_changes || {};
         state.cloneChangesStates = cc.clones || [];
         state.cloneChangesBusy = Boolean(cc.busy);
+        syncCloneWhitelist(cc.whitelist);
 
         const container = dom["clone-changes-sections"];
         const canEdit = hasAdminAccess();
@@ -5282,9 +5510,33 @@
         dom["btn-clone-changes-reload"].addEventListener("click", async () => {
             state.cloneChangesReports = Object.create(null);
             state.cloneChangesFetching = Object.create(null);
+            state.cloneWhitelistLoaded = false;
             await refreshStatus({ quiet: false });
             onCloneChangesTabActivated();
         });
+        if (dom["btn-clone-whitelist-add"]) {
+            dom["btn-clone-whitelist-add"].addEventListener("click", () => {
+                addCloneWhitelistEntry();
+            });
+        }
+        if (dom["clone-whitelist-input"]) {
+            dom["clone-whitelist-input"].addEventListener("keydown", (event) => {
+                if (event.key === "Enter") {
+                    event.preventDefault();
+                    addCloneWhitelistEntry();
+                }
+            });
+        }
+        if (dom["btn-clone-whitelist-save"]) {
+            dom["btn-clone-whitelist-save"].addEventListener("click", () => {
+                saveCloneWhitelist();
+            });
+        }
+        if (dom["btn-clone-whitelist-reset"]) {
+            dom["btn-clone-whitelist-reset"].addEventListener("click", () => {
+                resetCloneWhitelist();
+            });
+        }
         dom["btn-cancel-active-job"].addEventListener("click", () => {
             const st = state.status || {};
             confirmCancelActiveJob(H.buildJobProgressModel(st.active_job, st.job_progress));

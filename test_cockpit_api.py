@@ -770,6 +770,45 @@ class TestCockpitApi(unittest.TestCase):
             mcc.protection_enabled("lv_game_pc1", self.paths.clone_state_dir)
         )
 
+        # Auto-merge switch and editable whitelist persist independently.
+        with patch.object(nc, "run_capture", side_effect=fake_run):
+            rc, payload = self._run_cli(
+                ["set-clone-auto-merge", "--clone", "lv_game_pc1", "--enabled", "true"]
+            )
+        self.assertEqual(rc, 0)
+        self.assertTrue(payload["auto_merge"]["enabled"])
+        self.assertTrue(mcc.auto_merge_enabled("lv_game_pc1", self.paths.clone_state_dir))
+
+        rc, payload = self._run_cli(["clone-whitelist"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(payload["whitelist"]["entries"], list(mcc.DEFAULT_WHITELIST))
+
+        with patch.object(nc, "run_capture", side_effect=fake_run):
+            rc, payload = self._run_cli(
+                [
+                    "set-clone-whitelist",
+                    "--entry",
+                    "Data/Mods",
+                    "--entry",
+                    "hoyo",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(payload["whitelist"]["entries"], ["Data/Mods", "hoyo"])
+        self.assertEqual(
+            mcc.whitelist_entries(self.paths.clone_state_dir), ["Data/Mods", "hoyo"]
+        )
+
+        rc, payload = self._run_cli(
+            ["set-clone-whitelist", "--entry", "../escape"]
+        )
+        self.assertEqual(rc, 2)
+        self.assertEqual(payload["code"], "VALIDATION_ERROR")
+
+        rc, payload = self._run_cli(["cancel-scan-clone-changes", "--clone", "lv_game_pc1"])
+        self.assertEqual(rc, 0)
+        self.assertFalse(payload["cancelled"])
+
         # State + report commands are read-only and report decoded summaries.
         mcc.save_report(
             "lv_game_pc1",
@@ -810,6 +849,30 @@ class TestCockpitApi(unittest.TestCase):
         self.assertIn("--roots", run_cmd)
         self.assertIn("Data", run_cmd)
         self.assertIn("--state-dir", run_cmd)
+
+        # A scan without explicit roots scans the whole clone.
+        recorded.clear()
+        with (
+            patch.object(api.shutil, "which", return_value="/usr/bin/systemd-run"),
+            patch.object(nc, "run_capture", side_effect=fake_run),
+        ):
+            rc, payload = self._run_cli(["scan-clone-changes", "--clone", "lv_game_pc1"])
+        self.assertEqual(rc, 0)
+        run_cmd = next(c for c in recorded if c[0] == "systemd-run")
+        self.assertNotIn("--roots", run_cmd)
+
+        # Stop is accepted only while a scan run token is registered.
+        with mcc.scan_run("lv_game_pc1", self.paths.clone_state_dir) as token:
+            rc, payload = self._run_cli(
+                ["cancel-scan-clone-changes", "--clone", "lv_game_pc1"]
+            )
+            self.assertEqual(rc, 0)
+            self.assertTrue(payload["cancelled"])
+            self.assertTrue(
+                mcc.scan_cancel_requested(
+                    "lv_game_pc1", token, self.paths.clone_state_dir
+                )
+            )
 
         # Async merge unit re-validates and forwards each path.
         recorded.clear()
@@ -874,6 +937,10 @@ class TestCockpitApi(unittest.TestCase):
         self.assertIn("clone_changes", payload)
         self.assertEqual(
             payload["clone_changes"]["clones"][0]["clone"], "lv_game_pc1"
+        )
+        self.assertTrue(payload["clone_changes"]["clones"][0]["auto_merge"]["enabled"])
+        self.assertEqual(
+            payload["clone_changes"]["whitelist"]["entries"], ["Data/Mods", "hoyo"]
         )
 
     def test_logs_and_journal_security_and_behavior(self) -> None:
