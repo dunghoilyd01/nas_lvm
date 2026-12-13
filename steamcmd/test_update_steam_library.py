@@ -2218,6 +2218,121 @@ class TestSteamLibraryUpdater(unittest.TestCase):
             self.assertIn("app_update 4125930 -language english\n", explicit_scripts)
             self.assertNotIn("-language japanese", explicit_scripts)
 
+    def test_f2p_license_claimed_during_run_refreshes_licensed_language(self) -> None:
+        """A free-to-play license claimed in this run must be visible to the retry decision."""
+        pgr_appinfo = {
+            "common": {
+                "name": "Punishing: Gray Raven",
+                "type": "Game",
+                "oslist": "windows",
+                "baselanguages": "english,koreana,tchinese,japanese",
+            },
+            "config": {"installdir": "Punishing Gray Raven"},
+            "depots": {
+                "branches": {"public": {"buildid": "26260993"}},
+                "4125931": {
+                    "config": {"oslist": "windows", "language": "english"},
+                    "manifests": {"public": {"gid": "1", "size": "68418932663"}},
+                },
+                "4125934": {
+                    "config": {"oslist": "windows", "language": "japanese"},
+                    "manifests": {"public": {"gid": "2", "size": "68370425868"}},
+                },
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib_dir = root / "SteamLibrary"
+            steamapps = lib_dir / "steamapps"
+            steamapps.mkdir(parents=True)
+            (root / "home").mkdir()
+            state = root / "licensed"
+            script_log = root / "scripts.log"
+            fake_steamcmd = root / "steamcmd.sh"
+            fake_steamcmd.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, sys\n"
+                "from pathlib import Path\n"
+                "script = Path(sys.argv[sys.argv.index('+runscript') + 1]).read_text(encoding='utf-8')\n"
+                f"script_log = Path({str(script_log)!r})\n"
+                "with script_log.open('a', encoding='utf-8') as f:\n"
+                "    f.write(script + '\\n---\\n')\n"
+                f"state = Path({str(state)!r})\n"
+                "steamapps = Path(os.environ['HOME']) / '.local/share/Steam/steamapps'\n"
+                "manifest = steamapps / 'appmanifest_4125930.acf'\n"
+                "for line in script.splitlines():\n"
+                "    if line.startswith('app_license_request 4125930'):\n"
+                "        state.write_text('1')\n"
+                "    elif line == 'licenses_print':\n"
+                "        print('License packageID 0:')\n"
+                "        print(' - Apps    : 5,  (1 in total)')\n"
+                "        depots = '4125931,' if state.exists() else '1,'\n"
+                "        print(f' - Depots  : {depots}  (1 in total)')\n"
+                "    elif line.startswith('app_update 4125930'):\n"
+                "        if 'validate' in line:\n"
+                "            (steamapps / 'common' / 'Punishing Gray Raven').mkdir(parents=True, exist_ok=True)\n"
+                "            (steamapps / 'common' / 'Punishing Gray Raven' / 'PGR.exe').write_text('x')\n"
+                "            manifest.write_text(\n"
+                "                '\"AppState\"\\n{\\n\\t\"appid\"\\t\\t\"4125930\"\\n'\n"
+                "                '\\t\"name\"\\t\\t\"Punishing: Gray Raven\"\\n'\n"
+                "                '\\t\"installdir\"\\t\\t\"Punishing Gray Raven\"\\n'\n"
+                "                '\\t\"StateFlags\"\\t\\t\"4\"\\n\\t\"buildid\"\\t\\t\"26260993\"\\n'\n"
+                "                '\\t\"SizeOnDisk\"\\t\\t\"68418932663\"\\n'\n"
+                "                '\\t\"InstalledDepots\"\\n\\t{\\n\\t\\t\"4125931\"\\n\\t\\t{\\n'\n"
+                "                '\\t\\t\\t\"manifest\"\\t\\t\"1\"\\n\\t\\t\\t\"size\"\\t\\t\"68418932663\"\\n\\t\\t}\\n\\t}\\n'\n"
+                "                '\\t\"UserConfig\"\\t\\t{ \"language\" \"english\" }\\n}\\n'\n"
+                "            )\n"
+                "        elif not manifest.exists():\n"
+                "            manifest.write_text(\n"
+                "                '\"AppState\"\\n{\\n\\t\"appid\"\\t\\t\"4125930\"\\n'\n"
+                "                '\\t\"name\"\\t\\t\"Punishing: Gray Raven\"\\n'\n"
+                "                '\\t\"installdir\"\\t\\t\"Punishing Gray Raven\"\\n'\n"
+                "                '\\t\"StateFlags\"\\t\\t\"4\"\\n\\t\"buildid\"\\t\\t\"26260993\"\\n'\n"
+                "                '\\t\"SizeOnDisk\"\\t\\t\"0\"\\n\\t\"InstalledDepots\"\\n\\t{\\n\\t}\\n}\\n'\n"
+                "            )\n"
+                "print(\"Success! App '4125930' fully installed.\")\n",
+                encoding="utf-8",
+            )
+            fake_steamcmd.chmod(0o755)
+            lock_file = root / "updater.lock"
+
+            with (
+                patch.dict(os.environ, {"HOME": str(root / "home")}, clear=False),
+                patch.object(
+                    usl,
+                    "fetch_appinfo_via_webapi",
+                    return_value=usl.parse_remote_appinfo(
+                        "4125930", pgr_appinfo, "public", "windows", "webapi"
+                    ),
+                ),
+            ):
+                rc = usl.main(
+                    [
+                        str(lib_dir),
+                        "--steamcmd",
+                        str(fake_steamcmd),
+                        "--steam-user",
+                        "steamuser",
+                        "--check-method",
+                        "webapi",
+                        "--install",
+                        "4125930",
+                        "--language",
+                        "english",
+                        "--lock-file",
+                        str(lock_file),
+                    ]
+                )
+
+            self.assertEqual(rc, usl.EXIT_OK_UPDATED)
+            installed = usl.parse_manifest_file(steamapps / "appmanifest_4125930.acf")
+            assert installed is not None
+            self.assertIn("4125931", installed.installed_depots)
+            self.assertEqual(installed.language, "english")
+            scripts = script_log.read_text(encoding="utf-8")
+            self.assertIn("licenses_print\n", scripts)
+            self.assertIn("app_update 4125930 -language english validate\n", scripts)
+
     def test_explicit_language_not_applied_to_existing_install_fails_cleanly(self) -> None:
         """Changing to an unlicensed language must not leave the manifest claiming English."""
         pgr_appinfo = {

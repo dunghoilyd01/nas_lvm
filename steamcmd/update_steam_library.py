@@ -3240,10 +3240,11 @@ def update_outdated_apps(
         ]
         # Needed to distinguish "this account owns no depot for the requested language"
         # from "SteamCMD just skipped the download"; only language-gated apps need it.
-        if steam_user.lower() != "anonymous" and any(
+        needs_license_dump = steam_user.lower() != "anonymous" and any(
             entry.remote_info is not None and entry.remote_info.requires_language
             for entry in items
-        ):
+        )
+        if needs_license_dump:
             script.append("licenses_print")
         for entry in items:
             repair_empty_manifest = (
@@ -3265,6 +3266,12 @@ def update_outdated_apps(
                     validate=bool(use_validate or repair_empty_manifest or language_switch),
                 )
             )
+        # Dump licenses again after the per-app `app_license_request` commands so
+        # a free-to-play license claimed during this run is visible to the
+        # post-run language/fallback decision. This does not grant a specific
+        # language depot; it only refreshes what Steam already granted.
+        if needs_license_dump:
+            script.append("licenses_print")
         script.append("quit")
         return script
 
