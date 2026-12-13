@@ -1,0 +1,1573 @@
+#!/usr/bin/env python3
+"""
+Cherry-Pick Clone Changes & Hold State (`merge_clone_changes.py`)
+================================================================
+Scans an LVM thin clone for files that differ from `lv_game_master`, lets the
+operator review them in Cockpit, and merges only explicitly selected,
+policy-approved game assets back into the master volume.
+
+Design goals:
+  - Never copy a client-provided executable or script. Merge is file-level and
+    every file passes path, extension, magic-byte, symlink and overwrite checks.
+  - Unverified assets are **add-only**: they may create new master files but can
+    never replace an existing file unless a trusted vendor hash matches.
+  - Detection is read-only. The clone is served from LIO/tgt, so its LUN and the
+    master LIO backstore are temporarily detached around the host mount exactly
+    like `refresh_clones.py` does.
+  - A per-clone hold delays the disconnect watcher's automatic refresh so the
+    operator has time to review changes.
+
+CLI examples::
+
+    sudo ./merge_clone_changes.py scan --clone lv_game_pc1
+    sudo ./merge_clone_changes.py merge --clone lv_game_pc1 \
+        --path 'SteamLibrary/steamapps/common/Wuthering Waves/Client/Saved/Resources'
+    sudo ./merge_clone_changes.py set-protection --clone lv_game_pc1 --enabled true
+    sudo ./merge_clone_changes.py clear-hold --clone lv_game_pc1
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any
+
+# Avoid writing root-owned __pycache__/*.pyc inside the user's repo when invoked via sudo/systemd
+if os.geteuid() == 0:
+    sys.dont_write_bytecode = True
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import clone_serving as cs
+import nas_common as nc
+
+DEFAULT_STATE_DIR = Path("/var/lib/nas-game-updater")
+DEFAULT_HOLD_SECONDS = 30.0 * 60.0
+DEFAULT_HOLD_MINUTES = 30.0
+DEFAULT_MAX_FILE_BYTES = 64 * 1024 * 1024 * 1024  # 64 GiB safety cap per asset
+DEFAULT_STATE_SUBDIR = "clones"
+DEFAULT_MAX_REPORT_FILES = 50000  # bound scan time and status/report JSON size
+_CLONE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+
+# Narrow defaults for Kuro titles. If MERGE_SCAN_ROOTS is empty the whole clone
+# is scanned (manual/opt-in) which is useful for other games but slower.
+DEFAULT_SCAN_ROOTS: tuple[str, ...] = (
+    "SteamLibrary/steamapps/common/Wuthering Waves/Client/Saved/Resources",
+    "SteamLibrary/steamapps/common/Wuthering Waves/Client/Content",
+    "SteamLibrary/steamapps/common/Punishing Gray Raven/PGR_Data",
+    "SteamLibrary/steamapps/common/PGR/PGR_Data",
+    "hoyo",
+)
+
+# Extensions that are game data. Anything not listed is untouchable.
+ASSET_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".pak",
+        ".pck",
+        ".bnk",
+        ".wem",
+        ".usm",
+        ".mp4",
+        ".bk2",
+        ".dat",
+        ".res",
+        ".resources",
+        ".resource",
+        ".assets",
+        ".bundle",
+        ".s",
+        ".bytes",
+        ".json",
+        ".xml",
+        ".txt",
+        ".ini",
+        ".cfg",
+        ".csv",
+        ".yaml",
+        ".yml",
+        ".bin",
+        ".blob",
+        ".uasset",
+        ".uexp",
+        ".ubulk",
+        ".umap",
+        ".locres",
+        ".locmeta",
+        ".sig",
+    }
+)
+
+# Explicitly forbidden even if a future allowlist entry is broadened.
+BLOCKED_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".exe",
+        ".dll",
+        ".sys",
+        ".drv",
+        ".ocx",
+        ".cpl",
+        ".scr",
+        ".com",
+        ".pif",
+        ".msi",
+        ".msp",
+        ".msix",
+        ".msixbundle",
+        ".appx",
+        ".appxbundle",
+        ".bat",
+        ".cmd",
+        ".ps1",
+        ".psm1",
+        ".psd1",
+        ".vbs",
+        ".vbe",
+        ".js",
+        ".jse",
+        ".wsf",
+        ".wsh",
+        ".hta",
+        ".jar",
+        ".py",
+        ".pyc",
+        ".pyo",
+        ".sh",
+        ".bash",
+        ".zsh",
+        ".fish",
+        ".pl",
+        ".rb",
+        ".lnk",
+        ".url",
+        ".reg",
+        ".inf",
+        ".iso",
+        ".img",
+        ".vhd",
+        ".vhdx",
+        ".vmdk",
+        ".application",
+        ".gadget",
+        ".chm",
+        ".hlp",
+    }
+)
+
+BLOCKED_TOP_LEVEL: frozenset[str] = frozenset(
+    {
+        "windows",
+        "program files",
+        "program files (x86)",
+        "programdata",
+        "$recycle.bin",
+        "system volume information",
+        "boot",
+        "efi",
+        "recovery",
+        "$winreagent",
+        "$windows.~bt",
+        "$windows.~ws",
+        ".git",
+    }
+)
+
+_RESERVED_WINDOWS_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+
+_MAGIC_BLOCKS: tuple[tuple[bytes, str], ...] = (
+    (b"MZ", "Windows PE executable"),
+    (b"\x7fELF", "ELF executable"),
+    (b"\xfe\xed\xfa\xce", "Mach-O executable"),
+    (b"\xce\xfa\xed\xfe", "Mach-O executable"),
+    (b"\xfe\xed\xfa\xcf", "Mach-O executable"),
+    (b"\xcf\xfa\xed\xfe", "Mach-O executable"),
+    (b"\xca\xfe\xba\xbe", "Java/universal executable"),
+    (b"#!", "script shebang"),
+    (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", "OLE/MSI compound document"),
+    (b"MSCF", "Microsoft cabinet"),
+)
+
+_HISTORY_LIMIT_BYTES = 2 * 1024 * 1024
+
+
+class CloneChangesError(RuntimeError):
+    """Raised for safe, user-facing scan/merge failures."""
+
+
+# ---------------------------------------------------------------------------
+# State storage (protection switch, hold deadline, reports, history)
+# ---------------------------------------------------------------------------
+
+
+def state_dir(explicit: Path | str | None = None) -> Path:
+    if explicit is not None:
+        return Path(explicit)
+    raw = nc.resolve_env_value("NAS_CLONE_STATE_DIR", str(DEFAULT_STATE_DIR))
+    return Path(raw).expanduser()
+
+
+def _clones_dir(base: Path) -> Path:
+    return base / DEFAULT_STATE_SUBDIR
+
+
+def valid_clone_name(clone_lv: str) -> bool:
+    """True when `clone_lv` is safe to use in state filenames and LVM arguments."""
+    return isinstance(clone_lv, str) and bool(_CLONE_NAME_RE.fullmatch(clone_lv))
+
+
+def _clone_path(base: Path, clone_lv: str, kind: str) -> Path:
+    if not valid_clone_name(clone_lv):
+        raise CloneChangesError(f"Invalid clone LV name: {clone_lv!r}")
+    return _clones_dir(base) / f"{clone_lv}.{kind}.json"
+
+
+@contextmanager
+def _state_lock(base: Path) -> Iterator[None]:
+    """Serialize read/modify/write of per-clone state files."""
+    lock_path = base / ".clone-changes.lock"
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fp = lock_path.open("a+")
+    except OSError:
+        # State changes still work atomically even if locking is unavailable.
+        yield
+        return
+    try:
+        fcntl.flock(fp.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+        finally:
+            fp.close()
+
+
+def _read_json(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _atomic_write_json(path: Path, payload: Mapping[str, Any], mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            json.dump(payload, fp, indent=2, sort_keys=False)
+            fp.write("\n")
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _iso(epoch: float | None) -> str | None:
+    if epoch is None:
+        return None
+    return datetime.fromtimestamp(float(epoch)).astimezone().isoformat(timespec="seconds")
+
+
+# -- Protection switch ------------------------------------------------------
+
+
+def get_protection(clone_lv: str, base: Path | str | None = None) -> dict[str, Any]:
+    root = state_dir(base)
+    raw = _read_json(_clone_path(root, clone_lv, "protection")) or {}
+    return {
+        "enabled": bool(raw.get("enabled", False)),
+        "updated_at": raw.get("updated_at"),
+    }
+
+
+def set_protection(
+    clone_lv: str,
+    enabled: bool,
+    base: Path | str | None = None,
+) -> dict[str, Any]:
+    root = state_dir(base)
+    with _state_lock(root):
+        payload = {
+            "clone": clone_lv,
+            "enabled": bool(enabled),
+            "updated_at": _now(),
+        }
+        _atomic_write_json(_clone_path(root, clone_lv, "protection"), payload)
+        if not enabled:
+            _clone_path(root, clone_lv, "hold").unlink(missing_ok=True)
+    return {
+        "enabled": bool(enabled),
+        "updated_at": payload["updated_at"],
+        "updated_at_iso": _iso(payload["updated_at"]),
+    }
+
+
+def protection_enabled(clone_lv: str, base: Path | str | None = None) -> bool:
+    return get_protection(clone_lv, base)["enabled"]
+
+
+# -- Hold deadline ----------------------------------------------------------
+
+
+def get_hold(clone_lv: str, base: Path | str | None = None, now: float | None = None) -> dict[str, Any]:
+    root = state_dir(base)
+    moment = _now() if now is None else float(now)
+    raw = _read_json(_clone_path(root, clone_lv, "hold"))
+    if not raw:
+        return {
+            "active": False,
+            "exists": False,
+            "hold_until": None,
+            "hold_until_iso": None,
+            "remaining_sec": 0.0,
+            "expired": False,
+        }
+    try:
+        until = float(raw.get("hold_until"))
+    except (TypeError, ValueError):
+        until = 0.0
+    remaining = max(0.0, until - moment)
+    return {
+        "active": remaining > 0.0,
+        "exists": True,
+        "hold_until": until,
+        "hold_until_iso": _iso(until),
+        "started_at": raw.get("started_at"),
+        "started_at_iso": _iso(raw.get("started_at")),
+        "updated_at": raw.get("updated_at"),
+        "updated_at_iso": _iso(raw.get("updated_at")),
+        "reason": raw.get("reason", ""),
+        "remaining_sec": remaining,
+        "expired": until > 0.0 and remaining <= 0.0,
+    }
+
+
+def set_hold(
+    clone_lv: str,
+    seconds: float = DEFAULT_HOLD_SECONDS,
+    *,
+    base: Path | str | None = None,
+    reason: str = "client disconnected; review changes before refresh",
+) -> dict[str, Any]:
+    root = state_dir(base)
+    duration = max(0.0, float(seconds))
+    with _state_lock(root):
+        moment = _now()
+        payload = {
+            "clone": clone_lv,
+            "started_at": moment,
+            "updated_at": moment,
+            "hold_until": moment + duration,
+            "duration_sec": duration,
+            "reason": reason,
+        }
+        _atomic_write_json(_clone_path(root, clone_lv, "hold"), payload)
+    return get_hold(clone_lv, root)
+
+
+def ensure_hold(
+    clone_lv: str,
+    seconds: float = DEFAULT_HOLD_SECONDS,
+    *,
+    base: Path | str | None = None,
+    reason: str = "client disconnected; review changes before refresh",
+) -> dict[str, Any]:
+    """Create a hold if none exists; otherwise return the existing deadline unchanged."""
+    root = state_dir(base)
+    with _state_lock(root):
+        existing = _read_json(_clone_path(root, clone_lv, "hold"))
+        if existing:
+            try:
+                until = float(existing.get("hold_until"))
+            except (TypeError, ValueError):
+                until = 0.0
+            if until > _now():
+                return get_hold(clone_lv, root)
+        moment = _now()
+        duration = max(0.0, float(seconds))
+        payload = {
+            "clone": clone_lv,
+            "started_at": moment,
+            "updated_at": moment,
+            "hold_until": moment + duration,
+            "duration_sec": duration,
+            "reason": reason,
+        }
+        _atomic_write_json(_clone_path(root, clone_lv, "hold"), payload)
+    return get_hold(clone_lv, root)
+
+
+def extend_hold(
+    clone_lv: str,
+    seconds: float = DEFAULT_HOLD_SECONDS,
+    *,
+    base: Path | str | None = None,
+    reason: str = "scan completed; review window reset",
+) -> dict[str, Any]:
+    """Reset the hold deadline from now (used after a scan finishes)."""
+    return set_hold(clone_lv, seconds, base=base, reason=reason)
+
+
+def clear_hold(clone_lv: str, base: Path | str | None = None) -> bool:
+    root = state_dir(base)
+    with _state_lock(root):
+        path = _clone_path(root, clone_lv, "hold")
+        existed = path.exists()
+        path.unlink(missing_ok=True)
+    return existed
+
+
+def clear_report(clone_lv: str, base: Path | str | None = None) -> bool:
+    """Remove a clone's change report; used after the clone is recreated."""
+    root = state_dir(base)
+    with _state_lock(root):
+        existed = False
+        for kind in ("changes", "summary"):
+            path = _clone_path(root, clone_lv, kind)
+            if path.exists():
+                existed = True
+                path.unlink(missing_ok=True)
+    return existed
+
+
+# -- Reports & history ------------------------------------------------------
+
+
+def save_report(
+    clone_lv: str,
+    report: Mapping[str, Any],
+    base: Path | str | None = None,
+) -> Path:
+    root = state_dir(base)
+    payload = dict(report)
+    path = _clone_path(root, clone_lv, "changes")
+    _atomic_write_json(path, payload)
+    # Cache the summary so frequent Cockpit status polls do not have to parse a
+    # potentially large change report. The cache is invalidated by report size
+    # and mtime, and readers fall back to the full report on any mismatch.
+    try:
+        st = path.stat()
+        _atomic_write_json(
+            _clone_path(root, clone_lv, "summary"),
+            {
+                "clone": clone_lv,
+                "report_mtime_ns": int(st.st_mtime_ns),
+                "report_size": int(st.st_size),
+                "summary": report_summary(payload),
+            },
+        )
+    except OSError:
+        pass
+    return path
+
+
+def load_report(
+    clone_lv: str,
+    base: Path | str | None = None,
+) -> dict[str, Any] | None:
+    return _read_json(_clone_path(state_dir(base), clone_lv, "changes"))
+
+
+def _cached_report_summary(
+    clone_lv: str,
+    root: Path,
+) -> dict[str, Any] | None:
+    sidecar = _read_json(_clone_path(root, clone_lv, "summary"))
+    if sidecar is not None:
+        try:
+            st = _clone_path(root, clone_lv, "changes").stat()
+            cached_mtime = int(sidecar.get("report_mtime_ns", -1))
+            cached_size = int(sidecar.get("report_size", -1))
+        except (OSError, TypeError, ValueError):
+            st = None
+            cached_mtime = cached_size = -1
+        cached = sidecar.get("summary")
+        if (
+            st is not None
+            and (cached is None or isinstance(cached, dict))
+            and cached_mtime == int(st.st_mtime_ns)
+            and cached_size == int(st.st_size)
+        ):
+            return cached
+    return report_summary(load_report(clone_lv, root))
+
+
+def report_summary(report: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if not report:
+        return None
+    files = report.get("files")
+    file_items = files if isinstance(files, list) else []
+    eligible = sum(1 for f in file_items if f.get("status") == "eligible")
+    blocked = sum(1 for f in file_items if f.get("status") == "blocked")
+    merged = sum(1 for f in file_items if f.get("status") == "merged")
+    total_bytes = 0
+    for item in file_items:
+        try:
+            total_bytes += int(item.get("size") or 0)
+        except (TypeError, ValueError):
+            pass
+    scanned_at = report.get("scanned_at")
+    last_merge_at = report.get("last_merge_at")
+    return {
+        "scanned_at": scanned_at,
+        "scanned_at_iso": _iso(scanned_at) if isinstance(scanned_at, (int, float)) else None,
+        "last_merge_at": last_merge_at,
+        "last_merge_at_iso": (
+            _iso(last_merge_at) if isinstance(last_merge_at, (int, float)) else None
+        ),
+        "roots": list(report.get("roots") or []),
+        "file_count": len(file_items),
+        "eligible_count": eligible,
+        "blocked_count": blocked,
+        "merged_count": merged,
+        "total_bytes": total_bytes,
+        "truncated": bool(report.get("truncated", False)),
+        "error": report.get("error"),
+    }
+
+
+def append_history(
+    clone_lv: str,
+    record: Mapping[str, Any],
+    base: Path | str | None = None,
+) -> None:
+    root = state_dir(base)
+    path = _clone_path(root, clone_lv, "history")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(dict(record), sort_keys=True) + "\n"
+    try:
+        with path.open("a", encoding="utf-8") as fp:
+            fp.write(line)
+        if path.stat().st_size > _HISTORY_LIMIT_BYTES:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            keep = lines[-500:]
+            path.write_text("\n".join(keep) + "\n", encoding="utf-8")
+            if os.geteuid() == 0:
+                os.chmod(path, 0o644)
+    except OSError:
+        pass
+
+
+def collect_states(
+    clones: Sequence[str],
+    base: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    root = state_dir(base)
+    states: list[dict[str, Any]] = []
+    for clone_lv in clones:
+        protection = get_protection(clone_lv, root)
+        hold = get_hold(clone_lv, root)
+        summary = _cached_report_summary(clone_lv, root)
+        states.append(
+            {
+                "clone": clone_lv,
+                "protection": protection,
+                "hold": hold,
+                "report": summary,
+            }
+        )
+    return states
+
+
+# ---------------------------------------------------------------------------
+# Path / file policy
+# ---------------------------------------------------------------------------
+
+
+def normalize_rel_path(raw: str) -> str:
+    """Return a safe POSIX relative path or raise `CloneChangesError`."""
+    if not isinstance(raw, str):
+        raise CloneChangesError("path must be a string")
+    if "\x00" in raw:
+        raise CloneChangesError("path contains NUL byte")
+    text = raw.strip()
+    if not text:
+        raise CloneChangesError("path is empty")
+    if "\\" in text:
+        raise CloneChangesError("backslash separators are not allowed")
+    if text.startswith("/"):
+        raise CloneChangesError("absolute paths are not allowed")
+    if re.match(r"^[A-Za-z]:", text):
+        raise CloneChangesError("drive-letter paths are not allowed")
+    if len(text) > 3000:
+        raise CloneChangesError("path is too long")
+    if ":" in text:
+        raise CloneChangesError("colon (alternate data stream) is not allowed")
+
+    parts = PurePosixPath(text).parts
+    clean_parts: list[str] = []
+    for part in parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            raise CloneChangesError("parent-directory traversal is not allowed")
+        if part != part.strip() or part.endswith((".", " ")):
+            raise CloneChangesError(f"invalid Windows path component {part!r}")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in part):
+            raise CloneChangesError("control characters are not allowed in paths")
+        stem = part.split(".", 1)[0].upper()
+        if stem in _RESERVED_WINDOWS_NAMES:
+            raise CloneChangesError(f"reserved Windows device name {part!r}")
+        clean_parts.append(part)
+    if not clean_parts:
+        raise CloneChangesError("path has no components")
+    if clean_parts[0].lower() in BLOCKED_TOP_LEVEL:
+        raise CloneChangesError(f"system path {clean_parts[0]!r} is not mergeable")
+    return "/".join(clean_parts)
+
+
+def _extension(rel_path: str) -> str:
+    return PurePosixPath(rel_path).suffix.lower()
+
+
+def _magic_reason(path: Path) -> str | None:
+    try:
+        with path.open("rb") as fp:
+            head = fp.read(16)
+    except OSError as exc:
+        return f"cannot read source: {exc}"
+    for magic, label in _MAGIC_BLOCKS:
+        if head.startswith(magic):
+            return f"blocked executable content ({label})"
+    return None
+
+
+def classify_candidate(
+    rel_path: str,
+    source: Path,
+    *,
+    exists_in_master: bool,
+    verified_hash: bool = False,
+) -> tuple[str, str]:
+    """Return `(status, reason)` where status is `eligible` or `blocked`."""
+    try:
+        rel = normalize_rel_path(rel_path)
+    except CloneChangesError as exc:
+        return "blocked", str(exc)
+
+    ext = _extension(rel)
+    if ext in BLOCKED_EXTENSIONS:
+        return "blocked", f"blocked file type {ext}"
+    if ext not in ASSET_EXTENSIONS:
+        return "blocked", f"extension {ext or '(none)'} is not an approved game asset"
+    if not exists_in_master:
+        # New files are allowed even when unverified, but still must be data.
+        pass
+    elif not verified_hash:
+        return "blocked", "unverified file would overwrite an existing master file (add-only policy)"
+
+    try:
+        st = source.lstat()
+    except OSError as exc:
+        return "blocked", f"cannot stat source: {exc}"
+    if stat.S_ISLNK(st.st_mode):
+        return "blocked", "symbolic links are never merged"
+    if not stat.S_ISREG(st.st_mode):
+        return "blocked", "only regular files can be merged"
+    if int(st.st_size) > DEFAULT_MAX_FILE_BYTES:
+        return "blocked", f"file is larger than the {DEFAULT_MAX_FILE_BYTES} byte safety limit"
+
+    magic = _magic_reason(source)
+    if magic:
+        return "blocked", magic
+    return "eligible", ""
+
+
+def _iter_files(
+    root: Path,
+    skip_top_level: frozenset[str] | None = None,
+) -> Iterator[tuple[str, Path]]:
+    """Yield `(relative_posix_path, path)` for regular files without following links."""
+    skipped = skip_top_level or frozenset()
+    stack: list[tuple[Path, str]] = [(root, "")]
+    while stack:
+        directory, rel_dir = stack.pop()
+        try:
+            entries = list(os.scandir(directory))
+        except OSError:
+            continue
+        for entry in entries:
+            rel = f"{rel_dir}/{entry.name}" if rel_dir else entry.name
+            try:
+                if not rel_dir and entry.name.lower() in skipped:
+                    continue
+                if entry.is_symlink():
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append((Path(entry.path), rel))
+                elif entry.is_file(follow_symlinks=False):
+                    yield rel, Path(entry.path)
+            except OSError:
+                continue
+
+
+def _load_vendor_hashes(base: Path) -> dict[str, str]:
+    """Load optional trusted `<state_dir>/vendor_hashes.json` mappings."""
+    raw = _read_json(base / "vendor_hashes.json")
+    if not raw:
+        return {}
+    files: Any = raw.get("files") if isinstance(raw.get("files"), dict) else raw
+    hashes: dict[str, str] = {}
+    if not isinstance(files, Mapping):
+        return hashes
+    for key, value in files.items():
+        try:
+            rel = normalize_rel_path(str(key))
+        except CloneChangesError:
+            continue
+        digest = value
+        if isinstance(value, Mapping):
+            digest = value.get("sha256") or value.get("md5") or ""
+        digest_text = str(digest or "").strip().lower()
+        if re.fullmatch(r"[a-f0-9]{64}", digest_text):
+            hashes[rel] = digest_text
+    return hashes
+
+
+def _sha256_file(path: Path, chunk_size: int = 1024 * 1024) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fp:
+        while True:
+            chunk = fp.read(chunk_size)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def resolve_scan_roots(clones_root: Path, raw_roots: Sequence[str] | None = None) -> list[str]:
+    configured = list(raw_roots or [])
+    if not configured:
+        env_roots = nc.resolve_env_value("MERGE_SCAN_ROOTS", "")
+        if env_roots:
+            configured = [p.strip() for p in env_roots.split(",") if p.strip()]
+    if not configured:
+        configured = list(DEFAULT_SCAN_ROOTS)
+    roots: list[str] = []
+    for raw in configured:
+        try:
+            rel = normalize_rel_path(raw)
+        except CloneChangesError:
+            continue
+        if rel not in roots:
+            roots.append(rel)
+    # Keep only roots that actually exist in the clone; if none do, fall back to
+    # a whole-volume scan so an unusual layout is still reviewable.
+    existing = [r for r in roots if (clones_root / r).exists()]
+    return existing or [""]
+
+
+# ---------------------------------------------------------------------------
+# Read-only scan
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class CloneChangeConfig:
+    vg: str = nc.DEFAULT_VG
+    master_lv: str = nc.DEFAULT_MASTER_LV
+    thinpool_lv: str = nc.DEFAULT_THINPOOL_LV
+    mount_dir: Path = Path(nc.DEFAULT_MOUNT_DIR)
+    vm_name: str = nc.DEFAULT_VM_NAME
+    run_as_user: str = field(default_factory=nc.resolve_default_run_as)
+    lock_file: Path = Path(nc.DEFAULT_LOCK_FILE)
+    log_dir: Path = SCRIPT_DIR / "logs"
+    log_retention: int = nc.DEFAULT_LOG_RETENTION
+    state_dir_path: Path = field(default_factory=state_dir)
+    hold_seconds: float = DEFAULT_HOLD_SECONDS
+    scan_roots: tuple[str, ...] = ()
+    dry_run: bool = False
+    scan_work_dir: Path = Path("/run/nas-clone-scan")
+    merge_work_dir: Path = Path("/run/nas-clone-merge")
+
+    @property
+    def master_dev_path(self) -> str:
+        return f"/dev/{self.vg}/{self.master_lv}"
+
+
+def _mount_cfg(base: CloneChangeConfig, lv: str, mount_path: Path) -> Any:
+    """Build the duck-typed config expected by `update_all_games.MasterVolumeMount`."""
+    return type(
+        "MountCfg",
+        (),
+        {
+            "vg": base.vg,
+            "master_lv": lv,
+            "mount_dir": mount_path,
+            "run_as_user": base.run_as_user,
+            "vm_name": base.vm_name,
+            "run_fstrim": False,
+            "dry_run": base.dry_run,
+            "master_dev_path": property(lambda _self: f"/dev/{base.vg}/{lv}"),
+        },
+    )()
+
+
+def _import_mount_class() -> Any:
+    # Imported lazily to avoid a circular import:
+    # update_all_games -> refresh_clones -> merge_clone_changes.
+    import update_all_games as uag
+
+    return uag.MasterVolumeMount
+
+
+def scan_clone(cfg: CloneChangeConfig, clone_lv: str, logger: nc.RunLogger) -> dict[str, Any]:
+    """Scan `<clone>` read-only and return a persisted change report."""
+    lv_info = nc.get_lv_info(cfg.vg, clone_lv)
+    if lv_info is None:
+        raise CloneChangesError(f"Clone LV {cfg.vg}/{clone_lv} does not exist.")
+    if not lv_info.is_active:
+        raise CloneChangesError(
+            f"Clone LV {cfg.vg}/{clone_lv} is inactive (attr={lv_info.attr})."
+        )
+
+    report: dict[str, Any] = {
+        "version": 1,
+        "clone": clone_lv,
+        "vg": cfg.vg,
+        "master_lv": cfg.master_lv,
+        "scanned_at": _now(),
+        "roots": [],
+        "files": [],
+        "truncated": False,
+        "error": None,
+        "data_percent_before": lv_info.data_percent,
+    }
+
+    # `data_percent` is displayed with limited precision by LVM and can round
+    # small-but-real client writes down to 0.00, so it is logged as a hint only.
+    # The scan itself always runs to avoid false "no changes" reports.
+    if lv_info.data_percent is not None and float(lv_info.data_percent) <= 0.0:
+        logger.log(
+            f"[SCAN] {clone_lv}: snapshot data_percent is 0.00 (may be rounded); "
+            "scanning the configured roots anyway."
+        )
+
+    master_cfg = _mount_cfg(cfg, cfg.master_lv, Path(nc.DEFAULT_MOUNT_DIR))
+    clone_cfg_mount = _mount_cfg(cfg, clone_lv, cfg.scan_work_dir / "clone")
+    master_cfg_mount = _mount_cfg(cfg, cfg.master_lv, cfg.scan_work_dir / "master")
+    MountClass = _import_mount_class()
+
+    rtslib_mod = cs._import_rtslib()
+    changed_records: list[dict[str, Any]] = []
+    vendor_hashes = _load_vendor_hashes(cfg.state_dir_path)
+    cleanup_dirs = {clone_cfg_mount.mount_dir, master_cfg_mount.mount_dir}
+
+    try:
+        cs.verify_master_quiescent(master_cfg)
+        with cs.MasterIscsiQuiesce(master_cfg, logger, rtslib_mod=rtslib_mod) as master_iscsi:
+            with cs.CloneServingQuiesce(
+                cfg.vg,
+                clone_lv,
+                logger,
+                rtslib_mod=rtslib_mod,
+                defer_lio_save=master_iscsi.has_detached,
+            ) as lease:
+                if lease.skipped_reason is not None:
+                    raise CloneChangesError(
+                        f"Cannot scan {clone_lv} while it is in use: {lease.skipped_reason}"
+                    )
+                for directory in cleanup_dirs:
+                    directory.mkdir(parents=True, exist_ok=True)
+
+                with MountClass(clone_cfg_mount, logger, read_only=True) as clone_root:
+                    with MountClass(master_cfg_mount, logger, read_only=True) as master_root:
+                        roots = resolve_scan_roots(clone_root, cfg.scan_roots)
+                        report["roots"] = roots
+                        logger.log(
+                            f"[SCAN] Comparing {clone_lv} against {cfg.master_lv} "
+                            f"under roots: {', '.join(r or '/' for r in roots)}"
+                        )
+                        for root in roots:
+                            src_root = clone_root / root if root else clone_root
+                            dst_root = master_root / root if root else master_root
+                            if not src_root.is_dir():
+                                logger.log(f"[SCAN] Skipping missing root {root or '/'}")
+                                continue
+                            for rel_under_root, source in _iter_files(
+                                src_root,
+                                skip_top_level=(
+                                    BLOCKED_TOP_LEVEL if not root else None
+                                ),
+                            ):
+                                rel = (
+                                    f"{root}/{rel_under_root}"
+                                    if root
+                                    else rel_under_root
+                                )
+                                try:
+                                    rel = normalize_rel_path(rel)
+                                except CloneChangesError:
+                                    continue
+                                destination = dst_root / rel_under_root
+                                try:
+                                    src_st = source.lstat()
+                                    dst_st = destination.lstat()
+                                    exists = True
+                                except FileNotFoundError:
+                                    exists = False
+                                except OSError:
+                                    continue
+
+                                if not exists:
+                                    changed = True
+                                else:
+                                    changed = (
+                                        int(src_st.st_size) != int(dst_st.st_size)
+                                        or int(src_st.st_mtime_ns) != int(dst_st.st_mtime_ns)
+                                    )
+                                if not changed:
+                                    continue
+
+                                verified = False
+                                if exists and rel in vendor_hashes:
+                                    try:
+                                        verified = _sha256_file(source) == vendor_hashes[rel]
+                                    except OSError:
+                                        verified = False
+                                status, reason = classify_candidate(
+                                    rel,
+                                    source,
+                                    exists_in_master=exists,
+                                    verified_hash=verified,
+                                )
+                                record = {
+                                    "path": rel,
+                                    "size": int(src_st.st_size),
+                                    "mtime_ns": int(src_st.st_mtime_ns),
+                                    "change": "modified" if exists else "new",
+                                    "exists_in_master": exists,
+                                    "verified": verified,
+                                    "status": status,
+                                    "reason": reason,
+                                }
+                                if verified:
+                                    try:
+                                        record["sha256"] = _sha256_file(source)
+                                    except OSError:
+                                        pass
+                                changed_records.append(record)
+                                logger.log(
+                                    f"[SCAN] {status.upper():<8} {rel}"
+                                    + (f" ({reason})" if reason else "")
+                                )
+                                if len(changed_records) >= DEFAULT_MAX_REPORT_FILES:
+                                    report["truncated"] = True
+                                    logger.log(
+                                        f"[SCAN] {clone_lv}: reached the "
+                                        f"{DEFAULT_MAX_REPORT_FILES}-file report limit; "
+                                        "narrow MERGE_SCAN_ROOTS for a complete report."
+                                    )
+                                    break
+                            if report["truncated"]:
+                                break
+                if master_iscsi.has_detached:
+                    master_iscsi.mark_lio_save_needed()
+    finally:
+        for directory in cleanup_dirs:
+            try:
+                directory.rmdir()
+            except OSError:
+                shutil.rmtree(directory, ignore_errors=True)
+
+    changed_records.sort(key=lambda item: item["path"])
+    report["files"] = changed_records
+    report["scanned_at"] = _now()
+    after_info = nc.get_lv_info(cfg.vg, clone_lv)
+    report["data_percent_after"] = after_info.data_percent if after_info else None
+    save_report(clone_lv, report, cfg.state_dir_path)
+    if protection_enabled(clone_lv, cfg.state_dir_path):
+        extend_hold(clone_lv, cfg.hold_seconds, base=cfg.state_dir_path)
+    eligible = sum(1 for item in changed_records if item["status"] == "eligible")
+    blocked = len(changed_records) - eligible
+    logger.log(
+        f"[SCAN] {clone_lv}: {len(changed_records)} changed file(s), "
+        f"{eligible} mergeable, {blocked} blocked."
+    )
+    return report
+
+
+# ---------------------------------------------------------------------------
+# Safe merge
+# ---------------------------------------------------------------------------
+
+
+def _ensure_safe_parent(root: Path, rel_path: str) -> Path:
+    """Create parent directories under `root`, refusing symlinked components."""
+    current = root
+    for part in PurePosixPath(rel_path).parent.parts:
+        if part in ("", "."):
+            continue
+        current = current / part
+        try:
+            st = current.lstat()
+        except FileNotFoundError:
+            conflict = _case_insensitive_conflict(current, part)
+            if conflict is not None:
+                raise CloneChangesError(
+                    f"case-insensitive directory conflict {conflict!r} under {current}"
+                )
+            current.mkdir(mode=0o755)
+            st = current.lstat()
+        if stat.S_ISLNK(st.st_mode):
+            raise CloneChangesError(f"refusing symlinked destination directory {current}")
+        if not stat.S_ISDIR(st.st_mode):
+            raise CloneChangesError(f"destination parent {current} is not a directory")
+    return current
+
+
+def _case_insensitive_conflict(parent: Path, name: str) -> str | None:
+    """Return an existing sibling whose name differs only by case, if any."""
+    try:
+        with os.scandir(parent) as iterator:
+            folded = name.casefold()
+            for entry in iterator:
+                if entry.name != name and entry.name.casefold() == folded:
+                    return entry.name
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return None
+    return None
+
+
+def _safe_source_open(source: Path) -> tuple[int, os.stat_result]:
+    """Open a source regular file without following a final symlink."""
+    # Refuse symlinked parent components (defense in depth against path swaps).
+    current = Path(source.anchor or "/")
+    for part in source.parent.parts[1:]:
+        current = current / part
+        try:
+            st = current.lstat()
+        except OSError as exc:
+            raise CloneChangesError(f"cannot inspect source path {current}: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise CloneChangesError(f"refusing symlinked source directory {current}")
+    fd = os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise CloneChangesError(f"source {source} is not a regular file")
+        if int(st.st_size) > DEFAULT_MAX_FILE_BYTES:
+            raise CloneChangesError(f"source {source} exceeds the file size limit")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, st
+
+
+def _copy_to_master(
+    source: Path,
+    destination: Path,
+    expected_sha256: str | None = None,
+) -> str:
+    """Copy one file to a temp file next to `destination`, verify, then atomically rename."""
+    parent = destination.parent
+    fd, src_st = _safe_source_open(source)
+    tmp_path: Path | None = None
+    digest = hashlib.sha256()
+    bytes_written = 0
+    try:
+        tmp_fd, tmp_name = tempfile.mkstemp(prefix=".nas-merge-", suffix=".part", dir=str(parent))
+        tmp_path = Path(tmp_name)
+        try:
+            os.fchmod(tmp_fd, 0o644)
+            while True:
+                chunk = os.read(fd, 1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                bytes_written += len(chunk)
+                view = memoryview(chunk)
+                while view:
+                    written = os.write(tmp_fd, view)
+                    if written <= 0:
+                        raise CloneChangesError("short write while copying")
+                    view = view[written:]
+            os.fsync(tmp_fd)
+        finally:
+            os.close(tmp_fd)
+
+        after = os.fstat(fd)
+        if (
+            int(after.st_size) != int(src_st.st_size)
+            or int(after.st_mtime_ns) != int(src_st.st_mtime_ns)
+        ):
+            raise CloneChangesError(f"source {source} changed while it was being copied")
+        actual = digest.hexdigest()
+        if expected_sha256 and actual != expected_sha256:
+            raise CloneChangesError(
+                f"hash mismatch for {source}: expected {expected_sha256}, got {actual}"
+            )
+        # Preserve the NTFS timestamp so a later scan does not flag the merged
+        # file as modified again when the content is identical.
+        os.utime(
+            tmp_path,
+            ns=(int(src_st.st_atime_ns), int(src_st.st_mtime_ns)),
+        )
+        os.replace(tmp_path, destination)
+        tmp_path = None
+        return actual
+    finally:
+        os.close(fd)
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _expand_selection(
+    report: Mapping[str, Any],
+    selection: Sequence[str],
+) -> list[dict[str, Any]]:
+    if not selection:
+        raise CloneChangesError("No paths were selected for merge.")
+    wanted: list[str] = []
+    for raw in selection:
+        try:
+            rel = normalize_rel_path(raw)
+        except CloneChangesError as exc:
+            raise CloneChangesError(f"Invalid selection {raw!r}: {exc}") from exc
+        wanted.append(rel)
+
+    files = report.get("files") or []
+    chosen: dict[str, dict[str, Any]] = {}
+    for rel in wanted:
+        exact = False
+        prefix = rel.rstrip("/") + "/"
+        for item in files:
+            if not isinstance(item, Mapping):
+                continue
+            path = str(item.get("path") or "")
+            if path == rel:
+                exact = True
+                if item.get("status") not in {"eligible", "merged"}:
+                    raise CloneChangesError(
+                        f"{path} is not mergeable: {item.get('reason') or item.get('status')}"
+                    )
+                chosen[path] = dict(item)
+            elif path.startswith(prefix) and item.get("status") == "eligible":
+                chosen[path] = dict(item)
+        if not exact and not any(item.get("path", "").startswith(prefix) for item in chosen.values()):
+            # A directory may legitimately contain only blocked files.
+            has_children = any(
+                str(item.get("path") or "").startswith(prefix) for item in files
+            )
+            if not has_children:
+                raise CloneChangesError(f"Selected path {rel!r} was not part of the last scan.")
+    if not chosen:
+        raise CloneChangesError("Selection contains no eligible files.")
+    folded: dict[str, str] = {}
+    for path in chosen:
+        key = path.casefold()
+        previous = folded.get(key)
+        if previous is not None and previous != path:
+            raise CloneChangesError(
+                f"Selection contains a case-insensitive path conflict: {previous!r} vs {path!r}"
+            )
+        folded[key] = path
+    return sorted(chosen.values(), key=lambda item: item["path"])
+
+
+def merge_selection(
+    cfg: CloneChangeConfig,
+    clone_lv: str,
+    selection: Sequence[str],
+    logger: nc.RunLogger,
+) -> dict[str, Any]:
+    report = load_report(clone_lv, cfg.state_dir_path)
+    if report is None:
+        raise CloneChangesError(
+            f"No change report for {clone_lv}; run a scan before merging."
+        )
+    chosen = _expand_selection(report, selection)
+    vendor_hashes = _load_vendor_hashes(cfg.state_dir_path)
+    if cfg.dry_run:
+        planned = [str(item["path"]) for item in chosen]
+        for rel in planned:
+            logger.log(f"[DRY-RUN] Would merge {rel}")
+        return {
+            "clone": clone_lv,
+            "merged": [],
+            "failed": [],
+            "planned": planned,
+            "dry_run": True,
+            "report": report,
+        }
+    MountClass = _import_mount_class()
+    rtslib_mod = cs._import_rtslib()
+
+    master_cfg = _mount_cfg(cfg, cfg.master_lv, Path(nc.DEFAULT_MOUNT_DIR))
+    clone_cfg_mount = _mount_cfg(cfg, clone_lv, cfg.merge_work_dir / "clone")
+    master_cfg_mount = _mount_cfg(cfg, cfg.master_lv, cfg.merge_work_dir / "master")
+    cleanup_dirs = {clone_cfg_mount.mount_dir, master_cfg_mount.mount_dir}
+
+    merged: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+    try:
+        cs.verify_master_quiescent(master_cfg)
+        with cs.MasterIscsiQuiesce(master_cfg, logger, rtslib_mod=rtslib_mod) as master_iscsi:
+            with cs.CloneServingQuiesce(
+                cfg.vg,
+                clone_lv,
+                logger,
+                rtslib_mod=rtslib_mod,
+                defer_lio_save=master_iscsi.has_detached,
+            ) as lease:
+                if lease.skipped_reason is not None:
+                    raise CloneChangesError(
+                        f"Cannot merge {clone_lv} while it is in use: {lease.skipped_reason}"
+                    )
+                for directory in cleanup_dirs:
+                    directory.mkdir(parents=True, exist_ok=True)
+
+                with MountClass(clone_cfg_mount, logger, read_only=True) as clone_root:
+                    with MountClass(master_cfg_mount, logger, read_only=False) as master_root:
+                        for item in chosen:
+                            rel = str(item["path"])
+                            source = clone_root / rel
+                            destination = master_root / rel
+                            try:
+                                status, reason = classify_candidate(
+                                    rel,
+                                    source,
+                                    exists_in_master=os.path.lexists(destination),
+                                    verified_hash=rel in vendor_hashes,
+                                )
+                                if status != "eligible":
+                                    raise CloneChangesError(reason)
+                                try:
+                                    src_st = source.lstat()
+                                except OSError as exc:
+                                    raise CloneChangesError(f"cannot stat source: {exc}") from exc
+                                if (
+                                    int(src_st.st_size) != int(item.get("size", -1))
+                                    or int(src_st.st_mtime_ns) != int(item.get("mtime_ns", -1))
+                                ):
+                                    raise CloneChangesError(
+                                        "source changed since the last scan; re-scan first"
+                                    )
+                                _ensure_safe_parent(master_root, rel)
+                                conflict = _case_insensitive_conflict(
+                                    destination.parent, destination.name
+                                )
+                                if conflict is not None:
+                                    raise CloneChangesError(
+                                        "case-insensitive filename conflict with existing "
+                                        f"master file {conflict!r}"
+                                    )
+                                destination_exists = os.path.lexists(destination)
+                                if destination_exists:
+                                    try:
+                                        dest_st = destination.lstat()
+                                    except OSError as exc:
+                                        raise CloneChangesError(
+                                            f"cannot inspect destination: {exc}"
+                                        ) from exc
+                                    if stat.S_ISLNK(dest_st.st_mode):
+                                        raise CloneChangesError(
+                                            "destination is a symlink"
+                                        )
+                                    if not stat.S_ISREG(dest_st.st_mode):
+                                        raise CloneChangesError(
+                                            "destination is not a regular file"
+                                        )
+                                    if rel not in vendor_hashes:
+                                        raise CloneChangesError(
+                                            "unverified overwrite is not allowed (add-only policy)"
+                                        )
+                                digest = _copy_to_master(
+                                    source,
+                                    destination,
+                                    expected_sha256=vendor_hashes.get(rel),
+                                )
+                                merged.append(
+                                    {
+                                        "path": rel,
+                                        "sha256": digest,
+                                        "size": int(src_st.st_size),
+                                        "overwritten": destination_exists,
+                                    }
+                                )
+                                item["status"] = "merged"
+                                item["merged_at"] = _now()
+                                item["sha256"] = digest
+                                logger.log(
+                                    f"[MERGE] {'Updated' if destination_exists else 'Added'} {rel}"
+                                )
+                            except Exception as exc:
+                                failed.append({"path": rel, "error": str(exc)})
+                                logger.log(f"[MERGE] BLOCKED {rel}: {exc}")
+                if master_iscsi.has_detached:
+                    master_iscsi.mark_lio_save_needed()
+    finally:
+        for directory in cleanup_dirs:
+            try:
+                directory.rmdir()
+            except OSError:
+                shutil.rmtree(directory, ignore_errors=True)
+
+    report["files"] = [
+        (dict(item) if isinstance(item, Mapping) else item)
+        for item in (report.get("files") or [])
+    ]
+    merged_by_path = {str(entry["path"]): entry for entry in merged}
+    for item in report["files"]:
+        if not isinstance(item, dict):
+            continue
+        entry = merged_by_path.get(str(item.get("path") or ""))
+        if entry is not None:
+            item["status"] = "merged"
+            item["merged_at"] = _now()
+            item["sha256"] = entry["sha256"]
+    report["last_merge_at"] = _now()
+    report["last_merge_merged"] = len(merged)
+    report["last_merge_failed"] = len(failed)
+    save_report(clone_lv, report, cfg.state_dir_path)
+    if protection_enabled(clone_lv, cfg.state_dir_path):
+        extend_hold(clone_lv, cfg.hold_seconds, base=cfg.state_dir_path)
+    append_history(
+        clone_lv,
+        {
+            "time": _now(),
+            "time_iso": _iso(_now()),
+            "merged_count": len(merged),
+            "failed_count": len(failed),
+            "merged": merged,
+            "failed": failed,
+        },
+        cfg.state_dir_path,
+    )
+    logger.log(
+        f"[MERGE] {clone_lv}: merged {len(merged)} file(s), {len(failed)} blocked/failed."
+    )
+    return {
+        "clone": clone_lv,
+        "merged": merged,
+        "failed": failed,
+        "report": report,
+    }
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def _build_config(args: argparse.Namespace) -> CloneChangeConfig:
+    return CloneChangeConfig(
+        vg=args.vg,
+        master_lv=args.master_lv,
+        thinpool_lv=args.thinpool,
+        mount_dir=Path(args.mount_dir),
+        vm_name=args.vm_name,
+        run_as_user=args.run_as,
+        lock_file=Path(args.lock_file),
+        log_dir=Path(args.log_dir),
+        state_dir_path=Path(args.state_dir),
+        hold_seconds=float(args.hold_minutes) * 60.0,
+        scan_roots=tuple(
+            p.strip() for p in (getattr(args, "roots", "") or "").split(",") if p.strip()
+        ),
+        dry_run=bool(getattr(args, "dry_run", False)),
+        scan_work_dir=Path(getattr(args, "scan_work_dir", "/run/nas-clone-scan")),
+        merge_work_dir=Path(getattr(args, "merge_work_dir", "/run/nas-clone-merge")),
+    )
+
+
+def _run_with_lock(
+    cfg: CloneChangeConfig,
+    action: str,
+    clone_lv: str,
+    logger: nc.RunLogger,
+    operation: Any,
+) -> int:
+    lock = nc.ExclusiveLock(cfg.lock_file)
+    if not lock.acquire():
+        logger.log(
+            f"[INFO] Another nas-game-updater run holds {lock.active_path}. Skipping overlapping {action}."
+        )
+        return 0
+
+    tracker = nc.ProgressTracker(
+        nc.progress_file_for_lock(cfg.lock_file),
+        action=action,
+        target_type="clone-changes",
+        target_id=clone_lv,
+        target_name=f"{action.title()} {clone_lv}",
+    )
+    logger.set_progress_tracker(tracker)
+    tracker.start(f"Starting {action} for {clone_lv}...")
+    try:
+        result = operation()
+        tracker.finish("completed", message=f"{action.title()} complete for {clone_lv}")
+        return 0 if result else 1
+    except CloneChangesError as exc:
+        logger.log(f"[ERROR] {exc}")
+        tracker.finish("failed", error=str(exc))
+        return 1
+    except nc.SafetyAbortError as exc:
+        logger.log(f"[ABORT] {exc}")
+        tracker.finish("failed", error=str(exc))
+        return 1
+    except Exception as exc:
+        logger.log(f"[ERROR] Unexpected {action} failure: {exc}")
+        tracker.finish("failed", error=str(exc))
+        return 1
+    finally:
+        logger.set_progress_tracker(None)
+        lock.release()
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Scan thin-clone changes, manage the review hold, and merge "
+            "selected game assets back into lv_game_master safely."
+        )
+    )
+    parser.add_argument("--vg", default=nc.DEFAULT_VG)
+    parser.add_argument("--master-lv", default=nc.DEFAULT_MASTER_LV)
+    parser.add_argument("--thinpool", default=nc.DEFAULT_THINPOOL_LV)
+    parser.add_argument("--mount-dir", default=nc.DEFAULT_MOUNT_DIR)
+    parser.add_argument("--vm-name", default=nc.DEFAULT_VM_NAME)
+    parser.add_argument("--run-as", default=nc.resolve_default_run_as())
+    parser.add_argument("--lock-file", default=nc.DEFAULT_LOCK_FILE)
+    parser.add_argument("--log-dir", default=str(SCRIPT_DIR / "logs"))
+    parser.add_argument("--state-dir", default=str(state_dir()))
+    parser.add_argument(
+        "--hold-minutes",
+        type=float,
+        default=float(nc.parse_env_float(("CLONE_CHANGE_HOLD_MIN",), DEFAULT_HOLD_MINUTES)),
+        help="Review hold duration in minutes (default: CLONE_CHANGE_HOLD_MIN or 30)",
+    )
+    parser.add_argument("--scan-work-dir", default="/run/nas-clone-scan")
+    parser.add_argument("--merge-work-dir", default="/run/nas-clone-merge")
+    parser.add_argument("--dry-run", action="store_true")
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_state = sub.add_parser("state", help="Print protection, hold, and report summary as JSON")
+    p_state.add_argument("--clone", required=True)
+
+    p_protect = sub.add_parser("set-protection", help="Enable/disable the review hold switch")
+    p_protect.add_argument("--clone", required=True)
+    p_protect.add_argument("--enabled", required=True)
+
+    p_scan = sub.add_parser("scan", help="Scan a clone read-only for changed game assets")
+    p_scan.add_argument("--clone", required=True)
+    p_scan.add_argument(
+        "--roots",
+        default=None,
+        help="Comma-separated clone-relative scan roots (default: MERGE_SCAN_ROOTS or built-in Kuro paths)",
+    )
+
+    p_merge = sub.add_parser("merge", help="Merge selected paths from the last scan")
+    p_merge.add_argument("--clone", required=True)
+    p_merge.add_argument("--path", action="append", default=[], dest="paths")
+
+    p_hold = sub.add_parser("hold", help="Create or extend the review hold")
+    p_hold.add_argument("--clone", required=True)
+
+    p_clear = sub.add_parser("clear-hold", help="Clear the review hold")
+    p_clear.add_argument("--clone", required=True)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    cfg = _build_config(args)
+
+    if args.command == "state":
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    **collect_states([args.clone], cfg.state_dir_path)[0],
+                },
+                indent=2,
+            )
+        )
+        return 0
+    if args.command == "set-protection":
+        try:
+            enabled = nc.parse_bool_flag(args.enabled, name="enabled")
+        except ValueError as exc:
+            parser.error(str(exc))
+        result = set_protection(args.clone, enabled, cfg.state_dir_path)
+        print(json.dumps({"ok": True, "clone": args.clone, "protection": result}, indent=2))
+        return 0
+    if args.command == "hold":
+        result = extend_hold(args.clone, cfg.hold_seconds, base=cfg.state_dir_path)
+        print(json.dumps({"ok": True, "clone": args.clone, "hold": result}, indent=2))
+        return 0
+    if args.command == "clear-hold":
+        cleared = clear_hold(args.clone, cfg.state_dir_path)
+        print(json.dumps({"ok": True, "clone": args.clone, "cleared": cleared}, indent=2))
+        return 0
+    if args.command in {"scan", "merge"} and not cfg.dry_run and os.geteuid() != 0:
+        print("[ERROR] Must run as root (via sudo or systemd service).", flush=True)
+        return 1
+
+    logger = nc.RunLogger(
+        cfg.log_dir,
+        retention=cfg.log_retention,
+        owner_user=cfg.run_as_user,
+        file_prefix=f"clone-{args.command}",
+    )
+
+    def operation() -> bool:
+        if args.command == "scan":
+            report = scan_clone(cfg, args.clone, logger)
+            return report is not None
+        if args.command == "merge":
+            result = merge_selection(cfg, args.clone, args.paths, logger)
+            return bool(result["merged"]) or bool(result.get("dry_run"))
+        return False
+
+    log_path = logger.open()
+    if log_path is not None:
+        logger.log(f"[LOG] Writing full output to {log_path}")
+    try:
+        return _run_with_lock(cfg, args.command, args.clone, logger, operation)
+    finally:
+        logger.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

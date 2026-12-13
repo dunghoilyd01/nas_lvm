@@ -1,0 +1,755 @@
+#!/usr/bin/env python3
+"""Unit tests for merge_clone_changes.py (hold state, scan policy, safe merge)."""
+
+from __future__ import annotations
+
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import merge_clone_changes as mcc
+import nas_common as nc
+
+
+class _SilentLogger(nc.RunLogger):
+    def __init__(self, tmp_dir: Path) -> None:
+        super().__init__(tmp_dir, file_prefix="clone-test")
+        self.lines: list[str] = []
+
+    def log(self, message: str) -> None:
+        self.lines.append(str(message))
+
+
+class FakeClock:
+    def __init__(self, start: float = 1_000_000.0) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
+
+
+class HoldStateTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.clock = FakeClock()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_protection_toggle_persists_and_clears_hold(self) -> None:
+        self.assertFalse(mcc.protection_enabled("lv_game_pc1", self.base))
+        with mock.patch.object(mcc, "_now", self.clock):
+            self.assertTrue(
+                mcc.set_protection("lv_game_pc1", True, self.base)["enabled"]
+            )
+            self.assertTrue(mcc.protection_enabled("lv_game_pc1", self.base))
+            self.assertTrue(
+                mcc.ensure_hold("lv_game_pc1", 1800.0, base=self.base)["active"]
+            )
+            self.assertTrue(mcc.set_protection("lv_game_pc1", False, self.base) is not None)
+
+        self.assertFalse(mcc.protection_enabled("lv_game_pc1", self.base))
+        hold = mcc.get_hold("lv_game_pc1", self.base, now=self.clock.now)
+        self.assertFalse(hold["exists"])
+        self.assertFalse(hold["active"])
+
+    def test_hold_lifecycle_expiry_and_extension(self) -> None:
+        with mock.patch.object(mcc, "_now", self.clock):
+            first = mcc.ensure_hold("lv_game_pc1", 1800.0, base=self.base)
+            self.assertTrue(first["active"])
+            self.assertAlmostEqual(first["remaining_sec"], 1800.0, delta=1.0)
+
+            # ensure_hold must not shorten or restart an existing hold.
+            self.clock.advance(600.0)
+            second = mcc.ensure_hold("lv_game_pc1", 60.0, base=self.base)
+            self.assertAlmostEqual(
+                float(second["hold_until"]), float(first["hold_until"]), delta=0.001
+            )
+
+            # A completed scan re-arms the full review window from "now".
+            extended = mcc.extend_hold("lv_game_pc1", 1800.0, base=self.base)
+            self.assertGreater(float(extended["hold_until"]), float(second["hold_until"]))
+
+            self.clock.advance(1800.0)
+            expired = mcc.get_hold("lv_game_pc1", self.base, now=self.clock.now)
+            self.assertTrue(expired["exists"])
+            self.assertFalse(expired["active"])
+            self.assertTrue(expired["expired"])
+
+        self.assertTrue(mcc.clear_hold("lv_game_pc1", self.base))
+        self.assertFalse(mcc.clear_hold("lv_game_pc1", self.base))
+
+    def test_collect_states_uses_cached_summary_and_falls_back_when_stale(self) -> None:
+        mcc.save_report(
+            "lv_game_pc1",
+            {
+                "scanned_at": self.clock.now,
+                "files": [
+                    {"path": "a.pak", "status": "eligible", "size": 10},
+                    {"path": "b.exe", "status": "blocked", "size": 20},
+                ],
+            },
+            self.base,
+        )
+        with mock.patch.object(
+            mcc, "load_report", side_effect=AssertionError("summary cache was ignored")
+        ):
+            states = mcc.collect_states(["lv_game_pc1"], self.base)
+        self.assertEqual(states[0]["report"]["file_count"], 2)
+        self.assertEqual(states[0]["report"]["eligible_count"], 1)
+
+        # Rewrite the report without updating the sidecar: the stale cache must
+        # be ignored and the full report parsed instead.
+        mcc._atomic_write_json(
+            mcc._clone_path(self.base, "lv_game_pc1", "changes"),
+            {
+                "scanned_at": self.clock.now,
+                "files": [{"path": "only.pak", "status": "eligible", "size": 3}],
+            },
+        )
+        states = mcc.collect_states(["lv_game_pc1"], self.base)
+        self.assertEqual(states[0]["report"]["file_count"], 1)
+        self.assertEqual(states[0]["report"]["eligible_count"], 1)
+
+    def test_state_paths_reject_unsafe_clone_names(self) -> None:
+        for name in ("../escape", "a/b", "", "-leading"):
+            with self.subTest(name=name):
+                with self.assertRaises(mcc.CloneChangesError):
+                    mcc.get_hold(name, self.base)
+
+    def test_collect_states_includes_protection_hold_and_report_summary(self) -> None:
+        with mock.patch.object(mcc, "_now", self.clock):
+            mcc.set_protection("lv_game_pc1", True, self.base)
+            mcc.ensure_hold("lv_game_pc1", 1800.0, base=self.base)
+        mcc.save_report(
+            "lv_game_pc1",
+            {
+                "scanned_at": self.clock.now,
+                "last_merge_at": self.clock.now,
+                "files": [
+                    {"path": "a.pak", "status": "eligible", "size": 10},
+                    {"path": "b.exe", "status": "blocked", "size": 20},
+                ],
+            },
+            self.base,
+        )
+        with mock.patch.object(mcc, "_now", self.clock):
+            states = mcc.collect_states(["lv_game_pc1"], self.base)
+        self.assertEqual(len(states), 1)
+        self.assertTrue(states[0]["protection"]["enabled"])
+        self.assertTrue(states[0]["hold"]["active"])
+        self.assertEqual(states[0]["report"]["file_count"], 2)
+        self.assertEqual(states[0]["report"]["eligible_count"], 1)
+        self.assertEqual(states[0]["report"]["blocked_count"], 1)
+        self.assertEqual(states[0]["report"]["total_bytes"], 30)
+        self.assertEqual(states[0]["report"]["last_merge_at"], self.clock.now)
+
+
+class PathAndPolicyTests(unittest.TestCase):
+    def test_normalize_rel_path_accepts_safe_paths(self) -> None:
+        self.assertEqual(
+            mcc.normalize_rel_path("SteamLibrary/steamapps/common/Game/Data/a.pak"),
+            "SteamLibrary/steamapps/common/Game/Data/a.pak",
+        )
+        self.assertEqual(mcc.normalize_rel_path("./a//b.pak"), "a/b.pak")
+
+    def test_normalize_rel_path_rejects_unsafe_paths(self) -> None:
+        bad = [
+            "",
+            "../secret.pak",
+            "a/../../secret.pak",
+            "/etc/passwd",
+            "C:/Windows/system32/x.dll",
+            "C:\\Windows\\x.dll",
+            "a\\b.pak",
+            "a:b.pak",
+            "file.pak:stream",
+            "CON",
+            "folder/NUL.txt",
+            "trailing./file.pak",
+            "trailing /file.pak",
+            "bad\x01name.pak",
+            "Windows/System32/x.pak",
+            "$Recycle.Bin/x.pak",
+            "System Volume Information/x.pak",
+        ]
+        for raw in bad:
+            with self.subTest(raw=raw):
+                with self.assertRaises(mcc.CloneChangesError):
+                    mcc.normalize_rel_path(raw)
+
+    def test_iter_files_skips_blocked_top_level_directories(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Data").mkdir()
+            (root / "Data" / "a.pak").write_bytes(b"x")
+            (root / "Windows").mkdir()
+            (root / "Windows" / "system.pak").write_bytes(b"x")
+            (root / "System Volume Information").mkdir()
+            (root / "System Volume Information" / "x.pak").write_bytes(b"x")
+
+            seen = [
+                rel
+                for rel, _path in mcc._iter_files(
+                    root, skip_top_level=mcc.BLOCKED_TOP_LEVEL
+                )
+            ]
+            self.assertEqual(seen, ["Data/a.pak"])
+
+    def test_classify_candidate_enforces_allowlist_magic_and_overwrite_policy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            asset = root / "voice.pak"
+            asset.write_bytes(b"game asset data")
+            status, reason = mcc.classify_candidate("Data/voice.pak", asset, exists_in_master=False)
+            self.assertEqual((status, reason), ("eligible", ""))
+
+            status, reason = mcc.classify_candidate(
+                "Data/voice.pak", asset, exists_in_master=True, verified_hash=False
+            )
+            self.assertEqual(status, "blocked")
+            self.assertIn("add-only", reason)
+
+            status, _ = mcc.classify_candidate(
+                "Data/voice.pak", asset, exists_in_master=True, verified_hash=True
+            )
+            self.assertEqual(status, "eligible")
+
+            exe = root / "payload.pak"
+            exe.write_bytes(b"MZ\x90\x00executable")
+            status, reason = mcc.classify_candidate("Data/payload.pak", exe, exists_in_master=False)
+            self.assertEqual(status, "blocked")
+            self.assertIn("executable", reason)
+
+            script = root / "readme.txt"
+            script.write_bytes(b"#!/bin/sh\necho pwned\n")
+            status, reason = mcc.classify_candidate("Data/readme.txt", script, exists_in_master=False)
+            self.assertEqual(status, "blocked")
+            self.assertIn("script", reason)
+
+            blocked_ext = root / "module.dll"
+            blocked_ext.write_bytes(b"not really a dll")
+            status, _ = mcc.classify_candidate("Data/module.dll", blocked_ext, exists_in_master=False)
+            self.assertEqual(status, "blocked")
+
+            unknown_ext = root / "thing.xyz"
+            unknown_ext.write_bytes(b"data")
+            status, reason = mcc.classify_candidate("Data/thing.xyz", unknown_ext, exists_in_master=False)
+            self.assertEqual(status, "blocked")
+            self.assertIn("not an approved", reason)
+
+            target = root / "target.pak"
+            target.write_bytes(b"data")
+            link = root / "link.pak"
+            link.symlink_to(target)
+            status, reason = mcc.classify_candidate("Data/link.pak", link, exists_in_master=False)
+            self.assertEqual(status, "blocked")
+            self.assertIn("symbolic link", reason)
+
+    def test_load_vendor_hashes_normalizes_and_validates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            digest = "a" * 64
+            (base / "vendor_hashes.json").write_text(
+                json.dumps(
+                    {
+                        "files": {
+                            "Data/a.pak": digest,
+                            "Data/b.pak": {"sha256": "B" * 64},
+                            "../evil.pak": "c" * 64,
+                            "Data/weird.pak": "not-a-hash",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            hashes = mcc._load_vendor_hashes(base)
+        self.assertEqual(hashes, {"Data/a.pak": digest, "Data/b.pak": "b" * 64})
+
+
+class MergeSafetyTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.logger = _SilentLogger(self.base / "logs")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _report(self, files: list[dict]) -> dict:
+        return {
+            "version": 1,
+            "clone": "lv_game_pc1",
+            "scanned_at": time.time(),
+            "files": files,
+            "roots": ["Data"],
+        }
+
+    def test_expand_selection_revalidates_paths_and_blocks_unsafe_entries(self) -> None:
+        report = self._report(
+            [
+                {"path": "Data/a.pak", "status": "eligible", "size": 1},
+                {"path": "Data/a.exe", "status": "blocked", "size": 1, "reason": "exe"},
+                {"path": "Data/sub/b.pak", "status": "eligible", "size": 1},
+            ]
+        )
+        chosen = mcc._expand_selection(report, ["Data"])
+        self.assertEqual([item["path"] for item in chosen], ["Data/a.pak", "Data/sub/b.pak"])
+
+        with self.assertRaises(mcc.CloneChangesError):
+            mcc._expand_selection(report, ["Data/a.exe"])
+        with self.assertRaises(mcc.CloneChangesError):
+            mcc._expand_selection(report, ["Data/missing.pak"])
+        with self.assertRaises(mcc.CloneChangesError):
+            mcc._expand_selection(report, ["../Data/a.pak"])
+        with self.assertRaises(mcc.CloneChangesError):
+            mcc._expand_selection(report, [])
+
+    def test_expand_selection_rejects_case_insensitive_duplicates(self) -> None:
+        report = self._report(
+            [
+                {"path": "Data/Voice.pak", "status": "eligible", "size": 1},
+                {"path": "Data/voice.pak", "status": "eligible", "size": 1},
+            ]
+        )
+        with self.assertRaises(mcc.CloneChangesError):
+            mcc._expand_selection(report, ["Data"])
+
+    def test_copy_to_master_is_atomic_and_verifies_hash(self) -> None:
+        source = self.base / "source.pak"
+        source.write_bytes(b"payload-123")
+        destination = self.base / "out" / "dest.pak"
+        destination.parent.mkdir()
+        digest = mcc._copy_to_master(source, destination)
+        self.assertEqual(destination.read_bytes(), b"payload-123")
+        self.assertEqual(digest, mcc._sha256_file(source))
+        self.assertEqual(int(destination.stat().st_mtime_ns), int(source.stat().st_mtime_ns))
+        self.assertEqual([p.name for p in destination.parent.iterdir()], ["dest.pak"])
+
+        destination2 = destination.parent / "dest2.pak"
+        with self.assertRaises(mcc.CloneChangesError):
+            mcc._copy_to_master(source, destination2, expected_sha256="0" * 64)
+        self.assertFalse(destination2.exists())
+        self.assertFalse(any(p.name.endswith(".part") for p in destination.parent.iterdir()))
+
+    def test_source_open_refuses_symlinked_parent_and_final_link(self) -> None:
+        real_dir = self.base / "real"
+        real_dir.mkdir()
+        real_file = real_dir / "a.pak"
+        real_file.write_bytes(b"x")
+        linked_dir = self.base / "linked"
+        linked_dir.symlink_to(real_dir, target_is_directory=True)
+        with self.assertRaises(mcc.CloneChangesError):
+            mcc._safe_source_open(linked_dir / "a.pak")
+
+        final_link = self.base / "final.pak"
+        final_link.symlink_to(real_file)
+        with self.assertRaises((mcc.CloneChangesError, OSError)):
+            mcc._safe_source_open(final_link)
+
+    def test_merge_selection_copies_only_selected_new_asset_into_master(self) -> None:
+        clone_root = self.base / "clone-root"
+        master_root = self.base / "master-root"
+        (clone_root / "Data").mkdir(parents=True)
+        master_root.mkdir()
+        source = clone_root / "Data" / "voice.pak"
+        source.write_bytes(b"new voice pack")
+        st = source.stat()
+
+        mcc.save_report(
+            "lv_game_pc1",
+            self._report(
+                [
+                    {
+                        "path": "Data/voice.pak",
+                        "size": st.st_size,
+                        "mtime_ns": st.st_mtime_ns,
+                        "change": "new",
+                        "exists_in_master": False,
+                        "verified": False,
+                        "status": "eligible",
+                        "reason": "",
+                    },
+                    {
+                        "path": "Data/malware.exe",
+                        "size": 1,
+                        "mtime_ns": 1,
+                        "change": "new",
+                        "exists_in_master": False,
+                        "verified": False,
+                        "status": "blocked",
+                        "reason": "blocked file type .exe",
+                    },
+                ]
+            ),
+            self.base / "state",
+        )
+
+        class FakeMount:
+            def __init__(self, cfg, logger, read_only=False) -> None:
+                self.cfg = cfg
+
+            def __enter__(self) -> Path:
+                if self.cfg.master_lv == "lv_game_pc1":
+                    return clone_root
+                return master_root
+
+            def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                return None
+
+        class FakeMasterIscsi:
+            has_detached = False
+
+            def __init__(self, *args, **kwargs) -> None:
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                return None
+
+            def mark_lio_save_needed(self) -> None:
+                pass
+
+        class FakeLease:
+            skipped_reason = None
+            restore_errors: list[str] = []
+
+            def __init__(self, *args, **kwargs) -> None:
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                return None
+
+        cfg = mcc.CloneChangeConfig(
+            state_dir_path=self.base / "state",
+            scan_work_dir=self.base / "scan-work",
+            merge_work_dir=self.base / "merge-work",
+        )
+        with (
+            mock.patch.object(mcc.cs, "verify_master_quiescent"),
+            mock.patch.object(mcc.cs, "MasterIscsiQuiesce", FakeMasterIscsi),
+            mock.patch.object(mcc.cs, "CloneServingQuiesce", FakeLease),
+            mock.patch.object(mcc.cs, "_import_rtslib", return_value=object()),
+            mock.patch.object(mcc, "_import_mount_class", return_value=FakeMount),
+        ):
+            result = mcc.merge_selection(
+                cfg, "lv_game_pc1", ["Data/voice.pak"], self.logger
+            )
+
+        self.assertEqual(len(result["merged"]), 1)
+        self.assertEqual(result["failed"], [])
+        merged_file = master_root / "Data" / "voice.pak"
+        self.assertEqual(merged_file.read_bytes(), b"new voice pack")
+        self.assertFalse((master_root / "Data" / "malware.exe").exists())
+        self.assertEqual(result["report"]["files"][0]["status"], "merged")
+
+    def test_merge_dry_run_plans_without_copying_or_mounting(self) -> None:
+        state = self.base / "state"
+        cfg = mcc.CloneChangeConfig(
+            state_dir_path=state,
+            scan_work_dir=self.base / "scan-work",
+            merge_work_dir=self.base / "merge-work",
+            dry_run=True,
+        )
+        mcc.save_report(
+            "lv_game_pc1",
+            self._report(
+                [
+                    {"path": "Data/a.pak", "status": "eligible", "size": 1},
+                    {"path": "Data/b.pak", "status": "eligible", "size": 1},
+                ]
+            ),
+            state,
+        )
+        with mock.patch.object(mcc, "_import_mount_class") as mount_cls:
+            result = mcc.merge_selection(cfg, "lv_game_pc1", ["Data"], self.logger)
+        mount_cls.assert_not_called()
+        self.assertTrue(result["dry_run"])
+        self.assertEqual(result["merged"], [])
+        self.assertEqual(result["planned"], ["Data/a.pak", "Data/b.pak"])
+
+    def test_merge_selection_blocks_unverified_overwrite(self) -> None:
+        clone_root = self.base / "clone-root"
+        master_root = self.base / "master-root"
+        (clone_root / "Data").mkdir(parents=True)
+        (master_root / "Data").mkdir(parents=True)
+        source = clone_root / "Data" / "voice.pak"
+        source.write_bytes(b"client replacement")
+        master_file = master_root / "Data" / "voice.pak"
+        master_file.write_bytes(b"original master")
+        st = source.stat()
+
+        mcc.save_report(
+            "lv_game_pc1",
+            self._report(
+                [
+                    {
+                        "path": "Data/voice.pak",
+                        "size": st.st_size,
+                        "mtime_ns": st.st_mtime_ns,
+                        "change": "modified",
+                        "exists_in_master": True,
+                        "verified": False,
+                        "status": "blocked",
+                        "reason": "unverified overwrite",
+                    }
+                ]
+            ),
+            self.base / "state",
+        )
+
+        cfg = mcc.CloneChangeConfig(
+            state_dir_path=self.base / "state",
+            scan_work_dir=self.base / "scan-work",
+            merge_work_dir=self.base / "merge-work",
+        )
+        with self.assertRaises(mcc.CloneChangesError):
+            mcc.merge_selection(cfg, "lv_game_pc1", ["Data/voice.pak"], self.logger)
+        self.assertEqual(master_file.read_bytes(), b"original master")
+
+    def test_scan_detects_changes_even_when_data_percent_rounds_to_zero(self) -> None:
+        state = self.base / "state"
+        clock = FakeClock()
+        clone_root = self.base / "scan-clone"
+        master_root = self.base / "scan-master"
+        (clone_root / "Data").mkdir(parents=True)
+        (master_root / "Data").mkdir(parents=True)
+
+        unchanged_clone = clone_root / "Data" / "same.pak"
+        unchanged_clone.write_bytes(b"identical")
+        unchanged_master = master_root / "Data" / "same.pak"
+        unchanged_master.write_bytes(b"identical")
+        os.utime(
+            unchanged_master,
+            ns=(unchanged_clone.stat().st_atime_ns, unchanged_clone.stat().st_mtime_ns),
+        )
+
+        (clone_root / "Data" / "new.pak").write_bytes(b"new data")
+        changed = clone_root / "Data" / "changed.pak"
+        changed.write_bytes(b"longer client data")
+        (master_root / "Data" / "changed.pak").write_bytes(b"old")
+        (clone_root / "Data" / "evil.exe").write_bytes(b"MZpayload")
+
+        class FakeMount:
+            def __init__(self, cfg, logger, read_only=False) -> None:
+                self.cfg = cfg
+
+            def __enter__(self) -> Path:
+                if self.cfg.master_lv == "lv_game_pc1":
+                    return clone_root
+                return master_root
+
+            def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                return None
+
+        class FakeMasterIscsi:
+            has_detached = False
+
+            def __init__(self, *args, **kwargs) -> None:
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                return None
+
+            def mark_lio_save_needed(self) -> None:
+                pass
+
+        class FakeLease:
+            skipped_reason = None
+
+            def __init__(self, *args, **kwargs) -> None:
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                return None
+
+        lv = nc.LvInfo(
+            vg="vg_raid0",
+            lv="lv_game_pc1",
+            attr="Vwi-a-tz--",
+            origin="lv_game_master",
+            pool_lv="thinpool_game",
+            data_percent=0.0,
+        )
+        cfg = mcc.CloneChangeConfig(
+            state_dir_path=state,
+            hold_seconds=1800.0,
+            scan_roots=("Data",),
+            scan_work_dir=self.base / "scan-work",
+            merge_work_dir=self.base / "merge-work",
+        )
+        with mock.patch.object(mcc, "_now", clock):
+            mcc.set_protection("lv_game_pc1", True, state)
+            before = mcc.ensure_hold("lv_game_pc1", 60.0, base=state)
+            clock.advance(30.0)
+            with (
+                mock.patch.object(mcc.nc, "get_lv_info", return_value=lv),
+                mock.patch.object(mcc.cs, "verify_master_quiescent"),
+                mock.patch.object(mcc.cs, "MasterIscsiQuiesce", FakeMasterIscsi),
+                mock.patch.object(mcc.cs, "CloneServingQuiesce", FakeLease),
+                mock.patch.object(mcc.cs, "_import_rtslib", return_value=object()),
+                mock.patch.object(mcc, "_import_mount_class", return_value=FakeMount),
+            ):
+                report = mcc.scan_clone(cfg, "lv_game_pc1", self.logger)
+            after = mcc.get_hold("lv_game_pc1", state)
+
+        files = {item["path"]: item for item in report["files"]}
+        self.assertEqual(report["roots"], ["Data"])
+        self.assertNotIn("Data/same.pak", files)
+        self.assertEqual(files["Data/new.pak"]["change"], "new")
+        self.assertEqual(files["Data/new.pak"]["status"], "eligible")
+        self.assertEqual(files["Data/changed.pak"]["change"], "modified")
+        self.assertEqual(files["Data/changed.pak"]["status"], "blocked")
+        self.assertEqual(files["Data/evil.exe"]["status"], "blocked")
+        self.assertGreater(float(after["hold_until"]), float(before["hold_until"]))
+        saved = mcc.load_report("lv_game_pc1", state)
+        self.assertEqual(len(saved["files"]), 3)
+
+
+    def test_scan_truncates_report_at_file_limit(self) -> None:
+        clone_root = self.base / "trunc-clone"
+        master_root = self.base / "trunc-master"
+        (clone_root / "Data").mkdir(parents=True)
+        (master_root / "Data").mkdir(parents=True)
+        for name in ("a.pak", "b.pak", "c.pak"):
+            (clone_root / "Data" / name).write_bytes(name.encode())
+        state = self.base / "trunc-state"
+
+        class FakeMount:
+            def __init__(self, cfg, logger, read_only=False) -> None:
+                self.cfg = cfg
+
+            def __enter__(self) -> Path:
+                if self.cfg.master_lv == "lv_game_pc1":
+                    return clone_root
+                return master_root
+
+            def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                return None
+
+        class NullCtx:
+            has_detached = False
+            skipped_reason = None
+
+            def __init__(self, *args, **kwargs) -> None:
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                return None
+
+            def mark_lio_save_needed(self) -> None:
+                pass
+
+        cfg = mcc.CloneChangeConfig(
+            state_dir_path=state,
+            scan_roots=("Data",),
+            scan_work_dir=self.base / "trunc-work-scan",
+            merge_work_dir=self.base / "trunc-work-merge",
+        )
+        lv = nc.LvInfo(
+            vg="vg_raid0",
+            lv="lv_game_pc1",
+            attr="Vwi-a-tz--",
+            origin="lv_game_master",
+            pool_lv="thinpool_game",
+            data_percent=1.0,
+        )
+        with (
+            mock.patch.object(mcc, "DEFAULT_MAX_REPORT_FILES", 2),
+            mock.patch.object(mcc.nc, "get_lv_info", return_value=lv),
+            mock.patch.object(mcc.cs, "verify_master_quiescent"),
+            mock.patch.object(mcc.cs, "MasterIscsiQuiesce", NullCtx),
+            mock.patch.object(mcc.cs, "CloneServingQuiesce", NullCtx),
+            mock.patch.object(mcc.cs, "_import_rtslib", return_value=object()),
+            mock.patch.object(mcc, "_import_mount_class", return_value=FakeMount),
+        ):
+            report = mcc.scan_clone(cfg, "lv_game_pc1", self.logger)
+
+        self.assertTrue(report["truncated"])
+        self.assertEqual(len(report["files"]), 2)
+        self.assertTrue(mcc.load_report("lv_game_pc1", state)["truncated"])
+
+
+class CliTests(unittest.TestCase):
+    def test_state_and_protection_cli_emit_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = mcc.main(
+                    [
+                        "--state-dir",
+                        str(base),
+                        "set-protection",
+                        "--clone",
+                        "lv_game_pc1",
+                        "--enabled",
+                        "true",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertTrue(payload["protection"]["enabled"])
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = mcc.main(["--state-dir", str(base), "state", "--clone", "lv_game_pc1"])
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertTrue(payload["protection"]["enabled"])
+            self.assertFalse(payload["hold"]["active"])
+
+    def test_scan_subcommand_accepts_roots_after_action(self) -> None:
+        parser = mcc.build_arg_parser()
+        args = parser.parse_args(
+            ["--state-dir", "/tmp/x", "scan", "--clone", "lv_game_pc1", "--roots", "Data,hoyo"]
+        )
+        self.assertEqual(args.roots, "Data,hoyo")
+        cfg = mcc._build_config(args)
+        self.assertEqual(cfg.scan_roots, ("Data", "hoyo"))
+
+    def test_invalid_boolean_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stderr = io.StringIO()
+            with self.assertRaises(SystemExit), redirect_stderr(stderr):
+                mcc.main(
+                    [
+                        "--state-dir",
+                        tmp,
+                        "set-protection",
+                        "--clone",
+                        "lv_game_pc1",
+                        "--enabled",
+                        "maybe",
+                    ]
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()
