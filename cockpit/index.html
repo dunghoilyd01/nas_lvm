@@ -82,6 +82,17 @@
         Clones &amp; Serving
       </button>
       <button
+        id="tab-clone-changes"
+        class="tab-btn"
+        type="button"
+        role="tab"
+        aria-selected="false"
+        aria-controls="panel-clone-changes"
+        data-tab="clone-changes"
+      >
+        Clone Changes
+      </button>
+      <button
         id="tab-steam"
         class="tab-btn"
         type="button"
@@ -302,7 +313,7 @@
           <div class="card-header">
             <div>
               <h2>iSCSI Thin Clones</h2>
-              <p class="helper-text">Idle clones refresh safely; connected (<code>ACTIVE</code>) clones are never disrupted.</p>
+              <p class="helper-text">Idle clones refresh safely. Force Refresh disconnects connected clients, refreshes immediately, then re-serves the clone.</p>
             </div>
             <div class="btn-row">
               <button id="btn-clones-force-refresh" type="button" class="btn btn-primary">
@@ -336,7 +347,50 @@
         </article>
       </section>
 
-      <!-- TAB 2: Steam -->
+      <!-- TAB 2: Clone Changes (Cherry-Pick) -->
+      <section
+        id="panel-clone-changes"
+        class="tab-panel"
+        role="tabpanel"
+        aria-labelledby="tab-clone-changes"
+        hidden
+      >
+        <article class="card card-full">
+          <div class="card-header">
+            <div>
+              <h2>Cherry-Pick Clone Changes</h2>
+              <p class="helper-text">
+                Review files a client added or changed inside its thin clone, then merge only
+                selected game-data files back into <code>lv_game_master</code>. Executables,
+                scripts, symlinks and unverified overwrites are always blocked.
+              </p>
+            </div>
+            <div class="btn-row">
+              <button id="btn-clone-changes-reload" type="button" class="btn btn-secondary">
+                Reload
+              </button>
+            </div>
+          </div>
+          <div class="card-body">
+            <div id="clone-changes-notice" class="log-status-bar muted">
+              Enable the per-clone review switch to hold a disconnected clone for the review
+              window (default 30 minutes) before it is refreshed.
+            </div>
+            <p class="helper-text">
+              Detection is read-only and temporarily detaches the clone/master iSCSI LUNs.
+              Merging never deletes files and never copies a whole folder blindly: each selected
+              file is re-validated and atomically renamed into place.
+            </p>
+          </div>
+        </article>
+        <div id="clone-changes-sections" class="clone-changes-sections">
+          <article class="card card-full">
+            <div class="card-body muted">Loading clone change state...</div>
+          </article>
+        </div>
+      </section>
+
+      <!-- TAB 3: Steam -->
       <section id="panel-steam" class="tab-panel" role="tabpanel" aria-labelledby="tab-steam" hidden>
         <article class="card card-full">
           <div class="card-body games-toolbar">
@@ -626,7 +680,7 @@
         </article>
       </section>
 
-      <!-- TAB 3: HoYoPlay -->
+      <!-- TAB 4: HoYoPlay -->
       <section id="panel-hoyo" class="tab-panel" role="tabpanel" aria-labelledby="tab-hoyo" hidden>
         <article class="card card-full">
           <div class="card-body games-toolbar">
@@ -775,7 +829,7 @@
         </article>
       </section>
 
-      <!-- TAB 4: Windows VM -->
+      <!-- TAB 5: Windows VM -->
       <section id="panel-vm" class="tab-panel" role="tabpanel" aria-labelledby="tab-vm" hidden>
         <div class="cards-grid cards-grid-2">
           <article class="card">
@@ -987,7 +1041,7 @@
         </article>
       </section>
 
-      <!-- TAB 3: Updates & Logs -->
+      <!-- TAB 6: Updates & Logs -->
       <section id="panel-updates" class="tab-panel" role="tabpanel" aria-labelledby="tab-updates" hidden>
         <div class="cards-grid cards-grid-2">
           <article class="card">
@@ -1090,6 +1144,7 @@
                 <option value="journal:nas-game-updater-manual.service">Manual Update (nas-game-updater-manual.service)</option>
                 <option value="journal:nas-game-manager-manual.service">Game Manager (nas-game-manager-manual.service)</option>
                 <option value="journal:nas-clone-refresh-manual.service">Manual Refresh (nas-clone-refresh-manual.service)</option>
+                <option value="journal:nas-clone-changes-manual.service">Clone Changes / Merge (nas-clone-changes-manual.service)</option>
                 <option value="journal:nas-clone-watcher.service">Clone Watcher (nas-clone-watcher.service)</option>
                 <option value="journal:nas-game-updater.service">Legacy Updater Service (nas-game-updater.service)</option>
                 <option value="file">Log Files</option>
@@ -1126,7 +1181,7 @@
         </article>
       </section>
 
-      <!-- TAB 3: Schedule & Timing -->
+      <!-- TAB 7: Schedule & Timing -->
       <section id="panel-settings" class="tab-panel" role="tabpanel" aria-labelledby="tab-settings" hidden>
         <div class="cards-grid cards-grid-2">
           <article class="card">

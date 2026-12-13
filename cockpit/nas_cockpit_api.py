@@ -40,6 +40,7 @@ from hoyo_nas.api import REGIONS as HOYO_REGIONS, HoyoApiClient, HoyoApiError
 from hoyo_nas.engine import HoyoNasEngine
 from hoyo_nas import scanner as hoyo_scanner
 import manage_games as mg
+import merge_clone_changes as mcc
 import nas_common as nc
 import steam_store
 import update_all_games as uag
@@ -52,6 +53,7 @@ LEGACY_TIMER_UNIT = "nas-game-updater.timer"
 LEGACY_SERVICE_UNIT = "nas-game-updater.service"
 UPDATER_MANUAL_UNIT = "nas-game-updater-manual.service"
 REFRESH_MANUAL_UNIT = "nas-clone-refresh-manual.service"
+CLONE_CHANGES_MANUAL_UNIT = "nas-clone-changes-manual.service"
 MANAGER_MANUAL_UNIT = "nas-game-manager-manual.service"
 WATCHER_SERVICE_UNIT = "nas-clone-watcher.service"
 
@@ -60,6 +62,7 @@ ALLOWED_JOURNAL_UNITS = (
     LEGACY_SERVICE_UNIT,
     UPDATER_MANUAL_UNIT,
     REFRESH_MANUAL_UNIT,
+    CLONE_CHANGES_MANUAL_UNIT,
     MANAGER_MANUAL_UNIT,
     WATCHER_SERVICE_UNIT,
 )
@@ -71,6 +74,7 @@ ALL_STATUS_UNITS = (
     LEGACY_SERVICE_UNIT,
     UPDATER_MANUAL_UNIT,
     REFRESH_MANUAL_UNIT,
+    CLONE_CHANGES_MANUAL_UNIT,
     MANAGER_MANUAL_UNIT,
     WATCHER_SERVICE_UNIT,
 )
@@ -145,6 +149,7 @@ class ApiPaths:
     mount_dir: Path
     run_as_user: str
     python_bin: str
+    clone_state_dir: Path = Path(str(mcc.DEFAULT_STATE_DIR))
     master_lio_backup: Path = cs.DEFAULT_MASTER_LIO_BACKUP_FILE
     vm_status_log: Path = Path("/tmp/fco_vm_status.log")
     progress_file: Path | None = None
@@ -179,6 +184,11 @@ class ApiPaths:
             ),
             run_as_user=nc.resolve_default_run_as(),
             python_bin=sys.executable or "/usr/bin/python3",
+            clone_state_dir=Path(
+                nc.resolve_env_value(
+                    "NAS_CLONE_STATE_DIR", str(mcc.DEFAULT_STATE_DIR)
+                )
+            ),
             master_lio_backup=Path(
                 nc.resolve_env_value(
                     "NAS_MASTER_LIO_BACKUP",
@@ -646,6 +656,7 @@ def detect_active_job(
     candidates = (
         (UPDATER_MANUAL_UNIT, "update"),
         (REFRESH_MANUAL_UNIT, "refresh"),
+        (CLONE_CHANGES_MANUAL_UNIT, "clone-changes"),
         (MANAGER_MANUAL_UNIT, "manage"),
         (TARGET_SERVICE_UNITS["vm"], "update"),
         (TARGET_SERVICE_UNITS["steam"], "update"),
@@ -1117,6 +1128,15 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
             ).to_dict()
             for c in clones
         ],
+        "clone_changes": {
+            "state_dir": str(paths.clone_state_dir),
+            "busy": (
+                units[CLONE_CHANGES_MANUAL_UNIT].get("active_state")
+                in {"active", "activating", "deactivating"}
+            ),
+            "unit": units[CLONE_CHANGES_MANUAL_UNIT],
+            "clones": mcc.collect_states(clones, paths.clone_state_dir),
+        },
         "schedule": {
             "config_path": str(paths.schedule_config),
             "config_exists": paths.schedule_config.is_file(),
@@ -1641,23 +1661,18 @@ def cmd_force_update(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any
     }
 
 
-def cmd_force_refresh(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
-    clones_tuple: tuple[str, ...] | None = None
-    if args.clones is not None:
-        clones_tuple = validate_clone_names(args.clones)
-    else:
-        watch_env = read_env_file(paths.watcher_config)
-        raw_clones = watch_env.get("WATCH_CLONES") or watch_env.get("CLONES") or ""
-        if raw_clones:
-            try:
-                clones_tuple = validate_clone_names(raw_clones)
-            except ApiError:
-                clones_tuple = nc.DEFAULT_CLONES
-        else:
-            clones_tuple = nc.DEFAULT_CLONES
-
-    require_privileged("force-refresh thin clones")
-
+def _launch_refresh_unit(
+    paths: ApiPaths,
+    clones_tuple: tuple[str, ...],
+    *,
+    dry_run: bool,
+    force: bool,
+    disconnect_clients: bool,
+    discard: bool,
+    action: str = "force-refresh",
+    target_name: str = "Refresh Idle Clones",
+    start_message: str = "Starting thin-clone refresh...",
+) -> dict[str, Any]:
     units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
     _check_busy_or_raise(paths, units)
 
@@ -1695,6 +1710,8 @@ def cmd_force_refresh(paths: ApiPaths, args: argparse.Namespace) -> dict[str, An
         str(paths.lock_file),
         "--log-dir",
         str(paths.log_dir),
+        "--state-dir",
+        str(paths.clone_state_dir),
         "--vg",
         paths.vg,
         "--master-lv",
@@ -1708,26 +1725,282 @@ def cmd_force_refresh(paths: ApiPaths, args: argparse.Namespace) -> dict[str, An
         "--clones",
         ",".join(clones_tuple),
     ]
-    if args.dry_run:
+    if dry_run:
         cmd.append("--dry-run")
+    if force and not dry_run:
+        cmd.append("--force")
+    if disconnect_clients and not dry_run:
+        cmd.append("--disconnect-clients")
+    if discard and not dry_run:
+        cmd.append("--discard")
 
     _seed_initial_progress(
         paths,
         unit=REFRESH_MANUAL_UNIT,
-        action="force-refresh",
+        action=action,
         target_type="clones",
         target_id="clones",
-        target_name="Refresh Idle Clones",
-        message="Starting thin-clone refresh...",
+        target_name=target_name,
+        message=start_message,
     )
     _run_helper_command(cmd, env=nc.build_base_env({"PYTHONDONTWRITEBYTECODE": "1"}))
     return {
         "ok": True,
         "unit": REFRESH_MANUAL_UNIT,
         "clones": list(clones_tuple),
-        "dry_run": bool(args.dry_run),
+        "dry_run": bool(dry_run),
+        "force": bool(force),
+        "disconnect_clients": bool(disconnect_clients),
+        "discard": bool(discard),
         "message": f"Started {REFRESH_MANUAL_UNIT} asynchronously.",
     }
+
+
+def cmd_force_refresh(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    clones_tuple: tuple[str, ...] | None = None
+    if args.clones is not None:
+        clones_tuple = validate_clone_names(args.clones)
+    else:
+        clones_tuple = _configured_clones(paths)
+
+    require_privileged("force-refresh thin clones")
+    return _launch_refresh_unit(
+        paths,
+        clones_tuple,
+        dry_run=bool(args.dry_run),
+        force=True,
+        disconnect_clients=True,
+        discard=False,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Clone Change Review / Cherry-Pick Merge Commands
+# ---------------------------------------------------------------------------
+
+
+def _single_clone(raw: str) -> str:
+    clones = validate_clone_names(raw)
+    if len(clones) != 1:
+        raise ApiError(
+            "VALIDATION_ERROR",
+            "Exactly one clone LV must be specified.",
+            exit_code=2,
+        )
+    return clones[0]
+
+
+def _clone_changes_unit_busy(paths: ApiPaths) -> dict[str, Any]:
+    unit = query_systemd_units([CLONE_CHANGES_MANUAL_UNIT], paths.systemd_dir)[
+        CLONE_CHANGES_MANUAL_UNIT
+    ]
+    active = unit.get("active_state") in {"active", "activating", "deactivating"}
+    return {"busy": active, "unit": unit}
+
+
+def cmd_clone_changes_state(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    if getattr(args, "clone", None):
+        clones = (_single_clone(args.clone),)
+    else:
+        clones = _configured_clones(paths)
+    states = mcc.collect_states(clones, paths.clone_state_dir)
+    unit_info = _clone_changes_unit_busy(paths)
+    return {
+        "ok": True,
+        "clones": states,
+        "busy": unit_info["busy"],
+        "unit": unit_info["unit"],
+        "state_dir": str(paths.clone_state_dir),
+    }
+
+
+def cmd_clone_changes_report(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    clone_lv = _single_clone(args.clone)
+    report = mcc.load_report(clone_lv, paths.clone_state_dir)
+    return {
+        "ok": True,
+        "clone": clone_lv,
+        "report": report,
+        "summary": mcc.report_summary(report),
+        "protection": mcc.get_protection(clone_lv, paths.clone_state_dir),
+        "hold": mcc.get_hold(clone_lv, paths.clone_state_dir),
+    }
+
+
+def cmd_set_clone_protection(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    clone_lv = _single_clone(args.clone)
+    require_privileged("change clone review protection")
+    try:
+        enabled = nc.parse_bool_flag(args.enabled, name="enabled")
+    except ValueError as exc:
+        raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+    protection = mcc.set_protection(clone_lv, enabled, paths.clone_state_dir)
+    return {
+        "ok": True,
+        "clone": clone_lv,
+        "protection": protection,
+        "hold": mcc.get_hold(clone_lv, paths.clone_state_dir),
+        "message": (
+            f"Review protection enabled for {clone_lv}; disconnects now hold for "
+            "the configured review window (default 30 minutes) before auto-refresh."
+            if enabled
+            else f"Review protection disabled for {clone_lv}; the next disconnect refreshes normally."
+        ),
+    }
+
+
+def _launch_clone_changes_unit(
+    paths: ApiPaths,
+    *,
+    action: str,
+    clone_lv: str,
+    paths_list: Sequence[str] | None = None,
+    roots: str | None = None,
+) -> dict[str, Any]:
+    require_privileged(f"{action} clone changes")
+
+    if action == "merge":
+        cleaned: list[str] = []
+        for raw in paths_list or []:
+            try:
+                rel = mcc.normalize_rel_path(raw)
+            except mcc.CloneChangesError as exc:
+                raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+            if rel not in cleaned:
+                cleaned.append(rel)
+        if not cleaned:
+            raise ApiError(
+                "VALIDATION_ERROR",
+                "Select at least one changed file or folder to merge.",
+                exit_code=2,
+            )
+        if len(cleaned) > 5000:
+            raise ApiError(
+                "VALIDATION_ERROR",
+                "Too many selected paths (maximum 5000).",
+                exit_code=2,
+            )
+        paths_list = cleaned
+
+    units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+    _check_busy_or_raise(paths, units)
+
+    if not shutil.which("systemd-run"):
+        raise ApiError(
+            "SYSTEMD_RUN_MISSING",
+            "'systemd-run' command is not available on this host.",
+        )
+    helper = paths.repo_dir / "merge_clone_changes.py"
+    if not helper.is_file():
+        raise ApiError("SCRIPT_MISSING", f"Required script not found: {helper}")
+
+    nc.run_capture(["systemctl", "reset-failed", CLONE_CHANGES_MANUAL_UNIT], timeout=10)
+    unit_base = CLONE_CHANGES_MANUAL_UNIT[:-8]
+    cmd = [
+        "systemd-run",
+        f"--unit={unit_base}",
+        f"--description=NAS Clone Changes ({action} {clone_lv})",
+        "--service-type=oneshot",
+        "--no-block",
+        f"--working-directory={paths.repo_dir}",
+        "--setenv=PYTHONDONTWRITEBYTECODE=1",
+        f"--setenv=PATH={nc.ENRICHED_PATH}",
+        "--property=TimeoutStartSec=infinity",
+        "--property=KillMode=mixed",
+        "--property=StandardOutput=journal",
+        "--property=StandardError=journal",
+        paths.python_bin,
+        str(helper),
+        "--run-as",
+        paths.run_as_user,
+        "--lock-file",
+        str(paths.lock_file),
+        "--log-dir",
+        str(paths.log_dir),
+        "--state-dir",
+        str(paths.clone_state_dir),
+        "--vg",
+        paths.vg,
+        "--master-lv",
+        paths.master_lv,
+        "--thinpool",
+        paths.thinpool_lv,
+        "--vm-name",
+        paths.vm_name,
+        "--mount-dir",
+        str(paths.mount_dir),
+        action,
+        "--clone",
+        clone_lv,
+    ]
+    if action == "scan" and roots:
+        cmd.extend(["--roots", roots])
+    if action == "merge":
+        for rel in paths_list or []:
+            cmd.extend(["--path", rel])
+
+    _seed_initial_progress(
+        paths,
+        unit=CLONE_CHANGES_MANUAL_UNIT,
+        action=f"{action}-clone-changes",
+        target_type="clone-changes",
+        target_id=clone_lv,
+        target_name=f"{action.title()} {clone_lv}",
+        message=f"Starting {action} for {clone_lv}...",
+    )
+    _run_helper_command(cmd, env=nc.build_base_env({"PYTHONDONTWRITEBYTECODE": "1"}))
+    return {
+        "ok": True,
+        "unit": CLONE_CHANGES_MANUAL_UNIT,
+        "action": action,
+        "clone": clone_lv,
+        "paths": list(paths_list or []),
+        "message": f"Started {action} for {clone_lv} asynchronously.",
+    }
+
+
+def cmd_scan_clone_changes(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    clone_lv = _single_clone(args.clone)
+    return _launch_clone_changes_unit(
+        paths,
+        action="scan",
+        clone_lv=clone_lv,
+        roots=args.roots,
+    )
+
+
+def cmd_merge_clone_changes(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    clone_lv = _single_clone(args.clone)
+    return _launch_clone_changes_unit(
+        paths,
+        action="merge",
+        clone_lv=clone_lv,
+        paths_list=args.paths,
+    )
+
+
+def cmd_discard_clone_changes(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    clone_lv = _single_clone(args.clone)
+    require_privileged("discard clone changes")
+    had_hold = mcc.get_hold(clone_lv, paths.clone_state_dir)["exists"]
+    result = _launch_refresh_unit(
+        paths,
+        (clone_lv,),
+        dry_run=False,
+        force=False,
+        disconnect_clients=True,
+        discard=True,
+        action="discard-clone-changes",
+        target_name=f"Discard & Refresh {clone_lv}",
+        start_message=f"Discarding changes and refreshing {clone_lv}...",
+    )
+    result["hold_cleared"] = had_hold
+    result["message"] = (
+        f"Discarding the review hold for {clone_lv}; the refresh unit will disconnect the client and recreate the clone."
+        if had_hold
+        else f"No review hold was active for {clone_lv}; a refresh was started asynchronously."
+    )
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -2956,6 +3229,45 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_refresh.add_argument("--clones", default=None, help="Comma-separated clone LV names (default: configured)")
     p_refresh.add_argument("--dry-run", action="store_true", help="Run refresh_clones.py in --dry-run mode")
 
+    p_cc_state = subparsers.add_parser(
+        "clone-changes", help="Read per-clone review protection, hold, and report summaries"
+    )
+    p_cc_state.add_argument("--clone", default=None, help="Optional single clone LV name")
+
+    p_cc_report = subparsers.add_parser(
+        "clone-changes-report", help="Read the full change report for one clone"
+    )
+    p_cc_report.add_argument("--clone", required=True)
+
+    p_cc_protect = subparsers.add_parser(
+        "set-clone-protection", help="Enable/disable the per-clone review hold switch"
+    )
+    p_cc_protect.add_argument("--clone", required=True)
+    p_cc_protect.add_argument("--enabled", required=True, help="true or false")
+
+    p_cc_scan = subparsers.add_parser(
+        "scan-clone-changes", help="Scan a clone read-only for changed game assets"
+    )
+    p_cc_scan.add_argument("--clone", required=True)
+    p_cc_scan.add_argument("--roots", default=None, help="Comma-separated clone-relative scan roots")
+
+    p_cc_merge = subparsers.add_parser(
+        "merge-clone-changes", help="Safely merge selected scanned files into master"
+    )
+    p_cc_merge.add_argument("--clone", required=True)
+    p_cc_merge.add_argument(
+        "--path",
+        action="append",
+        default=[],
+        dest="paths",
+        help="Selected file or folder path (repeatable)",
+    )
+
+    p_cc_discard = subparsers.add_parser(
+        "discard-clone-changes", help="Clear the review hold and refresh the clone"
+    )
+    p_cc_discard.add_argument("--clone", required=True)
+
     subparsers.add_parser("list-logs", help="List available timestamped run logs")
 
     p_read = subparsers.add_parser("read-log", help="Read tail of a specific log file")
@@ -3133,6 +3445,18 @@ def dispatch(args: argparse.Namespace, paths: ApiPaths) -> dict[str, Any]:
         return cmd_force_update(paths, args)
     if cmd == "force-refresh":
         return cmd_force_refresh(paths, args)
+    if cmd == "clone-changes":
+        return cmd_clone_changes_state(paths, args)
+    if cmd == "clone-changes-report":
+        return cmd_clone_changes_report(paths, args)
+    if cmd == "set-clone-protection":
+        return cmd_set_clone_protection(paths, args)
+    if cmd == "scan-clone-changes":
+        return cmd_scan_clone_changes(paths, args)
+    if cmd == "merge-clone-changes":
+        return cmd_merge_clone_changes(paths, args)
+    if cmd == "discard-clone-changes":
+        return cmd_discard_clone_changes(paths, args)
     if cmd == "list-logs":
         return cmd_list_logs(paths)
     if cmd == "read-log":

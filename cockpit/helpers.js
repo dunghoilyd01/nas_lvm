@@ -23,7 +23,7 @@
         "coop",
         "anime",
     ]);
-    const VALID_TABS = new Set(["clones", "steam", "hoyo", "vm", "updates", "settings"]);
+    const VALID_TABS = new Set(["clones", "clone-changes", "steam", "hoyo", "vm", "updates", "settings"]);
     const CUSTOM_STEAM_BRANCH_VALUE = "__custom__";
     const WATCHER_SLIDER_MIN_SEC = 5;
     const WATCHER_SLIDER_MAX_SEC = 900;
