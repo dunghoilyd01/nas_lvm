@@ -24,6 +24,7 @@ sys.path.insert(0, str(REPO_DIR))
 sys.path.insert(0, str(COCKPIT_DIR))
 
 import clone_serving as cs
+import merge_clone_changes as mcc
 import nas_cockpit_api as api
 import nas_common as nc
 
@@ -90,6 +91,7 @@ class TestCockpitApi(unittest.TestCase):
             mount_dir=self.tmp_path / "mnt",
             run_as_user="nasuser",
             python_bin=sys.executable,
+            clone_state_dir=self.tmp_path / "clone-state",
         )
 
     def tearDown(self) -> None:
@@ -103,6 +105,7 @@ class TestCockpitApi(unittest.TestCase):
             "NAS_LOCK_FILE": str(self.lock_file),
             "NAS_LOG_DIR": str(self.log_dir),
             "NAS_MOUNT_DIR": str(self.paths.mount_dir),
+            "NAS_CLONE_STATE_DIR": str(self.paths.clone_state_dir),
             "NAS_RUN_AS_USER": "nasuser",
             "NAS_ENV_FILE": "",
         }
@@ -654,6 +657,24 @@ class TestCockpitApi(unittest.TestCase):
         self.assertNotIn("--property=TimeoutStartSec=0", run_cmd)
         self.assertIn("lv_game_pc2", run_cmd)
         self.assertIn("--dry-run", run_cmd)
+        self.assertNotIn("--force", run_cmd)
+        self.assertNotIn("--disconnect-clients", run_cmd)
+
+        # 3b. Real force-refresh disconnects clients, bypasses the hold, and re-serves.
+        recorded.clear()
+        with (
+            patch.object(api.shutil, "which", return_value="/usr/bin/systemd-run"),
+            patch.object(nc, "run_capture", side_effect=fake_run),
+        ):
+            rc, payload = self._run_cli(["force-refresh", "--clones", "lv_game_pc2"])
+        self.assertEqual(rc, 0)
+        run_cmd = next(c for c in recorded if c[0] == "systemd-run")
+        self.assertIn("--force", run_cmd)
+        self.assertIn("--disconnect-clients", run_cmd)
+        self.assertIn("--state-dir", run_cmd)
+        self.assertNotIn("--discard", run_cmd)
+        self.assertTrue(payload["force"])
+        self.assertTrue(payload["disconnect_clients"])
 
         # 4. LOCK_BUSY rejection on both force-update and force-refresh
         lock = nc.ExclusiveLock(self.lock_file)
@@ -670,6 +691,130 @@ class TestCockpitApi(unittest.TestCase):
         self.assertEqual(rc_r, 0)
         self.assertFalse(p_r["ok"])
         self.assertEqual(p_r["code"], "LOCK_BUSY")
+
+    def test_clone_changes_commands_state_and_launch_units(self) -> None:
+        recorded: list[list[str]] = []
+
+        def fake_run(cmd: list[str], env=None, timeout=None):
+            recorded.append(list(cmd))
+            return _cp(0, stdout="")
+
+        # Protection switch persists in the per-clone state directory.
+        with patch.object(nc, "run_capture", side_effect=fake_run):
+            rc, payload = self._run_cli(
+                ["set-clone-protection", "--clone", "lv_game_pc1", "--enabled", "true"]
+            )
+        self.assertEqual(rc, 0)
+        self.assertTrue(payload["protection"]["enabled"])
+        self.assertTrue(
+            mcc.protection_enabled("lv_game_pc1", self.paths.clone_state_dir)
+        )
+
+        # State + report commands are read-only and report decoded summaries.
+        mcc.save_report(
+            "lv_game_pc1",
+            {
+                "scanned_at": time.time(),
+                "files": [
+                    {"path": "Data/a.pak", "status": "eligible", "size": 5},
+                    {"path": "Data/b.exe", "status": "blocked", "size": 6},
+                ],
+                "roots": ["Data"],
+            },
+            self.paths.clone_state_dir,
+        )
+        rc, payload = self._run_cli(["clone-changes", "--clone", "lv_game_pc1"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(payload["clones"][0]["protection"]["enabled"])
+        self.assertEqual(payload["clones"][0]["report"]["eligible_count"], 1)
+
+        rc, payload = self._run_cli(["clone-changes-report", "--clone", "lv_game_pc1"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(payload["report"]["files"]), 2)
+        self.assertEqual(payload["summary"]["blocked_count"], 1)
+
+        # Async scan unit.
+        recorded.clear()
+        with (
+            patch.object(api.shutil, "which", return_value="/usr/bin/systemd-run"),
+            patch.object(nc, "run_capture", side_effect=fake_run),
+        ):
+            rc, payload = self._run_cli(
+                ["scan-clone-changes", "--clone", "lv_game_pc1", "--roots", "Data"]
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(payload["unit"], "nas-clone-changes-manual.service")
+        run_cmd = next(c for c in recorded if c[0] == "systemd-run")
+        self.assertTrue(any(part.endswith("merge_clone_changes.py") for part in run_cmd))
+        self.assertIn("scan", run_cmd)
+        self.assertIn("--roots", run_cmd)
+        self.assertIn("Data", run_cmd)
+        self.assertIn("--state-dir", run_cmd)
+
+        # Async merge unit re-validates and forwards each path.
+        recorded.clear()
+        with (
+            patch.object(api.shutil, "which", return_value="/usr/bin/systemd-run"),
+            patch.object(nc, "run_capture", side_effect=fake_run),
+        ):
+            rc, payload = self._run_cli(
+                [
+                    "merge-clone-changes",
+                    "--clone",
+                    "lv_game_pc1",
+                    "--path",
+                    "Data/a.pak",
+                    "--path",
+                    "Data/sub",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        run_cmd = next(c for c in recorded if c[0] == "systemd-run")
+        self.assertIn("merge", run_cmd)
+        self.assertEqual(run_cmd.count("--path"), 2)
+        self.assertIn("Data/a.pak", run_cmd)
+        self.assertIn("Data/sub", run_cmd)
+
+        # Traversal is rejected before anything is launched.
+        recorded.clear()
+        with patch.object(nc, "run_capture", side_effect=fake_run):
+            rc, payload = self._run_cli(
+                [
+                    "merge-clone-changes",
+                    "--clone",
+                    "lv_game_pc1",
+                    "--path",
+                    "../etc/passwd",
+                ]
+            )
+        self.assertEqual(rc, 2)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["code"], "VALIDATION_ERROR")
+        self.assertFalse(any(c[0] == "systemd-run" for c in recorded))
+
+        # Discard clears the hold and launches a disconnect + refresh.
+        mcc.set_hold("lv_game_pc1", 1800.0, base=self.paths.clone_state_dir)
+        recorded.clear()
+        with (
+            patch.object(api.shutil, "which", return_value="/usr/bin/systemd-run"),
+            patch.object(nc, "run_capture", side_effect=fake_run),
+        ):
+            rc, payload = self._run_cli(["discard-clone-changes", "--clone", "lv_game_pc1"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(payload["hold_cleared"])
+        run_cmd = next(c for c in recorded if c[0] == "systemd-run")
+        self.assertIn("--discard", run_cmd)
+        self.assertIn("--disconnect-clients", run_cmd)
+        # The transient unit performs the actual clear; this fake launch does not run it.
+        self.assertTrue(mcc.get_hold("lv_game_pc1", self.paths.clone_state_dir)["exists"])
+
+        # Status summary exposes the new per-clone section for the UI.
+        rc, payload = self._run_cli(["status"])
+        self.assertEqual(rc, 0)
+        self.assertIn("clone_changes", payload)
+        self.assertEqual(
+            payload["clone_changes"]["clones"][0]["clone"], "lv_game_pc1"
+        )
 
     def test_logs_and_journal_security_and_behavior(self) -> None:
         log1 = self.log_dir / "update-2026-12-09-040000.log"
@@ -1399,6 +1544,7 @@ class TestCockpitApi(unittest.TestCase):
             mount_dir=self.tmp_path / "mnt",
             run_as_user="nasuser",
             python_bin=sys.executable,
+            clone_state_dir=self.tmp_path / "clone-state",
             vm_status_log=serial_log,
         )
 

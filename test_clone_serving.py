@@ -363,6 +363,46 @@ class TestCloneServing(unittest.TestCase):
             [(0, 1)],
         )
 
+    def test_clone_client_disconnect_disables_and_reenables_lio_tpg(self) -> None:
+        cfgfs = self.tmp_path / "configfs_disconnect"
+        storage_objects: list[FakeBlockSO] = []
+        targets: list[FakeTarget] = []
+
+        so = FakeBlockSO(
+            name="game_pc1",
+            dev="/dev/vg_raid0/lv_game_pc1",
+            registry=storage_objects,
+        )
+        target = FakeTarget("iqn.2026-01.lan.nas-host:game-pc1")
+        FakeLUN(FakeTPG(target, tag=1), so, lun=0)
+        targets.append(target)
+
+        tpg_dir = cfgfs / "iscsi" / target.wwn / "tpgt_1"
+        tpg_dir.mkdir(parents=True)
+        enable = tpg_dir / "enable"
+        enable.write_text("1\n", encoding="ascii")
+        (tpg_dir / "dynamic_sessions").write_text(
+            "iqn.1991-05.com.microsoft:pc1\n", encoding="ascii"
+        )
+        fake_rtslib = make_fake_rtslib(storage_objects, targets)
+
+        with (
+            patch.object(cs.shutil, "which", return_value=None),
+            patch.object(nc, "udev_settle"),
+            patch.object(cs.time, "sleep"),
+        ):
+            with cs.CloneClientDisconnect(
+                "vg_raid0",
+                "lv_game_pc1",
+                self.logger,
+                rtslib_mod=fake_rtslib,
+                configfs_root=cfgfs,
+            ) as disconnect:
+                self.assertEqual(len(disconnect._lio_enable_paths), 1)
+                self.assertEqual(enable.read_text(encoding="ascii").strip(), "0")
+
+        self.assertEqual(enable.read_text(encoding="ascii").strip(), "1")
+
     def test_clone_serving_quiesce_tgt_detach_restore_and_skip_active(self) -> None:
         tgt_output = """
 Target 1: iqn.2026-01.lan.nas-host:game-pc1

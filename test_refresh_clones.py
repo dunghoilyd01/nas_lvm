@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import clone_serving as cs
+import merge_clone_changes as mcc
 import nas_common as nc
 import refresh_clones as rc_mod
 import test_clone_serving as tcs
@@ -238,6 +239,22 @@ class TestRefreshClones(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(seen_cfgs[0].clones, ("lv_game_pc1",))
 
+        with patch.object(rc_mod, "run_refresh", side_effect=fake_run):
+            rc_discard = rc_mod.main(
+                [
+                    "--clones",
+                    "lv_game_pc1",
+                    "--discard",
+                    "--lock-file",
+                    str(lock_path),
+                    "--log-dir",
+                    str(log_dir),
+                ]
+            )
+        self.assertEqual(rc_discard, 0)
+        self.assertTrue(seen_cfgs[1].discard)
+        self.assertTrue(seen_cfgs[1].disconnect_clients)
+
         holder = nc.ExclusiveLock(lock_path)
         self.assertTrue(holder.acquire())
         try:
@@ -257,6 +274,129 @@ class TestRefreshClones(unittest.TestCase):
             self.assertIn("Skipping overlapping run", buf.getvalue())
         finally:
             holder.release()
+
+
+    def test_refresh_all_clones_skips_active_hold_then_force_and_discard(self) -> None:
+        state_dir = self.tmp_path / "clone-state"
+        cfg = rc_mod.RefreshConfig(
+            clones=("lv_game_pc1",),
+            log_dir=self.tmp_path / "logs",
+            clone_state_dir=state_dir,
+        )
+        mcc.set_hold("lv_game_pc1", 1800.0, base=state_dir)
+
+        with (
+            patch.object(cs, "verify_master_quiescent"),
+            patch.object(cs, "_import_rtslib", return_value=object()),
+        ):
+            results = rc_mod.refresh_all_clones(cfg, self.logger)
+        self.assertEqual([r.status for r in results], ["SKIPPED"])
+        self.assertIn("Review hold active", results[0].detail)
+        self.assertTrue(mcc.get_hold("lv_game_pc1", state_dir)["active"])
+
+        # Explicit force refresh bypasses the hold and clears both the hold and
+        # the now-obsolete change report afterwards.
+        cfg.force = True
+        mcc.save_report(
+            "lv_game_pc1",
+            {"scanned_at": 1.0, "files": [{"path": "Data/a.pak", "status": "eligible"}]},
+            state_dir,
+        )
+        with (
+            patch.object(cs, "verify_master_quiescent"),
+            patch.object(cs, "_import_rtslib", return_value=object()),
+            patch.object(
+                rc_mod,
+                "refresh_single_clone",
+                return_value=nc.StepResult("lv_game_pc1", "OK", "refreshed"),
+            ) as mock_refresh,
+        ):
+            results = rc_mod.refresh_all_clones(cfg, self.logger)
+        self.assertEqual([r.status for r in results], ["OK"])
+        mock_refresh.assert_called_once()
+        self.assertFalse(mcc.get_hold("lv_game_pc1", state_dir)["exists"])
+        self.assertIsNone(mcc.load_report("lv_game_pc1", state_dir))
+
+        # --discard clears a hold even without --force.
+        mcc.set_hold("lv_game_pc1", 1800.0, base=state_dir)
+        cfg.force = False
+        cfg.discard = True
+        with (
+            patch.object(cs, "verify_master_quiescent"),
+            patch.object(cs, "_import_rtslib", return_value=object()),
+            patch.object(
+                rc_mod,
+                "refresh_single_clone",
+                return_value=nc.StepResult("lv_game_pc1", "OK", "refreshed"),
+            ) as mock_discard_refresh,
+        ):
+            results = rc_mod.refresh_all_clones(cfg, self.logger)
+        self.assertEqual([r.status for r in results], ["OK"])
+        mock_discard_refresh.assert_called_once()
+        self.assertFalse(mcc.get_hold("lv_game_pc1", state_dir)["exists"])
+
+    def test_refresh_single_clone_disconnects_clients_then_reserves(self) -> None:
+        cfg = rc_mod.RefreshConfig(
+            clones=("lv_game_pc1",),
+            log_dir=self.tmp_path / "logs",
+            disconnect_clients=True,
+        )
+        events: list[str] = []
+
+        class FakeDisconnect:
+            def __init__(self, *args, **kwargs) -> None:
+                pass
+
+            def __enter__(self):
+                events.append("disconnect-enter")
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                events.append("disconnect-exit")
+
+        class FakeLease:
+            skipped_reason = None
+            backend = "lio"
+            detail_label = "fake"
+            restore_errors: list[str] = []
+
+            def __init__(self, *args, **kwargs) -> None:
+                pass
+
+            def __enter__(self):
+                events.append("lease-enter")
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                events.append("lease-exit")
+
+        with (
+            patch.object(cs, "CloneClientDisconnect", FakeDisconnect),
+            patch.object(cs, "CloneServingQuiesce", FakeLease),
+            patch.object(rc_mod, "recreate_thin_snapshot") as mock_snapshot,
+        ):
+            result = rc_mod.refresh_single_clone(
+                cfg, "lv_game_pc1", self.logger, rtslib_mod=object()
+            )
+
+        self.assertEqual(result.status, "OK")
+        mock_snapshot.assert_called_once()
+        self.assertEqual(
+            events,
+            ["disconnect-enter", "lease-enter", "lease-exit", "disconnect-exit"],
+        )
+
+    def test_cli_parses_force_discard_and_disconnect_flags(self) -> None:
+        parser = rc_mod.build_arg_parser()
+        args = parser.parse_args(
+            ["--force", "--discard", "--disconnect-clients", "--state-dir", "/tmp/x"]
+        )
+        self.assertTrue(args.force)
+        self.assertTrue(args.discard)
+        self.assertTrue(args.disconnect_clients)
+
+        with patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
+            rc_mod.main(["--clones", "../escape"])
 
 
 if __name__ == "__main__":
