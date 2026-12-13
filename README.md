@@ -7,7 +7,8 @@ Automates **HoYoPlay**, **Steam**, and **FC Online** updates on a master LVM vol
 1. **Linux Updates (`update_all_games.py`)**: Acquires `/run/lock/nas-game-updater.lock`, checks `tiny10` is `STOPPED` and thin pool `< 95%`, mounts `lv_game_master` (`ntfs3`), updates `hoyo/` and `SteamLibrary/` as `NAS_RUN_AS_USER`, then runs `fstrim`, `sync`, and unmounts.
 2. **FCO VM (`fco/update-fco.sh`)**: Confirms master LV is closed, boots Incus VM `tiny10` (`fco/fco_update.py`), and waits for clean shutdown.
 3. **Clone Refresh (`refresh_clones.py` + `clone_serving.py`)**: Recreates **idle** thin snapshots (preserving LIO/`tgt` WWNs and ACLs); skips connected (`ACTIVE`) clones.
-4. **Disconnect Watcher (`watch_clones.py`)**: Systemd daemon that refreshes a clone `5s` (default) after its client disconnects.
+4. **Disconnect Watcher (`watch_clones.py`)**: Systemd daemon that refreshes a clone `5s` (default) after its client disconnects. When per-clone **review protection** is ON, the clone is held for `CLONE_CHANGE_HOLD_MIN` (default **30 minutes**) instead, so client changes can be reviewed and cherry-picked.
+5. **Clone Change Review (`merge_clone_changes.py` + Cockpit)**: Scans changed files in a thin clone read-only, groups them by folder in the **Clone Changes** tab, and merges only selected, policy-approved game data back into `lv_game_master`. Executables, scripts, symlinks, path tricks, and unverified overwrites are always blocked.
 
 ## Prerequisites
 
@@ -51,7 +52,7 @@ Automates **HoYoPlay**, **Steam**, and **FC Online** updates on a master LVM vol
    ```bash
    sudo ./install_schedule.sh          # Installs 3 split timers (migrates legacy combined timer):
                                        #   vm: 04:00,06:00,08:00 | steam: every 10m | hoyo: every 10m
-   sudo ./install_watcher.sh           # Refreshes clone 5s after disconnect (--disconnect-delay N)
+   sudo ./install_watcher.sh           # Refreshes a clone 5s after disconnect unless review protection holds it (--disconnect-delay N)
    ```
    *(Do **not** install `hoyo_sophon/install_cron.sh` separately; the split `nas-game-updater-{vm,steam,hoyo}.timer` units coordinate all updaters via `/run/lock/nas-game-updater.lock` with `--lock-wait 14400`, and Steam/HoYo only refresh idle clones when updates are applied.)*
 5. **Install Cockpit WebUI** *(optional)*:
@@ -87,9 +88,28 @@ Rates are host-wide (physical NICs and whole disks), so they also include iSCSI 
 ### Clone Status & Refresh (`clone_serving.py`, `refresh_clones.py`)
 ```bash
 sudo ./clone_serving.py status --include-master           # Show IDLE/ACTIVE state, targets, master status
-sudo ./refresh_clones.py                                  # Refresh idle clones (skips ACTIVE)
+sudo ./refresh_clones.py                                  # Refresh idle clones (skips ACTIVE and held clones)
 sudo ./refresh_clones.py --clones lv_game_pc1             # Refresh one clone (--dry-run)
+sudo ./refresh_clones.py --clones lv_game_pc1 --force --disconnect-clients
+                                                          # Disconnect client, refresh now, then re-serve
+sudo ./refresh_clones.py --clones lv_game_pc1 --discard   # Clear hold, disconnect, and refresh
 ```
+
+### Review & Cherry-Pick Client Changes (`merge_clone_changes.py`)
+When a client changes game data inside its thin clone (voice packs, hotfixes, mods, etc.), enable review protection and scan the clone instead of letting the watcher discard it:
+```bash
+sudo ./merge_clone_changes.py set-protection --clone lv_game_pc1 --enabled true
+sudo ./merge_clone_changes.py state --clone lv_game_pc1   # protection, hold countdown, report summary
+sudo ./merge_clone_changes.py scan --clone lv_game_pc1    # read-only; persists a change report
+sudo ./merge_clone_changes.py merge --clone lv_game_pc1 \
+  --path 'SteamLibrary/steamapps/common/Wuthering Waves/Client/Saved/Resources'
+sudo ./merge_clone_changes.py clear-hold --clone lv_game_pc1   # refresh at the next watcher poll
+```
+- **Detection** compares the clone against `lv_game_master` under `MERGE_SCAN_ROOTS` (defaults to Kuro `Wuthering Waves` / `PGR_Data` / `hoyo`, falling back to the whole volume).
+- **Merge** is always an explicit server-filtered subset: extension allowlist + executable magic-byte denylist, no symlinks/ADS/traversal, temp-copy + SHA-256 + atomic rename, and **no deletes**.
+- Unverified assets are **add-only**. An existing master file can only be replaced when its path matches a trusted SHA-256 in `<state_dir>/vendor_hashes.json`; clone-provided manifests are not trusted.
+- The scan resets the hold to a full review window. Turning protection OFF, clicking **Discard**, or using `--discard` releases the hold and refreshes the clone.
+- All state lives in `NAS_CLONE_STATE_DIR` (default `/var/lib/nas-game-updater`, per-clone JSON in `clones/`).
 
 ### Schedule, Watcher & Logs
 ```bash
@@ -108,3 +128,5 @@ sudo ./install_watcher.sh --config-only --disconnect-delay 10
 
 Defaults: `vg_raid0`, `lv_game_master`, `thinpool_game`, `lv_game_pc1..3`, `tiny10`, `/mnt/game_master`, `hoyo/`, `SteamLibrary/`.  
 Override via CLI flags (`--vg`, `--master-lv`, `--thinpool`, `--clones`, `--vm-name`, `--mount-dir`, `--hoyo-subdir`, `--steam-subdir`, `--run-as`), `EXTRA_ARGS` in `install_*.sh`, `/etc/default/nas-*`, or `.env` (for `NAS_RUN_AS_USER`, `STEAM_USER`, `STEAM_DOWNLOAD_STAGING`, `steamcmd/`, and Cockpit).
+
+Clone change review additionally honors `CLONE_CHANGE_HOLD_MIN` (default `30`), `MERGE_SCAN_ROOTS` (comma-separated clone-relative folders), and `NAS_CLONE_STATE_DIR` (default `/var/lib/nas-game-updater`).
