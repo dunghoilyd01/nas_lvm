@@ -69,11 +69,20 @@ UPDATER_WINDOW_TITLE = "Garena Update"
 
 # Click reliability tuning: the "Update app selected" button is only pressed when the
 # updater window already owns the foreground. A single blind click on a background
-# window merely activates it, so click, verify the UI reacted, and retry if it did not.
+# window merely activates it, so activate with a real title-bar click first, then press
+# the button, verify the UI reacted, and retry (with a direct window-message click).
 CLICK_ATTEMPTS = 3
 CLICK_SETTLE_SECONDS = 2.0      # Seconds to wait after a click before verifying the UI
 CLICK_RETRY_INTERVAL = 60.0     # Seconds between re-click attempts while waiting for the patch
 CLICK_VERIFY_SIZE = (420, 80)   # Pixel area around the button compared before/after a click
+TITLE_BAR_CLICK_OFFSET = 12     # Pixels below the window top used for the activation click
+MOUSE_PRESS_SECONDS = 0.08      # Hold time between mouse-down and mouse-up (zero-length clicks get dropped)
+
+# WM_* mouse messages posted straight to the updater window (input-queue bypass)
+WM_MOUSEMOVE = 0x0200
+WM_LBUTTONDOWN = 0x0201
+WM_LBUTTONUP = 0x0202
+MK_LBUTTON = 0x0001
 
 # Set to True for unattended VM operation; set to False when testing manually
 AUTO_SHUTDOWN = True
@@ -266,6 +275,19 @@ def find_center(img_name: str, confidence: float = IMAGE_CONFIDENCE):
         raise
 
 
+class _RECT(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_long),
+        ("top", ctypes.c_long),
+        ("right", ctypes.c_long),
+        ("bottom", ctypes.c_long),
+    ]
+
+
+class _POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
 _USER32 = None
 
 
@@ -282,13 +304,76 @@ def _user32():
     u.GetWindowTextLengthW.argtypes = [ctypes.c_void_p]
     u.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
     u.IsWindowVisible.argtypes = [ctypes.c_void_p]
+    u.IsWindow.argtypes = [ctypes.c_void_p]
     u.IsIconic.argtypes = [ctypes.c_void_p]
     u.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
     u.BringWindowToTop.argtypes = [ctypes.c_void_p]
     u.SetForegroundWindow.argtypes = [ctypes.c_void_p]
     u.AllowSetForegroundWindow.argtypes = [ctypes.c_uint]
+    u.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(_RECT)]
+    u.ScreenToClient.argtypes = [ctypes.c_void_p, ctypes.POINTER(_POINT)]
+    u.PostMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
     _USER32 = u
     return u
+
+
+def _window_rect(hwnd) -> tuple[int, int, int, int] | None:
+    """Return the window screen rectangle (left, top, right, bottom)."""
+    if sys.platform != "win32" or not hwnd:
+        return None
+    try:
+        rect = _RECT()
+        if not _user32().GetWindowRect(hwnd, ctypes.byref(rect)):
+            return None
+        return (rect.left, rect.top, rect.right, rect.bottom)
+    except Exception:
+        return None
+
+
+def _is_elevated():
+    """True when this Python process runs elevated (needed to inject input into elevated windows)."""
+    if sys.platform != "win32":
+        return None
+    try:
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return None
+
+
+def _cursor_position():
+    """Current absolute pointer position, or None when it cannot be read."""
+    try:
+        pos = pyautogui.position()
+        return (int(pos[0]), int(pos[1]))
+    except Exception:
+        return None
+
+
+def _click_scale() -> tuple[float, float]:
+    """Map template-match (screenshot) pixels into the coordinate space pyautogui.click uses.
+
+    They are identical with per-monitor DPI awareness; without it (or when the virtual
+    desktop is larger than the primary screen) a blindly reused match point lands offset.
+    """
+    try:
+        screen_w, screen_h = pyautogui.size()
+        image = pyautogui.screenshot()
+        img_w, img_h = image.size
+        if img_w > 0 and img_h > 0:
+            return (screen_w / img_w, screen_h / img_h)
+    except Exception:
+        pass
+    return (1.0, 1.0)
+
+
+def _to_click_point(center, scale: tuple[float, float]) -> tuple[int, int]:
+    """Convert a template-match point into the coordinates used for the actual click."""
+    try:
+        x, y = int(center[0]), int(center[1])
+    except (TypeError, IndexError, ValueError):
+        x, y = int(center.x), int(center.y)
+    return (int(round(x * scale[0])), int(round(y * scale[1])))
+
 
 
 def _find_updater_hwnd(title: str = UPDATER_WINDOW_TITLE):
@@ -317,7 +402,15 @@ def _find_updater_hwnd(title: str = UPDATER_WINDOW_TITLE):
         return True
 
     user32.EnumWindows(enum_proc(_collect), 0)
-    return matches[0] if matches else None
+    best, best_area = None, 0
+    for candidate in matches:
+        rect = _window_rect(candidate)
+        if not rect:
+            continue
+        area = (rect[2] - rect[0]) * (rect[3] - rect[1])
+        if area > best_area:
+            best, best_area = candidate, area
+    return best
 
 
 def focus_updater_window(title: str = UPDATER_WINDOW_TITLE) -> bool:
@@ -348,6 +441,58 @@ def focus_updater_window(title: str = UPDATER_WINDOW_TITLE) -> bool:
         return False
 
 
+def _click_title_bar(hwnd, scale: tuple[float, float]) -> None:
+    """Click the updater's title bar: a genuine input gesture that activates the window.
+
+    This is what a human does with a background window, and unlike SetForegroundWindow
+    it cannot be silently ignored by the foreground lock.
+    """
+    rect = _window_rect(hwnd)
+    if not rect:
+        return
+    left, top, right, _bottom = rect
+    if right - left < 80:
+        return
+    x = left + (right - left) // 3   # away from the minimize/maximize/close buttons
+    y = top + TITLE_BAR_CLICK_OFFSET
+    pyautogui.click(int(x * scale[0]), int(y * scale[1]))
+    time.sleep(0.5)
+
+
+def _activate_updater(hwnd, scale: tuple[float, float]) -> bool:
+    """Make the updater window the active window using the API and/or a title-bar click."""
+    focused = focus_updater_window()
+    if hwnd:
+        _click_title_bar(hwnd, scale)
+    if sys.platform == "win32" and hwnd:
+        try:
+            focused = _user32().GetForegroundWindow() == hwnd
+        except Exception:
+            pass
+    return focused
+
+
+def _post_button_click(hwnd, point: tuple[int, int]) -> bool:
+    """Deliver WM_LBUTTON* straight to the updater window, bypassing the input queue.
+
+    Used when a normal click is ignored (focus lock, injected input filtered, etc.).
+    """
+    if sys.platform != "win32" or not hwnd:
+        return False
+    try:
+        user32 = _user32()
+        client = _POINT(int(point[0]), int(point[1]))
+        if not user32.ScreenToClient(hwnd, ctypes.byref(client)):
+            return False
+        lparam = ((client.y & 0xFFFF) << 16) | (client.x & 0xFFFF)
+        user32.PostMessageW(hwnd, WM_MOUSEMOVE, 0, lparam)
+        user32.PostMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, lparam)
+        user32.PostMessageW(hwnd, WM_LBUTTONUP, 0, lparam)
+        return True
+    except Exception:
+        return False
+
+
 def _button_region(center) -> tuple[int, int, int, int]:
     """Build a screenshot region (left, top, width, height) centered on the detected button."""
     try:
@@ -367,15 +512,29 @@ def _region_signature(center) -> bytes | None:
         return None
 
 
+def _button_reacted(btn, before: bytes | None) -> bool:
+    """True when the button area changed (or the completion screen appeared) after a click."""
+    if find_center("msg_congrats.png"):
+        return True
+    after = _region_signature(btn)
+    return before is not None and after is not None and after != before
+
+
 def click_update_button(max_attempts: int = CLICK_ATTEMPTS) -> bool:
     """Click 'Update app selected' until the updater UI visibly reacts.
 
     A click sent while the updater window is in the background only focuses the window,
-    which is why the old code logged a click that never started the patch. Focusing first
-    and comparing the button area before/after makes the click result verifiable.
+    which is why the old code logged a click that never started the patch. Each attempt
+    activates the window (real title-bar click), presses the button, verifies the button
+    area actually changed, and falls back to a direct window-message click.
     """
+    scale = _click_scale()
+    if abs(scale[0] - 1.0) > 0.01 or abs(scale[1] - 1.0) > 0.01:
+        print(f"[*] Click scale {scale[0]:.3f}x{scale[1]:.3f} (screenshot vs pointer space).")
+
     for attempt in range(1, max_attempts + 1):
-        focus_updater_window()
+        hwnd = _find_updater_hwnd()
+        focused = _activate_updater(hwnd, scale)
 
         btn = find_center("btn_update.png")
         if not btn:
@@ -384,28 +543,42 @@ def click_update_button(max_attempts: int = CLICK_ATTEMPTS) -> bool:
 
         # Hover the button first so the "before" snapshot already includes hover styling;
         # otherwise the mere mouse move would look like a successful press.
-        pyautogui.moveTo(btn[0], btn[1])
+        point = _to_click_point(btn, scale)
+        pyautogui.moveTo(point[0], point[1])
         time.sleep(0.3)
         before = _region_signature(btn)
-        pyautogui.click(btn)
+        # A real click holds the button down briefly; zero-length synthetic clicks are
+        # dropped by some Chromium/Qt based updater UIs.
+        pyautogui.mouseDown()
+        time.sleep(MOUSE_PRESS_SECONDS)
+        pyautogui.mouseUp()
         time.sleep(CLICK_SETTLE_SECONDS)
 
-        if find_center("msg_congrats.png"):
-            return True
-        if before is not None:
-            after = _region_signature(btn)
-            if after is not None and after != before:
-                return True
-        elif not find_center("btn_update.png"):
-            # No pixels available to compare, but the button is no longer on screen
+        if _button_reacted(btn, before):
             return True
 
+        # Fallback: post the click as window messages so it does not depend on focus/input queue
+        if _post_button_click(hwnd, point):
+            time.sleep(CLICK_SETTLE_SECONDS)
+            if _button_reacted(btn, before):
+                print("[*] 'Update app selected' accepted a direct window-message click.")
+                return True
+
+        print(
+            f"[!] 'Update app selected' did not react to click (attempt {attempt}/{max_attempts}): "
+            f"target={point} cursor={_cursor_position()} focused={'yes' if focused else 'no'} "
+            f"window='{UPDATER_WINDOW_TITLE if hwnd else 'not found'}'."
+        )
         if attempt < max_attempts:
-            print(
-                f"[!] 'Update app selected' did not react to click "
-                f"(attempt {attempt}/{max_attempts}); refocusing and retrying..."
-            )
+            print("[!] Refocusing and retrying...")
             time.sleep(1)
+        else:
+            if sys.platform == "win32" and _is_elevated() is False:
+                print(
+                    "[!] Python is not elevated: Windows (UIPI) blocks synthetic input to "
+                    "elevated windows. Run this script as Administrator."
+                )
+            save_debug_screenshot("last_click_failed.png")
 
     return False
 
@@ -574,8 +747,14 @@ def main() -> None:
 
         proc = launch_gxxupdate()
         time.sleep(3)
-        # The updater starts behind the Python console; focus it so template checks see its UI
-        focus_updater_window()
+        # The updater starts behind the Python console; activate it so template checks see its UI
+        focused = focus_updater_window()
+        if sys.platform == "win32":
+            scale = _click_scale()
+            print(
+                f"[*] Pointer mode: elevated={_is_elevated()} "
+                f"scale={scale[0]:.3f}x{scale[1]:.3f} updater-focused={focused}"
+            )
 
         # Step 1: Poll for up to UI_DETECT_TIMEOUT seconds to detect initial updater state
         print(f"[*] Checking FC Online update status (timeout: {UI_DETECT_TIMEOUT}s)...")

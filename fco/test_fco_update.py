@@ -27,6 +27,8 @@ def _load_fco_module():
     fake_pyautogui.FAILSAFE = True  # type: ignore[attr-defined]
     fake_pyautogui.locateCenterOnScreen = MagicMock(return_value=None)  # type: ignore[attr-defined]
     fake_pyautogui.moveTo = MagicMock()  # type: ignore[attr-defined]
+    fake_pyautogui.mouseDown = MagicMock()  # type: ignore[attr-defined]
+    fake_pyautogui.mouseUp = MagicMock()  # type: ignore[attr-defined]
     fake_pyautogui.click = MagicMock()  # type: ignore[attr-defined]
     fake_pyautogui.screenshot = MagicMock()  # type: ignore[attr-defined]
 
@@ -120,7 +122,8 @@ class TestFcoUpdater(unittest.TestCase):
         ):
             self.fco.main()
 
-        self.assertEqual(self.pyautogui.click.call_count, 1)
+        self.assertEqual(self.pyautogui.mouseDown.call_count, 1)
+        self.assertEqual(self.pyautogui.mouseUp.call_count, 1)
         com_lines = self.status_file.read_text(encoding="utf-8").splitlines()
         self.assertEqual(
             sum("Clicked 'Update app selected'" in line for line in com_lines),
@@ -148,7 +151,8 @@ class TestFcoUpdater(unittest.TestCase):
         ):
             self.fco.main()
 
-        self.assertEqual(self.pyautogui.click.call_count, self.fco.CLICK_ATTEMPTS)
+        self.assertEqual(self.pyautogui.mouseDown.call_count, self.fco.CLICK_ATTEMPTS)
+        self.assertEqual(self.pyautogui.mouseUp.call_count, self.fco.CLICK_ATTEMPTS)
         com_lines = self.status_file.read_text(encoding="utf-8").splitlines()
         self.assertFalse(
             any("Clicked 'Update app selected'" in line for line in com_lines),
@@ -184,6 +188,67 @@ class TestFcoUpdater(unittest.TestCase):
             msg=f"Expected a re-click recovery line: {com_lines}",
         )
 
+    def test_click_converts_template_point_to_pointer_space(self) -> None:
+        Point = __import__("collections").namedtuple("Point", "x y")
+        self.assertEqual(self.fco._to_click_point((100, 200), (1.0, 1.0)), (100, 200))
+        self.assertEqual(self.fco._to_click_point(Point(100, 200), (1.5, 2.0)), (150, 400))
+
+    def test_window_message_click_is_used_as_fallback(self) -> None:
+        self._seed_templates()
+
+        with (
+            patch.object(self.fco, "wait_for_internet", return_value=True),
+            patch.object(self.fco, "launch_gxxupdate", return_value=MagicMock()),
+            patch.object(
+                self.fco,
+                "find_center",
+                side_effect=lambda name, confidence=0.8: (100, 200) if name == "btn_update.png" else None,
+            ),
+            # Normal click does nothing, posted click does: the first reaction is the fallback
+            patch.object(self.fco, "_button_reacted", side_effect=[False, True]),
+            patch.object(self.fco, "_region_signature", return_value=b"pixels"),
+            patch.object(self.fco, "_post_button_click", return_value=True),
+            patch.object(self.fco, "_activate_updater", return_value=True),
+            patch.object(self.fco, "focus_updater_window", return_value=True),
+            patch.object(self.fco, "terminate_updater"),
+            patch.object(self.fco, "UPDATE_TIMEOUT", 0),
+            patch.object(self.fco.time, "sleep", return_value=None),
+        ):
+            self.fco.main()
+
+        com_lines = self.status_file.read_text(encoding="utf-8").splitlines()
+        self.assertTrue(any("window-message click" in line for line in com_lines), msg=str(com_lines))
+
+    def test_button_click_is_preceded_by_window_activation(self) -> None:
+        events: list[str] = []
+
+        with (
+            patch.object(self.fco, "_find_updater_hwnd", return_value=1234),
+            patch.object(self.fco, "_activate_updater", side_effect=lambda *a: events.append("activate") or True),
+            patch.object(
+                self.fco,
+                "find_center",
+                side_effect=lambda name, confidence=0.8: (100, 200) if name == "btn_update.png" else None,
+            ),
+            patch.object(self.fco, "_region_signature", side_effect=[b"before", b"after"]),
+            patch.object(self.fco, "_post_button_click", return_value=False),
+            patch.object(self.fco.time, "sleep", return_value=None),
+        ):
+            self.pyautogui.mouseDown.side_effect = lambda *a, **k: events.append("mouse-down")
+            self.pyautogui.moveTo.side_effect = lambda *a, **k: events.append("move")
+            self.pyautogui.mouseUp.side_effect = lambda *a, **k: events.append("mouse-up")
+            result = self.fco.click_update_button()
+
+        self.assertTrue(result)
+        self.assertIn("activate", events)
+        self.assertLess(events.index("activate"), events.index("mouse-down"))
+        self.assertLess(events.index("mouse-down"), events.index("mouse-up"))
+
+    def test_post_button_click_is_noop_off_windows(self) -> None:
+        if sys.platform == "win32":
+            self.skipTest("Windows host cannot exercise the non-Win32 guard")
+        self.assertFalse(self.fco._post_button_click(1234, (10, 20)))
+
     def test_no_update_does_not_click_the_button(self) -> None:
         self._seed_templates()
 
@@ -201,6 +266,8 @@ class TestFcoUpdater(unittest.TestCase):
         ):
             self.fco.main()
 
+        self.pyautogui.mouseDown.assert_not_called()
+        self.pyautogui.mouseUp.assert_not_called()
         self.pyautogui.click.assert_not_called()
         com_lines = self.status_file.read_text(encoding="utf-8").splitlines()
         self.assertEqual(com_lines[-1], "STATUS=NO_UPDATE")
