@@ -22,6 +22,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -947,11 +948,11 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
             if isinstance(finished_at, (int, float)) and (now_epoch - float(finished_at)) <= 600.0:
                 last_job_progress = dict(raw_progress)
 
-    core_lvs = _safe_get_lvs_info(
-        paths.vg, (paths.thinpool_lv, paths.master_lv), config_warnings
+    all_lvs = _safe_get_lvs_info(
+        paths.vg, (paths.thinpool_lv, paths.master_lv, *clones), config_warnings
     )
-    thinpool_info = core_lvs.get(paths.thinpool_lv)
-    master_info = core_lvs.get(paths.master_lv)
+    thinpool_info = all_lvs.get(paths.thinpool_lv)
+    master_info = all_lvs.get(paths.master_lv)
     vm_state = nc.get_incus_vm_state(paths.vm_name, paths.run_as_user)
     host_mounted = _safe_is_mountpoint(paths.mount_dir, config_warnings)
     mounted_children = _safe_find_mounted_children(
@@ -988,8 +989,22 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
             "can_unexpose": False,
         }
 
+    prefetched_holders: nc.OpenLvHolders | None = None
     try:
-        cs.verify_master_quiescent(serving_cfg)
+        if cs.verify_master_quiescent is cs._ORIG_VERIFY_MASTER_QUIESCENT:
+            if master_info is not None and master_info.is_open:
+                prefetched_holders = cs.inspect_lv_holders(paths.vg, paths.master_lv)
+            cs.verify_master_quiescent(
+                serving_cfg,
+                vm_state=vm_state,
+                host_mounted=host_mounted,
+                mounted_children=mounted_children,
+                lv_info=master_info,
+                lv_info_provided=True,
+                holders=prefetched_holders,
+            )
+        else:
+            cs.verify_master_quiescent(serving_cfg)
         master_quiescent = True
         master_detail = f"VM '{paths.vm_name}' is STOPPED and {paths.vg}/{paths.master_lv} is closed."
     except nc.SafetyAbortError as exc:
@@ -1008,10 +1023,12 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
             and not host_mounted
             and not mounted_children
         ):
-            try:
-                holders = cs.inspect_lv_holders(paths.vg, paths.master_lv)
-            except (OSError, subprocess.TimeoutExpired):
-                holders = None
+            holders = prefetched_holders
+            if holders is None:
+                try:
+                    holders = cs.inspect_lv_holders(paths.vg, paths.master_lv)
+                except (OSError, subprocess.TimeoutExpired):
+                    holders = None
             if (
                 holders is not None
                 and bool(holders.lio_backstores)
@@ -1032,7 +1049,12 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
         master_detail = f"Unable to verify master quiescence: {exc}"
 
     try:
-        clone_statuses = cs.get_clone_serving_statuses(paths.vg, clones)
+        if cs.get_clone_serving_statuses is cs._ORIG_GET_CLONE_SERVING_STATUSES:
+            clone_statuses = cs.get_clone_serving_statuses(
+                paths.vg, clones, lv_infos=all_lvs
+            )
+        else:
+            clone_statuses = cs.get_clone_serving_statuses(paths.vg, clones)
     except (OSError, subprocess.TimeoutExpired) as exc:
         config_warnings.append(f"Unable to query clone serving status: {exc}")
         clone_statuses = {
@@ -2578,6 +2600,33 @@ def cmd_scan_games(paths: ApiPaths, raw_regions: str) -> dict[str, Any]:
         lock.release()
 
 
+def _write_secret_file(secret_dir: Path, secret_value: str) -> Path:
+    """Write a short-lived 0600 file holding a secret so it never enters argv or unit env."""
+    secret_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".nas-secret-", dir=str(secret_dir))
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        payload = secret_value.encode("utf-8")
+        view = memoryview(payload)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("short write creating secret file")
+            view = view[written:]
+        os.close(fd)
+        fd = -1
+        return tmp_path
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def _launch_manage_games(
     paths: ApiPaths,
     extra_args: list[str],
@@ -2586,6 +2635,7 @@ def _launch_manage_games(
     *,
     action_label: str,
     extra_env: dict[str, str] | None = None,
+    beta_password: str = "",
     progress_seed: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     require_privileged(action_label)
@@ -2615,6 +2665,14 @@ def _launch_manage_games(
     ]
     for env_key, env_val in (extra_env or {}).items():
         env_args.append(f"--setenv={env_key}={env_val}")
+
+    secret_file: Path | None = None
+    if beta_password:
+        secret_file = _write_secret_file(paths.lock_file.parent, beta_password)
+
+    launch_extra_args = list(extra_args)
+    if secret_file is not None:
+        launch_extra_args.extend(["--beta-password-file", str(secret_file)])
 
     cmd = [
         "systemd-run",
@@ -2646,19 +2704,24 @@ def _launch_manage_games(
         paths.vm_name,
         "--mount-dir",
         str(paths.mount_dir),
-        *extra_args,
+        *launch_extra_args,
     ]
-    if progress_seed:
-        _seed_initial_progress(
-            paths,
-            unit=MANAGER_MANUAL_UNIT,
-            action=progress_seed.get("action", ""),
-            target_type=progress_seed.get("target_type", ""),
-            target_id=progress_seed.get("target_id", ""),
-            target_name=progress_seed.get("target_name", ""),
-            message=progress_seed.get("message", f"Starting {action_label}..."),
-        )
-    _run_helper_command(cmd, env=nc.build_base_env({"PYTHONDONTWRITEBYTECODE": "1"}))
+    try:
+        if progress_seed:
+            _seed_initial_progress(
+                paths,
+                unit=MANAGER_MANUAL_UNIT,
+                action=progress_seed.get("action", ""),
+                target_type=progress_seed.get("target_type", ""),
+                target_id=progress_seed.get("target_id", ""),
+                target_name=progress_seed.get("target_name", ""),
+                message=progress_seed.get("message", f"Starting {action_label}..."),
+            )
+        _run_helper_command(cmd, env=nc.build_base_env({"PYTHONDONTWRITEBYTECODE": "1"}))
+    except BaseException:
+        if secret_file is not None:
+            secret_file.unlink(missing_ok=True)
+        raise
     payload = {
         "ok": True,
         "unit": MANAGER_MANUAL_UNIT,
@@ -2671,7 +2734,10 @@ def _launch_manage_games(
 def cmd_install_steam(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
     appids = validate_steam_appids(args.appid, single=False)
     branch = validate_steam_branch(args.branch)
-    beta_password = validate_steam_beta_password(getattr(args, "beta_password", "") or "")
+    raw_beta_password = getattr(args, "beta_password", "") or ""
+    if not raw_beta_password and getattr(args, "beta_password_stdin", False):
+        raw_beta_password = sys.stdin.read(4096).rstrip("\r\n")
+    beta_password = validate_steam_beta_password(raw_beta_password)
     language = validate_steam_language(getattr(args, "language", "") or "")
     game_name = str(getattr(args, "name", "") or "").strip()
     refresh_flag = "--refresh-clones" if args.refresh_clones is True else "--no-refresh-clones"
@@ -2687,7 +2753,6 @@ def cmd_install_steam(paths: ApiPaths, args: argparse.Namespace) -> dict[str, An
     if language:
         extra.extend(["--language", language])
 
-    extra_env = {"STEAM_BETA_PASSWORD": beta_password} if beta_password else None
     appids_csv = ",".join(appids)
     verb = "Validating" if args.validate else "Installing"
     return _launch_manage_games(
@@ -2704,7 +2769,7 @@ def cmd_install_steam(paths: ApiPaths, args: argparse.Namespace) -> dict[str, An
             "refresh_clones": bool(args.refresh_clones is True),
         },
         action_label="install Steam games",
-        extra_env=extra_env,
+        beta_password=beta_password,
         progress_seed={
             "action": "install-steam",
             "target_type": "steam",
@@ -3630,6 +3695,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--beta-password",
         default="",
         help="Optional beta access password for password-protected branches",
+    )
+    p_inst_steam.add_argument(
+        "--beta-password-stdin",
+        action="store_true",
+        help="Read optional beta access password from stdin instead of argv",
     )
     p_inst_steam.add_argument("--name", default="", help="Optional display name for progress banner")
     p_inst_steam.add_argument("--validate", action="store_true", help="Verify existing files during install")

@@ -1211,6 +1211,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Optional beta password for password-protected branches (or set STEAM_BETA_PASSWORD)",
     )
     parser.add_argument(
+        "--beta-password-file",
+        default=None,
+        help="Path to a 0600 file containing the Steam beta password (read and unlinked immediately)",
+    )
+    parser.add_argument(
         "--validate",
         action="store_true",
         help="Verify files when using --install-steam",
@@ -1249,11 +1254,43 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _consume_beta_password_file(raw_path: str | None) -> str | None:
+    """Read a short-lived secret file without following symlinks and unlink it immediately."""
+    if not raw_path:
+        return None
+    path = Path(raw_path)
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        try:
+            chunks: list[bytes] = []
+            remaining = 4096
+            while remaining > 0:
+                buf = os.read(fd, remaining)
+                if not buf:
+                    break
+                chunks.append(buf)
+                remaining -= len(buf)
+        finally:
+            os.close(fd)
+        return b"".join(chunks).decode("utf-8", errors="replace").rstrip("\r\n")
+    except OSError:
+        return None
+    finally:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def run_manager(
     cfg: uag.OrchestratorConfig,
     args: argparse.Namespace,
     logger: nc.RunLogger,
 ) -> int:
+    file_beta_password = _consume_beta_password_file(
+        getattr(args, "beta_password_file", None)
+    )
     if os.geteuid() != 0:
         logger.log(
             "[ERROR] Must run via sudo (e.g. `sudo ./manage_games.py`) to safely mount/unmount "
@@ -1267,6 +1304,18 @@ def run_manager(
     is_uninstall = bool(uninstall_steam_arg or uninstall_hoyo_arg)
 
     try:
+        import maintenance_mount as mm
+
+        if mm.is_managed(
+            mm.MASTER_TARGET,
+            cfg.vg,
+            getattr(cfg, "maintenance_state_dir", None),
+            master_lv=cfg.master_lv,
+        ):
+            raise nc.SafetyAbortError(
+                f"Master volume {cfg.vg}/{cfg.master_lv} is maintenance-mounted on the host. "
+                "Unmount the maintenance mount before running Game Manager."
+            )
         try:
             nc.check_thinpool_headroom(cfg, logger)
         except nc.SafetyAbortError as exc:
@@ -1357,6 +1406,8 @@ def run_manager(
     tracker.start("Preparing master volume...")
 
     beta_password = getattr(args, "beta_password", None)
+    if beta_password is None:
+        beta_password = file_beta_password
     if beta_password is None:
         beta_password = os.environ.get("STEAM_BETA_PASSWORD", "")
     explicit_install_branch: str | None = (

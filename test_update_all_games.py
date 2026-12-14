@@ -1319,6 +1319,69 @@ class TestUpdateAllGames(unittest.TestCase):
         self.assertNotIn("fstrim", cmd_names)
         self.assertIn(["sync", "-f", str(cfg.mount_dir)], calls)
 
+    def test_prealloc_only_on_rw_ntfs3_and_maintenance_mount_aborts_orchestrate(self) -> None:
+        import maintenance_mount as mm
+
+        master_info = nc.LvInfo("vg_raid0", "lv_game_master", "Vwi-a-tz--", "", "thinpool_game", 50.0, None)
+        for ro_flag, expect_prealloc in ((False, True), (True, False)):
+            cfg = uag.OrchestratorConfig(
+                mount_dir=self.tmp_path / f"mnt_ro_{ro_flag}",
+                dry_run=False,
+            )
+            calls: list[list[str]] = []
+            mounted_state = {"is_mounted": False}
+
+            def fake_run_capture(cmd: list[str], env=None, timeout=None):
+                calls.append(list(cmd))
+                if cmd[0] == "mount":
+                    mounted_state["is_mounted"] = True
+                elif cmd[0] == "umount":
+                    mounted_state["is_mounted"] = False
+                return _cp(0)
+
+            with (
+                patch.object(nc, "run_capture", side_effect=fake_run_capture),
+                patch.object(nc, "is_mountpoint", side_effect=lambda _p: mounted_state["is_mounted"]),
+                patch.object(nc, "get_lv_info", return_value=master_info),
+                patch.object(nc, "find_mounted_children", return_value=[]),
+                patch.object(uag, "probe_blkid_type", return_value="ntfs"),
+                patch.object(nc, "lookup_user_info", return_value=(1000, 1000, "/home/nasuser")),
+                patch.object(uag, "detect_ntfs_driver", return_value=("ntfs3", "iocharset=utf8,noatime")),
+                patch.object(uag.shutil, "which", return_value=None),
+            ):
+                with uag.MasterVolumeMount(cfg, self.logger, read_only=ro_flag):
+                    pass
+
+            mount_cmds = [c for c in calls if c[0] == "mount"]
+            self.assertEqual(len(mount_cmds), 1)
+            opts = mount_cmds[0][mount_cmds[0].index("-o") + 1].split(",")
+            self.assertEqual("prealloc" in opts, expect_prealloc)
+
+        # Maintenance mount guard aborts _orchestrate_inner before touching VM or mounting
+        maint_dir = self.tmp_path / "maint_state"
+        maint_dir.mkdir(parents=True)
+        (maint_dir / "master.json").write_text(
+            '{"version":1,"target":"master","vg":"vg_raid0","lv":"lv_custom_master"}\n',
+            encoding="utf-8",
+        )
+        cfg_abort = uag.OrchestratorConfig(
+            vg="vg_raid0",
+            master_lv="lv_custom_master",
+            mount_dir=self.tmp_path / "mnt_abort",
+            dry_run=False,
+            maintenance_state_dir=maint_dir,
+        )
+        with (
+            patch.object(uag.os, "geteuid", return_value=0),
+            patch.object(nc, "check_thinpool_headroom") as mock_pool,
+            patch.object(uag, "MasterVolumeMount") as mock_mount,
+        ):
+            rc = uag._orchestrate_inner(cfg_abort, self.logger, 0.0)
+        self.assertEqual(rc, 1)
+        mock_pool.assert_not_called()
+        mock_mount.assert_not_called()
+        self.assertTrue(any("maintenance-mounted" in line for line in self.logger.lines))
+
 
 if __name__ == "__main__":
     unittest.main()

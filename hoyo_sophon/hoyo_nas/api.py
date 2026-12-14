@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+import gzip
 import http.client
 import json
 import re
@@ -226,6 +228,7 @@ class HoyoApiClient:
         headers = {
             "User-Agent": USER_AGENT,
             "Accept": "application/json",
+            "Accept-Encoding": "gzip",
         }
         if method == "POST":
             headers["Content-Type"] = "application/json"
@@ -236,7 +239,16 @@ class HoyoApiClient:
             req = urllib.request.Request(url, data=body, headers=headers, method=method)
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                    raw = resp.read().decode("utf-8", errors="replace")
+                    raw_bytes = resp.read()
+                    resp_headers = getattr(resp, "headers", None)
+                    enc = str(
+                        resp_headers.get("Content-Encoding", "")
+                        if resp_headers
+                        else ""
+                    ).lower()
+                    if enc == "gzip" or raw_bytes[:2] == b"\x1f\x8b":
+                        raw_bytes = gzip.decompress(raw_bytes)
+                    raw = raw_bytes.decode("utf-8", errors="replace")
                 payload = json.loads(raw)
                 if not isinstance(payload, dict):
                     raise HoyoApiError(f"API error: unexpected JSON response type ({url})")
@@ -253,6 +265,7 @@ class HoyoApiClient:
                 http.client.HTTPException,
                 TimeoutError,
                 OSError,
+                EOFError,
                 json.JSONDecodeError,
             ) as exc:
                 last_err = exc
@@ -291,20 +304,26 @@ class HoyoApiClient:
             q = urllib.parse.urlencode(
                 {"launcher_id": endpoint.launcher_id, "language": language}
             )
-            games_data = self._request_json(f"{endpoint.hyp_base}/getGames?{q}")
-            branches_data = self._request_json(f"{endpoint.hyp_base}/getGameBranches?{q}")
-
-            # getGameConfigs is optional enrichment; tolerate errors gracefully
-            configs_by_id: dict[str, dict[str, Any]] = {}
-            try:
-                cfg_data = self._request_json(f"{endpoint.hyp_base}/getGameConfigs?{q}")
-                for cfg in cfg_data.get("launch_configs") or []:
-                    game_obj = cfg.get("game") if isinstance(cfg.get("game"), dict) else {}
-                    gid = str(game_obj.get("id") or cfg.get("game_id") or "")
-                    if gid:
-                        configs_by_id[gid] = cfg
-            except HoyoApiError:
-                pass
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                fut_games = pool.submit(self._request_json, f"{endpoint.hyp_base}/getGames?{q}")
+                fut_branches = pool.submit(
+                    self._request_json, f"{endpoint.hyp_base}/getGameBranches?{q}"
+                )
+                fut_configs = pool.submit(
+                    self._request_json, f"{endpoint.hyp_base}/getGameConfigs?{q}"
+                )
+                games_data = fut_games.result()
+                branches_data = fut_branches.result()
+                configs_by_id: dict[str, dict[str, Any]] = {}
+                try:
+                    cfg_data = fut_configs.result()
+                    for cfg in cfg_data.get("launch_configs") or []:
+                        game_obj = cfg.get("game") if isinstance(cfg.get("game"), dict) else {}
+                        gid = str(game_obj.get("id") or cfg.get("game_id") or "")
+                        if gid:
+                            configs_by_id[gid] = cfg
+                except HoyoApiError:
+                    pass
 
             branches_by_id: dict[str, dict[str, Any]] = {}
             for b in branches_data.get("game_branches") or []:

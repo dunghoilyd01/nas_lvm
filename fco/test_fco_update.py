@@ -86,7 +86,7 @@ class TestFcoUpdater(unittest.TestCase):
             patch.object(self.fco, "wait_for_internet", return_value=True),
             patch.object(self.fco, "launch_gxxupdate", return_value=MagicMock()),
             patch.object(self.fco, "find_center", side_effect=fake_find_center),
-            patch.object(self.fco, "_region_signature", side_effect=[b"before", b"after"]),
+            patch.object(self.fco, "_snapshot", side_effect=[b"before", b"after"]),
             patch.object(self.fco, "save_debug_screenshot", side_effect=fake_screenshot),
             patch.object(self.fco, "terminate_updater", side_effect=fake_terminate),
             patch.object(self.fco, "UPDATE_TIMEOUT", 0),
@@ -113,7 +113,7 @@ class TestFcoUpdater(unittest.TestCase):
                 "find_center",
                 side_effect=lambda name, confidence=0.8, region=None: (100, 200) if name == "btn_update.png" else None,
             ),
-            patch.object(self.fco, "_region_signature", side_effect=lambda center: next(signatures)),
+            patch.object(self.fco, "_snapshot", side_effect=lambda center: next(signatures)),
             patch.object(self.fco, "focus_updater_window", return_value=True),
             patch.object(self.fco, "terminate_updater"),
             patch.object(self.fco, "sync_garena_metadata"),
@@ -143,7 +143,7 @@ class TestFcoUpdater(unittest.TestCase):
                 side_effect=lambda name, confidence=0.8, region=None: (100, 200) if name == "btn_update.png" else None,
             ),
             # Static button pixels: the click never registered
-            patch.object(self.fco, "_region_signature", return_value=b"unchanged"),
+            patch.object(self.fco, "_snapshot", return_value=b"unchanged"),
             patch.object(self.fco, "focus_updater_window", return_value=True),
             patch.object(self.fco, "terminate_updater"),
             patch.object(self.fco, "UPDATE_TIMEOUT", 0),
@@ -206,7 +206,7 @@ class TestFcoUpdater(unittest.TestCase):
             ),
             # Normal click does nothing, posted click does: the first reaction is the fallback
             patch.object(self.fco, "_button_reacted", side_effect=[False, True]),
-            patch.object(self.fco, "_region_signature", return_value=b"pixels"),
+            patch.object(self.fco, "_snapshot", return_value=b"pixels"),
             patch.object(self.fco, "_post_button_click", return_value=True),
             patch.object(self.fco, "_activate_updater", return_value=True),
             patch.object(self.fco, "focus_updater_window", return_value=True),
@@ -230,7 +230,7 @@ class TestFcoUpdater(unittest.TestCase):
                 "find_center",
                 side_effect=lambda name, confidence=0.8, region=None: (100, 200) if name == "btn_update.png" else None,
             ),
-            patch.object(self.fco, "_region_signature", side_effect=[b"before", b"after"]),
+            patch.object(self.fco, "_snapshot", side_effect=[b"before", b"after"]),
             patch.object(self.fco, "_post_button_click", return_value=False),
             patch.object(self.fco.time, "sleep", return_value=None),
         ):
@@ -262,7 +262,7 @@ class TestFcoUpdater(unittest.TestCase):
             point = self.fco.resolve_update_button(1234, (1.0, 1.0))
 
         # A match above the bar is a false positive: use the bar centre instead
-        self.assertEqual(point, (400, 573))
+        self.assertEqual(point, (400, 572))
 
     def test_button_resolution_uses_match_inside_action_bar(self) -> None:
         with (
@@ -276,6 +276,23 @@ class TestFcoUpdater(unittest.TestCase):
             point = self.fco.resolve_update_button(1234, (1.0, 1.0))
 
         self.assertEqual(point, (420, 570))
+
+    def test_oversized_template_does_not_move_the_click_target(self) -> None:
+        # Regression: btn_update.png was a full-window crop (602x302), which previously grew
+        # the "action bar" to the whole window and made the click land at its centre.
+        with (
+            patch.object(self.fco, "_window_rect", return_value=(650, 370, 1252, 670)),
+            patch.object(self.fco, "_template_size", return_value=(602, 302)),
+            patch.object(
+                self.fco,
+                "find_center",
+                side_effect=lambda name, confidence=0.8, region=None: (960, 518),
+            ),
+        ):
+            point = self.fco.resolve_update_button(1234, (1.0, 1.0))
+
+        # 42 px action bar at the bottom of the 300 px tall window: centre is (951, 649)
+        self.assertEqual(point, (951, 649))
 
     def test_no_update_does_not_click_the_button(self) -> None:
         self._seed_templates()

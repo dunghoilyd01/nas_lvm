@@ -637,6 +637,8 @@ def _mount_ntfs(cfg: MaintenanceConfig, device: str, mount_dir: Path, logger: An
     opts = f"{mode},uid={uid},gid={gid},dmask=002,fmask=113"
     if extra_opt:
         opts = f"{opts},{extra_opt}"
+    if fs_driver == "ntfs3" and not cfg.read_only and "prealloc" not in opts.split(","):
+        opts = f"{opts},prealloc"
     logger.log(
         f"[MAINT] Mounting {device} -> {mount_dir} "
         f"(type={fs_driver}, mode={mode}, uid={uid}, gid={gid})"
@@ -731,10 +733,20 @@ def collect_status(cfg: MaintenanceConfig) -> dict[str, Any]:
     }
 
 
-def is_managed(target: str, vg: str, state_dir: Path | None = None) -> bool:
+def is_managed(
+    target: str,
+    vg: str,
+    state_dir: Path | None = None,
+    *,
+    master_lv: str = nc.DEFAULT_MASTER_LV,
+) -> bool:
     """True when a maintenance state file exists (mounted or awaiting restore)."""
     base = state_dir or default_state_dir()
-    name = MASTER_TARGET if target in (MASTER_TARGET, nc.DEFAULT_MASTER_LV) else target
+    name = (
+        MASTER_TARGET
+        if target in (MASTER_TARGET, nc.DEFAULT_MASTER_LV, master_lv)
+        else target
+    )
     if name != MASTER_TARGET:
         try:
             _validate_name(name)

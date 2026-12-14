@@ -805,6 +805,97 @@ class TestManageGames(unittest.TestCase):
             {"STEAM_DOWNLOAD_STAGING": "/var/cache/steam-staging"},
         )
 
+    def test_beta_password_file_consumed_and_unlinked_and_maintenance_guard_aborts(self) -> None:
+        import maintenance_mount as mm
+
+        pw_file = self.tmp_path / "beta.secret"
+        pw_file.write_text("betasecret123\n", encoding="utf-8")
+
+        # Symlink target must be rejected cleanly by _consume_beta_password_file while still unlinking link
+        symlink_pw = self.tmp_path / "sym.secret"
+        symlink_pw.symlink_to(pw_file)
+        self.assertIsNone(mg._consume_beta_password_file(str(symlink_pw)))
+        self.assertFalse(symlink_pw.exists())
+        self.assertTrue(pw_file.exists())
+
+        cfg = uag.OrchestratorConfig(
+            vg="vg_raid0",
+            master_lv="lv_game_master",
+            mount_dir=self.tmp_path / "mnt",
+            log_dir=self.tmp_path / "logs",
+            lock_file=self.tmp_path / "mgr.lock",
+        )
+        args = mg.build_arg_parser().parse_args(
+            [
+                "--install-steam",
+                "570",
+                "--branch",
+                "beta",
+                "--beta-password-file",
+                str(pw_file),
+            ]
+        )
+
+        # Even on early abort (maintenance mount guard), the secret file is read & immediately unlinked.
+        with (
+            patch.object(mg.os, "geteuid", return_value=0),
+            patch.object(mm, "is_managed", return_value=True),
+            patch.object(uag, "MasterVolumeMount") as mock_mount,
+        ):
+            rc = mg.run_manager(cfg, args, self.logger)
+        self.assertEqual(rc, 1)
+        self.assertFalse(pw_file.exists())
+        mock_mount.assert_not_called()
+        self.assertTrue(any("maintenance-mounted" in line for line in self.logger.lines))
+
+        # On healthy install run, password from --beta-password-file flows to STEAM_BETA_PASSWORD env
+        pw_file2 = self.tmp_path / "beta2.secret"
+        pw_file2.write_text("betasecret123\r\n", encoding="utf-8")
+        args2 = mg.build_arg_parser().parse_args(
+            [
+                "--install-steam",
+                "570",
+                "--branch",
+                "beta",
+                "--beta-password-file",
+                str(pw_file2),
+                "--no-refresh-clones",
+            ]
+        )
+        captured: list[tuple[list[str], dict | None]] = []
+
+        class FakeMount:
+            def __init__(self, cfg_arg, logger_arg) -> None:
+                self.skip_fstrim_reason = None
+
+            def __enter__(self) -> Path:
+                m = cfg.mount_dir
+                (m / "SteamLibrary" / "steamapps").mkdir(parents=True, exist_ok=True)
+                return m
+
+            def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                return None
+
+        def fake_interactive(cmd: list[str], run_as_user: str, extra_env=None) -> int:
+            captured.append((list(cmd), dict(extra_env) if extra_env else None))
+            return 0
+
+        healthy_pool = nc.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 30.0, 20.0)
+        with (
+            patch.object(mg.os, "geteuid", return_value=0),
+            patch.object(mm, "is_managed", return_value=False),
+            patch.object(nc, "get_lv_info", return_value=healthy_pool),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(uag, "MasterVolumeMount", FakeMount),
+            patch.object(cs, "verify_master_quiescent"),
+            patch.object(mg, "run_user_interactive", side_effect=fake_interactive),
+        ):
+            rc2 = mg.run_manager(cfg, args2, self.logger)
+        self.assertEqual(rc2, 0)
+        self.assertFalse(pw_file2.exists())
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0][1]["STEAM_BETA_PASSWORD"], "betasecret123")
+
 
 class TestSteamLanguageSelection(unittest.TestCase):
     INFO = {

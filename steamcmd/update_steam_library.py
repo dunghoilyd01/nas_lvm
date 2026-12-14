@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import errno
 import fcntl
+import gzip
 import json
 import os
 from pathlib import Path
@@ -133,7 +134,7 @@ class InstalledApp:
     beta_password: str = ""
     language: str = ""
     target_language: str = ""
-    explicit_language: bool = False
+    explicit_language: str = ""
     has_explicit_zero_size: bool = False
 
 
@@ -1687,12 +1688,20 @@ def fetch_appinfo_via_webapi(
     url = f"https://api.steamcmd.net/v1/info/{appid}"
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "SteamLibrary-NAS-Updater/1.0"},
+        headers={
+            "User-Agent": "SteamLibrary-NAS-Updater/1.0",
+            "Accept-Encoding": "gzip",
+        },
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+            raw_bytes = resp.read()
+            headers = getattr(resp, "headers", None)
+            enc = str(headers.get("Content-Encoding", "") if headers else "").lower()
+            if enc == "gzip" or raw_bytes[:2] == b"\x1f\x8b":
+                raw_bytes = gzip.decompress(raw_bytes)
+            payload = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, EOFError):
         return None
 
     if not isinstance(payload, dict):
@@ -3333,6 +3342,8 @@ def update_outdated_apps(
             pwd = item.app.beta_password
             redact_patterns.append(f"-betapassword {pwd}")
             redact_patterns.append(f'-betapassword "{pwd}"')
+            if len(pwd) >= 3:
+                redact_patterns.append(pwd)
 
     try:
         # For existing parent manifests, pre-apply UserConfig DLC/language changes and public

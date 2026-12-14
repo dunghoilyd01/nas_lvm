@@ -1203,6 +1203,155 @@ class CliTests(unittest.TestCase):
                     ]
                 )
 
+    def test_custom_mount_dir_maintenance_guard_and_single_quiesce_auto_merge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            custom_mnt = base / "custom_master_mnt"
+            maint_dir = base / "maint_state"
+            logger = _SilentLogger(base / "logs")
+            cfg = mcc.CloneChangeConfig(
+                vg="vg_raid0",
+                master_lv="lv_custom_master",
+                mount_dir=custom_mnt,
+                state_dir_path=base / "state",
+                scan_work_dir=base / "scan-work",
+                merge_work_dir=base / "merge-work",
+                maintenance_state_dir=maint_dir,
+            )
+            mcc.set_whitelist(["Data"], cfg.state_dir_path)
+
+            clone_root = base / "clone-fs"
+            master_root = base / "master-fs"
+            (clone_root / "Data").mkdir(parents=True)
+            (master_root / "Data").mkdir(parents=True)
+            (clone_root / "Data" / "patch.pak").write_bytes(b"patched-asset-bytes")
+
+            seen_mount_cfgs: list[tuple[str, Path, bool]] = []
+            seen_quiesce_mount_dirs: list[Path] = []
+            quiesce_enters = {"master": 0, "clone": 0}
+            clone_ro_enters = {"count": 0}
+
+            class FakeMount:
+                def __init__(self, mcfg, _logger, read_only=False) -> None:
+                    self.mcfg = mcfg
+                    self.read_only = read_only
+                    seen_mount_cfgs.append((mcfg.master_lv, mcfg.mount_dir, read_only))
+
+                def __enter__(self) -> Path:
+                    if self.mcfg.master_lv == "lv_game_pc1":
+                        clone_ro_enters["count"] += 1
+                        return clone_root
+                    return master_root
+
+                def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                    return None
+
+            class FakeMasterIscsi:
+                has_detached = False
+
+                def __init__(self, mcfg, *args, **kwargs) -> None:
+                    seen_quiesce_mount_dirs.append(mcfg.mount_dir)
+
+                def __enter__(self):
+                    quiesce_enters["master"] += 1
+                    return self
+
+                def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                    return None
+
+                def mark_lio_save_needed(self) -> None:
+                    pass
+
+            class FakeLease:
+                skipped_reason = None
+                restore_errors: list[str] = []
+
+                def __init__(self, *args, **kwargs) -> None:
+                    pass
+
+                def __enter__(self):
+                    quiesce_enters["clone"] += 1
+                    return self
+
+                def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                    return None
+
+            lv_clone = nc.LvInfo("vg_raid0", "lv_game_pc1", "Vwi-a-tz--", "lv_custom_master", "thinpool_game", 0.5, None)
+            with (
+                mock.patch.object(mcc, "_assert_not_maintenance_mounted") as mock_maint_guard,
+                mock.patch.object(mcc.nc, "get_lv_info", return_value=lv_clone),
+                mock.patch.object(mcc.cs, "verify_master_quiescent") as mock_verify,
+                mock.patch.object(mcc.cs, "MasterIscsiQuiesce", FakeMasterIscsi),
+                mock.patch.object(mcc.cs, "CloneServingQuiesce", FakeLease),
+                mock.patch.object(mcc.cs, "_import_rtslib", return_value=object()),
+                mock.patch.object(mcc, "_import_mount_class", return_value=FakeMount),
+            ):
+                result = mcc.auto_merge_clone(cfg, "lv_game_pc1", logger)
+
+            self.assertFalse(result["skipped"])
+            self.assertEqual(len(result["merged"]), 1)
+            self.assertEqual((master_root / "Data" / "patch.pak").read_bytes(), b"patched-asset-bytes")
+            # Single-quiesce auto_merge_clone enters LIO quiesce + clone RO mount ONCE across scan+merge.
+            self.assertEqual(quiesce_enters["master"], 1)
+            self.assertEqual(quiesce_enters["clone"], 1)
+            self.assertEqual(clone_ro_enters["count"], 1)
+            self.assertEqual(seen_quiesce_mount_dirs, [custom_mnt])
+            self.assertEqual(mock_verify.call_args.args[0].mount_dir, custom_mnt)
+            mock_maint_guard.assert_called_once()
+
+            # Verify maintenance-mount guard actually aborts scan/merge/auto_merge when managed
+            import maintenance_mount as mm
+
+            with mock.patch.object(mm, "is_managed", return_value=True):
+                with self.assertRaises(mcc.CloneChangesError) as ctx_maint:
+                    mcc._assert_not_maintenance_mounted(cfg, "lv_game_pc1")
+                self.assertIn("maintenance-mounted", str(ctx_maint.exception))
+
+                with (
+                    mock.patch.object(mcc.nc, "get_lv_info", return_value=lv_clone),
+                    mock.patch.object(mcc.cs, "_import_rtslib", return_value=object()),
+                ):
+                    with self.assertRaises(mcc.CloneChangesError):
+                        mcc._scan_clone_impl(cfg, "lv_game_pc1", logger, token="tok1")
+                    with self.assertRaises(mcc.CloneChangesError):
+                        mcc.merge_selection(cfg, "lv_game_pc1", ["Data/patch.pak"], logger)
+
+            # Verify _scan_clone_impl respects cfg.mount_dir (not hardcoded DEFAULT_MOUNT_DIR)
+            scan_verify_dirs: list[Path] = []
+            with (
+                mock.patch.object(mm, "is_managed", return_value=False),
+                mock.patch.object(mcc.nc, "get_lv_info", return_value=lv_clone),
+                mock.patch.object(
+                    mcc.cs,
+                    "verify_master_quiescent",
+                    side_effect=lambda mcfg, **_kw: scan_verify_dirs.append(mcfg.mount_dir),
+                ),
+                mock.patch.object(mcc.cs, "MasterIscsiQuiesce", FakeMasterIscsi),
+                mock.patch.object(mcc.cs, "CloneServingQuiesce", FakeLease),
+                mock.patch.object(mcc.cs, "_import_rtslib", return_value=object()),
+                mock.patch.object(mcc, "_import_mount_class", return_value=FakeMount),
+            ):
+                mcc._scan_clone_impl(cfg, "lv_game_pc1", logger, token="tok2")
+            self.assertEqual(scan_verify_dirs, [custom_mnt])
+
+            # Check check_magic blocks MZ/ELF BEFORE creating destination file, and sync_file=False skips fsync
+            mz_src = base / "src_mz.pak"
+            mz_src.write_bytes(b"MZ" + b"\x00" * 32)
+            mz_dst = base / "dst_mz.pak"
+            with mock.patch.object(mcc.os, "fsync") as mock_fsync:
+                with self.assertRaises(mcc.CloneChangesError):
+                    mcc._copy_to_master(mz_src, mz_dst, sync_file=False, check_magic=True)
+            self.assertFalse(mz_dst.exists())
+            mock_fsync.assert_not_called()
+
+            ok_src = base / "src_ok.pak"
+            ok_src.write_bytes(b"OKDATA" * 16)
+            ok_dst = base / "dst_ok.pak"
+            with mock.patch.object(mcc.os, "fsync") as mock_fsync2:
+                mcc._copy_to_master(ok_src, ok_dst, sync_file=False, check_magic=True)
+            self.assertEqual(ok_dst.read_bytes(), b"OKDATA" * 16)
+            mock_fsync2.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

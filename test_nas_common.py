@@ -483,6 +483,23 @@ veth123: 1 1 0 0 0 0 0 0 1 1 0 0 0 0 0 0
         self.assertIs(patched_map["lv_game_pc1"], fake_lv)
         self.assertIs(patched_map["lv_game_pc2"], fake_lv)
 
+    def test_build_user_command_hides_sensitive_env_vars_via_runuser_whitelist(self) -> None:
+        with (
+            patch.object(nc.os, "geteuid", return_value=0),
+            patch.object(nc, "lookup_user_info", return_value=(1000, 1000, "/home/nasuser")),
+        ):
+            wrapped, env = nc.build_user_command(
+                ["python3", "update_steam_library.py"],
+                "nasuser",
+                extra_env={"STEAM_BETA_PASSWORD": "s3cr3t", "FOO": "bar"},
+            )
+        self.assertFalse(any("s3cr3t" in tok for tok in wrapped))
+        self.assertEqual(wrapped[0], "runuser")
+        self.assertIn("-w", wrapped)
+        self.assertEqual(wrapped[wrapped.index("-w") + 1], "STEAM_BETA_PASSWORD")
+        self.assertEqual(env["STEAM_BETA_PASSWORD"], "s3cr3t")
+        self.assertIn("FOO=bar", wrapped)
+
 
 if __name__ == "__main__":
     unittest.main()

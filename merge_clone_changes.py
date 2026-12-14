@@ -29,7 +29,7 @@ CLI examples::
 from __future__ import annotations
 
 import argparse
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -40,6 +40,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -816,6 +817,7 @@ _FORBIDDEN_COMPONENT_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\\:/]")
 _SUPPORTS_STAT_DIR_FD = os.stat in getattr(os, "supports_dir_fd", set())
 _SCANDIR_INODE_BATCH = 32768
 _COPY_BUFFER_BYTES = 4 * 1024 * 1024
+_DONTNEED_MIN_BYTES = 4 * 1024 * 1024
 
 
 def _is_blocked_top_level(name: str) -> bool:
@@ -892,16 +894,51 @@ def _extension(rel_path: str) -> str:
     return PurePosixPath(rel_path).suffix.lower()
 
 
+def _magic_bytes_reason(head: bytes) -> str | None:
+    for magic, label in _MAGIC_BLOCKS:
+        if head.startswith(magic):
+            return f"blocked executable content ({label})"
+    return None
+
+
 def _magic_reason(path: Path) -> str | None:
     try:
         with path.open("rb") as fp:
             head = fp.read(16)
     except OSError as exc:
         return f"cannot read source: {exc}"
-    for magic, label in _MAGIC_BLOCKS:
-        if head.startswith(magic):
-            return f"blocked executable content ({label})"
-    return None
+    return _magic_bytes_reason(head)
+
+
+def _validate_candidate_meta_and_stat(
+    rel_path: str,
+    st: os.stat_result,
+    *,
+    exists_in_master: bool,
+    verified_hash: bool = False,
+    allow_overwrite: bool = False,
+) -> tuple[str, str]:
+    """Validate normalized path, extension, overwrite policy, and source stat."""
+    try:
+        rel = normalize_rel_path(rel_path)
+    except CloneChangesError as exc:
+        return "blocked", str(exc)
+
+    ext = _extension(rel)
+    if ext in BLOCKED_EXTENSIONS:
+        return "blocked", f"blocked file type {ext}"
+    if ext not in ASSET_EXTENSIONS:
+        return "blocked", f"extension {ext or '(none)'} is not an approved game asset"
+    if exists_in_master and not allow_overwrite and not verified_hash:
+        return "blocked", "unverified file would overwrite an existing master file (add-only policy)"
+
+    if stat.S_ISLNK(st.st_mode):
+        return "blocked", "symbolic links are never merged"
+    if not stat.S_ISREG(st.st_mode):
+        return "blocked", "only regular files can be merged"
+    if int(st.st_size) > DEFAULT_MAX_FILE_BYTES:
+        return "blocked", f"file is larger than the {DEFAULT_MAX_FILE_BYTES} byte safety limit"
+    return "eligible", ""
 
 
 def classify_candidate(
@@ -933,12 +970,15 @@ def classify_candidate(
         st = source.lstat()
     except OSError as exc:
         return "blocked", f"cannot stat source: {exc}"
-    if stat.S_ISLNK(st.st_mode):
-        return "blocked", "symbolic links are never merged"
-    if not stat.S_ISREG(st.st_mode):
-        return "blocked", "only regular files can be merged"
-    if int(st.st_size) > DEFAULT_MAX_FILE_BYTES:
-        return "blocked", f"file is larger than the {DEFAULT_MAX_FILE_BYTES} byte safety limit"
+    status, reason = _validate_candidate_meta_and_stat(
+        rel,
+        st,
+        exists_in_master=exists_in_master,
+        verified_hash=verified_hash,
+        allow_overwrite=allow_overwrite,
+    )
+    if status != "eligible":
+        return status, reason
 
     magic = _magic_reason(source)
     if magic:
@@ -1069,10 +1109,37 @@ class CloneChangeConfig:
     dry_run: bool = False
     scan_work_dir: Path = Path("/run/nas-clone-scan")
     merge_work_dir: Path = Path("/run/nas-clone-merge")
+    maintenance_state_dir: Path | None = None
 
     @property
     def master_dev_path(self) -> str:
         return f"/dev/{self.vg}/{self.master_lv}"
+
+
+def _assert_not_maintenance_mounted(cfg: CloneChangeConfig, clone_lv: str) -> None:
+    """Abort if master or target clone is actively maintenance-mounted on the host."""
+    import maintenance_mount as mm
+
+    if mm.is_managed(
+        mm.MASTER_TARGET,
+        cfg.vg,
+        cfg.maintenance_state_dir,
+        master_lv=cfg.master_lv,
+    ):
+        raise CloneChangesError(
+            f"Master LV {cfg.vg}/{cfg.master_lv} is maintenance-mounted on the host; "
+            "unmount the maintenance mount first."
+        )
+    if mm.is_managed(
+        clone_lv,
+        cfg.vg,
+        cfg.maintenance_state_dir,
+        master_lv=cfg.master_lv,
+    ):
+        raise CloneChangesError(
+            f"Clone LV {cfg.vg}/{clone_lv} is maintenance-mounted on the host; "
+            "unmount the maintenance mount first."
+        )
 
 
 def _mount_cfg(base: CloneChangeConfig, lv: str, mount_path: Path) -> Any:
@@ -1119,26 +1186,20 @@ def scan_clone(
         )
 
 
-def _scan_clone_impl(
+def _scan_mounted_roots(
     cfg: CloneChangeConfig,
     clone_lv: str,
+    clone_root: Path,
+    master_root: Path,
     logger: nc.RunLogger,
+    report: dict[str, Any],
     *,
-    token: str,
+    compiled_whitelist: list[tuple[str, str]],
+    vendor_hashes: Mapping[str, str],
+    cancel_requested: Callable[[], bool],
     allow_overwrite: bool = False,
-) -> dict[str, Any]:
-    """Scan `<clone>` read-only and return a persisted change report."""
-    lv_info = nc.get_lv_info(cfg.vg, clone_lv)
-    if lv_info is None:
-        raise CloneChangesError(f"Clone LV {cfg.vg}/{clone_lv} does not exist.")
-    if not lv_info.is_active:
-        raise CloneChangesError(
-            f"Clone LV {cfg.vg}/{clone_lv} is inactive (attr={lv_info.attr})."
-        )
-
-    def cancel_requested() -> bool:
-        return scan_cancel_requested(clone_lv, token, cfg.state_dir_path)
-
+) -> list[dict[str, Any]]:
+    """Scan configured roots across already-mounted read-only `(clone_root, master_root)`."""
     cancel_state = {"last_check": 0.0, "cancelled": False}
 
     def cancel_throttled(*, force: bool = False) -> bool:
@@ -1153,44 +1214,10 @@ def _scan_clone_impl(
             return True
         return False
 
-    whitelist = whitelist_entries(cfg.state_dir_path)
-    compiled_whitelist = _compile_whitelist(whitelist)
-
-    report: dict[str, Any] = {
-        "version": 1,
-        "clone": clone_lv,
-        "vg": cfg.vg,
-        "master_lv": cfg.master_lv,
-        "scanned_at": _now(),
-        "roots": [],
-        "files": [],
-        "truncated": False,
-        "cancelled": False,
-        "cancel_requested_at": None,
-        "error": None,
-        "data_percent_before": lv_info.data_percent,
-    }
-
-    # `data_percent` is displayed with limited precision by LVM and can round
-    # small-but-real client writes down to 0.00, so it is logged as a hint only.
-    # The scan itself always runs to avoid false "no changes" reports.
-    if lv_info.data_percent is not None and float(lv_info.data_percent) <= 0.0:
-        logger.log(
-            f"[SCAN] {clone_lv}: snapshot data_percent is 0.00 (may be rounded); "
-            "scanning the configured roots anyway."
-        )
-
-    master_cfg = _mount_cfg(cfg, cfg.master_lv, Path(nc.DEFAULT_MOUNT_DIR))
-    clone_cfg_mount = _mount_cfg(cfg, clone_lv, cfg.scan_work_dir / "clone")
-    master_cfg_mount = _mount_cfg(cfg, cfg.master_lv, cfg.scan_work_dir / "master")
-    MountClass = _import_mount_class()
-
-    rtslib_mod = cs._import_rtslib()
     changed_records: list[dict[str, Any]] = []
     seen_paths: set[str] = set()
+    single_file_roots: set[str] = set()
     seen_dirs: set[str] = set()
-    vendor_hashes = _load_vendor_hashes(cfg.state_dir_path)
-    cleanup_dirs = {clone_cfg_mount.mount_dir, master_cfg_mount.mount_dir}
 
     def _record_changed_file(
         rel: str,
@@ -1251,8 +1278,8 @@ def _scan_clone_impl(
         HDD/NTFS-optimized lockstep scanner for `(src_root, dst_root)`:
         - Validates each component once instead of re-parsing full paths per file.
         - Batches `os.scandir` entries (32K max in RAM) and sorts by `entry.inode()`
-          (NTFS MFT record number) so both clone and master `$MFT` reads execute in
-          monotonically ascending sequential disk order.
+          (NTFS MFT record number) so clone and master `$MFT` sweeps run sequentially
+          in two separated phases rather than interleaving LV seeks per file.
         - Uses `dir_fd` (`newfstatat`) on `master` to eliminate deep parent-path
           lookups and skips `master` syscalls completely inside missing subtrees.
         """
@@ -1309,6 +1336,7 @@ def _scan_clone_impl(
                     return False
                 # Sort by NTFS MFT record number (d_ino) for sequential HDD $MFT sweeps.
                 file_batch.sort(key=lambda item: item[0])
+                staged: list[tuple[str, str, os.DirEntry[str], os.stat_result]] = []
                 for idx, (_ino, fname, frel, dentry) in enumerate(file_batch):
                     if (idx & 0xFF) == 0 and cancel_throttled():
                         report["cancelled"] = True
@@ -1321,6 +1349,14 @@ def _scan_clone_impl(
                         continue
                     if not stat.S_ISREG(src_st.st_mode):
                         continue
+                    staged.append((fname, frel, dentry, src_st))
+                file_batch.clear()
+
+                for idx, (fname, frel, dentry, src_st) in enumerate(staged):
+                    if (idx & 0xFF) == 0 and cancel_throttled():
+                        report["cancelled"] = True
+                        report["cancel_requested_at"] = _now()
+                        return True
                     exists = False
                     dst_st: os.stat_result | None = None
                     if child_dst_exists:
@@ -1345,9 +1381,7 @@ def _scan_clone_impl(
                     if _record_changed_file(
                         frel, Path(dentry.path), src_st, exists
                     ):
-                        file_batch.clear()
                         return True
-                file_batch.clear()
                 return False
 
             try:
@@ -1374,9 +1408,8 @@ def _scan_clone_impl(
                                 if entry.is_dir(follow_symlinks=False):
                                     subdirs.append((ename, entry.path, child_rel))
                                 elif entry.is_file(follow_symlinks=False):
-                                    if child_rel in seen_paths:
+                                    if single_file_roots and child_rel in single_file_roots:
                                         continue
-                                    seen_paths.add(child_rel)
                                     try:
                                         ino = entry.inode()
                                     except OSError:
@@ -1412,7 +1445,158 @@ def _scan_clone_impl(
                         )
                     )
 
+    roots = resolve_scan_roots(clone_root, cfg.scan_roots)
+    report["roots"] = roots
+    if not roots:
+        report["error"] = "None of the configured scan roots exist on this clone."
+        logger.log(f"[SCAN] {clone_lv}: {report['error']}")
+    logger.log(
+        f"[SCAN] Comparing {clone_lv} against {cfg.master_lv} "
+        f"under roots: {', '.join(r or '/' for r in roots)}"
+    )
+    use_fast_scanner = _iter_files is _DEFAULT_ITER_FILES
+    for root in roots:
+        if cancel_requested():
+            report["cancelled"] = True
+            report["cancel_requested_at"] = _now()
+            break
+        src_root = clone_root / root if root else clone_root
+        dst_root = master_root / root if root else master_root
+        if src_root.is_dir() and not src_root.is_symlink():
+            if use_fast_scanner:
+                _scan_root_fast(src_root, dst_root, root)
+                if report["truncated"] or report["cancelled"]:
+                    break
+                continue
+            file_iter: Iterable[tuple[str, Path]] = _iter_files(
+                src_root,
+                skip_top_level=(BLOCKED_TOP_LEVEL if not root else None),
+                cancel_check=cancel_requested,
+            )
+        elif src_root.is_file() and not src_root.is_symlink():
+            # Whitelist entries may name a single file.
+            try:
+                norm_single = normalize_rel_path(root)
+            except CloneChangesError:
+                continue
+            parent_rel = norm_single.rpartition("/")[0]
+            if norm_single in single_file_roots or (
+                use_fast_scanner and parent_rel in seen_dirs
+            ):
+                continue
+            single_file_roots.add(norm_single)
+            file_iter = iter([("", src_root)])
+        else:
+            logger.log(f"[SCAN] Skipping missing root {root or '/'}")
+            continue
+        for rel_under_root, source in file_iter:
+            if cancel_requested():
+                report["cancelled"] = True
+                report["cancel_requested_at"] = _now()
+                break
+            rel = (
+                f"{root}/{rel_under_root}"
+                if (root and rel_under_root)
+                else (root or rel_under_root)
+            )
+            try:
+                rel = normalize_rel_path(rel)
+            except CloneChangesError:
+                continue
+            if rel in seen_paths:
+                continue
+            seen_paths.add(rel)
+            destination = dst_root / rel_under_root if rel_under_root else dst_root
+            try:
+                src_st = source.lstat()
+                dst_st = destination.lstat()
+                exists = True
+            except FileNotFoundError:
+                exists = False
+            except OSError:
+                continue
+
+            if not exists:
+                changed = True
+            else:
+                changed = (
+                    int(src_st.st_size) != int(dst_st.st_size)
+                    or int(src_st.st_mtime_ns) != int(dst_st.st_mtime_ns)
+                )
+            if not changed:
+                continue
+
+            if _record_changed_file(rel, source, src_st, exists):
+                break
+        if report["truncated"] or report["cancelled"]:
+            break
+    if report["cancelled"]:
+        logger.log(
+            f"[SCAN] {clone_lv}: stop requested; saving partial report "
+            f"({len(changed_records)} file(s))."
+        )
+    return changed_records
+
+
+def _scan_clone_impl(
+    cfg: CloneChangeConfig,
+    clone_lv: str,
+    logger: nc.RunLogger,
+    *,
+    token: str,
+    allow_overwrite: bool = False,
+) -> dict[str, Any]:
+    """Scan `<clone>` read-only and return a persisted change report."""
+    lv_info = nc.get_lv_info(cfg.vg, clone_lv)
+    if lv_info is None:
+        raise CloneChangesError(f"Clone LV {cfg.vg}/{clone_lv} does not exist.")
+    if not lv_info.is_active:
+        raise CloneChangesError(
+            f"Clone LV {cfg.vg}/{clone_lv} is inactive (attr={lv_info.attr})."
+        )
+
+    def cancel_requested() -> bool:
+        return scan_cancel_requested(clone_lv, token, cfg.state_dir_path)
+
+    whitelist = whitelist_entries(cfg.state_dir_path)
+    compiled_whitelist = _compile_whitelist(whitelist)
+
+    report: dict[str, Any] = {
+        "version": 1,
+        "clone": clone_lv,
+        "vg": cfg.vg,
+        "master_lv": cfg.master_lv,
+        "scanned_at": _now(),
+        "roots": [],
+        "files": [],
+        "truncated": False,
+        "cancelled": False,
+        "cancel_requested_at": None,
+        "error": None,
+        "data_percent_before": lv_info.data_percent,
+    }
+
+    # `data_percent` is displayed with limited precision by LVM and can round
+    # small-but-real client writes down to 0.00, so it is logged as a hint only.
+    # The scan itself always runs to avoid false "no changes" reports.
+    if lv_info.data_percent is not None and float(lv_info.data_percent) <= 0.0:
+        logger.log(
+            f"[SCAN] {clone_lv}: snapshot data_percent is 0.00 (may be rounded); "
+            "scanning the configured roots anyway."
+        )
+
+    master_cfg = _mount_cfg(cfg, cfg.master_lv, cfg.mount_dir)
+    clone_cfg_mount = _mount_cfg(cfg, clone_lv, cfg.scan_work_dir / "clone")
+    master_cfg_mount = _mount_cfg(cfg, cfg.master_lv, cfg.scan_work_dir / "master")
+    MountClass = _import_mount_class()
+
+    rtslib_mod = cs._import_rtslib()
+    changed_records: list[dict[str, Any]] = []
+    vendor_hashes = _load_vendor_hashes(cfg.state_dir_path)
+    cleanup_dirs = {clone_cfg_mount.mount_dir, master_cfg_mount.mount_dir}
+
     try:
+        _assert_not_maintenance_mounted(cfg, clone_lv)
         cs.verify_master_quiescent(master_cfg)
         with cs.MasterIscsiQuiesce(master_cfg, logger, rtslib_mod=rtslib_mod) as master_iscsi:
             with cs.CloneServingQuiesce(
@@ -1431,94 +1615,18 @@ def _scan_clone_impl(
 
                 with MountClass(clone_cfg_mount, logger, read_only=True) as clone_root:
                     with MountClass(master_cfg_mount, logger, read_only=True) as master_root:
-                        roots = resolve_scan_roots(clone_root, cfg.scan_roots)
-                        report["roots"] = roots
-                        if not roots:
-                            report["error"] = (
-                                "None of the configured scan roots exist on this clone."
-                            )
-                            logger.log(f"[SCAN] {clone_lv}: {report['error']}")
-                        logger.log(
-                            f"[SCAN] Comparing {clone_lv} against {cfg.master_lv} "
-                            f"under roots: {', '.join(r or '/' for r in roots)}"
+                        changed_records = _scan_mounted_roots(
+                            cfg,
+                            clone_lv,
+                            clone_root,
+                            master_root,
+                            logger,
+                            report,
+                            compiled_whitelist=compiled_whitelist,
+                            vendor_hashes=vendor_hashes,
+                            cancel_requested=cancel_requested,
+                            allow_overwrite=allow_overwrite,
                         )
-                        use_fast_scanner = _iter_files is _DEFAULT_ITER_FILES
-                        for root in roots:
-                            if cancel_requested():
-                                report["cancelled"] = True
-                                report["cancel_requested_at"] = _now()
-                                break
-                            src_root = clone_root / root if root else clone_root
-                            dst_root = master_root / root if root else master_root
-                            if src_root.is_dir() and not src_root.is_symlink():
-                                if use_fast_scanner:
-                                    _scan_root_fast(src_root, dst_root, root)
-                                    if report["truncated"] or report["cancelled"]:
-                                        break
-                                    continue
-                                file_iter: Iterable[tuple[str, Path]] = _iter_files(
-                                    src_root,
-                                    skip_top_level=(
-                                        BLOCKED_TOP_LEVEL if not root else None
-                                    ),
-                                    cancel_check=cancel_requested,
-                                )
-                            elif src_root.is_file() and not src_root.is_symlink():
-                                # Whitelist entries may name a single file.
-                                file_iter = iter([("", src_root)])
-                            else:
-                                logger.log(f"[SCAN] Skipping missing root {root or '/'}")
-                                continue
-                            for rel_under_root, source in file_iter:
-                                if cancel_requested():
-                                    report["cancelled"] = True
-                                    report["cancel_requested_at"] = _now()
-                                    break
-                                rel = (
-                                    f"{root}/{rel_under_root}"
-                                    if (root and rel_under_root)
-                                    else (root or rel_under_root)
-                                )
-                                try:
-                                    rel = normalize_rel_path(rel)
-                                except CloneChangesError:
-                                    continue
-                                if rel in seen_paths:
-                                    continue
-                                seen_paths.add(rel)
-                                destination = (
-                                    dst_root / rel_under_root
-                                    if rel_under_root
-                                    else dst_root
-                                )
-                                try:
-                                    src_st = source.lstat()
-                                    dst_st = destination.lstat()
-                                    exists = True
-                                except FileNotFoundError:
-                                    exists = False
-                                except OSError:
-                                    continue
-
-                                if not exists:
-                                    changed = True
-                                else:
-                                    changed = (
-                                        int(src_st.st_size) != int(dst_st.st_size)
-                                        or int(src_st.st_mtime_ns) != int(dst_st.st_mtime_ns)
-                                    )
-                                if not changed:
-                                    continue
-
-                                if _record_changed_file(rel, source, src_st, exists):
-                                    break
-                            if report["truncated"] or report["cancelled"]:
-                                break
-                        if report["cancelled"]:
-                            logger.log(
-                                f"[SCAN] {clone_lv}: stop requested; saving partial report "
-                                f"({len(changed_records)} file(s))."
-                            )
                 if master_iscsi.has_detached:
                     master_iscsi.mark_lio_save_needed()
     finally:
@@ -1655,15 +1763,48 @@ def _safe_source_open(
     return fd, st
 
 
+def _fadvise_dontneed(fd: int) -> None:
+    fadvise = getattr(os, "posix_fadvise", None)
+    fadv_dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+    if callable(fadvise) and fadv_dontneed is not None:
+        try:
+            fadvise(fd, 0, 0, fadv_dontneed)
+        except OSError:
+            pass
+
+
+def _sync_mount_root(mount_root: Path) -> None:
+    """Flush dirty buffers once for `mount_root` after a batch merge."""
+    syncfs_fn = getattr(os, "syncfs", None)
+    if callable(syncfs_fn):
+        try:
+            dir_fd = os.open(mount_root, os.O_RDONLY)
+            try:
+                syncfs_fn(dir_fd)
+                return
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+    try:
+        import update_all_games as uag
+
+        uag.sync_filesystem_cmd(mount_root)
+    except Exception:
+        pass
+
+
 def _copy_to_master(
     source: Path,
     destination: Path,
     expected_sha256: str | None = None,
     *,
     verified_source_dirs: set[Path] | None = None,
+    sync_file: bool = True,
+    check_magic: bool = False,
+    before_write: Callable[[], None] | None = None,
 ) -> str:
     """Copy one file to a temp file next to `destination`, verify, then atomically rename."""
-    parent = destination.parent
     fd, src_st = _safe_source_open(source, verified_source_dirs=verified_source_dirs)
     fadvise = getattr(os, "posix_fadvise", None)
     fadv_seq = getattr(os, "POSIX_FADV_SEQUENTIAL", None)
@@ -1676,14 +1817,21 @@ def _copy_to_master(
     digest = hashlib.sha256()
     bytes_written = 0
     try:
+        first_chunk = os.read(fd, _COPY_BUFFER_BYTES)
+        if check_magic:
+            magic = _magic_bytes_reason(first_chunk[:16])
+            if magic:
+                raise CloneChangesError(magic)
+        if before_write is not None:
+            before_write()
+
+        parent = destination.parent
         tmp_fd, tmp_name = tempfile.mkstemp(prefix=".nas-merge-", suffix=".part", dir=str(parent))
         tmp_path = Path(tmp_name)
         try:
             os.fchmod(tmp_fd, 0o644)
-            while True:
-                chunk = os.read(fd, _COPY_BUFFER_BYTES)
-                if not chunk:
-                    break
+            chunk = first_chunk
+            while chunk:
                 digest.update(chunk)
                 bytes_written += len(chunk)
                 view = memoryview(chunk)
@@ -1692,7 +1840,11 @@ def _copy_to_master(
                     if written <= 0:
                         raise CloneChangesError("short write while copying")
                     view = view[written:]
-            os.fsync(tmp_fd)
+                chunk = os.read(fd, _COPY_BUFFER_BYTES)
+            if sync_file:
+                os.fsync(tmp_fd)
+            if bytes_written >= _DONTNEED_MIN_BYTES:
+                _fadvise_dontneed(tmp_fd)
         finally:
             os.close(tmp_fd)
 
@@ -1717,6 +1869,8 @@ def _copy_to_master(
         tmp_path = None
         return actual
     finally:
+        if bytes_written >= _DONTNEED_MIN_BYTES:
+            _fadvise_dontneed(fd)
         os.close(fd)
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
@@ -1775,6 +1929,188 @@ def _expand_selection(
     return sorted(chosen.values(), key=lambda item: item["path"])
 
 
+def _merge_mounted_selection(
+    clone_root: Path,
+    master_root: Path,
+    chosen: list[dict[str, Any]],
+    logger: nc.RunLogger,
+    *,
+    compiled_whitelist: list[tuple[str, str]],
+    vendor_hashes: Mapping[str, str],
+    allow_overwrite: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Copy `chosen` files from mounted RO `clone_root` into mounted RW `master_root`."""
+    merged: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+    verified_dest_dirs: set[Path] = set()
+    verified_src_dirs: set[Path] = set()
+    dir_case_cache: dict[Path, dict[str, str]] = {}
+
+    # Pre-stat in bulk and sort by source NTFS MFT record (st_ino) for sequential HDD reads.
+    ordered: list[tuple[int, os.stat_result | None, OSError | None, dict[str, Any]]] = []
+    for item in chosen:
+        rel = str(item["path"])
+        source = clone_root / rel
+        try:
+            st = source.lstat()
+            ordered.append((int(st.st_ino), st, None, item))
+        except OSError as exc:
+            ordered.append((0, None, exc, item))
+    ordered.sort(key=lambda entry: entry[0])
+
+    for _ino, src_st, stat_err, item in ordered:
+        rel = str(item["path"])
+        source = clone_root / rel
+        destination = master_root / rel
+        allow = allow_overwrite or _matches_compiled_whitelist(
+            rel, compiled_whitelist
+        )
+        try:
+            if stat_err is not None or src_st is None:
+                raise CloneChangesError(f"cannot stat source: {stat_err}")
+            dest_exists_pre = os.path.lexists(destination)
+            status, reason = _validate_candidate_meta_and_stat(
+                rel,
+                src_st,
+                exists_in_master=dest_exists_pre,
+                verified_hash=rel in vendor_hashes,
+                allow_overwrite=allow,
+            )
+            if status != "eligible":
+                raise CloneChangesError(reason)
+            if (
+                int(src_st.st_size) != int(item.get("size", -1))
+                or int(src_st.st_mtime_ns) != int(item.get("mtime_ns", -1))
+            ):
+                raise CloneChangesError(
+                    "source changed since the last scan; re-scan first"
+                )
+
+            destination_state = {"exists": False}
+
+            def _prepare_dest() -> None:
+                _ensure_safe_parent(
+                    master_root,
+                    rel,
+                    verified_dirs=verified_dest_dirs,
+                    dir_case_cache=dir_case_cache,
+                )
+                conflict = _case_insensitive_conflict(
+                    destination.parent,
+                    destination.name,
+                    dir_case_cache=dir_case_cache,
+                )
+                if conflict is not None:
+                    raise CloneChangesError(
+                        "case-insensitive filename conflict with existing "
+                        f"master file {conflict!r}"
+                    )
+                exists_now = os.path.lexists(destination)
+                if exists_now:
+                    try:
+                        dest_st = destination.lstat()
+                    except OSError as exc:
+                        raise CloneChangesError(
+                            f"cannot inspect destination: {exc}"
+                        ) from exc
+                    if stat.S_ISLNK(dest_st.st_mode):
+                        raise CloneChangesError("destination is a symlink")
+                    if not stat.S_ISREG(dest_st.st_mode):
+                        raise CloneChangesError("destination is not a regular file")
+                    if not allow and rel not in vendor_hashes:
+                        raise CloneChangesError(
+                            "unverified overwrite is not allowed (add-only policy)"
+                        )
+                destination_state["exists"] = exists_now
+
+            digest = _copy_to_master(
+                source,
+                destination,
+                expected_sha256=(None if allow else vendor_hashes.get(rel)),
+                verified_source_dirs=verified_src_dirs,
+                sync_file=False,
+                check_magic=True,
+                before_write=_prepare_dest,
+            )
+            destination_exists = destination_state["exists"]
+            if destination.parent in dir_case_cache:
+                dir_case_cache[destination.parent][
+                    destination.name.casefold()
+                ] = destination.name
+            merged.append(
+                {
+                    "path": rel,
+                    "sha256": digest,
+                    "size": int(src_st.st_size),
+                    "overwritten": destination_exists,
+                }
+            )
+            item["status"] = "merged"
+            item["merged_at"] = _now()
+            item["sha256"] = digest
+            logger.log(
+                f"[MERGE] {'Updated' if destination_exists else 'Added'} {rel}"
+            )
+        except Exception as exc:
+            failed.append({"path": rel, "error": str(exc)})
+            logger.log(f"[MERGE] BLOCKED {rel}: {exc}")
+
+    if merged:
+        _sync_mount_root(master_root)
+    return merged, failed
+
+
+def _finalize_merge_report(
+    cfg: CloneChangeConfig,
+    clone_lv: str,
+    report: dict[str, Any],
+    merged: list[dict[str, Any]],
+    failed: list[dict[str, Any]],
+    logger: nc.RunLogger,
+) -> dict[str, Any]:
+    now_ts = _now()
+    report["files"] = [
+        (dict(item) if isinstance(item, Mapping) else item)
+        for item in (report.get("files") or [])
+    ]
+    merged_by_path = {str(entry["path"]): entry for entry in merged}
+    for item in report["files"]:
+        if not isinstance(item, dict):
+            continue
+        entry = merged_by_path.get(str(item.get("path") or ""))
+        if entry is not None:
+            item["status"] = "merged"
+            item["merged_at"] = now_ts
+            item["sha256"] = entry["sha256"]
+    report["last_merge_at"] = now_ts
+    report["last_merge_merged"] = len(merged)
+    report["last_merge_failed"] = len(failed)
+    save_report(clone_lv, report, cfg.state_dir_path)
+    if protection_enabled(clone_lv, cfg.state_dir_path):
+        extend_hold(clone_lv, cfg.hold_seconds, base=cfg.state_dir_path)
+    append_history(
+        clone_lv,
+        {
+            "time": now_ts,
+            "time_iso": _iso(now_ts),
+            "merged_count": len(merged),
+            "failed_count": len(failed),
+            "merged": merged,
+            "failed": failed,
+        },
+        cfg.state_dir_path,
+    )
+    logger.log(
+        f"[MERGE] {clone_lv}: merged {len(merged)} file(s), {len(failed)} blocked/failed."
+    )
+    return {
+        "clone": clone_lv,
+        "merged": merged,
+        "failed": failed,
+        "report": report,
+    }
+
+
 def merge_selection(
     cfg: CloneChangeConfig,
     clone_lv: str,
@@ -1807,7 +2143,7 @@ def merge_selection(
     MountClass = _import_mount_class()
     rtslib_mod = cs._import_rtslib()
 
-    master_cfg = _mount_cfg(cfg, cfg.master_lv, Path(nc.DEFAULT_MOUNT_DIR))
+    master_cfg = _mount_cfg(cfg, cfg.master_lv, cfg.mount_dir)
     clone_cfg_mount = _mount_cfg(cfg, clone_lv, cfg.merge_work_dir / "clone")
     master_cfg_mount = _mount_cfg(cfg, cfg.master_lv, cfg.merge_work_dir / "master")
     cleanup_dirs = {clone_cfg_mount.mount_dir, master_cfg_mount.mount_dir}
@@ -1815,6 +2151,7 @@ def merge_selection(
     merged: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
     try:
+        _assert_not_maintenance_mounted(cfg, clone_lv)
         cs.verify_master_quiescent(master_cfg)
         with cs.MasterIscsiQuiesce(master_cfg, logger, rtslib_mod=rtslib_mod) as master_iscsi:
             with cs.CloneServingQuiesce(
@@ -1833,104 +2170,15 @@ def merge_selection(
 
                 with MountClass(clone_cfg_mount, logger, read_only=True) as clone_root:
                     with MountClass(master_cfg_mount, logger, read_only=False) as master_root:
-                        verified_dest_dirs: set[Path] = set()
-                        verified_src_dirs: set[Path] = set()
-                        dir_case_cache: dict[Path, dict[str, str]] = {}
-                        for item in chosen:
-                            rel = str(item["path"])
-                            source = clone_root / rel
-                            destination = master_root / rel
-                            allow = allow_overwrite or _matches_compiled_whitelist(
-                                rel, compiled_whitelist
-                            )
-                            try:
-                                status, reason = classify_candidate(
-                                    rel,
-                                    source,
-                                    exists_in_master=os.path.lexists(destination),
-                                    verified_hash=rel in vendor_hashes,
-                                    allow_overwrite=allow,
-                                )
-                                if status != "eligible":
-                                    raise CloneChangesError(reason)
-                                try:
-                                    src_st = source.lstat()
-                                except OSError as exc:
-                                    raise CloneChangesError(f"cannot stat source: {exc}") from exc
-                                if (
-                                    int(src_st.st_size) != int(item.get("size", -1))
-                                    or int(src_st.st_mtime_ns) != int(item.get("mtime_ns", -1))
-                                ):
-                                    raise CloneChangesError(
-                                        "source changed since the last scan; re-scan first"
-                                    )
-                                _ensure_safe_parent(
-                                    master_root,
-                                    rel,
-                                    verified_dirs=verified_dest_dirs,
-                                    dir_case_cache=dir_case_cache,
-                                )
-                                conflict = _case_insensitive_conflict(
-                                    destination.parent,
-                                    destination.name,
-                                    dir_case_cache=dir_case_cache,
-                                )
-                                if conflict is not None:
-                                    raise CloneChangesError(
-                                        "case-insensitive filename conflict with existing "
-                                        f"master file {conflict!r}"
-                                    )
-                                destination_exists = os.path.lexists(destination)
-                                if destination_exists:
-                                    try:
-                                        dest_st = destination.lstat()
-                                    except OSError as exc:
-                                        raise CloneChangesError(
-                                            f"cannot inspect destination: {exc}"
-                                        ) from exc
-                                    if stat.S_ISLNK(dest_st.st_mode):
-                                        raise CloneChangesError(
-                                            "destination is a symlink"
-                                        )
-                                    if not stat.S_ISREG(dest_st.st_mode):
-                                        raise CloneChangesError(
-                                            "destination is not a regular file"
-                                        )
-                                    if not allow and rel not in vendor_hashes:
-                                        raise CloneChangesError(
-                                            "unverified overwrite is not allowed (add-only policy)"
-                                        )
-                                digest = _copy_to_master(
-                                    source,
-                                    destination,
-                                    expected_sha256=(
-                                        None
-                                        if allow
-                                        else vendor_hashes.get(rel)
-                                    ),
-                                    verified_source_dirs=verified_src_dirs,
-                                )
-                                if destination.parent in dir_case_cache:
-                                    dir_case_cache[destination.parent][
-                                        destination.name.casefold()
-                                    ] = destination.name
-                                merged.append(
-                                    {
-                                        "path": rel,
-                                        "sha256": digest,
-                                        "size": int(src_st.st_size),
-                                        "overwritten": destination_exists,
-                                    }
-                                )
-                                item["status"] = "merged"
-                                item["merged_at"] = _now()
-                                item["sha256"] = digest
-                                logger.log(
-                                    f"[MERGE] {'Updated' if destination_exists else 'Added'} {rel}"
-                                )
-                            except Exception as exc:
-                                failed.append({"path": rel, "error": str(exc)})
-                                logger.log(f"[MERGE] BLOCKED {rel}: {exc}")
+                        merged, failed = _merge_mounted_selection(
+                            clone_root,
+                            master_root,
+                            chosen,
+                            logger,
+                            compiled_whitelist=compiled_whitelist,
+                            vendor_hashes=vendor_hashes,
+                            allow_overwrite=allow_overwrite,
+                        )
                 if master_iscsi.has_detached:
                     master_iscsi.mark_lio_save_needed()
     finally:
@@ -1940,46 +2188,11 @@ def merge_selection(
             except OSError:
                 shutil.rmtree(directory, ignore_errors=True)
 
-    report["files"] = [
-        (dict(item) if isinstance(item, Mapping) else item)
-        for item in (report.get("files") or [])
-    ]
-    merged_by_path = {str(entry["path"]): entry for entry in merged}
-    for item in report["files"]:
-        if not isinstance(item, dict):
-            continue
-        entry = merged_by_path.get(str(item.get("path") or ""))
-        if entry is not None:
-            item["status"] = "merged"
-            item["merged_at"] = _now()
-            item["sha256"] = entry["sha256"]
-    report["last_merge_at"] = _now()
-    report["last_merge_merged"] = len(merged)
-    report["last_merge_failed"] = len(failed)
-    save_report(clone_lv, report, cfg.state_dir_path)
-    if protection_enabled(clone_lv, cfg.state_dir_path):
-        extend_hold(clone_lv, cfg.hold_seconds, base=cfg.state_dir_path)
-    append_history(
-        clone_lv,
-        {
-            "time": _now(),
-            "time_iso": _iso(_now()),
-            "merged_count": len(merged),
-            "failed_count": len(failed),
-            "merged": merged,
-            "failed": failed,
-        },
-        cfg.state_dir_path,
-    )
-    logger.log(
-        f"[MERGE] {clone_lv}: merged {len(merged)} file(s), {len(failed)} blocked/failed."
-    )
-    return {
-        "clone": clone_lv,
-        "merged": merged,
-        "failed": failed,
-        "report": report,
-    }
+    return _finalize_merge_report(cfg, clone_lv, report, merged, failed, logger)
+
+
+_ORIG_SCAN_CLONE = scan_clone
+_ORIG_MERGE_SELECTION = merge_selection
 
 
 def auto_merge_clone(
@@ -2006,8 +2219,188 @@ def auto_merge_clone(
         )
 
     scan_cfg = replace(cfg, scan_roots=tuple(entries))
-    report = scan_clone(scan_cfg, clone_lv, logger, allow_overwrite=True)
+    if (
+        scan_clone is not _ORIG_SCAN_CLONE
+        or merge_selection is not _ORIG_MERGE_SELECTION
+        or cfg.dry_run
+    ):
+        report = scan_clone(scan_cfg, clone_lv, logger, allow_overwrite=True)
+        if report.get("cancelled"):
+            logger.log(
+                f"[AUTO-MERGE] {clone_lv}: scan was stopped; holding the clone for review."
+            )
+            raise CloneChangesError(
+                "auto-merge scan was stopped; holding the clone for review"
+            )
+
+        eligible = [
+            str(item.get("path"))
+            for item in (report.get("files") or [])
+            if isinstance(item, Mapping)
+            and item.get("status") == "eligible"
+            and item.get("path")
+        ]
+        if not eligible:
+            logger.log(
+                f"[AUTO-MERGE] {clone_lv}: no eligible whitelist changes to merge."
+            )
+            return {
+                "clone": clone_lv,
+                "merged": [],
+                "failed": [],
+                "report": report,
+                "skipped": True,
+                "reason": "no eligible whitelist changes",
+            }
+
+        logger.log(
+            f"[AUTO-MERGE] {clone_lv}: merging {len(eligible)} whitelisted change(s)."
+        )
+        result = merge_selection(
+            cfg,
+            clone_lv,
+            eligible,
+            logger,
+            allow_overwrite=True,
+        )
+        result["skipped"] = False
+        return result
+
+    lv_info = nc.get_lv_info(cfg.vg, clone_lv)
+    if lv_info is None:
+        raise CloneChangesError(f"Clone LV {cfg.vg}/{clone_lv} does not exist.")
+    if not lv_info.is_active:
+        raise CloneChangesError(
+            f"Clone LV {cfg.vg}/{clone_lv} is inactive (attr={lv_info.attr})."
+        )
+
+    compiled_whitelist = _compile_whitelist(entries)
+    vendor_hashes = _load_vendor_hashes(cfg.state_dir_path)
+    report: dict[str, Any] = {
+        "version": 1,
+        "clone": clone_lv,
+        "vg": cfg.vg,
+        "master_lv": cfg.master_lv,
+        "scanned_at": _now(),
+        "roots": [],
+        "files": [],
+        "truncated": False,
+        "cancelled": False,
+        "cancel_requested_at": None,
+        "error": None,
+        "data_percent_before": lv_info.data_percent,
+    }
+    if lv_info.data_percent is not None and float(lv_info.data_percent) <= 0.0:
+        logger.log(
+            f"[SCAN] {clone_lv}: snapshot data_percent is 0.00 (may be rounded); "
+            "scanning the configured roots anyway."
+        )
+
+    master_cfg = _mount_cfg(cfg, cfg.master_lv, cfg.mount_dir)
+    clone_cfg_mount = _mount_cfg(cfg, clone_lv, cfg.scan_work_dir / "clone")
+    scan_master_mount = _mount_cfg(cfg, cfg.master_lv, cfg.scan_work_dir / "master")
+    merge_master_mount = _mount_cfg(cfg, cfg.master_lv, cfg.merge_work_dir / "master")
+    cleanup_dirs = {
+        clone_cfg_mount.mount_dir,
+        scan_master_mount.mount_dir,
+        merge_master_mount.mount_dir,
+    }
+    MountClass = _import_mount_class()
+    rtslib_mod = cs._import_rtslib()
+
+    changed_records: list[dict[str, Any]] = []
+    merged: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+    did_merge = False
+    try:
+        with scan_run(clone_lv, cfg.state_dir_path) as token:
+            def cancel_requested() -> bool:
+                return scan_cancel_requested(clone_lv, token, cfg.state_dir_path)
+
+            _assert_not_maintenance_mounted(cfg, clone_lv)
+            cs.verify_master_quiescent(master_cfg)
+            with cs.MasterIscsiQuiesce(master_cfg, logger, rtslib_mod=rtslib_mod) as master_iscsi:
+                with cs.CloneServingQuiesce(
+                    cfg.vg,
+                    clone_lv,
+                    logger,
+                    rtslib_mod=rtslib_mod,
+                    defer_lio_save=master_iscsi.has_detached,
+                ) as lease:
+                    if lease.skipped_reason is not None:
+                        raise CloneChangesError(
+                            f"Cannot scan {clone_lv} while it is in use: {lease.skipped_reason}"
+                        )
+                    for directory in cleanup_dirs:
+                        directory.mkdir(parents=True, exist_ok=True)
+
+                    with MountClass(clone_cfg_mount, logger, read_only=True) as clone_root:
+                        with MountClass(scan_master_mount, logger, read_only=True) as master_ro_root:
+                            changed_records = _scan_mounted_roots(
+                                scan_cfg,
+                                clone_lv,
+                                clone_root,
+                                master_ro_root,
+                                logger,
+                                report,
+                                compiled_whitelist=compiled_whitelist,
+                                vendor_hashes=vendor_hashes,
+                                cancel_requested=cancel_requested,
+                                allow_overwrite=True,
+                            )
+
+                        changed_records.sort(key=lambda item: item["path"])
+                        report["files"] = changed_records
+                        report["scanned_at"] = _now()
+                        after_info = nc.get_lv_info(cfg.vg, clone_lv)
+                        report["data_percent_after"] = (
+                            after_info.data_percent if after_info else None
+                        )
+                        eligible_count = sum(
+                            1 for item in changed_records if item["status"] == "eligible"
+                        )
+                        blocked_count = len(changed_records) - eligible_count
+                        logger.log(
+                            f"[SCAN] {clone_lv}: {len(changed_records)} changed file(s), "
+                            f"{eligible_count} mergeable, {blocked_count} blocked"
+                            + (" (scan stopped early)." if report["cancelled"] else ".")
+                        )
+
+                        eligible_paths = [
+                            str(item.get("path"))
+                            for item in changed_records
+                            if item.get("status") == "eligible" and item.get("path")
+                        ]
+                        if not report.get("cancelled") and eligible_paths:
+                            did_merge = True
+                            save_report(clone_lv, report, cfg.state_dir_path)
+                            chosen = _expand_selection(report, eligible_paths)
+                            logger.log(
+                                f"[AUTO-MERGE] {clone_lv}: merging {len(chosen)} whitelisted change(s)."
+                            )
+                            with MountClass(merge_master_mount, logger, read_only=False) as master_rw_root:
+                                merged, failed = _merge_mounted_selection(
+                                    clone_root,
+                                    master_rw_root,
+                                    chosen,
+                                    logger,
+                                    compiled_whitelist=compiled_whitelist,
+                                    vendor_hashes=vendor_hashes,
+                                    allow_overwrite=True,
+                                )
+                    if master_iscsi.has_detached:
+                        master_iscsi.mark_lio_save_needed()
+    finally:
+        for directory in cleanup_dirs:
+            try:
+                directory.rmdir()
+            except OSError:
+                shutil.rmtree(directory, ignore_errors=True)
+
     if report.get("cancelled"):
+        save_report(clone_lv, report, cfg.state_dir_path)
+        if protection_enabled(clone_lv, cfg.state_dir_path):
+            extend_hold(clone_lv, cfg.hold_seconds, base=cfg.state_dir_path)
         logger.log(
             f"[AUTO-MERGE] {clone_lv}: scan was stopped; holding the clone for review."
         )
@@ -2015,14 +2408,10 @@ def auto_merge_clone(
             "auto-merge scan was stopped; holding the clone for review"
         )
 
-    eligible = [
-        str(item.get("path"))
-        for item in (report.get("files") or [])
-        if isinstance(item, Mapping)
-        and item.get("status") == "eligible"
-        and item.get("path")
-    ]
-    if not eligible:
+    if not did_merge:
+        save_report(clone_lv, report, cfg.state_dir_path)
+        if protection_enabled(clone_lv, cfg.state_dir_path):
+            extend_hold(clone_lv, cfg.hold_seconds, base=cfg.state_dir_path)
         logger.log(
             f"[AUTO-MERGE] {clone_lv}: no eligible whitelist changes to merge."
         )
@@ -2035,16 +2424,7 @@ def auto_merge_clone(
             "reason": "no eligible whitelist changes",
         }
 
-    logger.log(
-        f"[AUTO-MERGE] {clone_lv}: merging {len(eligible)} whitelisted change(s)."
-    )
-    result = merge_selection(
-        cfg,
-        clone_lv,
-        eligible,
-        logger,
-        allow_overwrite=True,
-    )
+    result = _finalize_merge_report(cfg, clone_lv, report, merged, failed, logger)
     result["skipped"] = False
     return result
 
@@ -2056,6 +2436,7 @@ def auto_merge_clone(
 
 
 def _build_config(args: argparse.Namespace) -> CloneChangeConfig:
+    raw_maint_dir = getattr(args, "maintenance_state_dir", None)
     return CloneChangeConfig(
         vg=args.vg,
         master_lv=args.master_lv,
@@ -2073,6 +2454,7 @@ def _build_config(args: argparse.Namespace) -> CloneChangeConfig:
         dry_run=bool(getattr(args, "dry_run", False)),
         scan_work_dir=Path(getattr(args, "scan_work_dir", "/run/nas-clone-scan")),
         merge_work_dir=Path(getattr(args, "merge_work_dir", "/run/nas-clone-merge")),
+        maintenance_state_dir=Path(raw_maint_dir) if raw_maint_dir else None,
     )
 
 
@@ -2103,6 +2485,14 @@ def _run_with_lock(
         result = operation()
         tracker.finish("completed", message=f"{action.title()} complete for {clone_lv}")
         return 0 if result else 1
+    except KeyboardInterrupt:
+        logger.log(f"[WARN] {action.title()} for {clone_lv} interrupted by user.")
+        tracker.finish("cancelled", message=f"{action.title()} cancelled for {clone_lv}")
+        return 130
+    except SystemExit as exc:
+        logger.log(f"[WARN] {action.title()} for {clone_lv} terminated by signal/exit (code={exc.code}).")
+        tracker.finish("cancelled", message=f"{action.title()} cancelled for {clone_lv}")
+        raise
     except CloneChangesError as exc:
         logger.log(f"[ERROR] {exc}")
         tracker.finish("failed", error=str(exc))
@@ -2144,6 +2534,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--scan-work-dir", default="/run/nas-clone-scan")
     parser.add_argument("--merge-work-dir", default="/run/nas-clone-merge")
+    parser.add_argument("--maintenance-state-dir", default=None)
     parser.add_argument("--dry-run", action="store_true")
 
     sub = parser.add_subparsers(dest="command", required=True)
@@ -2275,12 +2666,27 @@ def main(argv: list[str] | None = None) -> int:
             return not result.get("failed")
         return False
 
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    has_sighup = hasattr(signal, "SIGHUP")
+    prev_sighup = signal.getsignal(signal.SIGHUP) if has_sighup else None
+    install_sighup = has_sighup and prev_sighup != signal.SIG_IGN
+
+    def _handle_term_signal(signum: int, _frame: Any) -> None:  # pragma: no cover - signal path
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, _handle_term_signal)
+    if install_sighup:
+        signal.signal(signal.SIGHUP, _handle_term_signal)
+
     log_path = logger.open()
     if log_path is not None:
         logger.log(f"[LOG] Writing full output to {log_path}")
     try:
         return _run_with_lock(cfg, args.command, args.clone, logger, operation)
     finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        if install_sighup and prev_sighup is not None:
+            signal.signal(signal.SIGHUP, prev_sighup)
         logger.close()
 
 

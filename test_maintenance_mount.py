@@ -264,6 +264,70 @@ class MaintenanceMountTests(unittest.TestCase):
                 )
             )
 
+    def test_mount_ntfs_prealloc_and_custom_master_lv_is_managed(self) -> None:
+        fake_uag = type(
+            "FakeUag",
+            (),
+            {"detect_ntfs_driver": staticmethod(lambda: ("ntfs3", "iocharset=utf8,noatime"))},
+        )()
+        rw_cmds: list[list[str]] = []
+        ro_cmds: list[list[str]] = []
+
+        def record_mount(cmds_out: list[list[str]]):
+            def _fn(cmd: list[str], env=None, timeout=None):
+                cmds_out.append(list(cmd))
+                return type("CP", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+            return _fn
+
+        rw_cfg = mm.MaintenanceConfig(
+            vg="vg_raid0",
+            master_lv="lv_game_master",
+            clones=("lv_game_pc1",),
+            master_mount_dir=self.base / "m_rw",
+            clone_mount_root=self.base / "c_rw",
+            state_dir=self.base / "s_rw",
+            lock_file=self.base / "rw.lock",
+            read_only=False,
+        )
+        with (
+            mock.patch.object(mm, "_import_update_all_games", return_value=fake_uag),
+            mock.patch.object(mm.nc, "lookup_user_info", return_value=(1000, 1000, "/home/u")),
+            mock.patch.object(mm.nc, "run_capture", side_effect=record_mount(rw_cmds)),
+        ):
+            mm._mount_ntfs(rw_cfg, "/dev/loop0p1", self.base / "m_rw", self.logger)
+        self.assertIn("prealloc", rw_cmds[0][rw_cmds[0].index("-o") + 1].split(","))
+
+        ro_cfg = mm.MaintenanceConfig(
+            vg="vg_raid0",
+            master_lv="lv_game_master",
+            clones=("lv_game_pc1",),
+            master_mount_dir=self.base / "m_ro",
+            clone_mount_root=self.base / "c_ro",
+            state_dir=self.base / "s_ro",
+            lock_file=self.base / "ro.lock",
+            read_only=True,
+        )
+        with (
+            mock.patch.object(mm, "_import_update_all_games", return_value=fake_uag),
+            mock.patch.object(mm.nc, "lookup_user_info", return_value=(1000, 1000, "/home/u")),
+            mock.patch.object(mm.nc, "run_capture", side_effect=record_mount(ro_cmds)),
+        ):
+            mm._mount_ntfs(ro_cfg, "/dev/loop0p1", self.base / "m_ro", self.logger)
+        self.assertNotIn("prealloc", ro_cmds[0][ro_cmds[0].index("-o") + 1].split(","))
+
+        custom_state = self.base / "custom_state"
+        custom_state.mkdir(parents=True)
+        (custom_state / "master.json").write_text(
+            json.dumps({"version": 1, "target": "master", "vg": "vg_raid0", "lv": "lv_custom"}),
+            encoding="utf-8",
+        )
+        self.assertTrue(
+            mm.is_managed("lv_custom", "vg_raid0", custom_state, master_lv="lv_custom")
+        )
+        self.assertFalse(
+            mm.is_managed("lv_custom", "vg_raid0", custom_state, master_lv="lv_other")
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

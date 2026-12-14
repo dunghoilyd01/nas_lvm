@@ -1163,6 +1163,85 @@ print(f"Mock downloaded {{mode}} {{game_id}} {{pkg}} -> {{ver}}")
         self.assertEqual(meta.get("install_status"), "installed")
         self.assertEqual(find_incomplete_game_dirs(self.root), [])
 
+    def test_api_gzip_concurrent_catalog_and_file_lock_security(self) -> None:
+        import gzip
+        import json
+        import urllib.request
+        from hoyo_nas.api import HoyoApiError
+        from hoyo_nas.engine import FileLock
+
+        # 1. HoyoApiClient._request_json handles gzip response payloads
+        client = HoyoApiClient(retries=1)
+        gz_body = gzip.compress(json.dumps({"retcode": 0, "data": {"ok": True}}).encode("utf-8"))
+
+        class FakeGzResp:
+            headers = {"Content-Encoding": "gzip"}
+
+            def read(self) -> bytes:
+                return gz_body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with patch.object(urllib.request, "urlopen", return_value=FakeGzResp()):
+            res = client._request_json("https://example.invalid/test")
+        self.assertEqual(res, {"ok": True})
+
+        # 2. Concurrent fetch_catalog tolerates getGameConfigs failure cleanly
+        def fake_req(url: str, method: str = "GET", body=None):
+            if "getGameConfigs" in url:
+                raise HoyoApiError("configs transient failure")
+            if "getGames" in url:
+                return {
+                    "games": [
+                        {
+                            "id": "gopR6Cufr3",
+                            "biz": "hk4e_global",
+                            "display": {"name": "Genshin Impact"},
+                        }
+                    ]
+                }
+            if "getGameBranches" in url:
+                return {
+                    "game_branches": [
+                        {
+                            "game": {"id": "gopR6Cufr3"},
+                            "main": {
+                                "branch": "main",
+                                "package_id": "pkg1",
+                                "password": "pwd",
+                                "tag": "5.5.0",
+                            },
+                        }
+                    ]
+                }
+            return {}
+
+        with patch.object(client, "_request_json", side_effect=fake_req):
+            catalog = client.fetch_catalog(["OSREL"])
+        self.assertEqual(len(catalog), 1)
+        self.assertEqual(catalog[0].biz, "hk4e_global")
+        self.assertEqual(catalog[0].main_branch.tag, "5.5.0")
+
+        # 3. FileLock creates lockfile with mode 0600 and rejects symlinks via O_NOFOLLOW
+        lock_root = self.root / "lock_target"
+        lock_root.mkdir()
+        lock = FileLock(lock_root)
+        lock.lock_path = self.root / "hoyo.lock"
+        with lock:
+            self.assertEqual(stat.S_IMODE(lock.lock_path.stat().st_mode), 0o600)
+        lock.lock_path.unlink(missing_ok=True)
+
+        decoy = self.root / "decoy.txt"
+        decoy.write_text("orig", encoding="utf-8")
+        lock.lock_path.symlink_to(decoy)
+        if hasattr(os, "O_NOFOLLOW"):
+            with self.assertRaises(OSError):
+                lock.__enter__()
+
 
 if __name__ == "__main__":
     unittest.main()

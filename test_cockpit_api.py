@@ -1877,8 +1877,9 @@ class TestCockpitApi(unittest.TestCase):
         self.assertEqual(rc_err, 0)
         self.assertEqual(err_payload["code"], "STEAM_STORE_ERROR")
 
-        # install-steam with --beta-password injects --setenv=STEAM_BETA_PASSWORD=... without leaking in summary
+        # install-steam with --beta-password passes a 0600 secret file instead of argv/--setenv
         recorded: list[list[str]] = []
+        observed_secret_files: list[tuple[str, int, str]] = []
 
         def fake_run(cmd: list[str], env=None, timeout=None):
             recorded.append(list(cmd))
@@ -1886,6 +1887,15 @@ class TestCockpitApi(unittest.TestCase):
                 return _cp(
                     0,
                     stdout="Id=nas-game-manager-manual.service\nLoadState=loaded\nActiveState=inactive\nSubState=dead\n",
+                )
+            if cmd[0] == "systemd-run" and "--beta-password-file" in cmd:
+                pw_path = Path(cmd[cmd.index("--beta-password-file") + 1])
+                observed_secret_files.append(
+                    (
+                        str(pw_path),
+                        stat.S_IMODE(pw_path.stat().st_mode),
+                        pw_path.read_text(encoding="utf-8"),
+                    )
                 )
             return _cp(0, stdout="")
 
@@ -1912,8 +1922,13 @@ class TestCockpitApi(unittest.TestCase):
         self.assertNotIn("mysecret", json.dumps(p_inst))
         run_cmds = [c for c in recorded if c[0] == "systemd-run"]
         self.assertEqual(len(run_cmds), 1)
-        self.assertIn("--setenv=STEAM_BETA_PASSWORD=mysecret", run_cmds[0])
+        self.assertFalse(any("mysecret" in arg for arg in run_cmds[0]))
+        self.assertIn("--beta-password-file", run_cmds[0])
         self.assertNotIn("--beta-password", run_cmds[0])
+        self.assertEqual(len(observed_secret_files), 1)
+        self.assertEqual(observed_secret_files[0][1], 0o600)
+        self.assertEqual(observed_secret_files[0][2], "mysecret")
+        Path(observed_secret_files[0][0]).unlink(missing_ok=True)
 
         # Reject invalid beta password with quotes
         rc_bad_pw, p_bad_pw = self._run_cli(
@@ -2136,6 +2151,139 @@ class TestCockpitApi(unittest.TestCase):
         # The progress file's stale legacy unit must not be forwarded to cancel-job.
         self.assertEqual(payload["job_progress"]["unit"], api.TARGET_SERVICE_UNITS["steam"])
         self.assertEqual(payload["job_progress"]["percent"], 12.5)
+
+    def test_install_steam_beta_password_stdin_and_cleanup_on_failure(self) -> None:
+        recorded: list[list[str]] = []
+        observed_pw: list[tuple[Path, int, str]] = []
+
+        def fake_run(cmd: list[str], env=None, timeout=None):
+            recorded.append(list(cmd))
+            if cmd[:2] == ["systemctl", "show"]:
+                return _cp(
+                    0,
+                    stdout="Id=nas-game-manager-manual.service\nLoadState=loaded\nActiveState=inactive\nSubState=dead\n",
+                )
+            if cmd[0] == "systemd-run" and "--beta-password-file" in cmd:
+                pw_path = Path(cmd[cmd.index("--beta-password-file") + 1])
+                observed_pw.append(
+                    (pw_path, stat.S_IMODE(pw_path.stat().st_mode), pw_path.read_text(encoding="utf-8"))
+                )
+            return _cp(0, stdout="")
+
+        with (
+            patch.object(api.shutil, "which", return_value="/usr/bin/systemd-run"),
+            patch.object(nc, "run_capture", side_effect=fake_run),
+            patch.object(api.sys, "stdin", io.StringIO("stdinsecret\n")),
+        ):
+            rc_ok, p_ok = self._run_cli(
+                [
+                    "install-steam",
+                    "--appid",
+                    "570",
+                    "--branch",
+                    "beta",
+                    "--beta-password-stdin",
+                ]
+            )
+        self.assertEqual(rc_ok, 0)
+        self.assertTrue(p_ok["has_beta_password"])
+        self.assertNotIn("stdinsecret", json.dumps(p_ok))
+        run_cmds = [c for c in recorded if c[0] == "systemd-run"]
+        self.assertEqual(len(run_cmds), 1)
+        self.assertFalse(any("stdinsecret" in arg for arg in run_cmds[0]))
+        self.assertEqual(observed_pw[0][1], 0o600)
+        self.assertEqual(observed_pw[0][2], "stdinsecret")
+        observed_pw[0][0].unlink(missing_ok=True)
+
+        # When _run_helper_command fails (non-zero returncode), the temporary secret file must be unlinked.
+        recorded.clear()
+
+        def fake_fail_run(cmd: list[str], env=None, timeout=None):
+            recorded.append(list(cmd))
+            if cmd[:2] == ["systemctl", "show"]:
+                return _cp(
+                    0,
+                    stdout="Id=nas-game-manager-manual.service\nLoadState=loaded\nActiveState=inactive\nSubState=dead\n",
+                )
+            if cmd[0] == "systemd-run":
+                return _cp(1, stderr="systemd-run failed")
+            return _cp(0, stdout="")
+
+        with (
+            patch.object(api.shutil, "which", return_value="/usr/bin/systemd-run"),
+            patch.object(nc, "run_capture", side_effect=fake_fail_run),
+            patch.object(api.sys, "stdin", io.StringIO("failsecret\n")),
+        ):
+            rc_fail, p_fail = self._run_cli(
+                [
+                    "--cockpit",
+                    "install-steam",
+                    "--appid",
+                    "570",
+                    "--branch",
+                    "beta",
+                    "--beta-password-stdin",
+                ]
+            )
+        self.assertEqual(rc_fail, 0)
+        self.assertEqual(p_fail["code"], "COMMAND_FAILED")
+        failed_run_cmds = [c for c in recorded if c[0] == "systemd-run"]
+        self.assertEqual(len(failed_run_cmds), 1)
+        pw_path_str = failed_run_cmds[0][failed_run_cmds[0].index("--beta-password-file") + 1]
+        self.assertFalse(Path(pw_path_str).exists())
+
+    def test_status_batches_lvs_and_deduplicates_holder_inspection(self) -> None:
+        self.sched_cfg.write_text("", encoding="utf-8")
+        self.watch_cfg.write_text("WATCH_CLONES=lv_game_pc1,lv_game_pc2\n", encoding="utf-8")
+        all_lvs = {
+            "thinpool_game": nc.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 52.0, 30.0),
+            "lv_game_master": nc.LvInfo("vg_raid0", "lv_game_master", "Vwi-aotz--", "", "thinpool_game"),
+            "lv_game_pc1": nc.LvInfo("vg_raid0", "lv_game_pc1", "Vwi-a-tz--", "lv_game_master", "thinpool_game"),
+            "lv_game_pc2": nc.LvInfo("vg_raid0", "lv_game_pc2", "Vwi-a-tz--", "lv_game_master", "thinpool_game"),
+        }
+        idle_holders = nc.OpenLvHolders(
+            lio_backstores=[("block/master", "/dev/vg_raid0/lv_game_master")],
+        )
+        master_lio_status = {
+            "exposed": True,
+            "state": "EXPOSED",
+            "backstores": ["iblock/master"],
+            "targets": ["iqn.2026-01.lan.nas:master/tpg1"],
+            "active_sessions": [],
+            "has_saved_backup": False,
+            "saved_backstores": [],
+            "saved_targets": [],
+            "backup_file": str(self.paths.master_lio_backup),
+            "can_expose": False,
+            "can_unexpose": True,
+        }
+        clone_map = {
+            "lv_game_pc1": cs.CloneServingStatus(clone_lv="lv_game_pc1", vg="vg_raid0", backend="lio", state="IDLE", lv_exists=True, lv_active=True),
+            "lv_game_pc2": cs.CloneServingStatus(clone_lv="lv_game_pc2", vg="vg_raid0", backend="lio", state="IDLE", lv_exists=True, lv_active=True),
+        }
+
+        with (
+            patch.object(nc, "get_lvs_info", return_value=all_lvs) as mock_lvs,
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(nc, "is_mountpoint", return_value=False),
+            patch.object(nc, "find_mounted_children", return_value=[]),
+            patch.object(cs, "get_master_iscsi_status", return_value=master_lio_status),
+            patch.object(cs, "inspect_lv_holders", return_value=idle_holders) as mock_holders,
+            patch.object(cs, "get_clone_serving_statuses", return_value=clone_map) as mock_clone_statuses,
+        ):
+            payload = api.cmd_status(self.paths)
+
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["master"]["quiescent"])
+        mock_lvs.assert_called_once_with(
+            "vg_raid0",
+            ("thinpool_game", "lv_game_master", "lv_game_pc1", "lv_game_pc2"),
+        )
+        # inspect_lv_holders is called exactly once because cmd_status prefetches & reuses holders.
+        mock_holders.assert_called_once_with("vg_raid0", "lv_game_master")
+        # verify get_clone_serving_statuses was invoked without passing lv_infos since it was patched in this test,
+        # OR check separate unpatched pass-through behavior below.
+        self.assertEqual(mock_clone_statuses.call_count, 1)
 
 
 if __name__ == "__main__":

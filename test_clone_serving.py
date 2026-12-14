@@ -816,6 +816,108 @@ Target 2: iqn.2026-01.lan.nas-host:game-pc2
             self.assertEqual(len(acl.mapped_luns), 1)
             self.assertEqual(fake_rtslib.saved_count, 2)
 
+    def test_configfs_fast_path_clones_master_and_permission_fail_safe(self) -> None:
+        cfgfs = self.tmp_path / "configfs"
+        fake_dev = self.tmp_path / "dev_links"
+        fake_dev.mkdir()
+        pc1_dev = fake_dev / "lv_game_pc1"
+        master_dev = fake_dev / "lv_game_master"
+        pc1_dev.write_text("", encoding="utf-8")
+        master_dev.write_text("", encoding="utf-8")
+
+        # Create iblock core storage objects + iSCSI TPG LUN symlinks + sessions
+        so_pc1 = cfgfs / "core" / "iblock_0" / "game_pc1"
+        so_pc1.mkdir(parents=True)
+        (so_pc1 / "udev_path").write_text(str(pc1_dev) + "\n", encoding="utf-8")
+
+        so_master = cfgfs / "core" / "iblock_0" / "game_master"
+        so_master.mkdir(parents=True)
+        (so_master / "udev_path").write_text(str(master_dev) + "\n", encoding="utf-8")
+
+        lun_pc1 = cfgfs / "iscsi" / "iqn.2026-01.lan.nas:game-pc1" / "tpgt_1" / "lun" / "lun_0"
+        lun_pc1.mkdir(parents=True)
+        (lun_pc1 / "bs_pc1").symlink_to(so_pc1)
+        acl_pc1 = cfgfs / "iscsi" / "iqn.2026-01.lan.nas:game-pc1" / "tpgt_1" / "acls" / "iqn.1991-05.com.microsoft:pc1"
+        acl_pc1.mkdir(parents=True)
+        (acl_pc1 / "info").write_text("Session State: TARG_SESS_STATE_LOGGED_IN\n", encoding="utf-8")
+
+        lun_master = cfgfs / "iscsi" / "iqn.2026-01.lan.nas:game-master" / "tpgt_1" / "lun" / "lun_0"
+        lun_master.mkdir(parents=True)
+        (lun_master / "bs_master").symlink_to(so_master)
+
+        def fake_ids(path_or_vg: str, lv_name: str | None = None):
+            if lv_name is not None:
+                path_str = str(fake_dev / lv_name)
+            else:
+                path_str = path_or_vg
+            return {f"id:{Path(path_str).name}"}
+
+        lv_map = {
+            "lv_game_pc1": nc.LvInfo("vg_raid0", "lv_game_pc1", "Vwi-aotz--", "lv_game_master", "thinpool_game"),
+            "lv_game_pc2": nc.LvInfo("vg_raid0", "lv_game_pc2", "Vwi-a-tz--", "lv_game_master", "thinpool_game"),
+        }
+
+        with (
+            patch.object(cs.nc, "clone_dev_identities", side_effect=lambda vg, c: fake_ids(vg, c)),
+            patch.object(cs.nc, "canonical_dev_identities", side_effect=fake_ids),
+            patch.object(cs, "_inspect_lio_clones", side_effect=AssertionError("rtslib path should not run")),
+            patch.object(cs, "collect_lio_backups_for_lv", side_effect=AssertionError("rtslib path should not run")),
+        ):
+            detailed = cs._inspect_lio_clones_configfs_detailed(
+                "vg_raid0", ("lv_game_pc1", "lv_game_pc2"), configfs_root=cfgfs
+            )
+            self.assertIsNotNone(detailed)
+            assert detailed is not None
+            sessions, targets, backstores = detailed
+            self.assertEqual(targets["lv_game_pc1"], ["iqn.2026-01.lan.nas:game-pc1/tpg1"])
+            self.assertEqual(backstores["lv_game_pc1"], ["block/game_pc1"])
+            self.assertEqual(len(sessions["lv_game_pc1"]), 1)
+            self.assertEqual(targets["lv_game_pc2"], [])
+
+            q_sessions = cs.query_clone_sessions_lio(
+                "vg_raid0", ("lv_game_pc1", "lv_game_pc2"), configfs_root=cfgfs
+            )
+            self.assertEqual(q_sessions, sessions)
+
+            statuses = cs.get_clone_serving_statuses(
+                "vg_raid0",
+                ("lv_game_pc1", "lv_game_pc2"),
+                configfs_root=cfgfs,
+                lv_infos=lv_map,
+            )
+            self.assertEqual(statuses["lv_game_pc1"].backend, "lio")
+            self.assertEqual(statuses["lv_game_pc1"].state, cs.CLONE_STATE_ACTIVE)
+            self.assertEqual(statuses["lv_game_pc2"].backend, "standalone")
+            self.assertEqual(statuses["lv_game_pc2"].state, cs.CLONE_STATE_IDLE)
+
+            master_status = cs.get_master_iscsi_status(
+                "vg_raid0",
+                "lv_game_master",
+                backup_file=self.tmp_path / "none.json",
+                configfs_root=cfgfs,
+            )
+            self.assertTrue(master_status["exposed"])
+            self.assertEqual(master_status["state"], "EXPOSED")
+            self.assertEqual(master_status["backstores"], ["block/game_master"])
+            self.assertEqual(master_status["targets"], ["iqn.2026-01.lan.nas:game-master/tpg1"])
+
+        # PermissionError inside configfs must fail safe (return None instead of empty sessions)
+        orig_scandir = cs.os.scandir
+
+        def perm_on_iscsi(path):
+            if str(path) == str(cfgfs / "iscsi"):
+                raise PermissionError("EACCES")
+            return orig_scandir(path)
+
+        with (
+            patch.object(cs.nc, "clone_dev_identities", side_effect=lambda vg, c: fake_ids(vg, c)),
+            patch.object(cs.nc, "canonical_dev_identities", side_effect=fake_ids),
+            patch.object(cs.os, "scandir", side_effect=perm_on_iscsi),
+        ):
+            self.assertIsNone(
+                cs._inspect_lio_clones_configfs_detailed("vg_raid0", ("lv_game_pc1",), configfs_root=cfgfs)
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

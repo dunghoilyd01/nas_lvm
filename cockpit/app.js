@@ -16,6 +16,7 @@
         "nas-game-updater-manual.service",
         "nas-game-manager-manual.service",
         "nas-clone-refresh-manual.service",
+        "nas-clone-changes-manual.service",
         "nas-clone-watcher.service",
         "nas-game-updater.service",
     ];
@@ -377,7 +378,11 @@
             err: "message",
             environ: ["PYTHONDONTWRITEBYTECODE=1"],
         };
-        const stdout = await cockpit.spawn(cmd, spawnOpts);
+        const proc = cockpit.spawn(cmd, spawnOpts);
+        if (typeof opts.stdinText === "string" && opts.stdinText.length > 0) {
+            proc.input(opts.stdinText, false);
+        }
+        const stdout = await proc;
         let payload;
         try {
             payload = JSON.parse(stdout);
@@ -3626,6 +3631,9 @@
 
     function closeSteamModifyModal() {
         dom["steam-modify-modal"].hidden = true;
+        if (dom["steam-modify-beta-password"]) {
+            dom["steam-modify-beta-password"].value = "";
+        }
         state.steamModifyApp = null;
         state.steamModifyBranchLoading = false;
         state.steamModifyBranchReqId += 1;
@@ -3677,8 +3685,9 @@
         if (language) {
             args.push("--language", language);
         }
+        const apiOpts = betaPassword ? { stdinText: betaPassword } : undefined;
         if (betaPassword) {
-            args.push("--beta-password", betaPassword);
+            args.push("--beta-password-stdin");
         }
         if (displayName) {
             args.push("--name", displayName);
@@ -3686,7 +3695,7 @@
         if (validate) {
             args.push("--validate");
         }
-        runGameManagerAction(jobLabel, args);
+        runGameManagerAction(jobLabel, args, apiOpts);
     }
 
     function confirmVmPower(action) {
@@ -3792,16 +3801,21 @@
         }
     }
 
-    function runGameManagerAction(label, args) {
-        return runMutatingAction(label, args, (payload) => {
-            state.gamesStale = true;
-            state.steamDlcCache = Object.create(null);
-            state.prevManagerRunning = true;
-            showToast(
-                payload.message || `Started ${payload.unit || "game manager"} asynchronously.`,
-                "ok"
-            );
-        });
+    function runGameManagerAction(label, args, apiOptions) {
+        return runMutatingAction(
+            label,
+            args,
+            (payload) => {
+                state.gamesStale = true;
+                state.steamDlcCache = Object.create(null);
+                state.prevManagerRunning = true;
+                showToast(
+                    payload.message || `Started ${payload.unit || "game manager"} asynchronously.`,
+                    "ok"
+                );
+            },
+            apiOptions
+        );
     }
 
     function confirmInstallSteam(
@@ -3837,8 +3851,9 @@
         if (language) {
             args.push("--language", language);
         }
+        const apiOpts = betaPassword ? { stdinText: betaPassword } : undefined;
         if (betaPassword) {
-            args.push("--beta-password", betaPassword);
+            args.push("--beta-password-stdin");
         }
         if (displayLabel) {
             args.push("--name", displayLabel);
@@ -3854,7 +3869,10 @@
             `Launch asynchronous SteamCMD job for ${label}?\n\nBranch: ${branch}${langLine}${pwLine}\nValidate files: ${validateFlag ? "Yes" : "No"}\nRefresh idle clones afterward: ${refreshAfter ? "Yes" : "No"}`,
             validateFlag ? "Start Validate" : "Start Install",
             () => {
-                runGameManagerAction("Steam Install", args);
+                if (dom["steam-install-beta-password"]) {
+                    dom["steam-install-beta-password"].value = "";
+                }
+                runGameManagerAction("Steam Install", args, apiOpts);
             },
             false
         );
@@ -4664,11 +4682,11 @@
     // Mutating Operations
     // -----------------------------------------------------------------------
 
-    async function runMutatingAction(label, args, onSuccess) {
+    async function runMutatingAction(label, args, onSuccess, apiOptions) {
         state.busyAction = true;
         try {
             renderAll();
-            const payload = await runApi(args, { requireAdmin: true });
+            const payload = await runApi(args, Object.assign({ requireAdmin: true }, apiOptions || {}));
             if (typeof onSuccess === "function") {
                 onSuccess(payload);
             }
@@ -4989,6 +5007,7 @@
             "nas-game-manager-manual.service",
             "nas-game-updater-manual.service",
             "nas-clone-refresh-manual.service",
+            "nas-clone-changes-manual.service",
             "nas-game-updater-vm.service",
             "nas-game-updater-steam.service",
             "nas-game-updater-hoyo.service",

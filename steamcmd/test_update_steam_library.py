@@ -2512,6 +2512,128 @@ class TestSteamLibraryUpdater(unittest.TestCase):
         anon_lines = usl._build_item_runscript_lines(item, "anonymous", validate=False)
         self.assertNotIn("app_license_request 4125930", anon_lines)
 
+    def test_bare_beta_password_redaction_gzip_webapi_and_explicit_language_type(self) -> None:
+        import gzip
+        import json
+
+        app = usl.InstalledApp(
+            appid="730",
+            name="CS2",
+            installdir="CS2",
+            local_buildid="1",
+            state_flags="4",
+            branch="beta",
+            manifest_path=Path("/tmp/appmanifest_730.acf"),
+            had_platform_override=False,
+        )
+        self.assertIsInstance(app.explicit_language, str)
+        self.assertEqual(app.explicit_language, "")
+
+        # Bare beta_password echo (not only "-betapassword <pw>") is redacted in PTY/line relay
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lib_dir = root / "SteamLibrary"
+            steamapps = lib_dir / "steamapps"
+            steamapps.mkdir(parents=True)
+            acf_path = steamapps / "appmanifest_730.acf"
+            acf_path.write_text(
+                '"AppState"\n{\n\t"appid"\t\t"730"\n\t"name"\t\t"CS2"\n'
+                '\t"installdir"\t\t"CS2"\n\t"StateFlags"\t\t"4"\n\t"buildid"\t\t"10"\n}\n',
+                encoding="utf-8",
+            )
+            steamcmd_root = root / "steamcmd_home"
+            (steamcmd_root / "linux32").mkdir(parents=True)
+            (steamcmd_root / "linux32" / "steamcmd").write_text("", encoding="utf-8")
+            (steamcmd_root / "steamapps").symlink_to(steamapps)
+            fake_steamcmd = steamcmd_root / "steamcmd.sh"
+            fake_steamcmd.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "from pathlib import Path\n"
+                f"acf = Path({str(acf_path)!r})\n"
+                "script = Path(sys.argv[2]).read_text(encoding='utf-8')\n"
+                "if 'app_info_print 730' in script:\n"
+                "    print('\"730\"')\n"
+                "    print('{')\n"
+                "    print('  \"common\" { \"name\" \"CS2\" \"type\" \"Game\" }')\n"
+                "    print('  \"depots\" { \"branches\" { \"beta\" { \"buildid\" \"20\" \"pwdrequired\" \"1\" } } }')\n"
+                "    print('}')\n"
+                "if 'app_update 730' in script:\n"
+                "    print('Checking beta password baresecret99 ok')\n"
+                "    acf.write_text(\n"
+                "        '\"AppState\"\\n{\\n\\t\"appid\"\\t\\t\"730\"\\n\\t\"name\"\\t\\t\"CS2\"\\n'\n"
+                "        '\\t\"installdir\"\\t\\t\"CS2\"\\n\\t\"StateFlags\"\\t\\t\"4\"\\n'\n"
+                "        '\\t\"buildid\"\\t\\t\"20\"\\n\\t\"SizeOnDisk\"\\t\\t\"1024\"\\n'\n"
+                "        '\\t\"UserConfig\"\\n\\t{\\n\\t\\t\"BetaKey\"\\t\\t\"beta\"\\n\\t}\\n'\n"
+                "        '\\t\"MountedConfig\"\\n\\t{\\n\\t\\t\"BetaKey\"\\t\\t\"beta\"\\n\\t}\\n}\\n',\n"
+                "        encoding='utf-8',\n"
+                "    )\n"
+                "    print(\"Success! App '730' fully installed.\")\n",
+                encoding="utf-8",
+            )
+            fake_steamcmd.chmod(fake_steamcmd.stat().st_mode | stat.S_IXUSR)
+            import io
+            from contextlib import redirect_stdout
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = usl.main(
+                    [
+                        str(lib_dir),
+                        "--install",
+                        "730",
+                        "--branch",
+                        "beta",
+                        "--beta-password",
+                        "baresecret99",
+                        "--steamcmd",
+                        str(fake_steamcmd),
+                        "--steam-user",
+                        "steamuser",
+                        "--check-method",
+                        "steamcmd",
+                        "--lock-file",
+                        str(root / "l.lock"),
+                    ]
+                )
+            self.assertEqual(rc, usl.EXIT_OK_UPDATED)
+            self.assertNotIn("baresecret99", buf.getvalue())
+
+        # Gzip-compressed fetch_appinfo_via_webapi response
+        raw_payload = json.dumps(
+            {
+                "data": {
+                    "730": {
+                        "common": {"name": "CS2", "type": "Game", "oslist": "windows"},
+                        "config": {"installdir": "CS2"},
+                        "depots": {"branches": {"public": {"buildid": "424242"}}},
+                    }
+                }
+            }
+        ).encode("utf-8")
+        gz_bytes = gzip.compress(raw_payload)
+
+        class FakeGzipResp:
+            headers = {"Content-Encoding": "gzip"}
+
+            def read(self) -> bytes:
+                return gz_bytes
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            self.assertEqual(req.headers.get("Accept-encoding") or req.headers.get("Accept-Encoding"), "gzip")
+            return FakeGzipResp()
+
+        with patch.object(usl.urllib.request, "urlopen", side_effect=fake_urlopen):
+            info = usl.fetch_appinfo_via_webapi("730", "public")
+        assert info is not None
+        self.assertEqual(info.buildid, "424242")
+
 
 if __name__ == "__main__":
     unittest.main()

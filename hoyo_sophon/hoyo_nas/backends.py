@@ -106,6 +106,46 @@ def run_streaming_command(
         raise BackendError(f"Command exited with status {rc}: {shlex.join(cmd)}")
 
 
+_EXDEV_COPY_BUFFER_BYTES = 4 * 1024 * 1024
+_EXDEV_DONTNEED_MIN_BYTES = 4 * 1024 * 1024
+
+
+def _fadvise_dontneed(fd: int) -> None:
+    fadvise = getattr(os, "posix_fadvise", None)
+    fadv_dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+    if callable(fadvise) and fadv_dontneed is not None:
+        try:
+            fadvise(fd, 0, 0, fadv_dontneed)
+        except OSError:
+            pass
+
+
+def _copy_file_cross_fs(src_file: Path, dst_tmp: Path) -> None:
+    """Copy a regular file across filesystems using a 4 MiB buffer and FADV_DONTNEED."""
+    total_written = 0
+    with src_file.open("rb") as src_fp:
+        fadvise = getattr(os, "posix_fadvise", None)
+        fadv_seq = getattr(os, "POSIX_FADV_SEQUENTIAL", None)
+        if callable(fadvise) and fadv_seq is not None:
+            try:
+                fadvise(src_fp.fileno(), 0, 0, fadv_seq)
+            except OSError:
+                pass
+        with dst_tmp.open("wb") as dst_fp:
+            while True:
+                chunk = src_fp.read(_EXDEV_COPY_BUFFER_BYTES)
+                if not chunk:
+                    break
+                dst_fp.write(chunk)
+                total_written += len(chunk)
+            if total_written >= _EXDEV_DONTNEED_MIN_BYTES:
+                dst_fp.flush()
+                _fadvise_dontneed(dst_fp.fileno())
+        if total_written >= _EXDEV_DONTNEED_MIN_BYTES:
+            _fadvise_dontneed(src_fp.fileno())
+    shutil.copystat(src_file, dst_tmp)
+
+
 def overlay_directory_atomic(src_dir: Path, dst_dir: Path, log_cb: LogCallback) -> None:
     """Move/overlay all staged files from src_dir into dst_dir, using os.replace when possible."""
     for root, dirs, files in os.walk(src_dir):
@@ -114,9 +154,18 @@ def overlay_directory_atomic(src_dir: Path, dst_dir: Path, log_cb: LogCallback) 
         target_root.mkdir(parents=True, exist_ok=True)
         for d in dirs:
             (target_root / d).mkdir(parents=True, exist_ok=True)
+        # Sort files in ascending inode order to minimize HDD seeks during overlay/copy.
+        ordered_files: list[tuple[int, str]] = []
         for fname in files:
             if rel_root == Path(".") and fname in ("deletefiles.txt", "hdifffiles.txt"):
                 continue
+            try:
+                ino = os.lstat(os.path.join(root, fname)).st_ino
+            except OSError:
+                ino = 0
+            ordered_files.append((ino, fname))
+        ordered_files.sort(key=lambda item: item[0])
+        for _ino, fname in ordered_files:
             src_file = Path(root) / fname
             dst_file = target_root / fname
             try:
@@ -127,7 +176,7 @@ def overlay_directory_atomic(src_dir: Path, dst_dir: Path, log_cb: LogCallback) 
                 # Cross-filesystem atomic fallback via sibling temp file
                 dst_tmp = dst_file.with_name(f".{dst_file.name}.nas_tmp")
                 try:
-                    shutil.copy2(src_file, dst_tmp)
+                    _copy_file_cross_fs(src_file, dst_tmp)
                     os.replace(dst_tmp, dst_file)
                 except Exception:
                     dst_tmp.unlink(missing_ok=True)

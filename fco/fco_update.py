@@ -78,11 +78,16 @@ CLICK_VERIFY_SIZE = (420, 80)   # Pixel area around the button compared before/a
 TITLE_BAR_CLICK_OFFSET = 12     # Pixels below the window top used for the activation click
 MOUSE_PRESS_SECONDS = 0.08      # Hold time between mouse-down and mouse-up (zero-length clicks get dropped)
 
-# The "Update app selected" bar spans the bottom of the updater window. Its height is
-# derived from the window width (~9%) because the template crop alone can false-positive.
-BUTTON_BAR_WIDTH_RATIO = 0.09
-BUTTON_BAR_MIN_HEIGHT = 36
-BUTTON_BAR_MAX_HEIGHT_RATIO = 0.25
+# The "Update app selected" bar is the bottom ~13% of the updater window (measured at
+# several window sizes). It is derived from the window geometry, never from the template,
+# because a mis-cropped template must not be able to drag the click target upwards.
+BUTTON_BAR_HEIGHT_RATIO = 0.14
+BUTTON_BAR_MIN_HEIGHT = 28
+BUTTON_BAR_MAX_HEIGHT = 96
+
+# Reaction check area: the status column and the action bar, excluding the animated logo
+VERIFY_REGION_LEFT_RATIO = 0.40
+VERIFY_REGION_TOP_RATIO = 0.35
 
 # WM_* mouse messages posted straight to the updater window (input-queue bypass)
 WM_MOUSEMOVE = 0x0200
@@ -311,6 +316,7 @@ class _POINT(ctypes.Structure):
 
 _USER32 = None
 _BAR_FALLBACK_WARNED = False
+_TEMPLATE_SIZE_WARNED = False
 
 
 def _user32():
@@ -525,20 +531,55 @@ def _button_region(center) -> tuple[int, int, int, int]:
     return (cx - width // 2, cy - height // 2, width, height)
 
 
-def _region_signature(center) -> bytes | None:
-    """Snapshot the button area so before/after screenshots can prove the click was handled."""
+def _verify_region(hwnd, scale: tuple[float, float]) -> tuple[int, int, int, int] | None:
+    """Region used to detect a reaction: the status column + action bar of the window.
+
+    The animated logo on the left is deliberately excluded so a spinner cannot pass for a
+    successful click, while the game status text ('Pending' -> 'Downloading') is included.
+    """
+    rect = _window_rect(hwnd)
+    if not rect:
+        return None
+    left, top, right, bottom = rect
+    width, height = right - left, bottom - top
+    if width < 160 or height < 120:
+        return None
+    region_left = left + int(width * VERIFY_REGION_LEFT_RATIO)
+    region_top = top + int(height * VERIFY_REGION_TOP_RATIO)
+    return (
+        max(0, int(region_left / scale[0])),
+        max(0, int(region_top / scale[1])),
+        max(1, int((right - region_left) / scale[0])),
+        max(1, int((bottom - region_top) / scale[1])),
+    )
+
+
+def _snapshot(region) -> bytes | None:
+    """Raw pixels of a screenshot region (None when it cannot be captured)."""
+    if not region:
+        return None
     try:
-        image = pyautogui.screenshot(region=_button_region(center))
-        return image.tobytes()
+        return pyautogui.screenshot(region=tuple(region)).tobytes()
     except Exception:
         return None
 
 
-def _button_reacted(btn, before: bytes | None) -> bool:
-    """True when the button area changed (or the completion screen appeared) after a click."""
+def _region_signature(center) -> bytes | None:
+    """Snapshot the button area so before/after screenshots can prove the click was handled."""
+    return _snapshot(_button_region(center))
+
+
+def _reaction_region(hwnd, scale: tuple[float, float], btn):
+    """Pick the area whose pixels must change when the update button is pressed."""
+    region = _verify_region(hwnd, scale)
+    return region if region else _button_region(btn)
+
+
+def _button_reacted(region, before: bytes | None) -> bool:
+    """True when the watched area changed (or the completion screen appeared) after a click."""
     if find_center("msg_congrats.png"):
         return True
-    after = _region_signature(btn)
+    after = _snapshot(region)
     return before is not None and after is not None and after != before
 
 
@@ -555,11 +596,10 @@ def _point_in_region(point, region) -> bool:
 def resolve_update_button(hwnd, scale: tuple[float, float]):
     """Return the screenshot-space point of the 'Update app selected' bar.
 
-    A full-screen match of `btn_update.png` can land on a false positive (the crop is
-    mostly flat dark pixels and the updater window is mostly flat dark pixels too), which
-    is how clicks ended up in the middle of the window instead of on the button. Matching
-    is therefore restricted to the bottom action bar of the updater window, and the bar
-    centre is used when the template does not match there.
+    A full-screen match of `btn_update.png` can land on a false positive, and whenever the
+    template is bigger than the action bar (e.g. it is actually a crop of the whole window)
+    its size must not influence the target. The bar is therefore derived from the updater
+    window's rectangle; the template is only allowed to refine the X position inside it.
     """
     rect = _window_rect(hwnd)
     if not rect:
@@ -572,18 +612,29 @@ def resolve_update_button(hwnd, scale: tuple[float, float]):
 
     bar_height = max(
         BUTTON_BAR_MIN_HEIGHT,
-        min(int(width * BUTTON_BAR_WIDTH_RATIO), int(height * BUTTON_BAR_MAX_HEIGHT_RATIO)),
+        min(int(height * BUTTON_BAR_HEIGHT_RATIO), BUTTON_BAR_MAX_HEIGHT),
     )
+    bar_center = (left + width // 2, bottom - bar_height // 2)
+
     # pyautogui template coordinates live in screenshot pixels; window rect lives in click pixels
+    bar_width_shot = max(1, int(width / scale[0]))
     bar_height_shot = max(1, int(bar_height / scale[1]))
     template = _template_size("btn_update.png")
-    if template and template[1] > bar_height_shot:
-        # The search region must be at least as tall as the needle or OpenCV refuses to match
-        bar_height_shot = template[1]
+    if template and (template[0] > bar_width_shot or template[1] > bar_height_shot):
+        global _TEMPLATE_SIZE_WARNED
+        if not _TEMPLATE_SIZE_WARNED:
+            _TEMPLATE_SIZE_WARNED = True
+            print(
+                f"[!] Template 'btn_update.png' is {template[0]}x{template[1]} px, larger than the "
+                f"{bar_width_shot}x{bar_height_shot} px action bar - it is not a crop of the button. "
+                "Using the bar centre; re-crop btn_update.png to just the button to enable matching."
+            )
+        return (int(round(bar_center[0] / scale[0])), int(round(bar_center[1] / scale[1])))
+
     bar_region = (
         max(0, int(left / scale[0])),
         max(0, int(bottom / scale[1]) - bar_height_shot),
-        max(1, int(width / scale[0])),
+        bar_width_shot,
         bar_height_shot,
     )
     match = find_center("btn_update.png", confidence=IMAGE_CONFIDENCE, region=bar_region)
@@ -597,10 +648,7 @@ def resolve_update_button(hwnd, scale: tuple[float, float]):
             f"[*] 'btn_update.png' did not match inside the action bar (region {bar_region}); "
             "clicking the bar centre instead."
         )
-
-    bar_center_x = left + width // 2
-    bar_center_y = bottom - int(bar_height_shot * scale[1]) // 2
-    return (int(round(bar_center_x / scale[0])), int(round(bar_center_y / scale[1])))
+    return (int(round(bar_center[0] / scale[0])), int(round(bar_center[1] / scale[1])))
 
 
 def click_update_button(max_attempts: int = CLICK_ATTEMPTS) -> bool:
@@ -627,9 +675,10 @@ def click_update_button(max_attempts: int = CLICK_ATTEMPTS) -> bool:
         # Hover the button first so the "before" snapshot already includes hover styling;
         # otherwise the mere mouse move would look like a successful press.
         point = _to_click_point(btn, scale)
+        region = _reaction_region(hwnd, scale, btn)
         pyautogui.moveTo(point[0], point[1])
         time.sleep(0.3)
-        before = _region_signature(btn)
+        before = _snapshot(region)
         # A real click holds the button down briefly; zero-length synthetic clicks are
         # dropped by some Chromium/Qt based updater UIs.
         pyautogui.mouseDown()
@@ -637,13 +686,13 @@ def click_update_button(max_attempts: int = CLICK_ATTEMPTS) -> bool:
         pyautogui.mouseUp()
         time.sleep(CLICK_SETTLE_SECONDS)
 
-        if _button_reacted(btn, before):
+        if _button_reacted(region, before):
             return True
 
         # Fallback: post the click as window messages so it does not depend on focus/input queue
         if _post_button_click(hwnd, point):
             time.sleep(CLICK_SETTLE_SECONDS)
-            if _button_reacted(btn, before):
+            if _button_reacted(region, before):
                 print("[*] 'Update app selected' accepted a direct window-message click.")
                 return True
 

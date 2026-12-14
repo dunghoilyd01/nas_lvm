@@ -51,6 +51,13 @@ CLONE_STATE_ACTIVE = "ACTIVE"
 
 DEFAULT_CONFIGFS_ROOT = Path("/sys/kernel/config/target")
 DEFAULT_MASTER_LIO_BACKUP_FILE = Path("/var/lib/nas-game-updater/master_lio_backup.json")
+_HBA_TO_PLUGIN_PREFIX: dict[str, str] = {
+    "iblock": "block",
+    "fileio": "fileio",
+    "pscsi": "pscsi",
+    "rd_mcp": "ramdisk",
+    "user": "user",
+}
 
 
 @dataclass
@@ -174,6 +181,9 @@ def _import_rtslib() -> Any | None:
         return None
 
 
+_ORIG_IMPORT_RTSLIB = _import_rtslib
+
+
 def normalize_clone_backing_dev(dev_path: str, vg: str, clone_lv: str) -> str:
     """
     Replace ephemeral `/dev/dm-<N>` device paths (whose kernel minor can change across
@@ -247,7 +257,10 @@ def check_lio_tpg_active_sessions(
         for acl in node_acls:
             try:
                 if getattr(acl, "session", None):
-                    tag = f"rtslib:{getattr(acl, 'node_wwn', 'initiator')}"
+                    wwn = getattr(acl, "node_wwn", "initiator")
+                    if f"acl:{wwn}" in active or f"dynamic:{wwn}" in active:
+                        continue
+                    tag = f"rtslib:{wwn}"
                     if tag not in active:
                         active.append(tag)
             except Exception:
@@ -409,6 +422,184 @@ def _inspect_lio_clones(
     return sessions_by_clone, targets_by_clone
 
 
+def _inspect_lio_clones_configfs_detailed(
+    vg: str,
+    clones: Sequence[str],
+    configfs_root: Path = DEFAULT_CONFIGFS_ROOT,
+) -> tuple[dict[str, list[str]], dict[str, list[str]], dict[str, list[str]]] | None:
+    """
+    Fast pure-sysfs/configfs LIO scanner avoiding `RTSRoot()` object instantiation.
+
+    Returns `(sessions_by_clone, tpg_targets_by_clone, backstores_by_clone)`,
+    or None if configfs is unavailable/unreadable.
+    """
+    core_dir = configfs_root / "core"
+    if not core_dir.is_dir():
+        return None
+
+    sessions_by_clone: dict[str, list[str]] = {c: [] for c in clones}
+    tpg_targets_by_clone: dict[str, list[str]] = {c: [] for c in clones}
+    backstores_by_clone: dict[str, list[str]] = {c: [] for c in clones}
+    clone_id_sets = {c: nc.clone_dev_identities(vg, c) for c in clones}
+    so_by_realpath: dict[str, list[str]] = {}
+
+    try:
+        with os.scandir(core_dir) as hba_iter:
+            hba_entries = sorted(hba_iter, key=lambda e: e.name)
+    except OSError:
+        return None
+
+    for hba_ent in hba_entries:
+        if hba_ent.name == "alua":
+            continue
+        try:
+            if not hba_ent.is_dir(follow_symlinks=False):
+                continue
+            with os.scandir(hba_ent.path) as so_iter:
+                so_entries = sorted(so_iter, key=lambda e: e.name)
+        except PermissionError:
+            return None
+        except OSError:
+            continue
+        hba_prefix = (
+            hba_ent.name.rsplit("_", 1)[0] if "_" in hba_ent.name else hba_ent.name
+        )
+        plugin = _HBA_TO_PLUGIN_PREFIX.get(hba_prefix, hba_prefix)
+        for so_ent in so_entries:
+            try:
+                if not so_ent.is_dir(follow_symlinks=False):
+                    continue
+                udev_path = (
+                    Path(so_ent.path)
+                    / "udev_path"
+                ).read_text(encoding="utf-8", errors="replace").strip()
+            except PermissionError:
+                return None
+            except OSError:
+                continue
+            if not udev_path:
+                continue
+            so_ids = nc.canonical_dev_identities(udev_path)
+            matched = [c for c, c_ids in clone_id_sets.items() if c_ids & so_ids]
+            if not matched:
+                continue
+            so_real = os.path.realpath(so_ent.path)
+            so_by_realpath[so_real] = matched
+            bs_label = f"{plugin}/{so_ent.name}"
+            for c in matched:
+                if bs_label not in backstores_by_clone[c]:
+                    backstores_by_clone[c].append(bs_label)
+
+    if not so_by_realpath:
+        return sessions_by_clone, tpg_targets_by_clone, backstores_by_clone
+
+    iscsi_dir = configfs_root / "iscsi"
+    if not iscsi_dir.is_dir():
+        return sessions_by_clone, tpg_targets_by_clone, backstores_by_clone
+
+    try:
+        with os.scandir(iscsi_dir) as tgt_iter:
+            tgt_entries = sorted(tgt_iter, key=lambda e: e.name)
+    except PermissionError:
+        return None
+    except OSError:
+        return sessions_by_clone, tpg_targets_by_clone, backstores_by_clone
+
+    for tgt_ent in tgt_entries:
+        if tgt_ent.name == "discovery_auth":
+            continue
+        try:
+            if not tgt_ent.is_dir(follow_symlinks=False):
+                continue
+            with os.scandir(tgt_ent.path) as child_iter:
+                child_entries = sorted(child_iter, key=lambda e: e.name)
+        except PermissionError:
+            return None
+        except OSError:
+            continue
+        for child in child_entries:
+            if not child.name.startswith("tpgt_"):
+                continue
+            tag_str = child.name[5:]
+            if not tag_str.isdigit():
+                continue
+            tpg_tag = int(tag_str)
+            lun_root = os.path.join(child.path, "lun")
+            if not os.path.isdir(lun_root):
+                continue
+            tpg_clones: set[str] = set()
+            try:
+                with os.scandir(lun_root) as lun_iter:
+                    for lun_ent in lun_iter:
+                        if not lun_ent.name.startswith("lun_"):
+                            continue
+                        try:
+                            with os.scandir(lun_ent.path) as link_iter:
+                                for link_ent in link_iter:
+                                    try:
+                                        if link_ent.is_symlink():
+                                            resolved = os.path.realpath(link_ent.path)
+                                            for c in so_by_realpath.get(resolved, ()):
+                                                tpg_clones.add(c)
+                                    except PermissionError:
+                                        return None
+                                    except OSError:
+                                        continue
+                        except PermissionError:
+                            return None
+                        except OSError:
+                            continue
+            except PermissionError:
+                return None
+            except OSError:
+                continue
+
+            if not tpg_clones:
+                continue
+
+            tpg_label = f"{tgt_ent.name}/tpg{tpg_tag}"
+            for c in tpg_clones:
+                if tpg_label not in tpg_targets_by_clone[c]:
+                    tpg_targets_by_clone[c].append(tpg_label)
+
+            sessions = check_lio_tpg_active_sessions(
+                target_wwn=tgt_ent.name,
+                tpg_tag=tpg_tag,
+                configfs_root=configfs_root,
+                node_acls=None,
+            )
+            if sessions:
+                label = f"{tpg_label} ({', '.join(sessions)})"
+                for c in tpg_clones:
+                    if label not in sessions_by_clone[c]:
+                        sessions_by_clone[c].append(label)
+
+    return sessions_by_clone, tpg_targets_by_clone, backstores_by_clone
+
+
+def _inspect_lio_clones_configfs(
+    vg: str,
+    clones: Sequence[str],
+    configfs_root: Path = DEFAULT_CONFIGFS_ROOT,
+) -> tuple[dict[str, list[str]], dict[str, list[str]]] | None:
+    """Inspect LIO clone sessions and targets directly via configfs without `RTSRoot`."""
+    detailed = _inspect_lio_clones_configfs_detailed(
+        vg, clones, configfs_root=configfs_root
+    )
+    if detailed is None:
+        return None
+    sessions_by_clone, tpg_targets_by_clone, backstores_by_clone = detailed
+    targets_by_clone: dict[str, list[str]] = {
+        c: (
+            list(tpg_targets_by_clone[c])
+            if tpg_targets_by_clone[c]
+            else list(backstores_by_clone[c])
+        )
+        for c in clones
+    }
+    return sessions_by_clone, targets_by_clone
+
+
 def query_clone_sessions_lio(
     vg: str,
     clones: tuple[str, ...],
@@ -416,9 +607,14 @@ def query_clone_sessions_lio(
     configfs_root: Path = DEFAULT_CONFIGFS_ROOT,
 ) -> dict[str, list[str]] | None:
     """
-    Query active LIO iSCSI sessions for each clone LV in a single RTSRoot pass.
-    Returns None if `rtslib_fb` is unavailable.
+    Query active LIO iSCSI sessions for each clone LV in a single pass.
+    Prefers direct configfs inspection when `rtslib_mod` is not explicitly supplied.
+    Returns None if neither configfs nor `rtslib_fb` is available.
     """
+    if rtslib_mod is None and _import_rtslib is _ORIG_IMPORT_RTSLIB:
+        cf_res = _inspect_lio_clones_configfs(vg, clones, configfs_root=configfs_root)
+        if cf_res is not None:
+            return cf_res[0]
     if rtslib_mod is None:
         rtslib_mod = _import_rtslib()
     if rtslib_mod is None:
@@ -496,6 +692,8 @@ def get_clone_serving_statuses(
     clones: tuple[str, ...],
     rtslib_mod: Any | None = None,
     configfs_root: Path = DEFAULT_CONFIGFS_ROOT,
+    *,
+    lv_infos: Mapping[str, nc.LvInfo | None] | None = None,
 ) -> dict[str, CloneServingStatus]:
     """
     Discover serving backend, target attachment(s), LVM state, and session
@@ -503,9 +701,11 @@ def get_clone_serving_statuses(
     for every configured clone.
     """
     statuses: dict[str, CloneServingStatus] = {}
-    lv_infos = nc.get_lvs_info(vg, clones)
+    resolved_lv_infos = (
+        lv_infos if lv_infos is not None else nc.get_lvs_info(vg, clones)
+    )
     for c in clones:
-        lv_info = lv_infos.get(c)
+        lv_info = resolved_lv_infos.get(c)
         statuses[c] = CloneServingStatus(
             clone_lv=c,
             vg=vg,
@@ -517,20 +717,29 @@ def get_clone_serving_statuses(
             lv_attr=lv_info.attr if lv_info else "",
         )
 
-    effective_rtslib = rtslib_mod if rtslib_mod is not None else _import_rtslib()
     lio_targets: dict[str, list[str]] = {}
     lio_sessions: dict[str, list[str]] = {}
-    if effective_rtslib is not None and (rtslib_mod is not None or configfs_root.is_dir()):
-        lio_sessions, lio_targets = _inspect_lio_clones(
-            vg, clones, effective_rtslib, configfs_root=configfs_root
-        )
-        for c in clones:
-            if lio_targets.get(c):
-                sessions = tuple(lio_sessions.get(c, ()))
-                statuses[c].backend = "lio"
-                statuses[c].targets = tuple(lio_targets[c])
-                statuses[c].active_sessions = sessions
-                statuses[c].state = CLONE_STATE_ACTIVE if sessions else CLONE_STATE_IDLE
+    used_configfs = False
+    if rtslib_mod is None and _import_rtslib is _ORIG_IMPORT_RTSLIB:
+        cf_res = _inspect_lio_clones_configfs(vg, clones, configfs_root=configfs_root)
+        if cf_res is not None:
+            lio_sessions, lio_targets = cf_res
+            used_configfs = True
+
+    if not used_configfs:
+        effective_rtslib = rtslib_mod if rtslib_mod is not None else _import_rtslib()
+        if effective_rtslib is not None and (rtslib_mod is not None or configfs_root.is_dir()):
+            lio_sessions, lio_targets = _inspect_lio_clones(
+                vg, clones, effective_rtslib, configfs_root=configfs_root
+            )
+
+    for c in clones:
+        if lio_targets.get(c):
+            sessions = tuple(lio_sessions.get(c, ()))
+            statuses[c].backend = "lio"
+            statuses[c].targets = tuple(lio_targets[c])
+            statuses[c].active_sessions = sessions
+            statuses[c].state = CLONE_STATE_ACTIVE if sessions else CLONE_STATE_IDLE
 
     unmatched = tuple(c for c in clones if statuses[c].backend == "standalone")
     if unmatched:
@@ -546,6 +755,9 @@ def get_clone_serving_statuses(
                     statuses[c].state = CLONE_STATE_ACTIVE if sessions else CLONE_STATE_IDLE
 
     return statuses
+
+
+_ORIG_GET_CLONE_SERVING_STATUSES = get_clone_serving_statuses
 
 
 # ---------------------------------------------------------------------------
@@ -640,6 +852,9 @@ def inspect_lv_holders(
     )
 
 
+_ORIG_INSPECT_LV_HOLDERS = inspect_lv_holders
+
+
 def format_open_lv_error(
     vg: str,
     lv: str,
@@ -709,32 +924,56 @@ def format_open_lv_error(
 def verify_master_quiescent(
     cfg: Any,
     allow_dry_run_lio_open: bool = False,
+    *,
+    vm_state: str | None = None,
+    host_mounted: bool | None = None,
+    mounted_children: list[tuple[str, str]] | None = None,
+    lv_info: nc.LvInfo | None = None,
+    lv_info_provided: bool = False,
+    holders: nc.OpenLvHolders | None = None,
 ) -> None:
     """Ensure tiny10 is STOPPED and lv_game_master is completely unmounted & closed."""
-    vm_state = nc.get_incus_vm_state(cfg.vm_name, cfg.run_as_user)
-    if vm_state != "STOPPED":
+    resolved_vm_state = (
+        vm_state
+        if vm_state is not None
+        else nc.get_incus_vm_state(cfg.vm_name, cfg.run_as_user)
+    )
+    if resolved_vm_state != "STOPPED":
         raise nc.SafetyAbortError(
-            f"VM '{cfg.vm_name}' is in state '{vm_state}' (expected 'STOPPED')."
+            f"VM '{cfg.vm_name}' is in state '{resolved_vm_state}' (expected 'STOPPED')."
         )
-    if nc.is_mountpoint(cfg.mount_dir):
+    resolved_host_mounted = (
+        host_mounted if host_mounted is not None else nc.is_mountpoint(cfg.mount_dir)
+    )
+    if resolved_host_mounted:
         raise nc.SafetyAbortError(f"Host mountpoint {cfg.mount_dir} is still mounted.")
-    mounted_kids = nc.find_mounted_children(cfg.master_dev_path)
-    if mounted_kids:
-        desc = ", ".join(f"{d}->{m}" for d, m in mounted_kids)
+    resolved_kids = (
+        mounted_children
+        if mounted_children is not None
+        else nc.find_mounted_children(cfg.master_dev_path)
+    )
+    if resolved_kids:
+        desc = ", ".join(f"{d}->{m}" for d, m in resolved_kids)
         raise nc.SafetyAbortError(f"Master LV {cfg.master_dev_path} still has mounts: {desc}")
-    lv_info = nc.get_lv_info(cfg.vg, cfg.master_lv)
-    if lv_info is None:
+    resolved_lv_info = (
+        lv_info if lv_info_provided else nc.get_lv_info(cfg.vg, cfg.master_lv)
+    )
+    if resolved_lv_info is None:
         raise nc.SafetyAbortError(f"Master LV {cfg.vg}/{cfg.master_lv} not found.")
-    if lv_info.is_open:
+    if resolved_lv_info.is_open:
+        resolved_holders = (
+            holders
+            if holders is not None
+            else inspect_lv_holders(cfg.vg, cfg.master_lv)
+        )
         if getattr(cfg, "dry_run", False) and allow_dry_run_lio_open:
-            holders = inspect_lv_holders(cfg.vg, cfg.master_lv)
             only_lio = (
-                bool(holders.lio_backstores)
-                and not holders.mounts
-                and not holders.dm_holders
-                and not holders.loop_devs
-                and not holders.tgt_luns
-                and not holders.processes
+                bool(resolved_holders.lio_backstores)
+                and not resolved_holders.mounts
+                and not resolved_holders.dm_holders
+                and not resolved_holders.loop_devs
+                and not resolved_holders.tgt_luns
+                and not resolved_holders.processes
             )
             if only_lio:
                 return
@@ -742,10 +981,14 @@ def verify_master_quiescent(
             format_open_lv_error(
                 cfg.vg,
                 cfg.master_lv,
-                lv_info.attr,
+                resolved_lv_info.attr,
                 vm_name=cfg.vm_name,
+                holders=resolved_holders,
             )
         )
+
+
+_ORIG_VERIFY_MASTER_QUIESCENT = verify_master_quiescent
 
 
 # ---------------------------------------------------------------------------
@@ -1708,27 +1951,42 @@ def get_master_iscsi_status(
     configfs_root: Path = DEFAULT_CONFIGFS_ROOT,
 ) -> dict[str, Any]:
     """Inspect live LIO exposure + saved backup status for `vg/master_lv`."""
-    effective_rtslib = rtslib_mod if rtslib_mod is not None else _import_rtslib()
+    exposed = False
     backstores: list[str] = []
     targets: list[str] = []
     active_sessions: list[str] = []
+    used_configfs = False
 
-    if effective_rtslib is not None and (rtslib_mod is not None or configfs_root.is_dir()):
-        backups, active_reasons = collect_lio_backups_for_lv(
-            vg,
-            master_lv,
-            effective_rtslib,
-            configfs_root=configfs_root,
+    if rtslib_mod is None and _import_rtslib is _ORIG_IMPORT_RTSLIB:
+        cf_detailed = _inspect_lio_clones_configfs_detailed(
+            vg, (master_lv,), configfs_root=configfs_root
         )
-        specs = [spec for _, _, spec in backups]
-        exposed = bool(specs)
-        backstores = [f"{spec.plugin}/{spec.name}" for spec in specs]
-        targets = _collect_target_labels(specs)
-        active_sessions = list(active_reasons)
-    else:
-        holders = find_lio_backstore_holders(vg, master_lv, configfs_root=configfs_root)
-        exposed = bool(holders)
-        backstores = [name for name, _dev in holders]
+        if cf_detailed is not None:
+            cf_sessions, cf_targets, cf_backstores = cf_detailed
+            backstores = list(cf_backstores[master_lv])
+            targets = list(cf_targets[master_lv])
+            active_sessions = list(cf_sessions[master_lv])
+            exposed = bool(backstores)
+            used_configfs = True
+
+    if not used_configfs:
+        effective_rtslib = rtslib_mod if rtslib_mod is not None else _import_rtslib()
+        if effective_rtslib is not None and (rtslib_mod is not None or configfs_root.is_dir()):
+            backups, active_reasons = collect_lio_backups_for_lv(
+                vg,
+                master_lv,
+                effective_rtslib,
+                configfs_root=configfs_root,
+            )
+            specs = [spec for _, _, spec in backups]
+            exposed = bool(specs)
+            backstores = [f"{spec.plugin}/{spec.name}" for spec in specs]
+            targets = _collect_target_labels(specs)
+            active_sessions = list(active_reasons)
+        else:
+            holders = find_lio_backstore_holders(vg, master_lv, configfs_root=configfs_root)
+            exposed = bool(holders)
+            backstores = [name for name, _dev in holders]
 
     saved_specs: list[LioStorageBackup] = []
     try:

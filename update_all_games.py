@@ -101,6 +101,7 @@ class OrchestratorConfig:
     refresh_on_partial_error: bool = True
     dry_run: bool = False
     python_bin: str = field(default_factory=lambda: sys.executable or "/usr/bin/python3")
+    maintenance_state_dir: Path | None = None
 
     @property
     def master_dev_path(self) -> str:
@@ -410,6 +411,8 @@ class MasterVolumeMount:
             opts = f"{access_mode},uid={uid},gid={gid},dmask=002,fmask=113"
             if extra_opt:
                 opts = f"{opts},{extra_opt}"
+            if fs_driver == "ntfs3" and not self.read_only and "prealloc" not in opts.split(","):
+                opts = f"{opts},prealloc"
 
             self.logger.log(
                 f"[MOUNT] Mounting {self.target_dev} -> {self.cfg.mount_dir} "
@@ -1026,6 +1029,19 @@ def _orchestrate_inner(cfg: OrchestratorConfig, logger: nc.RunLogger, start_ts: 
 
     # Global pre-flight checks
     try:
+        if not cfg.dry_run and (cfg.run_hoyo or cfg.run_steam or cfg.run_fco):
+            import maintenance_mount as mm
+
+            if mm.is_managed(
+                mm.MASTER_TARGET,
+                cfg.vg,
+                cfg.maintenance_state_dir,
+                master_lv=cfg.master_lv,
+            ):
+                raise nc.SafetyAbortError(
+                    f"Master volume {cfg.vg}/{cfg.master_lv} is maintenance-mounted on the host. "
+                    "Unmount the maintenance mount before running game updates."
+                )
         nc.check_thinpool_headroom(cfg, logger)
         vm_state = nc.get_incus_vm_state(cfg.vm_name, cfg.run_as_user)
         logger.log(f"[PREFLIGHT] Incus VM '{cfg.vm_name}' state: {vm_state}")

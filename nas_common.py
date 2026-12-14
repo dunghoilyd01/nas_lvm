@@ -1110,6 +1110,9 @@ def resolve_default_run_as(
         return "root"
 
 
+_SENSITIVE_ENV_KEY_TOKENS = ("PASSWORD", "SECRET", "TOKEN", "PASSWD")
+
+
 def build_user_command(
     cmd: list[str],
     run_as_user: str,
@@ -1118,6 +1121,9 @@ def build_user_command(
     """
     Wrap `cmd` to execute as `run_as_user` with clean HOME/USER/PATH and full
     supplementary groups (such as `incus-admin`) when currently running as root.
+    Sensitive environment variables (passwords, secrets, tokens) are passed via
+    `runuser -w` + process environment rather than CLI argv so they never appear
+    in `/proc/<pid>/cmdline`.
     """
     base_env = build_base_env()
     if os.geteuid() == 0 and run_as_user and run_as_user != "root":
@@ -1132,10 +1138,19 @@ def build_user_command(
             val = os.environ.get(passthrough)
             if val:
                 env_pairs.append(f"{passthrough}={val}")
+        secret_keys: list[str] = []
         if extra_env:
             for k, v in extra_env.items():
-                env_pairs.append(f"{k}={v}")
-        wrapped = ["runuser", "-u", run_as_user, "--", "env", *env_pairs, *cmd]
+                upper_k = str(k).upper()
+                if any(tok in upper_k for tok in _SENSITIVE_ENV_KEY_TOKENS):
+                    base_env[k] = v
+                    secret_keys.append(k)
+                else:
+                    env_pairs.append(f"{k}={v}")
+        runuser_args = ["runuser"]
+        if secret_keys:
+            runuser_args.extend(["-w", ",".join(sorted(secret_keys))])
+        wrapped = [*runuser_args, "-u", run_as_user, "--", "env", *env_pairs, *cmd]
         return wrapped, base_env
 
     if extra_env:

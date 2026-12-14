@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from enum import Enum
 import fcntl
 import hashlib
+import os
 from pathlib import Path
 import shutil
 from typing import Callable, TextIO
@@ -68,7 +69,9 @@ class FileLock:
         self._fp: TextIO | None = None
 
     def __enter__(self) -> FileLock:
-        fp = self.lock_path.open("a+")
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(self.lock_path, flags, 0o600)
+        fp = os.fdopen(fd, "a+")
         try:
             fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
