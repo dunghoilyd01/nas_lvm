@@ -1261,6 +1261,64 @@ class TestUpdateAllGames(unittest.TestCase):
         self.assertFalse(steam_timer.exists())
         self.assertFalse(hoyo_timer.exists())
 
+    def test_discard_detection_noatime_and_skip_fstrim_when_unchanged(self) -> None:
+        sys_block = self.tmp_path / "sys_class_block"
+        (sys_block / "dm-7" / "queue").mkdir(parents=True)
+        (sys_block / "dm-7" / "queue" / "discard_max_bytes").write_text("0\n", encoding="utf-8")
+        (sys_block / "dm-8" / "queue").mkdir(parents=True)
+        (sys_block / "dm-8" / "queue" / "discard_max_bytes").write_text("4194304\n", encoding="utf-8")
+
+        with patch.object(uag.os.path, "realpath", return_value="/dev/dm-7"):
+            self.assertFalse(
+                uag.block_device_supports_discard("/dev/mapper/vg-lv", sys_class_block=sys_block)
+            )
+        with patch.object(uag.os.path, "realpath", return_value="/dev/dm-8"):
+            self.assertTrue(
+                uag.block_device_supports_discard("/dev/mapper/vg-lv", sys_class_block=sys_block)
+            )
+        self.assertTrue(
+            uag.block_device_supports_discard("/dev/mapper/nonexistent", sys_class_block=sys_block)
+        )
+
+        with patch.object(Path, "read_text", return_value="nodev\tsysfs\n\tntfs3\n"):
+            drv, opts = uag.detect_ntfs_driver()
+        self.assertEqual(drv, "ntfs3")
+        self.assertIn("noatime", opts)
+
+        # Verify MasterVolumeMount skips fstrim when skip_fstrim_reason is set and uses sync -f
+        cfg = uag.OrchestratorConfig(mount_dir=self.tmp_path / "game_master_notrim")
+        calls: list[list[str]] = []
+        mounted_state = {"is_mounted": False}
+
+        def fake_run_capture(cmd: list[str], env=None, timeout=None):
+            calls.append(list(cmd))
+            if cmd[0] == "mount":
+                mounted_state["is_mounted"] = True
+                return _cp(0)
+            if cmd[0] == "umount":
+                mounted_state["is_mounted"] = False
+                return _cp(0)
+            return _cp(0)
+
+        master_info = nc.LvInfo("vg_raid0", "lv_game_master", "Vwi-a-tz--", "", "thinpool_game", 50.0, None)
+        with (
+            patch.object(nc, "run_capture", side_effect=fake_run_capture),
+            patch.object(nc, "is_mountpoint", side_effect=lambda _p: mounted_state["is_mounted"]),
+            patch.object(nc, "get_lv_info", return_value=master_info),
+            patch.object(nc, "find_mounted_children", return_value=[]),
+            patch.object(uag, "probe_blkid_type", return_value="ntfs"),
+            patch.object(nc, "lookup_user_info", return_value=(1000, 1000, "/home/nasuser")),
+            patch.object(uag, "detect_ntfs_driver", return_value=("ntfs3", "iocharset=utf8,noatime")),
+            patch.object(uag.shutil, "which", side_effect=lambda name: f"/sbin/{name}"),
+        ):
+            mgr = uag.MasterVolumeMount(cfg, self.logger)
+            with mgr:
+                mgr.skip_fstrim_reason = "no game files changed"
+
+        cmd_names = [c[0] for c in calls]
+        self.assertNotIn("fstrim", cmd_names)
+        self.assertIn(["sync", "-f", str(cfg.mount_dir)], calls)
+
 
 if __name__ == "__main__":
     unittest.main()

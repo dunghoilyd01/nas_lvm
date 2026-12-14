@@ -785,9 +785,12 @@ def steam_menu(cfg: uag.OrchestratorConfig, mnt: Path) -> bool:
             else:
                 print(f"[WARN] Steam install exited with status {rc}.")
         elif choice == "2":
+            staging_dir = nc.resolve_env_value("STEAM_DOWNLOAD_STAGING", "")
+            extra_env = {"STEAM_DOWNLOAD_STAGING": staging_dir} if staging_dir else None
             rc = run_user_interactive(
                 [cfg.python_bin, str(updater), str(steam_dir), "--steam-user", cfg.steam_user],
                 run_as_user=cfg.run_as_user,
+                extra_env=extra_env,
             )
             if rc == 0:
                 changed = True

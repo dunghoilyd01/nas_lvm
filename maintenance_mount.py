@@ -652,11 +652,19 @@ def _mount_ntfs(cfg: MaintenanceConfig, device: str, mount_dir: Path, logger: An
         )
 
 
-def _umount(cfg: MaintenanceConfig, mount_dir: Path, read_only: bool, logger: Any) -> None:
+def _umount(
+    cfg: MaintenanceConfig,
+    mount_dir: Path,
+    read_only: bool,
+    logger: Any,
+    *,
+    device: str | None = None,
+) -> None:
     if not nc.is_mountpoint(mount_dir):
         return
     if not read_only:
-        if shutil.which("fstrim"):
+        uag = _import_update_all_games()
+        if shutil.which("fstrim") and uag.block_device_supports_discard(device):
             trim_res = nc.run_capture(["fstrim", "-v", str(mount_dir)], timeout=300)
             if trim_res.returncode == 0:
                 out = trim_res.stdout.strip()
@@ -667,7 +675,7 @@ def _umount(cfg: MaintenanceConfig, mount_dir: Path, read_only: bool, logger: An
                     f"[MAINT] fstrim skipped/unsupported: "
                     f"{(trim_res.stderr or trim_res.stdout).strip()}"
                 )
-        nc.run_capture(["sync"], timeout=120)
+        uag.sync_filesystem_cmd(mount_dir)
 
     last_err = ""
     for attempt in range(1, 4):
@@ -890,7 +898,7 @@ def mount_target(
         except BaseException:
             # Best-effort rollback: unmount, remove partition maps, restore exports.
             try:
-                _umount(cfg, mount_dir, cfg.read_only, logger)
+                _umount(cfg, mount_dir, cfg.read_only, logger, device=device)
             except Exception as exc:
                 logger.log(f"[MAINT] Rollback umount failed: {exc}")
             if device is not None:
@@ -943,8 +951,9 @@ def _teardown_state(
         raise MaintenanceMountError(f"Maintenance state for {target} has no LV name.")
     mount_dir = Path(str(state.get("mount_dir") or target_mount_dir(target, cfg)))
     read_only = bool(state.get("read_only", cfg.read_only))
+    mapped_dev = str(state.get("device") or "") or None
 
-    _umount(cfg, mount_dir, read_only, logger)
+    _umount(cfg, mount_dir, read_only, logger, device=mapped_dev)
     _detach_mapped_device(cfg, f"/dev/{cfg.vg}/{lv}", state, logger)
 
     # Wait for the partition maps/LIO closure to release the LV before re-export.

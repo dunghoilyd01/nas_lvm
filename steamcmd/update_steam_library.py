@@ -1897,7 +1897,13 @@ def _resolve_target_language(
 
 
 def _installdir_has_files(steamapps_dir: Path, app: InstalledApp) -> bool:
-    """Return True if `common/<installdir>` exists and contains at least one file."""
+    """
+    Return True if `common/<installdir>` exists and contains at least one file.
+
+    Uses an iterative `os.scandir` search that short-circuits on the very first
+    regular file or symlink entry rather than `os.walk` (which reads all 1M+
+    directory entries up front before yielding on games like Punishing: Gray Raven).
+    """
     if not app.installdir:
         return False
     common_dir = _find_child_ci(steamapps_dir, "common") or (steamapps_dir / "common")
@@ -1906,10 +1912,47 @@ def _installdir_has_files(steamapps_dir: Path, app: InstalledApp) -> bool:
     game_dir = _find_child_ci(common_dir, app.installdir)
     if game_dir is None or not game_dir.is_dir():
         return False
-    for _root, _dirs, files in os.walk(game_dir):
-        if files:
-            return True
+    stack = [str(game_dir)]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink() or entry.is_file(follow_symlinks=False):
+                            return True
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
     return False
+
+
+def _sync_filesystem(target: Path) -> None:
+    """
+    Flush dirty pages for the filesystem containing `target` (`os.syncfs` on Linux)
+    rather than stalling every block device on the host with global `os.sync()`.
+    """
+    syncfs = getattr(os, "syncfs", None)
+    if callable(syncfs):
+        fd = -1
+        probe = target if target.exists() else target.parent
+        try:
+            fd = os.open(str(probe), os.O_RDONLY)
+            syncfs(fd)
+            return
+        except OSError:
+            pass
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    if hasattr(os, "sync"):
+        os.sync()
 
 
 def _app_expects_downloaded_content(
@@ -3508,8 +3551,7 @@ def update_outdated_apps(
 
         unlink_steamcmd_steamapps(steamcmd_root, steamapps_dir, backup_steamapps)
 
-        if hasattr(os, "sync"):
-            os.sync()
+        _sync_filesystem(steamapps_dir)
 
     succeeded: list[CheckResult] = []
     failed: list[tuple[CheckResult, str]] = []
@@ -3699,8 +3741,8 @@ def update_outdated_apps(
                 detail += " [SteamCMD downloaded 0 depots; check depot language/OS configuration or run with --language <lang>]"
             failed.append((item, detail))
 
-    if reverted_any and hasattr(os, "sync"):
-        os.sync()
+    if reverted_any:
+        _sync_filesystem(steamapps_dir)
 
     return succeeded, failed
 

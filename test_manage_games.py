@@ -779,6 +779,32 @@ class TestManageGames(unittest.TestCase):
         assert prog_cancel is not None
         self.assertEqual(prog_cancel["state"], "cancelled")
 
+    def test_steam_menu_update_all_forwards_download_staging(self) -> None:
+        mnt = self.tmp_path / "mnt_staging_opt2"
+        (mnt / "SteamLibrary" / "steamapps").mkdir(parents=True)
+        cfg = uag.OrchestratorConfig(mount_dir=mnt, log_dir=self.tmp_path / "logs")
+        ran_calls: list[tuple[list[str], dict | None]] = []
+
+        def fake_interactive(cmd: list[str], run_as_user: str, extra_env=None) -> int:
+            ran_calls.append((list(cmd), dict(extra_env) if extra_env else None))
+            return 0
+
+        inputs = iter(["2", "0"])
+        with (
+            patch.object(nc, "resolve_env_value", return_value="/var/cache/steam-staging"),
+            patch.object(mg, "run_user_interactive", side_effect=fake_interactive),
+            patch("builtins.input", side_effect=lambda _p="": next(inputs)),
+            redirect_stdout(io.StringIO()),
+        ):
+            changed = mg.steam_menu(cfg, mnt)
+
+        self.assertTrue(changed)
+        self.assertEqual(len(ran_calls), 1)
+        self.assertEqual(
+            ran_calls[0][1],
+            {"STEAM_DOWNLOAD_STAGING": "/var/cache/steam-staging"},
+        )
+
 
 class TestSteamLanguageSelection(unittest.TestCase):
     INFO = {

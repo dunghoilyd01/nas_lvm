@@ -744,13 +744,14 @@ class TestCockpitApi(unittest.TestCase):
             json.dumps({"version": 1, "vg": "vg_raid0", "lv": "lv_game_master"}),
             encoding="utf-8",
         )
-        rc, payload = self._run_cli(["--cockpit", "force-update"])
-        self.assertEqual(rc, 0)
-        self.assertFalse(payload["ok"])
-        self.assertEqual(payload["code"], "MAINTENANCE_MOUNTED")
-        rc, payload = self._run_cli(["--cockpit", "force-refresh"])
-        self.assertEqual(rc, 0)
-        self.assertEqual(payload["code"], "MAINTENANCE_MOUNTED")
+        with patch.object(nc, "run_capture", return_value=_cp(0, stdout="")):
+            rc, payload = self._run_cli(["--cockpit", "force-update"])
+            self.assertEqual(rc, 0)
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["code"], "MAINTENANCE_MOUNTED")
+            rc, payload = self._run_cli(["--cockpit", "force-refresh"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(payload["code"], "MAINTENANCE_MOUNTED")
 
     def test_clone_changes_commands_state_and_launch_units(self) -> None:
         recorded: list[list[str]] = []

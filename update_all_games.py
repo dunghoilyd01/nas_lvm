@@ -251,12 +251,55 @@ def detect_ntfs_driver() -> tuple[str, str]:
                 fs_list = ""
 
     if re.search(r"\bntfs3\b", fs_list):
-        return "ntfs3", "iocharset=utf8"
+        return "ntfs3", "iocharset=utf8,noatime"
     if shutil.which("mount.ntfs-3g") or shutil.which("ntfs-3g"):
-        return "ntfs-3g", ""
+        return "ntfs-3g", "noatime,big_writes"
     raise RuntimeError(
         "Neither Linux kernel 'ntfs3' nor 'ntfs-3g' is available to mount NTFS."
     )
+
+
+def block_device_supports_discard(
+    dev_path: str | None,
+    sys_class_block: Path = Path("/sys/class/block"),
+) -> bool:
+    """
+    Return False only when Linux sysfs explicitly reports `discard_max_bytes == 0`
+    for `dev_path` (e.g. LVM `dm-cache` over spinning HDD RAID, where `fstrim`
+    always fails with `the discard operation is not supported`).
+    Defaults to True when sysfs cannot be inspected (such as in mocked unit tests).
+    """
+    if not dev_path:
+        return True
+    try:
+        resolved = Path(os.path.realpath(dev_path))
+    except OSError:
+        return True
+    kname = resolved.name
+    if not kname:
+        return True
+    for candidate in (
+        sys_class_block / kname / "queue" / "discard_max_bytes",
+        sys_class_block / kname / "../queue/discard_max_bytes",
+    ):
+        try:
+            raw = candidate.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if raw.isdigit():
+            return int(raw) > 0
+    return True
+
+
+def sync_filesystem_cmd(mount_dir: Path) -> None:
+    """
+    Flush dirty pages only for the filesystem mounted at `mount_dir` (`sync -f`)
+    so unrelated disks/VMs on HDD NAS hosts are not stalled; falls back to global
+    `sync` if `sync -f` is unsupported.
+    """
+    res = nc.run_capture(["sync", "-f", str(mount_dir)], timeout=120)
+    if res.returncode != 0:
+        nc.run_capture(["sync"], timeout=120)
 
 
 def resolve_case_insensitive_subdir(base_dir: Path, target_name: str) -> Path:
@@ -297,6 +340,7 @@ class MasterVolumeMount:
         self.mapper_mode: str = "none"  # "direct" | "kpartx" | "losetup" | "none"
         self.loop_dev: str | None = None
         self.target_dev: str | None = None
+        self.skip_fstrim_reason: str | None = None
 
     def __enter__(self) -> Path:
         master_dev = self.cfg.master_dev_path
@@ -461,18 +505,28 @@ class MasterVolumeMount:
         if self.mounted:
             if not self.read_only:
                 if do_fstrim and self.cfg.run_fstrim and shutil.which("fstrim"):
-                    self.logger.log(f"[MOUNT] Trimming freed blocks on {self.cfg.mount_dir}...")
-                    trim_res = nc.run_capture(["fstrim", "-v", str(self.cfg.mount_dir)], timeout=300)
-                    if trim_res.returncode == 0:
-                        out = trim_res.stdout.strip()
-                        if out:
-                            self.logger.log(f"[MOUNT] fstrim: {out}")
-                    else:
+                    if self.skip_fstrim_reason:
                         self.logger.log(
-                            f"[MOUNT] fstrim skipped/unsupported: {(trim_res.stderr or trim_res.stdout).strip()}"
+                            f"[MOUNT] Skipping fstrim on {self.cfg.mount_dir} ({self.skip_fstrim_reason})."
                         )
+                    elif not block_device_supports_discard(self.target_dev):
+                        self.logger.log(
+                            f"[MOUNT] Skipping fstrim on {self.cfg.mount_dir} "
+                            "(underlying block device reports discard_max_bytes=0)."
+                        )
+                    else:
+                        self.logger.log(f"[MOUNT] Trimming freed blocks on {self.cfg.mount_dir}...")
+                        trim_res = nc.run_capture(["fstrim", "-v", str(self.cfg.mount_dir)], timeout=300)
+                        if trim_res.returncode == 0:
+                            out = trim_res.stdout.strip()
+                            if out:
+                                self.logger.log(f"[MOUNT] fstrim: {out}")
+                        else:
+                            self.logger.log(
+                                f"[MOUNT] fstrim skipped/unsupported: {(trim_res.stderr or trim_res.stdout).strip()}"
+                            )
 
-                nc.run_capture(["sync"], timeout=120)
+                sync_filesystem_cmd(self.cfg.mount_dir)
 
             unmounted = False
             last_umount_err = ""
@@ -1011,11 +1065,21 @@ def _orchestrate_inner(cfg: OrchestratorConfig, logger: nc.RunLogger, start_ts: 
                             update_results.append(nc.StepResult("Steam", "DRY_RUN", cfg.steam_subdir))
                     else:
                         try:
-                            with MasterVolumeMount(cfg, logger) as mnt:
+                            mount_mgr = MasterVolumeMount(cfg, logger)
+                            with mount_mgr as mnt:
                                 if cfg.run_hoyo:
                                     update_results.append(run_hoyo_update(cfg, mnt, logger))
                                 if cfg.run_steam:
                                     update_results.append(run_steam_update(cfg, mnt, logger))
+                                if (
+                                    update_results
+                                    and not any(
+                                        r.status in {"UPDATED", "FAILED"}
+                                        for r in update_results
+                                    )
+                                    and hasattr(mount_mgr, "skip_fstrim_reason")
+                                ):
+                                    mount_mgr.skip_fstrim_reason = "no game files changed"
                         except Exception as exc:
                             had_fatal_error = True
                             logger.log(f"[ERROR] Phase 1 host mount/update failed: {exc}")

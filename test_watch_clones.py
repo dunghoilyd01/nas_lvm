@@ -593,6 +593,47 @@ class WatcherStateMachineTests(unittest.TestCase):
         self.assertEqual(watcher.step(), [("lv_game_pc1", "OK")])
         self.assertEqual(refreshes, ["lv_game_pc1"])
 
+    def test_default_monotonic_watcher_expires_wall_clock_hold(self) -> None:
+        """
+        Regression test: production CloneDisconnectWatcher uses default
+        `clock_fn=time.monotonic` while `merge_clone_changes` stores Unix epoch
+        `time.time()` timestamps. Ensure `HOLD_WAIT` actually expires on real
+        wall-clock holds without patching `mcc._now`.
+        """
+        import time as _time
+
+        cfg = wc.WatcherConfig(
+            clones=("lv_game_pc1",),
+            poll_interval=0.05,
+            debounce_sec=0.01,
+            lock_retry_sec=0.05,
+            clone_state_dir=self.state_dir,
+            maintenance_state_dir=self.maintenance_state_dir,
+            hold_seconds=0.05,
+        )
+        current = {"lv_game_pc1": ["iqn.pc1/tpg1 (dynamic:iqn.win1)"]}
+        refreshes: list[str] = []
+        mcc.set_protection("lv_game_pc1", True, self.state_dir)
+
+        watcher = wc.CloneDisconnectWatcher(
+            cfg,
+            query_fn=lambda _c: dict(current),
+            refresh_fn=lambda _c, lv: (refreshes.append(lv) or "OK"),
+            logger_fn=lambda _m: None,
+        )
+        watcher.step()
+        self.assertEqual(watcher.states["lv_game_pc1"].state, "ACTIVE")
+
+        current["lv_game_pc1"] = []
+        self.assertEqual(watcher.step(), [])
+        self.assertEqual(watcher.states["lv_game_pc1"].state, "HOLD_WAIT")
+        self.assertEqual(refreshes, [])
+
+        _time.sleep(0.08)
+        self.assertEqual(watcher.step(), [("lv_game_pc1", "OK")])
+        self.assertEqual(refreshes, ["lv_game_pc1"])
+        self.assertEqual(watcher.states["lv_game_pc1"].state, "IDLE")
+
 
 class AutoMergeWatcherTests(unittest.TestCase):
     def setUp(self) -> None:

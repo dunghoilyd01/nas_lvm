@@ -1004,6 +1004,107 @@ class MergeSafetyTests(unittest.TestCase):
         self.assertTrue(mcc.report_summary(saved)["cancelled"])
         self.assertFalse(mcc.request_scan_cancel("lv_game_pc1", state))
 
+    def test_ensure_safe_parent_rejects_case_insensitive_directory_conflict(self) -> None:
+        master_root = self.base / "case-conflict-master"
+        (master_root / "data").mkdir(parents=True)
+        # Skip on inherently case-insensitive host filesystems where 'Data' == 'data'.
+        if (master_root / "Data").exists():
+            return
+        with self.assertRaises(mcc.CloneChangesError) as ctx:
+            mcc._ensure_safe_parent(master_root, "Data/sub/voice.pak")
+        self.assertIn("case-insensitive directory conflict", str(ctx.exception))
+
+    def test_fast_scanner_missing_master_subtrees_single_file_root_and_single_sha256(self) -> None:
+        clone_root = self.base / "fast-clone"
+        master_root = self.base / "fast-master"
+        (clone_root / "Data" / "NewSub").mkdir(parents=True)
+        (clone_root / "Windows").mkdir(parents=True)
+        (clone_root / "Windows" / "ignored.pak").write_bytes(b"sys")
+        (master_root / "Data").mkdir(parents=True)
+
+        new_asset = clone_root / "Data" / "NewSub" / "brand_new.pak"
+        new_asset.write_bytes(b"fresh asset")
+
+        vendor_asset = clone_root / "Data" / "patched.pak"
+        vendor_asset.write_bytes(b"trusted vendor patch")
+        (master_root / "Data" / "patched.pak").write_bytes(b"old")
+        expected_digest = mcc._sha256_file(vendor_asset)
+
+        single_file = clone_root / "solo.pak"
+        single_file.write_bytes(b"solo asset")
+
+        state = self.base / "fast-state"
+        state.mkdir(parents=True)
+        (state / "vendor_hashes.json").write_text(
+            json.dumps({"files": {"Data/patched.pak": expected_digest}}),
+            encoding="utf-8",
+        )
+
+        class FakeMount:
+            def __init__(self, cfg, logger, read_only=False) -> None:
+                self.cfg = cfg
+
+            def __enter__(self) -> Path:
+                return clone_root if self.cfg.master_lv == "lv_game_pc1" else master_root
+
+            def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                return None
+
+        class NullCtx:
+            has_detached = False
+            skipped_reason = None
+
+            def __init__(self, *args, **kwargs) -> None:
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                return None
+
+            def mark_lio_save_needed(self) -> None:
+                pass
+
+        lv = nc.LvInfo(
+            vg="vg_raid0",
+            lv="lv_game_pc1",
+            attr="Vwi-a-tz--",
+            origin="lv_game_master",
+            pool_lv="thinpool_game",
+            data_percent=0.5,
+        )
+        cfg = mcc.CloneChangeConfig(
+            state_dir_path=state,
+            scan_roots=("Data", "solo.pak"),
+            scan_work_dir=self.base / "fast-work-scan",
+            merge_work_dir=self.base / "fast-work-merge",
+        )
+        with (
+            mock.patch.object(mcc, "_sha256_file", wraps=mcc._sha256_file) as spy_hash,
+            mock.patch.object(mcc.nc, "get_lv_info", return_value=lv),
+            mock.patch.object(mcc.cs, "verify_master_quiescent"),
+            mock.patch.object(mcc.cs, "MasterIscsiQuiesce", NullCtx),
+            mock.patch.object(mcc.cs, "CloneServingQuiesce", NullCtx),
+            mock.patch.object(mcc.cs, "_import_rtslib", return_value=object()),
+            mock.patch.object(mcc, "_import_mount_class", return_value=FakeMount),
+        ):
+            report = mcc.scan_clone(cfg, "lv_game_pc1", self.logger)
+
+        by_path = {item["path"]: item for item in report["files"]}
+        self.assertEqual(
+            sorted(by_path.keys()),
+            ["Data/NewSub/brand_new.pak", "Data/patched.pak", "solo.pak"],
+        )
+        self.assertEqual(by_path["Data/NewSub/brand_new.pak"]["change"], "new")
+        self.assertEqual(by_path["Data/NewSub/brand_new.pak"]["status"], "eligible")
+        self.assertTrue(by_path["Data/patched.pak"]["verified"])
+        self.assertEqual(by_path["Data/patched.pak"]["sha256"], expected_digest)
+        self.assertEqual(by_path["Data/patched.pak"]["status"], "eligible")
+        self.assertEqual(by_path["solo.pak"]["status"], "eligible")
+        # Vendor-verified file must only be hashed once during scan.
+        self.assertEqual(spy_hash.call_count, 1)
+
 
 class CliTests(unittest.TestCase):
     def test_state_and_protection_cli_emit_json(self) -> None:

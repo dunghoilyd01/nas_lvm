@@ -1294,11 +1294,27 @@
         checkbox.checked = eligible && cloneChangeSelection(clone).has(rel);
         checkbox.dataset.path = rel;
         checkbox.addEventListener("change", () => {
+            if (!eligible) {
+                checkbox.checked = false;
+                return;
+            }
             const selection = cloneChangeSelection(clone);
             if (checkbox.checked) {
                 selection.add(rel);
             } else {
                 selection.delete(rel);
+            }
+            const groupEl = row.closest("details.clone-change-group");
+            if (groupEl) {
+                const folderCb = groupEl.querySelector("summary input[type='checkbox']");
+                const rowBoxes = Array.from(
+                    groupEl.querySelectorAll("input[data-path]:not(:disabled)")
+                );
+                if (folderCb && rowBoxes.length > 0) {
+                    const checkedCount = rowBoxes.filter((cb) => cb.checked).length;
+                    folderCb.checked = checkedCount === rowBoxes.length;
+                    folderCb.indeterminate = checkedCount > 0 && checkedCount < rowBoxes.length;
+                }
             }
             updateCloneMergeButton(clone);
         });
@@ -1364,10 +1380,10 @@
             eligiblePaths.some((p) => selected.has(p)) && !folderCheck.checked;
         folderCheck.addEventListener("click", (event) => event.stopPropagation());
         folderCheck.addEventListener("change", () => {
+            folderCheck.indeterminate = false;
             setCloneFolderSelection(clone, eligiblePaths, folderCheck.checked);
-            for (const row of details.querySelectorAll("input[data-path]")) {
+            for (const row of details.querySelectorAll("input[data-path]:not(:disabled)")) {
                 row.checked = folderCheck.checked;
-                row.dispatchEvent(new Event("change"));
             }
         });
         folderLabel.appendChild(folderCheck);

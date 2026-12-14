@@ -34,6 +34,8 @@ DEFAULT_TEST_MODULES=(
   test_clone_serving
   test_refresh_clones
   test_watch_clones
+  test_merge_clone_changes
+  test_maintenance_mount
   steamcmd.test_update_steam_library
   steamcmd.test_steam_store
   hoyo_sophon.test_hoyo_nas_updater
@@ -51,13 +53,22 @@ sync_code() {
     dry=(--dry-run)
   fi
   log "Syncing $REPO_DIR -> $NAS_HOST:$NAS_DEV_DIR"
-  remote "mkdir -p '$NAS_DEV_DIR'"
+  remote "mkdir -p '$NAS_DEV_DIR' && rm -f '$NAS_DEV_DIR/remote_server' '$NAS_DEV_DIR/remote_server.pub'"
   rsync -az --delete "${dry[@]}" \
+    --include '/.env.example' \
+    --include '/dev/nas.env.example' \
     --exclude '.git/' \
     --exclude '__pycache__/' \
     --exclude '*.pyc' \
     --exclude '.env' \
+    --exclude '.env.*' \
     --exclude 'dev/nas.env' \
+    --exclude '/remote_server' \
+    --exclude '/remote_server.pub' \
+    --exclude '/GUIDE.md' \
+    --exclude '/logs/' \
+    --exclude '*.log' \
+    --exclude '/hoyo_sophon/bin/' \
     "$REPO_DIR/" "$NAS_HOST:$NAS_DEV_DIR/"
 }
 

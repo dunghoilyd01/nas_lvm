@@ -26,6 +26,7 @@ def _load_fco_module():
     fake_pyautogui.ImageNotFoundException = ImageNotFoundException  # type: ignore[attr-defined]
     fake_pyautogui.FAILSAFE = True  # type: ignore[attr-defined]
     fake_pyautogui.locateCenterOnScreen = MagicMock(return_value=None)  # type: ignore[attr-defined]
+    fake_pyautogui.moveTo = MagicMock()  # type: ignore[attr-defined]
     fake_pyautogui.click = MagicMock()  # type: ignore[attr-defined]
     fake_pyautogui.screenshot = MagicMock()  # type: ignore[attr-defined]
 
@@ -83,6 +84,7 @@ class TestFcoUpdater(unittest.TestCase):
             patch.object(self.fco, "wait_for_internet", return_value=True),
             patch.object(self.fco, "launch_gxxupdate", return_value=MagicMock()),
             patch.object(self.fco, "find_center", side_effect=fake_find_center),
+            patch.object(self.fco, "_region_signature", side_effect=[b"before", b"after"]),
             patch.object(self.fco, "save_debug_screenshot", side_effect=fake_screenshot),
             patch.object(self.fco, "terminate_updater", side_effect=fake_terminate),
             patch.object(self.fco, "UPDATE_TIMEOUT", 0),
@@ -96,6 +98,112 @@ class TestFcoUpdater(unittest.TestCase):
         com_lines = self.status_file.read_text(encoding="utf-8").splitlines()
         self.assertTrue(any("Clicked 'Update app selected'" in line for line in com_lines))
         self.assertEqual(com_lines[-1], "STATUS=ERROR_TIMEOUT")
+
+    def test_update_click_is_verified_before_reporting_success(self) -> None:
+        self._seed_templates()
+        signatures = iter([b"before", b"after"])
+
+        with (
+            patch.object(self.fco, "wait_for_internet", return_value=True),
+            patch.object(self.fco, "launch_gxxupdate", return_value=MagicMock()),
+            patch.object(
+                self.fco,
+                "find_center",
+                side_effect=lambda name, confidence=0.8: (100, 200) if name == "btn_update.png" else None,
+            ),
+            patch.object(self.fco, "_region_signature", side_effect=lambda center: next(signatures)),
+            patch.object(self.fco, "focus_updater_window", return_value=True),
+            patch.object(self.fco, "terminate_updater"),
+            patch.object(self.fco, "sync_garena_metadata"),
+            patch.object(self.fco, "UPDATE_TIMEOUT", 0),
+            patch.object(self.fco.time, "sleep", return_value=None),
+        ):
+            self.fco.main()
+
+        self.assertEqual(self.pyautogui.click.call_count, 1)
+        com_lines = self.status_file.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(
+            sum("Clicked 'Update app selected'" in line for line in com_lines),
+            1,
+            msg=f"A verified click must be logged exactly once: {com_lines}",
+        )
+
+    def test_click_retries_and_warns_when_button_never_reacts(self) -> None:
+        self._seed_templates()
+
+        with (
+            patch.object(self.fco, "wait_for_internet", return_value=True),
+            patch.object(self.fco, "launch_gxxupdate", return_value=MagicMock()),
+            patch.object(
+                self.fco,
+                "find_center",
+                side_effect=lambda name, confidence=0.8: (100, 200) if name == "btn_update.png" else None,
+            ),
+            # Static button pixels: the click never registered
+            patch.object(self.fco, "_region_signature", return_value=b"unchanged"),
+            patch.object(self.fco, "focus_updater_window", return_value=True),
+            patch.object(self.fco, "terminate_updater"),
+            patch.object(self.fco, "UPDATE_TIMEOUT", 0),
+            patch.object(self.fco.time, "sleep", return_value=None),
+        ):
+            self.fco.main()
+
+        self.assertEqual(self.pyautogui.click.call_count, self.fco.CLICK_ATTEMPTS)
+        com_lines = self.status_file.read_text(encoding="utf-8").splitlines()
+        self.assertFalse(
+            any("Clicked 'Update app selected'" in line for line in com_lines),
+            msg="An unverified click must NOT be reported as a successful click",
+        )
+        self.assertTrue(any("did not react to click" in line for line in com_lines))
+        self.assertEqual(com_lines[-1], "STATUS=ERROR_CLICK_FAILED")
+
+    def test_click_is_retried_while_waiting_for_the_patch(self) -> None:
+        self._seed_templates()
+        click_results = iter([False, True])
+
+        with (
+            patch.object(self.fco, "wait_for_internet", return_value=True),
+            patch.object(self.fco, "launch_gxxupdate", return_value=MagicMock()),
+            patch.object(
+                self.fco,
+                "find_center",
+                side_effect=lambda name, confidence=0.8: (100, 200) if name == "btn_update.png" else None,
+            ),
+            patch.object(self.fco, "click_update_button", side_effect=lambda *a, **k: next(click_results)),
+            patch.object(self.fco, "focus_updater_window", return_value=True),
+            patch.object(self.fco, "terminate_updater"),
+            patch.object(self.fco, "CLICK_RETRY_INTERVAL", 0),
+            patch.object(self.fco, "UPDATE_TIMEOUT", 0.5),
+            patch.object(self.fco.time, "sleep", return_value=None),
+        ):
+            self.fco.main()
+
+        com_lines = self.status_file.read_text(encoding="utf-8").splitlines()
+        self.assertTrue(
+            any("Clicked 'Update app selected' on retry" in line for line in com_lines),
+            msg=f"Expected a re-click recovery line: {com_lines}",
+        )
+
+    def test_no_update_does_not_click_the_button(self) -> None:
+        self._seed_templates()
+
+        with (
+            patch.object(self.fco, "wait_for_internet", return_value=True),
+            patch.object(self.fco, "launch_gxxupdate", return_value=MagicMock()),
+            patch.object(
+                self.fco,
+                "find_center",
+                side_effect=lambda name, confidence=0.8: (10, 10) if name == "no_update.png" else None,
+            ),
+            patch.object(self.fco, "focus_updater_window", return_value=True),
+            patch.object(self.fco, "terminate_updater"),
+            patch.object(self.fco.time, "sleep", return_value=None),
+        ):
+            self.fco.main()
+
+        self.pyautogui.click.assert_not_called()
+        com_lines = self.status_file.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(com_lines[-1], "STATUS=NO_UPDATE")
 
     def test_serial_tee_streams_logs_and_skips_cr_countdown(self) -> None:
         self._seed_templates()

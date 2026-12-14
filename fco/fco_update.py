@@ -64,6 +64,17 @@ UI_DETECT_TIMEOUT = 45      # Seconds to wait for initial Garena Update UI state
 UPDATE_TIMEOUT = 5400       # Seconds (90 minutes) to wait for patch download & installation
 IMAGE_CONFIDENCE = 0.80     # OpenCV template matching confidence threshold
 
+# Window title of the gxxupdate UI; it must be focused or Windows swallows the first click
+UPDATER_WINDOW_TITLE = "Garena Update"
+
+# Click reliability tuning: the "Update app selected" button is only pressed when the
+# updater window already owns the foreground. A single blind click on a background
+# window merely activates it, so click, verify the UI reacted, and retry if it did not.
+CLICK_ATTEMPTS = 3
+CLICK_SETTLE_SECONDS = 2.0      # Seconds to wait after a click before verifying the UI
+CLICK_RETRY_INTERVAL = 60.0     # Seconds between re-click attempts while waiting for the patch
+CLICK_VERIFY_SIZE = (420, 80)   # Pixel area around the button compared before/after a click
+
 # Set to True for unattended VM operation; set to False when testing manually
 AUTO_SHUTDOWN = True
 SHUTDOWN_COUNTDOWN = 15     # Seconds before VM power-off (press Ctrl+C to abort for maintenance)
@@ -255,6 +266,150 @@ def find_center(img_name: str, confidence: float = IMAGE_CONFIDENCE):
         raise
 
 
+_USER32 = None
+
+
+def _user32():
+    """Return user32 with 64-bit-safe prototypes (ctypes otherwise truncates HWNDs to int)."""
+    global _USER32
+    if _USER32 is not None:
+        return _USER32
+    u = ctypes.windll.user32
+    u.FindWindowW.restype = ctypes.c_void_p
+    u.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+    u.GetForegroundWindow.restype = ctypes.c_void_p
+    u.GetForegroundWindow.argtypes = []
+    u.GetWindowTextLengthW.argtypes = [ctypes.c_void_p]
+    u.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+    u.IsWindowVisible.argtypes = [ctypes.c_void_p]
+    u.IsIconic.argtypes = [ctypes.c_void_p]
+    u.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    u.BringWindowToTop.argtypes = [ctypes.c_void_p]
+    u.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+    u.AllowSetForegroundWindow.argtypes = [ctypes.c_uint]
+    _USER32 = u
+    return u
+
+
+def _find_updater_hwnd(title: str = UPDATER_WINDOW_TITLE):
+    """Return the HWND of the Garena Update window, matching the title exactly or partially."""
+    if sys.platform != "win32":
+        return None
+    user32 = _user32()
+    hwnd = user32.FindWindowW(None, title)
+    if hwnd:
+        return hwnd
+
+    target = title.strip().lower()
+    matches: list[int] = []
+    enum_proc = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+    user32.EnumWindows.argtypes = [enum_proc, ctypes.c_void_p]
+
+    def _collect(candidate, _lparam):
+        if not user32.IsWindowVisible(candidate):
+            return True
+        length = user32.GetWindowTextLengthW(candidate)
+        if length:
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(candidate, buf, length + 1)
+            if target in buf.value.strip().lower():
+                matches.append(candidate)
+        return True
+
+    user32.EnumWindows(enum_proc(_collect), 0)
+    return matches[0] if matches else None
+
+
+def focus_updater_window(title: str = UPDATER_WINDOW_TITLE) -> bool:
+    """Bring the updater window to the foreground so clicks land on its buttons."""
+    if sys.platform != "win32":
+        return False
+    hwnd = _find_updater_hwnd(title)
+    if not hwnd:
+        return False
+    user32 = _user32()
+    try:
+        # Without ASFW_ANY, Windows ignores SetForegroundWindow from a background process
+        user32.AllowSetForegroundWindow(ctypes.c_uint(-1).value)
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)   # SW_RESTORE
+        else:
+            user32.ShowWindow(hwnd, 5)   # SW_SHOW
+        user32.BringWindowToTop(hwnd)
+        user32.SetForegroundWindow(hwnd)
+        if user32.GetForegroundWindow() != hwnd:
+            # Simulating an ALT press unlocks SetForegroundWindow on locked desktops
+            user32.keybd_event(0x12, 0, 0, 0)
+            user32.SetForegroundWindow(hwnd)
+            user32.keybd_event(0x12, 0, 2, 0)
+        time.sleep(0.5)
+        return user32.GetForegroundWindow() == hwnd
+    except Exception:
+        return False
+
+
+def _button_region(center) -> tuple[int, int, int, int]:
+    """Build a screenshot region (left, top, width, height) centered on the detected button."""
+    try:
+        cx, cy = int(center[0]), int(center[1])
+    except (TypeError, IndexError, ValueError):
+        cx, cy = int(center.x), int(center.y)
+    width, height = CLICK_VERIFY_SIZE
+    return (cx - width // 2, cy - height // 2, width, height)
+
+
+def _region_signature(center) -> bytes | None:
+    """Snapshot the button area so before/after screenshots can prove the click was handled."""
+    try:
+        image = pyautogui.screenshot(region=_button_region(center))
+        return image.tobytes()
+    except Exception:
+        return None
+
+
+def click_update_button(max_attempts: int = CLICK_ATTEMPTS) -> bool:
+    """Click 'Update app selected' until the updater UI visibly reacts.
+
+    A click sent while the updater window is in the background only focuses the window,
+    which is why the old code logged a click that never started the patch. Focusing first
+    and comparing the button area before/after makes the click result verifiable.
+    """
+    for attempt in range(1, max_attempts + 1):
+        focus_updater_window()
+
+        btn = find_center("btn_update.png")
+        if not btn:
+            # Button vanished: either the patch already runs or the UI moved on
+            return find_center("msg_congrats.png") is not None
+
+        # Hover the button first so the "before" snapshot already includes hover styling;
+        # otherwise the mere mouse move would look like a successful press.
+        pyautogui.moveTo(btn[0], btn[1])
+        time.sleep(0.3)
+        before = _region_signature(btn)
+        pyautogui.click(btn)
+        time.sleep(CLICK_SETTLE_SECONDS)
+
+        if find_center("msg_congrats.png"):
+            return True
+        if before is not None:
+            after = _region_signature(btn)
+            if after is not None and after != before:
+                return True
+        elif not find_center("btn_update.png"):
+            # No pixels available to compare, but the button is no longer on screen
+            return True
+
+        if attempt < max_attempts:
+            print(
+                f"[!] 'Update app selected' did not react to click "
+                f"(attempt {attempt}/{max_attempts}); refocusing and retrying..."
+            )
+            time.sleep(1)
+
+    return False
+
+
 def save_debug_screenshot(filename: str) -> None:
     """Save a full-screen diagnostic screenshot into BASE_DIR."""
     out_path = os.path.join(BASE_DIR, filename)
@@ -419,6 +574,8 @@ def main() -> None:
 
         proc = launch_gxxupdate()
         time.sleep(3)
+        # The updater starts behind the Python console; focus it so template checks see its UI
+        focus_updater_window()
 
         # Step 1: Poll for up to UI_DETECT_TIMEOUT seconds to detect initial updater state
         print(f"[*] Checking FC Online update status (timeout: {UI_DETECT_TIMEOUT}s)...")
@@ -428,9 +585,7 @@ def main() -> None:
             if find_center("no_update.png"):
                 action = "NO_UPDATE"
                 break
-            btn = find_center("btn_update.png")
-            if btn:
-                pyautogui.click(btn)
+            if find_center("btn_update.png"):
                 action = "UPDATING"
                 break
             time.sleep(2)
@@ -442,16 +597,35 @@ def main() -> None:
             report_to_nas("STATUS=NO_UPDATE")
 
         elif action == "UPDATING":
-            print(
-                f"[+] Clicked 'Update app selected'. "
-                f"Downloading and applying patch (max wait: {UPDATE_TIMEOUT // 60} minutes)..."
-            )
+            # Only claim the click once the updater UI actually reacted to it
+            clicked = click_update_button()
+            if clicked:
+                print(
+                    f"[+] Clicked 'Update app selected'. "
+                    f"Downloading and applying patch (max wait: {UPDATE_TIMEOUT // 60} minutes)..."
+                )
+            else:
+                print(
+                    "[!] Update button clicked but the updater UI did not change yet. "
+                    "Keeping the patch window open and retrying while waiting..."
+                )
+
             deadline = time.monotonic() + UPDATE_TIMEOUT
+            next_reclick = time.monotonic() + CLICK_RETRY_INTERVAL
             updated_ok = False
             while time.monotonic() < deadline:
                 if find_center("msg_congrats.png"):
                     updated_ok = True
                     break
+                if not clicked and time.monotonic() >= next_reclick:
+                    next_reclick = time.monotonic() + CLICK_RETRY_INTERVAL
+                    if find_center("btn_update.png"):
+                        clicked = click_update_button()
+                        if clicked:
+                            print(
+                                "[+] Clicked 'Update app selected' on retry. "
+                                "Downloading and applying patch..."
+                            )
                 time.sleep(5)
 
             if updated_ok:
@@ -464,10 +638,12 @@ def main() -> None:
                 report_to_nas("STATUS=UPDATED")
             else:
                 print("[-] Error: Update timed out before completion screen appeared.")
+                if not clicked:
+                    print("[!] The 'Update app selected' button never registered a click.")
                 # Capture screenshot BEFORE terminating gxxupdate.exe so the UI state is visible
                 save_debug_screenshot("last_error.png")
                 terminate_updater(proc)
-                report_to_nas("STATUS=ERROR_TIMEOUT")
+                report_to_nas("STATUS=ERROR_CLICK_FAILED" if not clicked else "STATUS=ERROR_TIMEOUT")
 
         else:
             print(

@@ -503,8 +503,9 @@ def get_clone_serving_statuses(
     for every configured clone.
     """
     statuses: dict[str, CloneServingStatus] = {}
+    lv_infos = nc.get_lvs_info(vg, clones)
     for c in clones:
-        lv_info = nc.get_lv_info(vg, c)
+        lv_info = lv_infos.get(c)
         statuses[c] = CloneServingStatus(
             clone_lv=c,
             vg=vg,

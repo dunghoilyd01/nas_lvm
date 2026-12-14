@@ -746,6 +746,17 @@ def _safe_get_lv_info(vg: str, lv: str, warnings: list[str]) -> nc.LvInfo | None
         return None
 
 
+def _safe_get_lvs_info(
+    vg: str, lvs: Sequence[str], warnings: list[str]
+) -> dict[str, nc.LvInfo | None]:
+    try:
+        return nc.get_lvs_info(vg, lvs)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        joined = ", ".join(f"{vg}/{lv}" for lv in lvs)
+        warnings.append(f"Unable to query LVM LVs ({joined}): {exc}")
+        return {lv: None for lv in lvs}
+
+
 def _safe_is_mountpoint(path: Path, warnings: list[str]) -> bool:
     try:
         return nc.is_mountpoint(path)
@@ -936,8 +947,11 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
             if isinstance(finished_at, (int, float)) and (now_epoch - float(finished_at)) <= 600.0:
                 last_job_progress = dict(raw_progress)
 
-    thinpool_info = _safe_get_lv_info(paths.vg, paths.thinpool_lv, config_warnings)
-    master_info = _safe_get_lv_info(paths.vg, paths.master_lv, config_warnings)
+    core_lvs = _safe_get_lvs_info(
+        paths.vg, (paths.thinpool_lv, paths.master_lv), config_warnings
+    )
+    thinpool_info = core_lvs.get(paths.thinpool_lv)
+    master_info = core_lvs.get(paths.master_lv)
     vm_state = nc.get_incus_vm_state(paths.vm_name, paths.run_as_user)
     host_mounted = _safe_is_mountpoint(paths.mount_dir, config_warnings)
     mounted_children = _safe_find_mounted_children(

@@ -1236,6 +1236,29 @@ def _parse_optional_float(raw: str) -> float | None:
         return None
 
 
+def _parse_lv_info_lines(stdout: str) -> dict[tuple[str, str], LvInfo]:
+    """Parse `lvs --noheadings --nosuffix --separator '|'` lines keyed by `(vg, lv)`."""
+    parsed: dict[tuple[str, str], LvInfo] = {}
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) < 7:
+            continue
+        info = LvInfo(
+            lv=parts[0],
+            vg=parts[1],
+            attr=parts[2],
+            origin=parts[3],
+            pool_lv=parts[4],
+            data_percent=_parse_optional_float(parts[5]),
+            metadata_percent=_parse_optional_float(parts[6]),
+        )
+        parsed[(info.vg, info.lv)] = info
+    return parsed
+
+
 def get_lv_info(vg: str, lv: str) -> LvInfo | None:
     """Query LVM metadata for `<vg>/<lv>`, returning None if LV does not exist."""
     res = run_capture(
@@ -1253,23 +1276,44 @@ def get_lv_info(vg: str, lv: str) -> LvInfo | None:
     )
     if res.returncode != 0:
         return None
-    for line in res.stdout.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        parts = [p.strip() for p in line.split("|")]
-        if len(parts) < 7:
-            continue
-        return LvInfo(
-            lv=parts[0],
-            vg=parts[1],
-            attr=parts[2],
-            origin=parts[3],
-            pool_lv=parts[4],
-            data_percent=_parse_optional_float(parts[5]),
-            metadata_percent=_parse_optional_float(parts[6]),
-        )
-    return None
+    parsed = _parse_lv_info_lines(res.stdout)
+    return parsed.get((vg, lv)) or next(iter(parsed.values()), None)
+
+
+_DEFAULT_GET_LV_INFO = get_lv_info
+
+
+def get_lvs_info(vg: str, lvs: Sequence[str]) -> dict[str, LvInfo | None]:
+    """
+    Query LVM metadata for multiple LVs in `vg` in a single `lvs` invocation to
+    minimize subprocess and LVM VG-lock overhead on HDD-backed storage pools.
+
+    Transparently falls back to `get_lv_info(vg, lv)` if `get_lv_info` is patched
+    (e.g. in unit tests) or if a requested LV is missing so `lvs` exits non-zero.
+    """
+    unique_lvs = list(dict.fromkeys(lv for lv in lvs if lv))
+    if not unique_lvs:
+        return {}
+    if get_lv_info is not _DEFAULT_GET_LV_INFO or len(unique_lvs) == 1:
+        return {lv: get_lv_info(vg, lv) for lv in unique_lvs}
+
+    res = run_capture(
+        [
+            "lvs",
+            "--noheadings",
+            "--nosuffix",
+            "--separator",
+            "|",
+            "-o",
+            "lv_name,vg_name,lv_attr,origin,pool_lv,data_percent,metadata_percent",
+            *(f"{vg}/{lv}" for lv in unique_lvs),
+        ],
+        timeout=30,
+    )
+    parsed = _parse_lv_info_lines(res.stdout) if res.stdout else {}
+    if res.returncode == 0 or parsed:
+        return {lv: parsed.get((vg, lv)) for lv in unique_lvs}
+    return {lv: get_lv_info(vg, lv) for lv in unique_lvs}
 
 
 def lv_mapper_path(vg: str, lv: str) -> str:

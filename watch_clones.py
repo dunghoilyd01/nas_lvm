@@ -305,15 +305,33 @@ class CloneDisconnectWatcher:
         auto_merge_fn: Callable[[WatcherConfig, str], str] = trigger_clone_auto_merge,
         clock_fn: Callable[[], float] = time.monotonic,
         logger_fn: Callable[[str], None] = log_msg,
+        wall_clock_fn: Callable[[], float] | None = None,
     ) -> None:
         self.cfg = cfg
         self.query_fn = query_fn
         self.refresh_fn = refresh_fn
         self.auto_merge_fn = auto_merge_fn
         self.clock_fn = clock_fn
+        self.wall_clock_fn = wall_clock_fn
         self.log = logger_fn
         self.states: dict[str, CloneWatchState] = {c: CloneWatchState() for c in cfg.clones}
         self._initialized = False
+
+    def _hold_now(self, monotonic_now: float) -> float:
+        """
+        Return the current timestamp in the same epoch domain as persisted holds.
+
+        Persisted holds in `merge_clone_changes` use Unix wall-clock epoch
+        (`mcc._now()` / `time.time()`), while `self.clock_fn` defaults to
+        `time.monotonic` for NTP-immune debounce and retry intervals. When a
+        custom test `clock_fn` is injected without `wall_clock_fn`, reuse that
+        injected clock so deterministic unit tests share one timeline.
+        """
+        if self.wall_clock_fn is not None:
+            return self.wall_clock_fn()
+        if self.clock_fn is time.monotonic:
+            return mcc._now()
+        return monotonic_now
 
     def _maintenance_target(self, clone_lv: str) -> str | None:
         master_managed = mm.is_managed(
@@ -438,6 +456,7 @@ class CloneDisconnectWatcher:
         Returns a list of `(clone_lv, outcome)` for any refreshes attempted in this step.
         """
         now = self.clock_fn()
+        hold_now = self._hold_now(now)
         sessions_by_clone = self.query_fn(self.cfg)
         outcomes: list[tuple[str, str]] = []
 
@@ -453,7 +472,7 @@ class CloneDisconnectWatcher:
                     mcc.clear_hold(clone_lv, self.cfg.clone_state_dir)
                     self.log(f"[WATCH] Initial state: {clone_lv} is ACTIVE ({'; '.join(active)})")
                 else:
-                    hold = mcc.get_hold(clone_lv, self.cfg.clone_state_dir, now=now)
+                    hold = mcc.get_hold(clone_lv, self.cfg.clone_state_dir, now=hold_now)
                     if hold.get("exists") and (hold.get("active") or hold.get("expired")):
                         st.state = "HOLD_WAIT"
                         st.disconnected_at = now
@@ -539,7 +558,7 @@ class CloneDisconnectWatcher:
                     else:
                         self._attempt_refresh(clone_lv, st, now, outcomes)
             elif st.state == "HOLD_WAIT":
-                hold = mcc.get_hold(clone_lv, self.cfg.clone_state_dir, now=now)
+                hold = mcc.get_hold(clone_lv, self.cfg.clone_state_dir, now=hold_now)
                 if not mcc.protection_enabled(clone_lv, self.cfg.clone_state_dir):
                     self.log(
                         f"[WATCH] {clone_lv} change-review protection was turned OFF; "
@@ -565,7 +584,7 @@ class CloneDisconnectWatcher:
                     # A scan may have completed while the retry was waiting (for
                     # example, because the first refresh attempt hit the shared
                     # lock). Respect the fresh hold instead of discarding it.
-                    hold = mcc.get_hold(clone_lv, self.cfg.clone_state_dir, now=now)
+                    hold = mcc.get_hold(clone_lv, self.cfg.clone_state_dir, now=hold_now)
                     if (
                         mcc.protection_enabled(clone_lv, self.cfg.clone_state_dir)
                         and hold.get("active")

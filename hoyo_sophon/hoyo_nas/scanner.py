@@ -652,16 +652,29 @@ def find_incomplete_game_dirs(games_root: Path) -> list[tuple[Path, dict[str, An
 
 
 def directory_size_bytes(path: Path) -> int:
-    """Compute recursive byte size of a directory."""
-    total = 0
+    """
+    Compute recursive byte size of a directory using `os.scandir` + cached
+    `DirEntry.stat(follow_symlinks=False)` to avoid duplicate `lstat`/`stat`
+    syscalls per file on NTFS over HDDs.
+    """
     if not path.exists():
         return 0
-    for root, _dirs, files in os.walk(path):
-        for fname in files:
-            fpath = os.path.join(root, fname)
-            try:
-                if not os.path.islink(fpath):
-                    total += os.path.getsize(fpath)
-            except OSError:
-                pass
+    total = 0
+    stack = [str(path)]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for entry in it:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
     return total

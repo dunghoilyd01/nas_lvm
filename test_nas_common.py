@@ -449,5 +449,40 @@ veth123: 1 1 0 0 0 0 0 0 1 1 0 0 0 0 0 0
         self.assertEqual(tracker.data["disk_write_bytes"], 200 * 512)
         tracker.finish("completed", message="done")
 
+    def test_get_lvs_info_batches_single_lvs_call_and_respects_patched_get_lv_info(self) -> None:
+        import subprocess
+
+        calls: list[list[str]] = []
+        lvs_out = (
+            "  thinpool_game|vg_raid0|twi-aotz--|||54.94|34.24\n"
+            "  lv_game_master|vg_raid0|Vwi-a-tz--||thinpool_game|50.62|\n"
+            "  lv_game_pc1|vg_raid0|Vwi-a-tz--|lv_game_master|thinpool_game|0.12|\n"
+        )
+
+        def fake_run(cmd: list[str], env=None, timeout=None):
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=lvs_out, stderr="")
+
+        with patch.object(nc, "run_capture", side_effect=fake_run):
+            info_map = nc.get_lvs_info(
+                "vg_raid0",
+                ("thinpool_game", "lv_game_master", "lv_game_pc1", "lv_missing"),
+            )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], "lvs")
+        self.assertEqual(info_map["thinpool_game"].data_percent, 54.94)  # type: ignore[union-attr]
+        self.assertEqual(info_map["lv_game_master"].pool_lv, "thinpool_game")  # type: ignore[union-attr]
+        self.assertEqual(info_map["lv_game_pc1"].origin, "lv_game_master")  # type: ignore[union-attr]
+        self.assertIsNone(info_map["lv_missing"])
+
+        # Patched get_lv_info must still be honored seamlessly.
+        fake_lv = nc.LvInfo("vg_raid0", "lv_game_pc1", "Vwi-a-tz--")
+        with patch.object(nc, "get_lv_info", return_value=fake_lv) as mock_single:
+            patched_map = nc.get_lvs_info("vg_raid0", ("lv_game_pc1", "lv_game_pc2"))
+        self.assertEqual(mock_single.call_count, 2)
+        self.assertIs(patched_map["lv_game_pc1"], fake_lv)
+        self.assertIs(patched_map["lv_game_pc2"], fake_lv)
+
+
 if __name__ == "__main__":
     unittest.main()

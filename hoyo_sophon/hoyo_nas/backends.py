@@ -52,22 +52,38 @@ def run_streaming_command(
 
     try:
         assert proc.stdout is not None
-        buf = bytearray()
+        decoder_tail = b""
+        text_tail = ""
         while True:
-            chunk = proc.stdout.read(256)
+            chunk = proc.stdout.read(4096)
             if not chunk:
                 break
-            for b in chunk:
-                if b in (10, 13):  # \n or \r
-                    if buf:
-                        line = buf.decode("utf-8", errors="replace").strip()
-                        if line:
-                            log_cb(line)
-                        buf.clear()
-                else:
-                    buf.append(b)
-        if buf:
-            line = buf.decode("utf-8", errors="replace").strip()
+            raw = decoder_tail + chunk
+            # Hold back incomplete trailing UTF-8 multibyte sequence (up to 3 bytes)
+            decoded = ""
+            decoder_tail = b""
+            for trim in range(0, min(4, len(raw) + 1)):
+                if trim == len(raw):
+                    decoded = raw.decode("utf-8", errors="replace")
+                    break
+                candidate = raw[: len(raw) - trim] if trim else raw
+                try:
+                    decoded = candidate.decode("utf-8")
+                    decoder_tail = raw[len(raw) - trim :] if trim else b""
+                    break
+                except UnicodeDecodeError:
+                    continue
+            combined = text_tail + decoded.replace("\r\n", "\n").replace("\r", "\n")
+            parts = combined.split("\n")
+            text_tail = parts.pop()
+            for raw_line in parts:
+                line = raw_line.strip()
+                if line:
+                    log_cb(line)
+        if decoder_tail:
+            text_tail += decoder_tail.decode("utf-8", errors="replace")
+        for raw_line in text_tail.replace("\r", "\n").split("\n"):
+            line = raw_line.strip()
             if line:
                 log_cb(line)
         rc = proc.wait()

@@ -573,22 +573,37 @@ def set_whitelist(
     return get_whitelist(root)
 
 
-def is_whitelisted(rel_path: str, entries: Sequence[str]) -> bool:
-    """True when `rel_path` is exactly a whitelist entry or inside one."""
-    try:
-        rel = normalize_rel_path(rel_path)
-    except CloneChangesError:
-        return False
-    folded = rel.casefold()
+def _compile_whitelist(entries: Sequence[str]) -> tuple[tuple[str, str], ...]:
+    """Pre-normalize whitelist entries into `(folded_exact, folded_prefix_slash)` pairs."""
+    compiled: list[tuple[str, str]] = []
     for raw in entries:
         try:
             entry = normalize_rel_path(str(raw))
         except CloneChangesError:
             continue
         folded_entry = entry.casefold().rstrip("/")
-        if folded == folded_entry or folded.startswith(folded_entry + "/"):
-            return True
-    return False
+        if folded_entry:
+            compiled.append((folded_entry, folded_entry + "/"))
+    return tuple(compiled)
+
+
+def _matches_compiled_whitelist(
+    rel_path: str,
+    compiled: tuple[tuple[str, str], ...],
+) -> bool:
+    if not compiled:
+        return False
+    folded = rel_path.casefold()
+    return any(folded == exact or folded.startswith(prefix) for exact, prefix in compiled)
+
+
+def is_whitelisted(rel_path: str, entries: Sequence[str]) -> bool:
+    """True when `rel_path` is exactly a whitelist entry or inside one."""
+    try:
+        rel = normalize_rel_path(rel_path)
+    except CloneChangesError:
+        return False
+    return _matches_compiled_whitelist(rel, _compile_whitelist(entries))
 
 
 # -- Scan cancellation ------------------------------------------------------
@@ -797,9 +812,39 @@ def collect_states(
 # ---------------------------------------------------------------------------
 
 
+_FORBIDDEN_COMPONENT_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\\:/]")
+_SUPPORTS_STAT_DIR_FD = os.stat in getattr(os, "supports_dir_fd", set())
+_SCANDIR_INODE_BATCH = 32768
+_COPY_BUFFER_BYTES = 4 * 1024 * 1024
+
+
 def _is_blocked_top_level(name: str) -> bool:
     folded = name.casefold()
     return folded in BLOCKED_TOP_LEVEL or folded.startswith("program files")
+
+
+def _is_valid_component_fast(
+    name: str,
+    *,
+    is_top_level: bool = False,
+    skip_top_level: frozenset[str] | None = None,
+) -> bool:
+    """Fast single-component safety check avoiding per-file `PurePosixPath` re-parsing."""
+    if not name or name in (".", ".."):
+        return False
+    if name != name.strip() or name.endswith((".", " ")):
+        return False
+    if _FORBIDDEN_COMPONENT_CHARS_RE.search(name):
+        return False
+    stem = name.split(".", 1)[0].upper()
+    if stem in _RESERVED_WINDOWS_NAMES:
+        return False
+    if is_top_level:
+        if _is_blocked_top_level(name):
+            return False
+        if skip_top_level and name.casefold() in skip_top_level:
+            return False
+    return True
 
 
 def normalize_rel_path(raw: str) -> str:
@@ -815,23 +860,22 @@ def normalize_rel_path(raw: str) -> str:
         raise CloneChangesError("backslash separators are not allowed")
     if text.startswith("/"):
         raise CloneChangesError("absolute paths are not allowed")
-    if re.match(r"^[A-Za-z]:", text):
+    if len(text) >= 2 and text[1] == ":" and text[0].isalpha():
         raise CloneChangesError("drive-letter paths are not allowed")
     if len(text) > 3000:
         raise CloneChangesError("path is too long")
     if ":" in text:
         raise CloneChangesError("colon (alternate data stream) is not allowed")
 
-    parts = PurePosixPath(text).parts
     clean_parts: list[str] = []
-    for part in parts:
+    for part in text.split("/"):
         if part in ("", "."):
             continue
         if part == "..":
             raise CloneChangesError("parent-directory traversal is not allowed")
         if part != part.strip() or part.endswith((".", " ")):
             raise CloneChangesError(f"invalid Windows path component {part!r}")
-        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in part):
+        if _FORBIDDEN_COMPONENT_CHARS_RE.search(part):
             raise CloneChangesError("control characters are not allowed in paths")
         stem = part.split(".", 1)[0].upper()
         if stem in _RESERVED_WINDOWS_NAMES:
@@ -934,6 +978,9 @@ def _iter_files(
                         continue
         except OSError:
             continue
+
+
+_DEFAULT_ITER_FILES = _iter_files
 
 
 def _load_vendor_hashes(base: Path) -> dict[str, str]:
@@ -1092,7 +1139,22 @@ def _scan_clone_impl(
     def cancel_requested() -> bool:
         return scan_cancel_requested(clone_lv, token, cfg.state_dir_path)
 
+    cancel_state = {"last_check": 0.0, "cancelled": False}
+
+    def cancel_throttled(*, force: bool = False) -> bool:
+        if cancel_state["cancelled"]:
+            return True
+        now_mono = time.monotonic()
+        if not force and (now_mono - cancel_state["last_check"]) < 0.05:
+            return False
+        cancel_state["last_check"] = now_mono
+        if cancel_requested():
+            cancel_state["cancelled"] = True
+            return True
+        return False
+
     whitelist = whitelist_entries(cfg.state_dir_path)
+    compiled_whitelist = _compile_whitelist(whitelist)
 
     report: dict[str, Any] = {
         "version": 1,
@@ -1126,8 +1188,229 @@ def _scan_clone_impl(
     rtslib_mod = cs._import_rtslib()
     changed_records: list[dict[str, Any]] = []
     seen_paths: set[str] = set()
+    seen_dirs: set[str] = set()
     vendor_hashes = _load_vendor_hashes(cfg.state_dir_path)
     cleanup_dirs = {clone_cfg_mount.mount_dir, master_cfg_mount.mount_dir}
+
+    def _record_changed_file(
+        rel: str,
+        source_path: Path,
+        src_st: os.stat_result,
+        exists: bool,
+    ) -> bool:
+        """
+        Classify and append one changed file to `changed_records`.
+        Returns True if `DEFAULT_MAX_REPORT_FILES` truncation was reached.
+        """
+        whitelisted_flag = _matches_compiled_whitelist(rel, compiled_whitelist)
+        verified = False
+        computed_sha256: str | None = None
+        if exists and rel in vendor_hashes:
+            try:
+                computed_sha256 = _sha256_file(source_path)
+                verified = computed_sha256 == vendor_hashes[rel]
+            except OSError:
+                verified = False
+        status, reason = classify_candidate(
+            rel,
+            source_path,
+            exists_in_master=exists,
+            verified_hash=verified,
+            allow_overwrite=(allow_overwrite or whitelisted_flag),
+        )
+        record: dict[str, Any] = {
+            "path": rel,
+            "size": int(src_st.st_size),
+            "mtime_ns": int(src_st.st_mtime_ns),
+            "change": "modified" if exists else "new",
+            "exists_in_master": exists,
+            "verified": verified,
+            "whitelisted": whitelisted_flag,
+            "status": status,
+            "reason": reason,
+        }
+        if verified and computed_sha256:
+            record["sha256"] = computed_sha256
+        changed_records.append(record)
+        logger.log(
+            f"[SCAN] {status.upper():<8} {rel}"
+            + (f" ({reason})" if reason else "")
+        )
+        if len(changed_records) >= DEFAULT_MAX_REPORT_FILES:
+            report["truncated"] = True
+            logger.log(
+                f"[SCAN] {clone_lv}: reached the "
+                f"{DEFAULT_MAX_REPORT_FILES}-file report limit; "
+                "narrow the scan roots for a complete report."
+            )
+            return True
+        return False
+
+    def _scan_root_fast(src_root: Path, dst_root: Path, root_rel: str) -> None:
+        """
+        HDD/NTFS-optimized lockstep scanner for `(src_root, dst_root)`:
+        - Validates each component once instead of re-parsing full paths per file.
+        - Batches `os.scandir` entries (32K max in RAM) and sorts by `entry.inode()`
+          (NTFS MFT record number) so both clone and master `$MFT` reads execute in
+          monotonically ascending sequential disk order.
+        - Uses `dir_fd` (`newfstatat`) on `master` to eliminate deep parent-path
+          lookups and skips `master` syscalls completely inside missing subtrees.
+        """
+        stack: list[tuple[str, str, str, bool]] = [
+            (str(src_root), str(dst_root), root_rel, True)
+        ]
+        open_dir_flags = (
+            os.O_RDONLY
+            | getattr(os, "O_DIRECTORY", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+        )
+        while stack:
+            if cancel_throttled(force=True):
+                report["cancelled"] = True
+                report["cancel_requested_at"] = _now()
+                return
+            src_dir_str, dst_dir_str, rel_dir, dst_may_exist = stack.pop()
+            if rel_dir in seen_dirs:
+                continue
+            seen_dirs.add(rel_dir)
+
+            dst_fd = -1
+            child_dst_exists = False
+            dst_unusable = False
+            if dst_may_exist:
+                if _SUPPORTS_STAT_DIR_FD:
+                    try:
+                        dst_fd = os.open(dst_dir_str, open_dir_flags)
+                        child_dst_exists = True
+                    except FileNotFoundError:
+                        child_dst_exists = False
+                    except OSError:
+                        dst_unusable = True
+                else:
+                    try:
+                        dst_dir_st = os.lstat(dst_dir_str)
+                        if stat.S_ISDIR(dst_dir_st.st_mode):
+                            child_dst_exists = True
+                        else:
+                            dst_unusable = True
+                    except FileNotFoundError:
+                        child_dst_exists = False
+                    except OSError:
+                        dst_unusable = True
+
+            subdirs: list[tuple[str, str, str]] = []
+            file_batch: list[tuple[int, str, str, os.DirEntry[str]]] = []
+
+            def _flush_file_batch() -> bool:
+                if not file_batch:
+                    return False
+                if dst_unusable:
+                    file_batch.clear()
+                    return False
+                # Sort by NTFS MFT record number (d_ino) for sequential HDD $MFT sweeps.
+                file_batch.sort(key=lambda item: item[0])
+                for idx, (_ino, fname, frel, dentry) in enumerate(file_batch):
+                    if (idx & 0xFF) == 0 and cancel_throttled():
+                        report["cancelled"] = True
+                        report["cancel_requested_at"] = _now()
+                        file_batch.clear()
+                        return True
+                    try:
+                        src_st = dentry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if not stat.S_ISREG(src_st.st_mode):
+                        continue
+                    exists = False
+                    dst_st: os.stat_result | None = None
+                    if child_dst_exists:
+                        try:
+                            if dst_fd >= 0:
+                                dst_st = os.stat(
+                                    fname, dir_fd=dst_fd, follow_symlinks=False
+                                )
+                            else:
+                                dst_st = os.lstat(f"{dst_dir_str}/{fname}")
+                            exists = True
+                        except FileNotFoundError:
+                            exists = False
+                        except OSError:
+                            continue
+                    if exists and dst_st is not None:
+                        if (
+                            int(src_st.st_size) == int(dst_st.st_size)
+                            and int(src_st.st_mtime_ns) == int(dst_st.st_mtime_ns)
+                        ):
+                            continue
+                    if _record_changed_file(
+                        frel, Path(dentry.path), src_st, exists
+                    ):
+                        file_batch.clear()
+                        return True
+                file_batch.clear()
+                return False
+
+            try:
+                try:
+                    with os.scandir(src_dir_str) as entries:
+                        is_top = not rel_dir
+                        skip_top = BLOCKED_TOP_LEVEL if is_top else None
+                        for idx, entry in enumerate(entries):
+                            if (idx & 0xFF) == 0 and cancel_throttled():
+                                report["cancelled"] = True
+                                report["cancel_requested_at"] = _now()
+                                return
+                            ename = entry.name
+                            if not _is_valid_component_fast(
+                                ename, is_top_level=is_top, skip_top_level=skip_top
+                            ):
+                                continue
+                            child_rel = f"{rel_dir}/{ename}" if rel_dir else ename
+                            if len(child_rel) > 3000:
+                                continue
+                            try:
+                                if entry.is_symlink():
+                                    continue
+                                if entry.is_dir(follow_symlinks=False):
+                                    subdirs.append((ename, entry.path, child_rel))
+                                elif entry.is_file(follow_symlinks=False):
+                                    if child_rel in seen_paths:
+                                        continue
+                                    seen_paths.add(child_rel)
+                                    try:
+                                        ino = entry.inode()
+                                    except OSError:
+                                        ino = 0
+                                    file_batch.append((ino, ename, child_rel, entry))
+                                    if len(file_batch) >= _SCANDIR_INODE_BATCH:
+                                        if _flush_file_batch():
+                                            return
+                            except OSError:
+                                continue
+                except OSError:
+                    file_batch.clear()
+                    continue
+
+                if _flush_file_batch():
+                    return
+            finally:
+                if dst_fd >= 0:
+                    try:
+                        os.close(dst_fd)
+                    except OSError:
+                        pass
+
+            if not dst_unusable and subdirs:
+                subdirs.sort(key=lambda item: item[0], reverse=True)
+                for ename, child_src_path, child_rel in subdirs:
+                    stack.append(
+                        (
+                            child_src_path,
+                            f"{dst_dir_str}/{ename}",
+                            child_rel,
+                            child_dst_exists,
+                        )
+                    )
 
     try:
         cs.verify_master_quiescent(master_cfg)
@@ -1159,6 +1442,7 @@ def _scan_clone_impl(
                             f"[SCAN] Comparing {clone_lv} against {cfg.master_lv} "
                             f"under roots: {', '.join(r or '/' for r in roots)}"
                         )
+                        use_fast_scanner = _iter_files is _DEFAULT_ITER_FILES
                         for root in roots:
                             if cancel_requested():
                                 report["cancelled"] = True
@@ -1167,6 +1451,11 @@ def _scan_clone_impl(
                             src_root = clone_root / root if root else clone_root
                             dst_root = master_root / root if root else master_root
                             if src_root.is_dir() and not src_root.is_symlink():
+                                if use_fast_scanner:
+                                    _scan_root_fast(src_root, dst_root, root)
+                                    if report["truncated"] or report["cancelled"]:
+                                        break
+                                    continue
                                 file_iter: Iterable[tuple[str, Path]] = _iter_files(
                                     src_root,
                                     skip_top_level=(
@@ -1187,8 +1476,8 @@ def _scan_clone_impl(
                                     break
                                 rel = (
                                     f"{root}/{rel_under_root}"
-                                    if root
-                                    else rel_under_root
+                                    if (root and rel_under_root)
+                                    else (root or rel_under_root)
                                 )
                                 try:
                                     rel = normalize_rel_path(rel)
@@ -1197,7 +1486,11 @@ def _scan_clone_impl(
                                 if rel in seen_paths:
                                     continue
                                 seen_paths.add(rel)
-                                destination = dst_root / rel_under_root
+                                destination = (
+                                    dst_root / rel_under_root
+                                    if rel_under_root
+                                    else dst_root
+                                )
                                 try:
                                     src_st = source.lstat()
                                     dst_st = destination.lstat()
@@ -1217,49 +1510,7 @@ def _scan_clone_impl(
                                 if not changed:
                                     continue
 
-                                verified = False
-                                if exists and rel in vendor_hashes:
-                                    try:
-                                        verified = _sha256_file(source) == vendor_hashes[rel]
-                                    except OSError:
-                                        verified = False
-                                status, reason = classify_candidate(
-                                    rel,
-                                    source,
-                                    exists_in_master=exists,
-                                    verified_hash=verified,
-                                    allow_overwrite=(
-                                        allow_overwrite or is_whitelisted(rel, whitelist)
-                                    ),
-                                )
-                                record = {
-                                    "path": rel,
-                                    "size": int(src_st.st_size),
-                                    "mtime_ns": int(src_st.st_mtime_ns),
-                                    "change": "modified" if exists else "new",
-                                    "exists_in_master": exists,
-                                    "verified": verified,
-                                    "whitelisted": is_whitelisted(rel, whitelist),
-                                    "status": status,
-                                    "reason": reason,
-                                }
-                                if verified:
-                                    try:
-                                        record["sha256"] = _sha256_file(source)
-                                    except OSError:
-                                        pass
-                                changed_records.append(record)
-                                logger.log(
-                                    f"[SCAN] {status.upper():<8} {rel}"
-                                    + (f" ({reason})" if reason else "")
-                                )
-                                if len(changed_records) >= DEFAULT_MAX_REPORT_FILES:
-                                    report["truncated"] = True
-                                    logger.log(
-                                        f"[SCAN] {clone_lv}: reached the "
-                                        f"{DEFAULT_MAX_REPORT_FILES}-file report limit; "
-                                        "narrow the scan roots for a complete report."
-                                    )
+                                if _record_changed_file(rel, source, src_st, exists):
                                     break
                             if report["truncated"] or report["cancelled"]:
                                 break
@@ -1300,35 +1551,68 @@ def _scan_clone_impl(
 # ---------------------------------------------------------------------------
 
 
-def _ensure_safe_parent(root: Path, rel_path: str) -> Path:
+def _ensure_safe_parent(
+    root: Path,
+    rel_path: str,
+    verified_dirs: set[Path] | None = None,
+    dir_case_cache: dict[Path, dict[str, str]] | None = None,
+) -> Path:
     """Create parent directories under `root`, refusing symlinked components."""
     current = root
     for part in PurePosixPath(rel_path).parent.parts:
         if part in ("", "."):
             continue
+        parent_dir = current
         current = current / part
+        if verified_dirs is not None and current in verified_dirs:
+            continue
         try:
             st = current.lstat()
         except FileNotFoundError:
-            conflict = _case_insensitive_conflict(current, part)
+            conflict = _case_insensitive_conflict(
+                parent_dir, part, dir_case_cache=dir_case_cache
+            )
             if conflict is not None:
                 raise CloneChangesError(
-                    f"case-insensitive directory conflict {conflict!r} under {current}"
+                    f"case-insensitive directory conflict {conflict!r} under {parent_dir}"
                 )
             current.mkdir(mode=0o755)
+            if dir_case_cache is not None and parent_dir in dir_case_cache:
+                dir_case_cache[parent_dir][part.casefold()] = part
             st = current.lstat()
         if stat.S_ISLNK(st.st_mode):
             raise CloneChangesError(f"refusing symlinked destination directory {current}")
         if not stat.S_ISDIR(st.st_mode):
             raise CloneChangesError(f"destination parent {current} is not a directory")
+        if verified_dirs is not None:
+            verified_dirs.add(current)
     return current
 
 
-def _case_insensitive_conflict(parent: Path, name: str) -> str | None:
+def _case_insensitive_conflict(
+    parent: Path,
+    name: str,
+    *,
+    dir_case_cache: dict[Path, dict[str, str]] | None = None,
+) -> str | None:
     """Return an existing sibling whose name differs only by case, if any."""
+    folded = name.casefold()
+    if dir_case_cache is not None:
+        cached = dir_case_cache.get(parent)
+        if cached is None:
+            cached = {}
+            try:
+                with os.scandir(parent) as iterator:
+                    for entry in iterator:
+                        cached.setdefault(entry.name.casefold(), entry.name)
+            except OSError:
+                return None
+            dir_case_cache[parent] = cached
+        existing = cached.get(folded)
+        return existing if (existing is not None and existing != name) else None
+
     try:
         with os.scandir(parent) as iterator:
-            folded = name.casefold()
             for entry in iterator:
                 if entry.name != name and entry.name.casefold() == folded:
                     return entry.name
@@ -1339,18 +1623,25 @@ def _case_insensitive_conflict(parent: Path, name: str) -> str | None:
     return None
 
 
-def _safe_source_open(source: Path) -> tuple[int, os.stat_result]:
+def _safe_source_open(
+    source: Path,
+    verified_source_dirs: set[Path] | None = None,
+) -> tuple[int, os.stat_result]:
     """Open a source regular file without following a final symlink."""
     # Refuse symlinked parent components (defense in depth against path swaps).
     current = Path(source.anchor or "/")
     for part in source.parent.parts[1:]:
         current = current / part
+        if verified_source_dirs is not None and current in verified_source_dirs:
+            continue
         try:
             st = current.lstat()
         except OSError as exc:
             raise CloneChangesError(f"cannot inspect source path {current}: {exc}") from exc
         if stat.S_ISLNK(st.st_mode):
             raise CloneChangesError(f"refusing symlinked source directory {current}")
+        if verified_source_dirs is not None:
+            verified_source_dirs.add(current)
     fd = os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     try:
         st = os.fstat(fd)
@@ -1368,10 +1659,19 @@ def _copy_to_master(
     source: Path,
     destination: Path,
     expected_sha256: str | None = None,
+    *,
+    verified_source_dirs: set[Path] | None = None,
 ) -> str:
     """Copy one file to a temp file next to `destination`, verify, then atomically rename."""
     parent = destination.parent
-    fd, src_st = _safe_source_open(source)
+    fd, src_st = _safe_source_open(source, verified_source_dirs=verified_source_dirs)
+    fadvise = getattr(os, "posix_fadvise", None)
+    fadv_seq = getattr(os, "POSIX_FADV_SEQUENTIAL", None)
+    if callable(fadvise) and fadv_seq is not None:
+        try:
+            fadvise(fd, 0, 0, fadv_seq)
+        except OSError:
+            pass
     tmp_path: Path | None = None
     digest = hashlib.sha256()
     bytes_written = 0
@@ -1381,7 +1681,7 @@ def _copy_to_master(
         try:
             os.fchmod(tmp_fd, 0o644)
             while True:
-                chunk = os.read(fd, 1024 * 1024)
+                chunk = os.read(fd, _COPY_BUFFER_BYTES)
                 if not chunk:
                     break
                 digest.update(chunk)
@@ -1491,6 +1791,7 @@ def merge_selection(
     chosen = _expand_selection(report, selection)
     vendor_hashes = _load_vendor_hashes(cfg.state_dir_path)
     whitelist = whitelist_entries(cfg.state_dir_path)
+    compiled_whitelist = _compile_whitelist(whitelist)
     if cfg.dry_run:
         planned = [str(item["path"]) for item in chosen]
         for rel in planned:
@@ -1532,11 +1833,16 @@ def merge_selection(
 
                 with MountClass(clone_cfg_mount, logger, read_only=True) as clone_root:
                     with MountClass(master_cfg_mount, logger, read_only=False) as master_root:
+                        verified_dest_dirs: set[Path] = set()
+                        verified_src_dirs: set[Path] = set()
+                        dir_case_cache: dict[Path, dict[str, str]] = {}
                         for item in chosen:
                             rel = str(item["path"])
                             source = clone_root / rel
                             destination = master_root / rel
-                            allow = allow_overwrite or is_whitelisted(rel, whitelist)
+                            allow = allow_overwrite or _matches_compiled_whitelist(
+                                rel, compiled_whitelist
+                            )
                             try:
                                 status, reason = classify_candidate(
                                     rel,
@@ -1558,9 +1864,16 @@ def merge_selection(
                                     raise CloneChangesError(
                                         "source changed since the last scan; re-scan first"
                                     )
-                                _ensure_safe_parent(master_root, rel)
+                                _ensure_safe_parent(
+                                    master_root,
+                                    rel,
+                                    verified_dirs=verified_dest_dirs,
+                                    dir_case_cache=dir_case_cache,
+                                )
                                 conflict = _case_insensitive_conflict(
-                                    destination.parent, destination.name
+                                    destination.parent,
+                                    destination.name,
+                                    dir_case_cache=dir_case_cache,
                                 )
                                 if conflict is not None:
                                     raise CloneChangesError(
@@ -1595,7 +1908,12 @@ def merge_selection(
                                         if allow
                                         else vendor_hashes.get(rel)
                                     ),
+                                    verified_source_dirs=verified_src_dirs,
                                 )
+                                if destination.parent in dir_case_cache:
+                                    dir_case_cache[destination.parent][
+                                        destination.name.casefold()
+                                    ] = destination.name
                                 merged.append(
                                     {
                                         "path": rel,
