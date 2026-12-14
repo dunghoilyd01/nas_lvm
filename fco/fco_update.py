@@ -78,6 +78,12 @@ CLICK_VERIFY_SIZE = (420, 80)   # Pixel area around the button compared before/a
 TITLE_BAR_CLICK_OFFSET = 12     # Pixels below the window top used for the activation click
 MOUSE_PRESS_SECONDS = 0.08      # Hold time between mouse-down and mouse-up (zero-length clicks get dropped)
 
+# The "Update app selected" bar spans the bottom of the updater window. Its height is
+# derived from the window width (~9%) because the template crop alone can false-positive.
+BUTTON_BAR_WIDTH_RATIO = 0.09
+BUTTON_BAR_MIN_HEIGHT = 36
+BUTTON_BAR_MAX_HEIGHT_RATIO = 0.25
+
 # WM_* mouse messages posted straight to the updater window (input-queue bypass)
 WM_MOUSEMOVE = 0x0200
 WM_LBUTTONDOWN = 0x0201
@@ -259,20 +265,35 @@ def wait_for_internet(host: str = "game.garena.com", port: int = 443, timeout: i
             time.sleep(sleep_for)
 
 
-def find_center(img_name: str, confidence: float = IMAGE_CONFIDENCE):
+def find_center(img_name: str, confidence: float = IMAGE_CONFIDENCE, region=None):
     """Return the (x, y) center of a template image on screen, or None if not visible."""
     path = os.path.join(BASE_DIR, img_name)
     if not os.path.exists(path):
         return None
     img_not_found = getattr(pyautogui, "ImageNotFoundException", ())
     try:
-        return pyautogui.locateCenterOnScreen(path, confidence=confidence)
+        return pyautogui.locateCenterOnScreen(path, confidence=confidence, region=region)
     except img_not_found:
         return None
     except Exception as exc:
+        if region is not None:
+            # Region searches (e.g. the button bar) are best-effort: a region smaller than
+            # the template makes OpenCV raise, and the caller falls back to the bar centre.
+            return None
         if "ImageNotFoundException" in type(exc).__name__:
             return None
         raise
+
+
+def _template_size(img_name: str) -> tuple[int, int] | None:
+    """Pixel size of a template image, used to keep search regions large enough."""
+    try:
+        from PIL import Image
+
+        with Image.open(os.path.join(BASE_DIR, img_name)) as img:
+            return img.size
+    except Exception:
+        return None
 
 
 class _RECT(ctypes.Structure):
@@ -289,6 +310,7 @@ class _POINT(ctypes.Structure):
 
 
 _USER32 = None
+_BAR_FALLBACK_WARNED = False
 
 
 def _user32():
@@ -520,6 +542,67 @@ def _button_reacted(btn, before: bytes | None) -> bool:
     return before is not None and after is not None and after != before
 
 
+def _point_in_region(point, region) -> bool:
+    """True when a template-match point lies inside a (left, top, width, height) region."""
+    try:
+        px, py = float(point[0]), float(point[1])
+    except (TypeError, IndexError, ValueError):
+        px, py = float(point.x), float(point.y)
+    x, y, width, height = region[:4]
+    return x <= px <= x + width and y <= py <= y + height
+
+
+def resolve_update_button(hwnd, scale: tuple[float, float]):
+    """Return the screenshot-space point of the 'Update app selected' bar.
+
+    A full-screen match of `btn_update.png` can land on a false positive (the crop is
+    mostly flat dark pixels and the updater window is mostly flat dark pixels too), which
+    is how clicks ended up in the middle of the window instead of on the button. Matching
+    is therefore restricted to the bottom action bar of the updater window, and the bar
+    centre is used when the template does not match there.
+    """
+    rect = _window_rect(hwnd)
+    if not rect:
+        return find_center("btn_update.png")
+
+    left, top, right, bottom = rect
+    width, height = right - left, bottom - top
+    if width < 160 or height < 120:
+        return find_center("btn_update.png")
+
+    bar_height = max(
+        BUTTON_BAR_MIN_HEIGHT,
+        min(int(width * BUTTON_BAR_WIDTH_RATIO), int(height * BUTTON_BAR_MAX_HEIGHT_RATIO)),
+    )
+    # pyautogui template coordinates live in screenshot pixels; window rect lives in click pixels
+    bar_height_shot = max(1, int(bar_height / scale[1]))
+    template = _template_size("btn_update.png")
+    if template and template[1] > bar_height_shot:
+        # The search region must be at least as tall as the needle or OpenCV refuses to match
+        bar_height_shot = template[1]
+    bar_region = (
+        max(0, int(left / scale[0])),
+        max(0, int(bottom / scale[1]) - bar_height_shot),
+        max(1, int(width / scale[0])),
+        bar_height_shot,
+    )
+    match = find_center("btn_update.png", confidence=IMAGE_CONFIDENCE, region=bar_region)
+    if match is not None and _point_in_region(match, bar_region):
+        return (int(round(match[0])), int(round(match[1])))
+
+    global _BAR_FALLBACK_WARNED
+    if not _BAR_FALLBACK_WARNED:
+        _BAR_FALLBACK_WARNED = True
+        print(
+            f"[*] 'btn_update.png' did not match inside the action bar (region {bar_region}); "
+            "clicking the bar centre instead."
+        )
+
+    bar_center_x = left + width // 2
+    bar_center_y = bottom - int(bar_height_shot * scale[1]) // 2
+    return (int(round(bar_center_x / scale[0])), int(round(bar_center_y / scale[1])))
+
+
 def click_update_button(max_attempts: int = CLICK_ATTEMPTS) -> bool:
     """Click 'Update app selected' until the updater UI visibly reacts.
 
@@ -536,7 +619,7 @@ def click_update_button(max_attempts: int = CLICK_ATTEMPTS) -> bool:
         hwnd = _find_updater_hwnd()
         focused = _activate_updater(hwnd, scale)
 
-        btn = find_center("btn_update.png")
+        btn = resolve_update_button(hwnd, scale)
         if not btn:
             # Button vanished: either the patch already runs or the UI moved on
             return find_center("msg_congrats.png") is not None
@@ -567,7 +650,7 @@ def click_update_button(max_attempts: int = CLICK_ATTEMPTS) -> bool:
         print(
             f"[!] 'Update app selected' did not react to click (attempt {attempt}/{max_attempts}): "
             f"target={point} cursor={_cursor_position()} focused={'yes' if focused else 'no'} "
-            f"window='{UPDATER_WINDOW_TITLE if hwnd else 'not found'}'."
+            f"window='{UPDATER_WINDOW_TITLE if hwnd else 'not found'}' rect={_window_rect(hwnd)}."
         )
         if attempt < max_attempts:
             print("[!] Refocusing and retrying...")
