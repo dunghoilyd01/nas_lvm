@@ -44,7 +44,9 @@ import manage_games as mg
 import maintenance_mount as mm
 import merge_clone_changes as mcc
 import nas_common as nc
+import refresh_clones as rc_mod
 import steam_store
+import storage_manager as sm
 import update_all_games as uag
 import update_steam_library as usl
 
@@ -156,6 +158,7 @@ class ApiPaths:
     master_lio_backup: Path = cs.DEFAULT_MASTER_LIO_BACKUP_FILE
     vm_status_log: Path = Path("/tmp/fco_vm_status.log")
     progress_file: Path | None = None
+    env_file: Path | None = None
 
     def resolved_progress_file(self) -> Path:
         return self.progress_file or nc.progress_file_for_lock(self.lock_file)
@@ -207,6 +210,7 @@ class ApiPaths:
                 nc.resolve_env_value("NAS_VM_STATUS_LOG", "/tmp/fco_vm_status.log")
             ),
             progress_file=nc.progress_file_for_lock(lock_file),
+            env_file=nc.get_dotenv_path(),
         )
 
 
@@ -834,7 +838,15 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
             config_warnings.append(f"Invalid WATCH_CLONES in {paths.watcher_config}: {exc.message}")
             clones = nc.DEFAULT_CLONES
     else:
-        clones = nc.DEFAULT_CLONES
+        env_clones = nc.resolve_env_value("NAS_CLONES", "", env_file=paths.env_file)
+        if env_clones:
+            try:
+                clones = validate_clone_names(env_clones)
+            except ApiError as exc:
+                config_warnings.append(f"Invalid NAS_CLONES in .env: {exc.message}")
+                clones = nc.DEFAULT_CLONES
+        else:
+            clones = nc.DEFAULT_CLONES
 
     try:
         disconnect_delay_sec = nc.parse_env_float(
@@ -1189,6 +1201,15 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
             "python_bin": paths.python_bin,
             "master_lio_backup": str(paths.master_lio_backup),
             "vm_status_log": str(paths.vm_status_log),
+            "env_file": str(paths.env_file) if paths.env_file else "",
+            "steam_download_staging": nc.resolve_env_value(
+                "STEAM_DOWNLOAD_STAGING", "", env_file=paths.env_file
+            ),
+            "maintenance_mount_root": nc.resolve_env_value(
+                "NAS_MAINTENANCE_MOUNT_ROOT", "/mnt", env_file=paths.env_file
+            ),
+            "hoyo_subdir": nc.resolve_default_hoyo_subdir(env_file=paths.env_file),
+            "steam_subdir": nc.resolve_default_steam_subdir(env_file=paths.env_file),
         },
         "vm": {
             "name": paths.vm_name,
@@ -1601,6 +1622,16 @@ def cmd_save_watcher(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any
                 env=env,
             )
 
+    if clones_tuple is not None and paths.env_file is not None and paths.env_file.is_file():
+        try:
+            nc.upsert_env_file(
+                paths.env_file,
+                {"NAS_CLONES": ",".join(clones_tuple)},
+                owner_user=paths.run_as_user,
+            )
+        except (OSError, ValueError):
+            pass
+
     restarted = f"Restarted {WATCHER_SERVICE_UNIT}" in output or action == "restart"
     return {
         "ok": True,
@@ -1740,6 +1771,8 @@ def cmd_force_update(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any
         paths.master_lv,
         "--thinpool",
         paths.thinpool_lv,
+        "--clones",
+        ",".join(_configured_clones(paths)),
         "--vm-name",
         paths.vm_name,
         "--mount-dir",
@@ -2225,6 +2258,12 @@ def _configured_clones(paths: ApiPaths) -> tuple[str, ...]:
     if raw_clones:
         try:
             return validate_clone_names(raw_clones)
+        except ApiError:
+            pass
+    env_clones = nc.resolve_env_value("NAS_CLONES", "", env_file=paths.env_file)
+    if env_clones:
+        try:
+            return validate_clone_names(env_clones)
         except ApiError:
             pass
     return nc.DEFAULT_CLONES
@@ -3436,6 +3475,684 @@ def cmd_journal(unit: str, lines: int) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Disk, Partition, LVM RAID, LVM Cache, Mount Points, Clones & IQN Management
+# ---------------------------------------------------------------------------
+
+
+def _wrap_storage_error(exc: sm.StorageError) -> ApiError:
+    exit_code = 2 if exc.code == "VALIDATION_ERROR" else 1
+    return ApiError(exc.code, exc.message, exc.detail, exit_code=exit_code)
+
+
+def _acquire_exclusive_lock_or_raise(paths: ApiPaths) -> nc.ExclusiveLock:
+    lock = nc.ExclusiveLock(paths.lock_file)
+    try:
+        acquired = lock.acquire()
+    except RuntimeError as exc:
+        raise ApiError("LOCK_ERROR", str(exc)) from exc
+    if not acquired:
+        lock_pid = read_lock_pid(paths.lock_file)
+        detail = f"Held by PID {lock_pid}." if lock_pid else "Wait for the current operation to finish."
+        raise ApiError(
+            "LOCK_BUSY",
+            f"Updater lock {paths.lock_file} is currently busy.",
+            detail,
+        )
+    return lock
+
+
+def _sync_configured_clones_list(
+    paths: ApiPaths,
+    clones_tuple: tuple[str, ...],
+) -> dict[str, Any]:
+    """Persist updated clone list to `.env` (`NAS_CLONES`) and watcher config (`WATCH_CLONES`)."""
+    csv_val = ",".join(clones_tuple)
+    restarted_watcher = False
+    watcher_output = ""
+
+    if paths.env_file is not None:
+        nc.upsert_env_file(
+            paths.env_file,
+            {"NAS_CLONES": csv_val},
+            default_mode=0o600,
+            owner_user=paths.run_as_user,
+        )
+
+    script = paths.repo_dir / "install_watcher.sh"
+    if script.is_file() and (
+        paths.watcher_config.is_file()
+        or (paths.systemd_dir / WATCHER_SERVICE_UNIT).is_file()
+        or paths.env_file is None
+    ):
+        env = nc.build_base_env(
+            {
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PYTHON_BIN": paths.python_bin,
+                "CONFIG_PATH": str(paths.watcher_config),
+                "SERVICE_PATH": str(paths.systemd_dir / WATCHER_SERVICE_UNIT),
+                "RUN_AS_USER": paths.run_as_user,
+            }
+        )
+        watcher_output = _run_helper_command(
+            ["bash", str(script), "--config-only", "--clones", csv_val],
+            env=env,
+        )
+        restarted_watcher = f"Restarted {WATCHER_SERVICE_UNIT}" in watcher_output
+
+    return {
+        "clones": list(clones_tuple),
+        "clones_csv": csv_val,
+        "watcher_restarted": restarted_watcher,
+        "watcher_output": watcher_output,
+    }
+
+
+def cmd_storage_status(paths: ApiPaths) -> dict[str, Any]:
+    try:
+        inv = sm.collect_storage_inventory(
+            env_file=paths.env_file,
+            watcher_config=paths.watcher_config,
+        )
+    except sm.StorageError as exc:
+        raise _wrap_storage_error(exc) from exc
+
+    # Include suggested next clone name and IQN to streamline the Add Clone dialog
+    cur_clones = _configured_clones(paths)
+    existing_targets: list[str] = []
+    try:
+        statuses = cs.get_clone_serving_statuses(paths.vg, cur_clones)
+        for st in statuses.values():
+            existing_targets.extend(st.targets)
+    except Exception:
+        pass
+    if not existing_targets:
+        try:
+            m_st = cs.get_master_iscsi_status(
+                paths.vg, paths.master_lv, backup_file=paths.master_lio_backup
+            )
+            existing_targets.extend(m_st.get("targets") or m_st.get("saved_targets") or [])
+        except Exception:
+            pass
+
+    next_idx = len(cur_clones) + 1
+    while f"lv_game_pc{next_idx}" in cur_clones:
+        next_idx += 1
+    suggested_clone_lv = f"lv_game_pc{next_idx}"
+
+    return {
+        "ok": True,
+        **inv,
+        "clone_defaults": {
+            "suggested_clone_lv": suggested_clone_lv,
+            "suggested_backstore": cs.suggest_backstore_name(suggested_clone_lv),
+            "suggested_iqn": cs.suggest_clone_iqn(suggested_clone_lv, existing_targets),
+        },
+    }
+
+
+def cmd_save_storage_paths(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    require_privileged("save storage paths and mount points")
+    if paths.env_file is None:
+        raise ApiError(
+            "ENV_FILE_DISABLED",
+            "Cannot save .env settings when NAS_ENV_FILE is disabled.",
+        )
+
+    units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+    _check_busy_or_raise(paths, units)
+    _maintenance_guard(paths, "modify configured storage paths or mount points")
+
+    lock = _acquire_exclusive_lock_or_raise(paths)
+    try:
+        res = sm.save_storage_paths_config(
+            paths.env_file,
+            vg=args.vg,
+            master_lv=args.master_lv,
+            thinpool_lv=args.thinpool_lv,
+            mount_dir=args.mount_dir,
+            steam_download_staging=args.steam_download_staging,
+            maintenance_mount_root=args.maintenance_mount_root,
+            hoyo_subdir=args.hoyo_subdir,
+            steam_subdir=args.steam_subdir,
+            vm_name=args.vm_name,
+            owner_user=paths.run_as_user,
+        )
+    except sm.StorageError as exc:
+        raise _wrap_storage_error(exc) from exc
+    finally:
+        lock.release()
+
+    # Restart active disconnect watcher if core LVM/VM identifiers changed
+    watcher_restarted = False
+    lvm_keys = {"NAS_VG", "NAS_MASTER_LV", "NAS_THINPOOL_LV", "NAS_VM_NAME"}
+    if (
+        lvm_keys.intersection(res["updated_keys"])
+        and units.get(WATCHER_SERVICE_UNIT, {}).get("running")
+        and shutil.which("systemctl")
+    ):
+        r = nc.run_capture(["systemctl", "restart", WATCHER_SERVICE_UNIT], timeout=30)
+        watcher_restarted = r.returncode == 0
+
+    return {
+        "ok": True,
+        **res,
+        "watcher_restarted": watcher_restarted,
+        "message": f"Saved storage paths ({', '.join(res['updated_keys'])}) to {paths.env_file}.",
+    }
+
+
+def cmd_storage_partition_format(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    dry_run = bool(args.dry_run)
+    if not dry_run:
+        require_privileged("partition or format a storage device")
+
+    lock: nc.ExclusiveLock | None = None
+    if not dry_run:
+        units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+        _check_busy_or_raise(paths, units)
+        dev_ids = nc.canonical_dev_identities(args.device)
+        master_ids = nc.clone_dev_identities(paths.vg, paths.master_lv)
+        if dev_ids & master_ids:
+            _maintenance_guard(paths, "format master LV")
+            vm_state = nc.get_incus_vm_state(paths.vm_name, paths.run_as_user)
+            if vm_state != "STOPPED":
+                raise ApiError(
+                    "VM_RUNNING",
+                    f"Stop VM '{paths.vm_name}' (currently {vm_state}) before formatting {paths.vg}/{paths.master_lv}.",
+                )
+        lock = _acquire_exclusive_lock_or_raise(paths)
+
+    try:
+        res = sm.partition_and_format_device(
+            args.device,
+            scheme=args.scheme,
+            label=args.label,
+            init_game_dirs=bool(args.init_game_dirs),
+            run_as_user=paths.run_as_user,
+            dry_run=dry_run,
+        )
+    except sm.StorageError as exc:
+        raise _wrap_storage_error(exc) from exc
+    finally:
+        if lock is not None:
+            lock.release()
+
+    return {"ok": True, **res}
+
+
+def cmd_storage_vg(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    dry_run = bool(args.dry_run)
+    if not dry_run:
+        require_privileged(f"{args.action} an LVM Volume Group")
+    devices = [d.strip() for d in (args.devices or "").split(",") if d.strip()]
+
+    lock: nc.ExclusiveLock | None = None
+    if not dry_run and args.vg.strip() == paths.vg:
+        units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+        _check_busy_or_raise(paths, units)
+        lock = _acquire_exclusive_lock_or_raise(paths)
+    try:
+        res = sm.manage_volume_group(
+            args.vg,
+            devices,
+            action=args.action,
+            dry_run=dry_run,
+        )
+    except sm.StorageError as exc:
+        raise _wrap_storage_error(exc) from exc
+    finally:
+        if lock is not None:
+            lock.release()
+
+    return {"ok": True, **res}
+
+
+def cmd_storage_lv_create(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    dry_run = bool(args.dry_run)
+    if not dry_run:
+        require_privileged("create an LVM Logical Volume")
+    pv_devices = [p.strip() for p in (args.pvs or "").split(",") if p.strip()]
+
+    lock: nc.ExclusiveLock | None = None
+    if not dry_run and args.vg.strip() == paths.vg:
+        units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+        _check_busy_or_raise(paths, units)
+        lock = _acquire_exclusive_lock_or_raise(paths)
+    try:
+        res = sm.create_lvm_volume(
+            args.vg,
+            args.lv,
+            kind=args.kind,
+            size=args.size,
+            raid_type=args.raid_type,
+            thinpool_lv=args.thinpool,
+            meta_size=args.meta_size,
+            stripes=args.stripes,
+            stripe_size_kb=args.stripe_size_kb,
+            pv_devices=pv_devices,
+            filesystem=args.filesystem,
+            fs_label=args.fs_label,
+            init_game_dirs=bool(args.init_game_dirs),
+            run_as_user=paths.run_as_user,
+            dry_run=dry_run,
+        )
+    except sm.StorageError as exc:
+        raise _wrap_storage_error(exc) from exc
+    finally:
+        if lock is not None:
+            lock.release()
+
+    return {"ok": True, **res}
+
+
+def cmd_storage_lv_remove(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    dry_run = bool(args.dry_run)
+    if not dry_run:
+        require_privileged("remove an LVM Logical Volume")
+
+    protected: tuple[str, ...] = ()
+    if args.vg.strip() == paths.vg:
+        protected = (paths.master_lv, paths.thinpool_lv, *_configured_clones(paths))
+
+    lock: nc.ExclusiveLock | None = None
+    if not dry_run and args.vg.strip() == paths.vg:
+        units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+        _check_busy_or_raise(paths, units)
+        lock = _acquire_exclusive_lock_or_raise(paths)
+    try:
+        res = sm.remove_lvm_volume(
+            args.vg,
+            args.lv,
+            protected_lvs=protected,
+            dry_run=dry_run,
+        )
+    except sm.StorageError as exc:
+        raise _wrap_storage_error(exc) from exc
+    finally:
+        if lock is not None:
+            lock.release()
+
+    return {"ok": True, **res}
+
+
+def cmd_storage_cache_attach(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    dry_run = bool(args.dry_run)
+    if not dry_run:
+        require_privileged("attach an LVM SSD/NVMe cache")
+
+    lock: nc.ExclusiveLock | None = None
+    if not dry_run:
+        units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+        _check_busy_or_raise(paths, units)
+        lock = _acquire_exclusive_lock_or_raise(paths)
+    try:
+        res = sm.attach_lvm_cache(
+            args.vg,
+            args.target_lv,
+            args.fast_device,
+            cache_size=args.cache_size,
+            cache_lv_name=args.cache_lv,
+            cache_type=args.cache_type,
+            cache_mode=args.cache_mode,
+            auto_extend_vg=not bool(args.no_auto_extend_vg),
+            dry_run=dry_run,
+        )
+    except sm.StorageError as exc:
+        raise _wrap_storage_error(exc) from exc
+    finally:
+        if lock is not None:
+            lock.release()
+
+    return {"ok": True, **res}
+
+
+def cmd_storage_cache_detach(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    dry_run = bool(args.dry_run)
+    if not dry_run:
+        require_privileged("flush and detach an LVM cache")
+
+    lock: nc.ExclusiveLock | None = None
+    if not dry_run:
+        units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+        _check_busy_or_raise(paths, units)
+        lock = _acquire_exclusive_lock_or_raise(paths)
+    try:
+        res = sm.detach_lvm_cache(
+            args.vg,
+            args.target_lv,
+            dry_run=dry_run,
+        )
+    except sm.StorageError as exc:
+        raise _wrap_storage_error(exc) from exc
+    finally:
+        if lock is not None:
+            lock.release()
+
+    return {"ok": True, **res}
+
+
+def cmd_storage_mount(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    dry_run = bool(args.dry_run)
+    if not dry_run:
+        require_privileged("mount a host filesystem")
+
+    try:
+        res = sm.mount_host_filesystem(
+            args.device,
+            args.mount_point,
+            fstype=args.fstype,
+            persist_fstab=bool(args.persist_fstab),
+            chown_user=paths.run_as_user,
+            dry_run=dry_run,
+        )
+        staging_saved = False
+        if bool(args.set_steam_staging) and not dry_run and paths.env_file is not None:
+            sm.save_storage_paths_config(
+                paths.env_file,
+                steam_download_staging=res["mount_point"],
+                owner_user=paths.run_as_user,
+            )
+            staging_saved = True
+    except sm.StorageError as exc:
+        raise _wrap_storage_error(exc) from exc
+
+    return {
+        "ok": True,
+        **res,
+        "steam_staging_updated": staging_saved,
+    }
+
+
+def cmd_add_clone(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    (clone_lv,) = validate_clone_names(args.clone)
+    cur_clones = _configured_clones(paths)
+    if clone_lv in cur_clones:
+        raise ApiError(
+            "VALIDATION_ERROR",
+            f"Clone {clone_lv!r} is already in the configured clones list.",
+            exit_code=2,
+        )
+    if clone_lv in {paths.master_lv, paths.thinpool_lv}:
+        raise ApiError(
+            "VALIDATION_ERROR",
+            f"Clone LV name {clone_lv!r} conflicts with master/thinpool LV.",
+            exit_code=2,
+        )
+
+    create_lv = not bool(args.no_create_lv)
+    serve_iscsi = not bool(args.no_serve_iscsi)
+    acl_mode = (args.acl_mode or "demo").strip().lower()
+    if acl_mode not in {"demo", "static"}:
+        raise ApiError("VALIDATION_ERROR", f"Invalid ACL mode: {args.acl_mode!r}", exit_code=2)
+    initiators = [i.strip() for i in (args.initiators or "").split(",") if i.strip()]
+
+    target_iqn = (args.iqn or "").strip()
+    backstore_name = (args.backstore or "").strip() or cs.suggest_backstore_name(clone_lv)
+    if serve_iscsi:
+        if not target_iqn:
+            existing_targets: list[str] = []
+            try:
+                statuses = cs.get_clone_serving_statuses(paths.vg, cur_clones)
+                for st in statuses.values():
+                    existing_targets.extend(st.targets)
+            except Exception:
+                pass
+            target_iqn = cs.suggest_clone_iqn(clone_lv, existing_targets)
+        try:
+            target_iqn = cs.validate_iscsi_iqn(target_iqn, "Target IQN")
+            backstore_name = cs.validate_backstore_name(backstore_name)
+            initiators = [cs.validate_iscsi_iqn(i, "Initiator IQN") for i in initiators]
+        except ValueError as exc:
+            raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+        if acl_mode == "static" and not initiators:
+            raise ApiError(
+                "VALIDATION_ERROR",
+                "Static ACL mode requires at least one client initiator IQN.",
+                exit_code=2,
+            )
+
+    require_privileged(f"add thin clone {clone_lv}")
+    units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+    _check_busy_or_raise(paths, units)
+    _maintenance_guard(paths, f"add clone {clone_lv}")
+
+    lock = _acquire_exclusive_lock_or_raise(paths)
+    logger = _NullLogger(paths.log_dir)
+    created_snapshot = False
+    provision_info: dict[str, Any] | None = None
+    try:
+        existing_lv = nc.get_lv_info(paths.vg, clone_lv)
+        if existing_lv is None and not create_lv:
+            raise ApiError(
+                "LV_NOT_FOUND",
+                f"Logical Volume {paths.vg}/{clone_lv} does not exist (omit --no-create-lv to create a snapshot).",
+            )
+
+        if existing_lv is None and create_lv:
+            refresh_cfg = rc_mod.RefreshConfig(
+                vg=paths.vg,
+                master_lv=paths.master_lv,
+                thinpool_lv=paths.thinpool_lv,
+                clones=cur_clones,
+                mount_dir=paths.mount_dir,
+                vm_name=paths.vm_name,
+                run_as_user=paths.run_as_user,
+                lock_file=paths.lock_file,
+                log_dir=paths.log_dir,
+            )
+            nc.check_thinpool_headroom(refresh_cfg, logger)
+            with cs.MasterIscsiQuiesce(refresh_cfg, logger):
+                cs.verify_master_quiescent(refresh_cfg)
+                rc_mod.recreate_thin_snapshot(
+                    paths.vg, paths.master_lv, clone_lv, logger, dry_run=False
+                )
+                created_snapshot = True
+
+        if serve_iscsi:
+            try:
+                provision_info = cs.provision_lio_clone_target(
+                    paths.vg,
+                    clone_lv,
+                    target_iqn,
+                    logger,
+                    backstore_name=backstore_name,
+                    portal_ip=args.portal_ip,
+                    portal_port=args.portal_port,
+                    acl_mode=acl_mode,
+                    initiator_iqns=initiators,
+                )
+            except BaseException:
+                if created_snapshot:
+                    nc.run_capture(["lvremove", "-y", f"{paths.vg}/{clone_lv}"], timeout=30)
+                raise
+
+        sync_info = _sync_configured_clones_list(paths, (*cur_clones, clone_lv))
+    except nc.SafetyAbortError as exc:
+        raise ApiError("SAFETY_ABORT", str(exc)) from exc
+    except ValueError as exc:
+        raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+    except ApiError:
+        raise
+    except Exception as exc:
+        raise ApiError("ADD_CLONE_FAILED", str(exc)) from exc
+    finally:
+        logger.close()
+        lock.release()
+
+    return {
+        "ok": True,
+        "clone": clone_lv,
+        "vg": paths.vg,
+        "created_lv": created_snapshot,
+        "iscsi": provision_info,
+        **sync_info,
+        "message": (
+            f"Added clone {paths.vg}/{clone_lv}"
+            + (f" and served via {provision_info['target_iqn']}." if provision_info else ".")
+        ),
+    }
+
+
+def cmd_remove_clone(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    (clone_lv,) = validate_clone_names(args.clone)
+    cur_clones = _configured_clones(paths)
+    if clone_lv not in cur_clones:
+        raise ApiError(
+            "VALIDATION_ERROR",
+            f"Clone {clone_lv!r} is not in the configured clones list ({', '.join(cur_clones)}).",
+            exit_code=2,
+        )
+    if len(cur_clones) <= 1:
+        raise ApiError(
+            "VALIDATION_ERROR",
+            "At least one clone must remain configured.",
+            exit_code=2,
+        )
+
+    require_privileged(f"remove thin clone {clone_lv}")
+    units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+    _check_busy_or_raise(paths, units)
+    if mm.is_managed(clone_lv, paths.vg, paths.maintenance_state_dir):
+        raise ApiError(
+            "MAINTENANCE_MOUNTED",
+            f"Cannot remove {clone_lv} while its host maintenance mount is active.",
+            "Switch the maintenance mount OFF for this clone first.",
+        )
+
+    delete_lv = not bool(args.keep_lv)
+    clean_state = not bool(args.keep_state)
+    disconnect_clients = bool(args.disconnect_clients)
+
+    lock = _acquire_exclusive_lock_or_raise(paths)
+    logger = _NullLogger(paths.log_dir)
+    lv_removed = False
+    try:
+        deprov = cs.deprovision_clone_target(
+            paths.vg,
+            clone_lv,
+            logger,
+            disconnect_clients=disconnect_clients,
+        )
+
+        if delete_lv:
+            lv_info = nc.get_lv_info(paths.vg, clone_lv)
+            if lv_info is not None:
+                if lv_info.is_open:
+                    raise nc.SafetyAbortError(
+                        f"Clone LV {paths.vg}/{clone_lv} is still open (attr={lv_info.attr}); refusing lvremove."
+                    )
+                rm_res = nc.run_capture(["lvremove", "-y", f"{paths.vg}/{clone_lv}"], timeout=60)
+                if rm_res.returncode != 0:
+                    raise RuntimeError(
+                        f"lvremove -y {paths.vg}/{clone_lv} failed: {(rm_res.stderr or rm_res.stdout).strip()}"
+                    )
+                nc.udev_settle()
+                lv_removed = True
+
+        if clean_state:
+            clones_state_sub = paths.clone_state_dir / "clones"
+            if clones_state_sub.is_dir():
+                for st_file in clones_state_sub.glob(f"{clone_lv}.*.json"):
+                    st_file.unlink(missing_ok=True)
+
+        remaining = tuple(c for c in cur_clones if c != clone_lv)
+        sync_info = _sync_configured_clones_list(paths, remaining)
+    except nc.SafetyAbortError as exc:
+        raise ApiError("SAFETY_ABORT", str(exc)) from exc
+    except ApiError:
+        raise
+    except Exception as exc:
+        raise ApiError("REMOVE_CLONE_FAILED", str(exc)) from exc
+    finally:
+        logger.close()
+        lock.release()
+
+    return {
+        "ok": True,
+        "clone": clone_lv,
+        "vg": paths.vg,
+        "lv_removed": lv_removed,
+        "removed_backstores": deprov["removed_backstores"],
+        "removed_targets": deprov["removed_targets"],
+        **sync_info,
+        "message": (
+            f"Removed clone {paths.vg}/{clone_lv}"
+            + (" (snapshot LV deleted)." if lv_removed else " (snapshot LV kept).")
+        ),
+    }
+
+
+def cmd_set_target_iqn(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    raw_target = (args.target or "").strip()
+    if not raw_target:
+        raise ApiError("VALIDATION_ERROR", "--target is required.", exit_code=2)
+
+    cur_clones = _configured_clones(paths)
+    is_master = raw_target in {"master", paths.master_lv}
+    if is_master:
+        lv_name = paths.master_lv
+        maint_key = mm.MASTER_TARGET
+    else:
+        (lv_name,) = validate_clone_names(raw_target)
+        if lv_name not in cur_clones:
+            raise ApiError(
+                "VALIDATION_ERROR",
+                f"Unknown clone target {lv_name!r}; configured clones: {', '.join(cur_clones)}.",
+                exit_code=2,
+            )
+        maint_key = lv_name
+
+    try:
+        norm_new_iqn = cs.validate_iscsi_iqn(args.iqn, "New target IQN")
+        norm_old_iqn = (
+            cs.validate_iscsi_iqn(args.old_iqn, "Current target IQN")
+            if (args.old_iqn or "").strip()
+            else ""
+        )
+    except ValueError as exc:
+        raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+
+    require_privileged(f"change iSCSI target IQN for {lv_name}")
+    units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+    _check_busy_or_raise(paths, units)
+    if mm.is_managed(maint_key, paths.vg, paths.maintenance_state_dir):
+        raise ApiError(
+            "MAINTENANCE_MOUNTED",
+            f"Cannot change IQN for {raw_target} while its host maintenance mount is active.",
+            "Switch the maintenance mount OFF first.",
+        )
+
+    lock = _acquire_exclusive_lock_or_raise(paths)
+    logger = _NullLogger(paths.log_dir)
+    try:
+        res = cs.change_lv_target_iqn(
+            paths.vg,
+            lv_name,
+            norm_new_iqn,
+            logger,
+            old_iqn=norm_old_iqn,
+            disconnect_clients=bool(args.disconnect_clients),
+            backup_file=paths.master_lio_backup if is_master else None,
+        )
+    except nc.SafetyAbortError as exc:
+        raise ApiError("SAFETY_ABORT", str(exc)) from exc
+    except ValueError as exc:
+        raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+    except Exception as exc:
+        raise ApiError("SET_IQN_FAILED", str(exc)) from exc
+    finally:
+        logger.close()
+        lock.release()
+
+    return {
+        "ok": True,
+        "target": "master" if is_master else lv_name,
+        **res,
+        "message": res["detail"],
+    }
+
+
+# ---------------------------------------------------------------------------
 # CLI Argument Parsing & Dispatch
 # ---------------------------------------------------------------------------
 
@@ -3787,6 +4504,149 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Number of trailing lines (default: 300)",
     )
 
+    # Storage, LVM RAID, LVM Cache, Mount Points, Clone Lifecycle & IQN subcommands
+    subparsers.add_parser(
+        "storage-status",
+        help="Return physical disk, partition, LVM RAID/Cache, and mount-point inventory",
+    )
+
+    p_save_paths = subparsers.add_parser(
+        "save-storage-paths",
+        help="Save NAS mount points and LVM volume settings into .env",
+    )
+    p_save_paths.add_argument("--vg", default=None)
+    p_save_paths.add_argument("--master-lv", default=None)
+    p_save_paths.add_argument("--thinpool-lv", default=None)
+    p_save_paths.add_argument("--mount-dir", default=None)
+    p_save_paths.add_argument("--steam-download-staging", default=None)
+    p_save_paths.add_argument("--maintenance-mount-root", default=None)
+    p_save_paths.add_argument("--hoyo-subdir", default=None)
+    p_save_paths.add_argument("--steam-subdir", default=None)
+    p_save_paths.add_argument("--vm-name", default=None)
+
+    p_part_fmt = subparsers.add_parser(
+        "storage-partition-format",
+        help="Create GPT partition table and/or format a disk, partition, or LV (NTFS/ext4/LVM)",
+    )
+    p_part_fmt.add_argument("--device", required=True, help="Block device or LV path (/dev/...)")
+    p_part_fmt.add_argument(
+        "--scheme",
+        default="gpt-ntfs",
+        choices=("gpt-ntfs", "gpt-ext4", "gpt-lvm", "raw-ntfs", "raw-ext4"),
+    )
+    p_part_fmt.add_argument("--label", default="", help="Optional filesystem volume label")
+    p_part_fmt.add_argument(
+        "--init-game-dirs",
+        action="store_true",
+        help="Create initial SteamLibrary/ and hoyo/ folders after NTFS format",
+    )
+    p_part_fmt.add_argument("--dry-run", action="store_true")
+
+    p_vg = subparsers.add_parser(
+        "storage-vg",
+        help="Create or extend an LVM Volume Group",
+    )
+    p_vg.add_argument("--action", default="create", choices=("create", "extend"))
+    p_vg.add_argument("--vg", required=True, help="Volume Group name")
+    p_vg.add_argument("--devices", required=True, help="Comma-separated block device paths")
+    p_vg.add_argument("--dry-run", action="store_true")
+
+    p_lv_create = subparsers.add_parser(
+        "storage-lv-create",
+        help="Create an LVM Thin Pool (linear or RAID), Thin LV, or Standard/RAID Thick LV",
+    )
+    p_lv_create.add_argument("--vg", required=True)
+    p_lv_create.add_argument("--lv", required=True)
+    p_lv_create.add_argument("--kind", required=True, choices=("thinpool", "thin", "thick"))
+    p_lv_create.add_argument("--size", required=True, help="Size e.g. 500G, 2T, or 100%%FREE")
+    p_lv_create.add_argument("--raid-type", default="linear")
+    p_lv_create.add_argument("--thinpool", default="", help="Parent thin pool LV name when --kind thin")
+    p_lv_create.add_argument("--meta-size", default="1G", help="Metadata LV size when --kind thinpool")
+    p_lv_create.add_argument("--stripes", type=int, default=None)
+    p_lv_create.add_argument("--stripe-size-kb", type=int, default=None)
+    p_lv_create.add_argument("--pvs", default="", help="Optional comma-separated PVs in VG")
+    p_lv_create.add_argument(
+        "--filesystem",
+        default="none",
+        choices=("none", "gpt-ntfs", "ext4", "ntfs"),
+    )
+    p_lv_create.add_argument("--fs-label", default="")
+    p_lv_create.add_argument("--init-game-dirs", action="store_true")
+    p_lv_create.add_argument("--dry-run", action="store_true")
+
+    p_lv_rm = subparsers.add_parser(
+        "storage-lv-remove",
+        help="Safely remove an unused, closed LVM Logical Volume",
+    )
+    p_lv_rm.add_argument("--vg", required=True)
+    p_lv_rm.add_argument("--lv", required=True)
+    p_lv_rm.add_argument("--dry-run", action="store_true")
+
+    p_cache_add = subparsers.add_parser(
+        "storage-cache-attach",
+        help="Attach an SSD/NVMe LVM cache to a thin pool or thick/RAID LV",
+    )
+    p_cache_add.add_argument("--vg", required=True)
+    p_cache_add.add_argument("--target-lv", required=True)
+    p_cache_add.add_argument("--fast-device", required=True)
+    p_cache_add.add_argument("--cache-size", default="100%PVS")
+    p_cache_add.add_argument("--cache-lv", default="")
+    p_cache_add.add_argument("--cache-type", default="cache", choices=("cache", "writecache"))
+    p_cache_add.add_argument("--cache-mode", default="writethrough", choices=("writethrough", "writeback"))
+    p_cache_add.add_argument("--no-auto-extend-vg", action="store_true")
+    p_cache_add.add_argument("--dry-run", action="store_true")
+
+    p_cache_rm = subparsers.add_parser(
+        "storage-cache-detach",
+        help="Flush dirty blocks and detach an LVM cache from an LV or thin pool",
+    )
+    p_cache_rm.add_argument("--vg", required=True)
+    p_cache_rm.add_argument("--target-lv", required=True)
+    p_cache_rm.add_argument("--dry-run", action="store_true")
+
+    p_mnt = subparsers.add_parser(
+        "storage-mount",
+        help="Mount a persistent host filesystem (e.g. ext4 staging LV) and optionally save to /etc/fstab",
+    )
+    p_mnt.add_argument("--device", required=True)
+    p_mnt.add_argument("--mount-point", required=True)
+    p_mnt.add_argument("--fstype", default="auto")
+    p_mnt.add_argument("--persist-fstab", action="store_true")
+    p_mnt.add_argument("--set-steam-staging", action="store_true")
+    p_mnt.add_argument("--dry-run", action="store_true")
+
+    p_add_clone = subparsers.add_parser(
+        "add-clone",
+        help="Create a new thin snapshot clone, expose it via LIO iSCSI, and register it",
+    )
+    p_add_clone.add_argument("--clone", required=True, help="New clone LV name (e.g. lv_game_pc4)")
+    p_add_clone.add_argument("--iqn", default="", help="iSCSI target IQN (auto-suggested if omitted)")
+    p_add_clone.add_argument("--backstore", default="", help="LIO backstore name (auto-suggested if omitted)")
+    p_add_clone.add_argument("--portal-ip", default="0.0.0.0")
+    p_add_clone.add_argument("--portal-port", type=int, default=3260)
+    p_add_clone.add_argument("--acl-mode", default="demo", choices=("demo", "static"))
+    p_add_clone.add_argument("--initiators", default="", help="Comma-separated initiator IQNs when --acl-mode static")
+    p_add_clone.add_argument("--no-create-lv", action="store_true")
+    p_add_clone.add_argument("--no-serve-iscsi", action="store_true")
+
+    p_rm_clone = subparsers.add_parser(
+        "remove-clone",
+        help="Unexport and remove a served thin clone",
+    )
+    p_rm_clone.add_argument("--clone", required=True, help="Clone LV name to remove")
+    p_rm_clone.add_argument("--keep-lv", action="store_true", help="Keep thin snapshot LV instead of deleting it")
+    p_rm_clone.add_argument("--keep-state", action="store_true", help="Keep per-clone change-review state files")
+    p_rm_clone.add_argument("--disconnect-clients", action="store_true", help="Disconnect active client session first")
+
+    p_set_iqn = subparsers.add_parser(
+        "set-target-iqn",
+        help="Change the serving iSCSI target IQN for a clone or master volume",
+    )
+    p_set_iqn.add_argument("--target", required=True, help="'master' or clone LV name")
+    p_set_iqn.add_argument("--iqn", required=True, help="New RFC 3720 iSCSI target IQN")
+    p_set_iqn.add_argument("--old-iqn", default="", help="Optional current IQN when target has multiple exports")
+    p_set_iqn.add_argument("--disconnect-clients", action="store_true")
+
     return parser
 
 
@@ -3862,6 +4722,30 @@ def dispatch(args: argparse.Namespace, paths: ApiPaths) -> dict[str, Any]:
         return cmd_vm_power(paths, args.action)
     if cmd == "read-vm-log":
         return cmd_read_vm_log(paths, args.source, args.name, args.tail)
+    if cmd == "storage-status":
+        return cmd_storage_status(paths)
+    if cmd == "save-storage-paths":
+        return cmd_save_storage_paths(paths, args)
+    if cmd == "storage-partition-format":
+        return cmd_storage_partition_format(paths, args)
+    if cmd == "storage-vg":
+        return cmd_storage_vg(paths, args)
+    if cmd == "storage-lv-create":
+        return cmd_storage_lv_create(paths, args)
+    if cmd == "storage-lv-remove":
+        return cmd_storage_lv_remove(paths, args)
+    if cmd == "storage-cache-attach":
+        return cmd_storage_cache_attach(paths, args)
+    if cmd == "storage-cache-detach":
+        return cmd_storage_cache_detach(paths, args)
+    if cmd == "storage-mount":
+        return cmd_storage_mount(paths, args)
+    if cmd == "add-clone":
+        return cmd_add_clone(paths, args)
+    if cmd == "remove-clone":
+        return cmd_remove_clone(paths, args)
+    if cmd == "set-target-iqn":
+        return cmd_set_target_iqn(paths, args)
     raise ApiError("UNKNOWN_COMMAND", f"Unsupported command: {cmd}", exit_code=2)
 
 

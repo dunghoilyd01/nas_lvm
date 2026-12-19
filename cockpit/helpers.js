@@ -23,7 +23,16 @@
         "coop",
         "anime",
     ]);
-    const VALID_TABS = new Set(["clones", "clone-changes", "steam", "hoyo", "vm", "updates", "settings"]);
+    const VALID_TABS = new Set([
+        "clones",
+        "clone-changes",
+        "steam",
+        "hoyo",
+        "vm",
+        "updates",
+        "settings",
+        "storage",
+    ]);
     const CUSTOM_STEAM_BRANCH_VALUE = "__custom__";
     const WATCHER_SLIDER_MIN_SEC = 5;
     const WATCHER_SLIDER_MAX_SEC = 900;
@@ -478,7 +487,7 @@
             segments = pathInput.replace(/^#?\/?/, "").split("/");
         }
         const raw = String(segments[0] || "").trim().toLowerCase();
-        const first = raw === "games" ? "steam" : raw;
+        const first = raw === "games" ? "steam" : (raw === "disks" ? "storage" : raw);
         return VALID_TABS.has(first) ? first : "clones";
     }
 
@@ -1162,6 +1171,125 @@
         return "available";
     }
 
+    const ISCSI_IQN_RE = /^iqn\.\d{4}-(0[1-9]|1[0-2])\.[a-z0-9-]+(?:\.[a-z0-9-]+)*(?::[a-z0-9.:_-]+)?$/;
+    const ISCSI_EUI_NAA_RE = /^(?:eui\.[0-9a-f]{16}|naa\.[0-9a-f]{16,32})$/;
+    const BACKSTORE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+    function validateIscsiIqn(raw, label) {
+        const fieldLabel = label || "iSCSI IQN";
+        const cleaned = String(raw || "").trim().toLowerCase();
+        if (!cleaned || cleaned.length > 223) {
+            throw new Error(
+                `Invalid ${fieldLabel} '${raw}': must be 11-223 characters (e.g. 'iqn.2026-01.lan.nas-host:game-pc1').`
+            );
+        }
+        if (!ISCSI_IQN_RE.test(cleaned) && !ISCSI_EUI_NAA_RE.test(cleaned)) {
+            throw new Error(
+                `Invalid ${fieldLabel} '${raw}': expected RFC 3720 format 'iqn.YYYY-MM.reverse.domain[:identifier]'.`
+            );
+        }
+        return cleaned;
+    }
+
+    function validateBackstoreName(raw) {
+        const cleaned = String(raw || "").trim();
+        if (!BACKSTORE_NAME_RE.test(cleaned)) {
+            throw new Error(
+                `Invalid LIO backstore name '${raw}'. Use 1-64 characters matching [A-Za-z0-9._-].`
+            );
+        }
+        return cleaned;
+    }
+
+    function suggestBackstoreName(cloneLv) {
+        let base = String(cloneLv || "").trim();
+        if (base.startsWith("lv_")) {
+            base = base.slice(3);
+        }
+        const sanitized = base.replace(/[^A-Za-z0-9._-]/g, "_").replace(/^[._-]+/, "");
+        return sanitized.slice(0, 64) || "game_clone";
+    }
+
+    function extractIqnFromTargetLabel(rawLabel) {
+        let cleaned = String(rawLabel || "").trim();
+        if (cleaned.startsWith("tgt:")) {
+            cleaned = cleaned.slice(4).trim();
+        }
+        cleaned = cleaned.split(/\s+/)[0] || "";
+        const tpgIdx = cleaned.indexOf("/tpg");
+        if (tpgIdx >= 0) {
+            cleaned = cleaned.slice(0, tpgIdx);
+        }
+        return cleaned.toLowerCase();
+    }
+
+    function suggestCloneIqn(cloneLv, existingTargets, fallbackHost) {
+        let suffix = String(cloneLv || "").trim();
+        if (suffix.startsWith("lv_")) {
+            suffix = suffix.slice(3);
+        }
+        const suffixClean =
+            suffix
+                .toLowerCase()
+                .replace(/_/g, "-")
+                .replace(/[^a-z0-9.:-]/g, "-")
+                .replace(/^[-._:]+|[-._:]+$/g, "") || "game-clone";
+
+        let prefix = "";
+        for (const item of Array.isArray(existingTargets) ? existingTargets : []) {
+            const token = extractIqnFromTargetLabel(item);
+            if (token.startsWith("iqn.") && token.includes(":")) {
+                const candidate = token.split(":")[0];
+                if (ISCSI_IQN_RE.test(`${candidate}:${suffixClean}`)) {
+                    prefix = candidate;
+                    break;
+                }
+            }
+        }
+        if (!prefix) {
+            const safeHost =
+                String(fallbackHost || "nas-host")
+                    .trim()
+                    .toLowerCase()
+                    .replace(/[^a-z0-9-]/g, "-")
+                    .replace(/^-+|-+$/g, "") || "nas-host";
+            prefix = `iqn.2026-01.lan.${safeHost}`;
+        }
+        return `${prefix}:${suffixClean}`;
+    }
+
+    function formatRaidBadgeLabel(lv) {
+        if (!lv || !lv.raid_type) {
+            return "linear";
+        }
+        const parts = [String(lv.raid_type).toUpperCase()];
+        if (lv.stripes && Number(lv.stripes) > 1) {
+            parts.push(`${lv.stripes}p`);
+        }
+        if (lv.raid_health && lv.raid_health !== "ok") {
+            parts.push(lv.raid_health);
+        }
+        return parts.join(" · ");
+    }
+
+    function formatCacheSummary(cache) {
+        if (!cache) {
+            return "Not cached";
+        }
+        const engine = cache.type === "writecache" ? "writecache" : "dm-cache";
+        const parts = [`${engine} (${cache.mode || "writethrough"})`];
+        if (cache.used_percent !== null && cache.used_percent !== undefined) {
+            parts.push(`${Number(cache.used_percent).toFixed(1)}% used`);
+        }
+        if (cache.read_hit_percent !== null && cache.read_hit_percent !== undefined) {
+            parts.push(`Read hit ${Number(cache.read_hit_percent).toFixed(1)}%`);
+        }
+        if (cache.dirty_blocks !== null && cache.dirty_blocks !== undefined) {
+            parts.push(`${cache.dirty_blocks} dirty`);
+        }
+        return parts.join(" · ");
+    }
+
     return {
         WATCHER_SLIDER_MIN_SEC,
         WATCHER_SLIDER_MAX_SEC,
@@ -1206,5 +1334,12 @@
         classifySteamRowState,
         isHoyoGameTargetedByJob,
         classifyHoyoRowState,
+        validateIscsiIqn,
+        validateBackstoreName,
+        suggestBackstoreName,
+        extractIqnFromTargetLabel,
+        suggestCloneIqn,
+        formatRaidBadgeLabel,
+        formatCacheSummary,
     };
 }));

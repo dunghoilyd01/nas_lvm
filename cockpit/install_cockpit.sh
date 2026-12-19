@@ -83,6 +83,8 @@ fi
 PLUGIN_FILES=(
   "manifest.json"
   "index.html"
+  "storage.html"
+  "storage_entry.js"
   "styles.css"
   "helpers.js"
   "app.js"

@@ -26,6 +26,31 @@
           ]
         }
       ]
+    },
+    "storage": {
+      "label": "NAS Disk Management",
+      "path": "storage.html",
+      "order": 66,
+      "keywords": [
+        {
+          "matches": [
+            "nas",
+            "disk",
+            "disks",
+            "storage",
+            "partition",
+            "gpt",
+            "ntfs",
+            "ext4",
+            "lvm",
+            "raid",
+            "cache",
+            "mount",
+            "iscsi",
+            "iqn"
+          ]
+        }
+      ]
     }
   }
 }

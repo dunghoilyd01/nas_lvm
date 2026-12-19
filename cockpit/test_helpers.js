@@ -451,3 +451,40 @@ test("buildSteamLanguageChoices hides the picker when there are no language depo
     assert.deepEqual(model.options, [{ value: "", label: "Auto / Default" }]);
     assert.equal(model.value, "");
 });
+
+test("storage tab routing, iSCSI IQN validation/suggestion, and RAID/cache formatting", () => {
+    assert.equal(H.resolveTabFromLocation(["storage"]), "storage");
+    assert.equal(H.resolveTabFromLocation("#/disks"), "storage");
+
+    assert.equal(
+        H.validateIscsiIqn("IQN.2026-01.LAN.NAS-HOST:Game-PC4"),
+        "iqn.2026-01.lan.nas-host:game-pc4"
+    );
+    assert.throws(() => H.validateIscsiIqn("bad_iqn"));
+
+    assert.equal(H.suggestBackstoreName("lv_game_pc4"), "game_pc4");
+    assert.equal(
+        H.extractIqnFromTargetLabel("iqn.2026-01.lan.nas-host:game-pc1/tpg1"),
+        "iqn.2026-01.lan.nas-host:game-pc1"
+    );
+    assert.equal(
+        H.suggestCloneIqn("lv_game_pc4", ["iqn.2026-01.lan.my-box:game-pc1/tpg1"]),
+        "iqn.2026-01.lan.my-box:game-pc4"
+    );
+
+    assert.equal(H.formatRaidBadgeLabel({ raid_type: null }), "linear");
+    assert.equal(
+        H.formatRaidBadgeLabel({ raid_type: "raid5", stripes: 3, raid_health: "ok" }),
+        "RAID5 · 3p"
+    );
+    assert.equal(
+        H.formatCacheSummary({
+            type: "cache",
+            mode: "writethrough",
+            used_percent: 64.25,
+            read_hit_percent: 91.5,
+            dirty_blocks: 0,
+        }),
+        "dm-cache (writethrough) · 64.3% used · Read hit 91.5% · 0 dirty"
+    );
+});
