@@ -1033,16 +1033,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "maintenance, with persistent export restore state."
         )
     )
-    parser.add_argument("--vg", default=nc.DEFAULT_VG)
-    parser.add_argument("--master-lv", default=nc.DEFAULT_MASTER_LV)
-    parser.add_argument("--clones", default=",".join(nc.DEFAULT_CLONES))
-    parser.add_argument("--master-mount-dir", default=nc.DEFAULT_MOUNT_DIR)
+    parser.add_argument("--vg", default=nc.resolve_default_vg())
+    parser.add_argument("--master-lv", default=nc.resolve_default_master_lv())
+    parser.add_argument("--clones", default=nc.resolve_default_clones_csv())
+    parser.add_argument("--master-mount-dir", default=nc.resolve_default_mount_dir())
     parser.add_argument(
         "--clone-mount-root",
         default=str(default_clone_mount_root()),
         help="Parent directory for clone mountpoints (default: /mnt)",
     )
-    parser.add_argument("--vm-name", default=nc.DEFAULT_VM_NAME)
+    parser.add_argument("--vm-name", default=nc.resolve_default_vm_name())
     parser.add_argument("--run-as", default=nc.resolve_default_run_as())
     parser.add_argument("--lock-file", default=nc.DEFAULT_LOCK_FILE)
     parser.add_argument("--log-dir", default=str(SCRIPT_DIR / "logs"))

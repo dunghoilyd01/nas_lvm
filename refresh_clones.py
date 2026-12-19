@@ -406,31 +406,35 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "(skips clones with active client sessions)."
         )
     )
-    parser.add_argument("--vg", default=nc.DEFAULT_VG, help=f"LVM volume group (default: {nc.DEFAULT_VG})")
+    parser.add_argument(
+        "--vg",
+        default=nc.resolve_default_vg(),
+        help=f"LVM volume group (default: NAS_VG or {nc.DEFAULT_VG})",
+    )
     parser.add_argument(
         "--master-lv",
-        default=nc.DEFAULT_MASTER_LV,
-        help=f"Master thin LV name (default: {nc.DEFAULT_MASTER_LV})",
+        default=nc.resolve_default_master_lv(),
+        help=f"Master thin LV name (default: NAS_MASTER_LV or {nc.DEFAULT_MASTER_LV})",
     )
     parser.add_argument(
         "--thinpool",
-        default=nc.DEFAULT_THINPOOL_LV,
-        help=f"Thin pool LV name for free-space guard (default: {nc.DEFAULT_THINPOOL_LV})",
+        default=nc.resolve_default_thinpool_lv(),
+        help=f"Thin pool LV name for free-space guard (default: NAS_THINPOOL_LV or {nc.DEFAULT_THINPOOL_LV})",
     )
     parser.add_argument(
         "--clones",
-        default=",".join(nc.DEFAULT_CLONES),
-        help=f"Comma-separated thin clone LV names to refresh (default: {','.join(nc.DEFAULT_CLONES)})",
+        default=nc.resolve_default_clones_csv(),
+        help=f"Comma-separated thin clone LV names to refresh (default: NAS_CLONES or {','.join(nc.DEFAULT_CLONES)})",
     )
     parser.add_argument(
         "--mount-dir",
-        default=nc.DEFAULT_MOUNT_DIR,
-        help=f"Host mountpoint checked for master quiescence (default: {nc.DEFAULT_MOUNT_DIR})",
+        default=nc.resolve_default_mount_dir(),
+        help=f"Host mountpoint checked for master quiescence (default: NAS_MOUNT_DIR or {nc.DEFAULT_MOUNT_DIR})",
     )
     parser.add_argument(
         "--vm-name",
-        default=nc.DEFAULT_VM_NAME,
-        help=f"Incus VM name checked before refreshing (default: {nc.DEFAULT_VM_NAME})",
+        default=nc.resolve_default_vm_name(),
+        help=f"Incus VM name checked before refreshing (default: NAS_VM_NAME or {nc.DEFAULT_VM_NAME})",
     )
     parser.add_argument(
         "--run-as",

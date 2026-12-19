@@ -2175,6 +2175,970 @@ def expose_master_lio(
 
 
 # ---------------------------------------------------------------------------
+# Clone Target Provisioning, Removal & Target IQN Migration
+# ---------------------------------------------------------------------------
+
+_ISCSI_IQN_RE = re.compile(
+    r"^iqn\.\d{4}-(0[1-9]|1[0-2])\.[a-z0-9-]+(?:\.[a-z0-9-]+)*(?::[a-z0-9.:_-]+)?$"
+)
+_ISCSI_EUI_NAA_RE = re.compile(r"^(?:eui\.[0-9a-f]{16}|naa\.[0-9a-f]{16,32})$")
+_LIO_BACKSTORE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def validate_iscsi_iqn(raw: str, label: str = "iSCSI IQN") -> str:
+    """Validate and normalize an RFC 3720/3722 iSCSI Qualified Name (or EUI/NAA)."""
+    cleaned = (raw or "").strip().lower()
+    if not cleaned or len(cleaned) > 223:
+        raise ValueError(
+            f"Invalid {label} {raw!r}: must be 11-223 characters (e.g. 'iqn.2026-01.lan.nas-host:game-pc1')."
+        )
+    if not (_ISCSI_IQN_RE.match(cleaned) or _ISCSI_EUI_NAA_RE.match(cleaned)):
+        raise ValueError(
+            f"Invalid {label} {raw!r}: expected lowercase RFC 3720 format 'iqn.YYYY-MM.reverse.domain[:identifier]'."
+        )
+    return cleaned
+
+
+def validate_backstore_name(raw: str) -> str:
+    cleaned = (raw or "").strip()
+    if not _LIO_BACKSTORE_NAME_RE.match(cleaned):
+        raise ValueError(
+            f"Invalid LIO backstore name {raw!r}: use 1-64 characters matching [A-Za-z0-9._-]."
+        )
+    return cleaned
+
+
+def suggest_backstore_name(clone_lv: str) -> str:
+    base = clone_lv.strip()
+    if base.startswith("lv_"):
+        base = base[3:]
+    sanitized = re.sub(r"[^A-Za-z0-9._-]", "_", base).lstrip("._-")
+    return sanitized[:64] or "game_clone"
+
+
+def suggest_clone_iqn(
+    clone_lv: str,
+    existing_targets: Sequence[str] = (),
+    hostname: str = "",
+) -> str:
+    """Build a sensible default iSCSI target IQN matching existing host targets."""
+    suffix = clone_lv.strip()
+    if suffix.startswith("lv_"):
+        suffix = suffix[3:]
+    suffix_clean = (
+        re.sub(r"[^a-z0-9.:-]", "-", suffix.lower().replace("_", "-")).strip("-._:")
+        or "game-clone"
+    )
+
+    prefix = ""
+    for raw_tgt in existing_targets:
+        token = str(raw_tgt or "").strip()
+        if token.startswith("tgt:"):
+            token = token[4:].strip()
+        token = token.split("/", 1)[0].split(None, 1)[0].strip().lower()
+        if token.startswith("iqn.") and ":" in token:
+            candidate_prefix = token.split(":", 1)[0]
+            if _ISCSI_IQN_RE.match(f"{candidate_prefix}:{suffix_clean}"):
+                prefix = candidate_prefix
+                break
+
+    if not prefix:
+        raw_host = (hostname or os.uname().nodename or "nas-host").strip().lower()
+        safe_host = re.sub(r"[^a-z0-9-]", "-", raw_host).strip("-") or "nas-host"
+        prefix = f"iqn.2026-01.lan.{safe_host}"
+
+    return f"{prefix}:{suffix_clean}"
+
+
+def _extract_iqn_from_target_label(label: str) -> str:
+    cleaned = (label or "").strip()
+    if cleaned.startswith("tgt:"):
+        cleaned = cleaned[4:].strip()
+    cleaned = cleaned.split(None, 1)[0]
+    if "/tpg" in cleaned:
+        cleaned = cleaned.split("/tpg", 1)[0]
+    return cleaned
+
+
+def _ensure_tpg_portal(rtslib_mod: Any, tpg: Any, ip_addr: str, port: int) -> None:
+    if not hasattr(rtslib_mod, "NetworkPortal"):
+        return
+    existing = list(getattr(tpg, "network_portals", []))
+    for p in existing:
+        p_ip = str(getattr(p, "ip_address", "")).strip("[]")
+        p_port = int(getattr(p, "port", 0) or 0)
+        if p_ip == ip_addr.strip("[]") and p_port == int(port):
+            return
+    _call_with_supported_kwargs(rtslib_mod.NetworkPortal, tpg, ip_addr, int(port))
+
+
+def _set_tpg_enable(tpg: Any, enabled: bool) -> None:
+    try:
+        tpg.enable = bool(enabled)
+    except Exception:
+        pass
+
+
+def _copy_tpg_settings(src_tpg: Any, dst_tpg: Any, rtslib_mod: Any) -> None:
+    """Copy portals, attributes, parameters, and CHAP credentials from `src_tpg` to `dst_tpg`."""
+    tpg_dump = src_tpg.dump() if hasattr(src_tpg, "dump") else {}
+    if not isinstance(tpg_dump, Mapping):
+        tpg_dump = {}
+
+    # 1. Network portals
+    copied_portal = False
+    for portal in list(getattr(src_tpg, "network_portals", [])):
+        ip_addr = str(getattr(portal, "ip_address", "") or "").strip()
+        port = int(getattr(portal, "port", 3260) or 3260)
+        if ip_addr:
+            try:
+                _ensure_tpg_portal(rtslib_mod, dst_tpg, ip_addr, port)
+                copied_portal = True
+            except Exception:
+                pass
+    if not copied_portal:
+        for p_dict in tpg_dump.get("portals") or []:
+            if isinstance(p_dict, Mapping) and p_dict.get("ip_address"):
+                try:
+                    _ensure_tpg_portal(
+                        rtslib_mod,
+                        dst_tpg,
+                        str(p_dict["ip_address"]),
+                        int(p_dict.get("port") or 3260),
+                    )
+                except Exception:
+                    pass
+
+    # 2. TPG attributes & parameters
+    attrs = tpg_dump.get("attributes")
+    if not isinstance(attrs, Mapping):
+        attrs = getattr(src_tpg, "attributes", {})
+    if isinstance(attrs, Mapping) and hasattr(dst_tpg, "set_attribute"):
+        for k, v in attrs.items():
+            try:
+                dst_tpg.set_attribute(str(k), str(v))
+            except Exception:
+                pass
+
+    params = tpg_dump.get("parameters")
+    if not isinstance(params, Mapping):
+        params = getattr(src_tpg, "parameters", {})
+    if isinstance(params, Mapping) and hasattr(dst_tpg, "set_parameter"):
+        for k, v in params.items():
+            try:
+                dst_tpg.set_parameter(str(k), str(v))
+            except Exception:
+                pass
+
+    # 3. Optional TPG-level discovery/session CHAP fields
+    for chap_attr in ("chap_userid", "chap_password", "chap_mutual_userid", "chap_mutual_password"):
+        val = getattr(src_tpg, chap_attr, None)
+        if val:
+            try:
+                setattr(dst_tpg, chap_attr, val)
+            except Exception:
+                pass
+
+
+def provision_lio_clone_target(
+    vg: str,
+    clone_lv: str,
+    target_iqn: str,
+    logger: nc.RunLogger,
+    *,
+    backstore_name: str = "",
+    portal_ip: str = "0.0.0.0",
+    portal_port: int = 3260,
+    acl_mode: str = "demo",
+    initiator_iqns: Sequence[str] = (),
+    rtslib_mod: Any | None = None,
+    configfs_root: Path = DEFAULT_CONFIGFS_ROOT,
+) -> dict[str, Any]:
+    """
+    Create an LIO block backstore, iSCSI target, TPG1, portal, LUN0, and ACL
+    configuration for `<vg>/<clone_lv>`, persisting `saveconfig.json`.
+    """
+    norm_iqn = validate_iscsi_iqn(target_iqn, "Target IQN")
+    norm_bs = validate_backstore_name(backstore_name or suggest_backstore_name(clone_lv))
+    norm_acl_mode = (acl_mode or "demo").strip().lower()
+    if norm_acl_mode not in {"demo", "static"}:
+        raise ValueError(f"Unsupported ACL mode {acl_mode!r} (expected 'demo' or 'static').")
+    norm_initiators = [
+        validate_iscsi_iqn(item, "Initiator IQN")
+        for item in initiator_iqns
+        if str(item or "").strip()
+    ]
+    if norm_acl_mode == "static" and not norm_initiators:
+        raise ValueError("Static ACL mode requires at least one client initiator IQN.")
+    if not (1 <= int(portal_port) <= 65535):
+        raise ValueError(f"Invalid iSCSI portal port: {portal_port}.")
+    norm_portal_ip = (portal_ip or "0.0.0.0").strip()
+    if not norm_portal_ip or any(ch in norm_portal_ip for ch in (" ", "\t", "\n", "/")):
+        raise ValueError(f"Invalid iSCSI portal IP address: {portal_ip!r}.")
+
+    effective_rtslib = rtslib_mod if rtslib_mod is not None else _import_rtslib()
+    if effective_rtslib is None or (rtslib_mod is None and not configfs_root.is_dir()):
+        raise RuntimeError(
+            "LIO iSCSI subsystem (rtslib_fb / configfs) is not available on this host."
+        )
+
+    dev_path = f"/dev/{vg}/{clone_lv}"
+    root = effective_rtslib.RTSRoot()
+    clone_ids = nc.clone_dev_identities(vg, clone_lv)
+
+    for so in list(root.storage_objects):
+        so_name = str(getattr(so, "name", ""))
+        udev_path = str(getattr(so, "udev_path", "") or "")
+        if so_name == norm_bs:
+            raise ValueError(
+                f"LIO backstore {norm_bs!r} already exists (device: {udev_path or 'unknown'})."
+            )
+        if udev_path and (clone_ids & nc.canonical_dev_identities(udev_path)):
+            raise ValueError(
+                f"Clone {vg}/{clone_lv} is already attached to LIO backstore {so_name!r}."
+            )
+
+    for tgt in list(root.targets):
+        if str(getattr(tgt, "wwn", "")).lower() == norm_iqn:
+            raise ValueError(
+                f"LIO iSCSI target {norm_iqn!r} already exists; choose a unique IQN per clone."
+            )
+
+    created_so = None
+    created_target = None
+    try:
+        created_so = _call_with_supported_kwargs(
+            effective_rtslib.BlockStorageObject,
+            name=norm_bs,
+            dev=dev_path,
+            readonly=False,
+        )
+        fabric = effective_rtslib.FabricModule("iscsi")
+        created_target = _call_with_supported_kwargs(
+            effective_rtslib.Target,
+            fabric,
+            wwn=norm_iqn,
+        )
+        tpg = _call_with_supported_kwargs(effective_rtslib.TPG, created_target, tag=1)
+        _ensure_tpg_portal(effective_rtslib, tpg, norm_portal_ip, int(portal_port))
+        _set_tpg_enable(tpg, True)
+        effective_rtslib.LUN(tpg, storage_object=created_so, lun=0)
+
+        if hasattr(tpg, "set_attribute"):
+            tpg.set_attribute("authentication", "0")
+            tpg.set_attribute("cache_dynamic_acls", "0")
+            if norm_acl_mode == "demo":
+                tpg.set_attribute("generate_node_acls", "1")
+                tpg.set_attribute("demo_mode_write_protect", "0")
+            else:
+                tpg.set_attribute("generate_node_acls", "0")
+                tpg.set_attribute("demo_mode_write_protect", "1")
+
+        if norm_acl_mode == "static":
+            for init_iqn in norm_initiators:
+                acl = _call_with_supported_kwargs(effective_rtslib.NodeACL, tpg, init_iqn)
+                has_lun0 = any(
+                    int(getattr(ml, "mapped_lun", -1)) == 0
+                    and _extract_mapped_tpg_lun_index(ml) == 0
+                    for ml in list(getattr(acl, "mapped_luns", []))
+                )
+                if not has_lun0:
+                    _call_with_supported_kwargs(
+                        effective_rtslib.MappedLUN,
+                        acl,
+                        mapped_lun=0,
+                        tpg_lun=0,
+                        write_protect=False,
+                    )
+
+        effective_rtslib.RTSRoot().save_to_file()
+    except BaseException:
+        if created_target is not None and hasattr(created_target, "delete"):
+            try:
+                created_target.delete()
+            except Exception:
+                pass
+        if created_so is not None and hasattr(created_so, "delete"):
+            try:
+                created_so.delete()
+            except Exception:
+                pass
+        raise
+
+    logger.log(
+        f"[ISCSI] Provisioned LIO target {norm_iqn}/tpg1 -> block/{norm_bs} ({dev_path}, acl_mode={norm_acl_mode})."
+    )
+    return {
+        "backend": "lio",
+        "backstore": f"block/{norm_bs}",
+        "target_iqn": norm_iqn,
+        "target": f"{norm_iqn}/tpg1",
+        "portal": f"{norm_portal_ip}:{int(portal_port)}",
+        "acl_mode": norm_acl_mode,
+        "initiator_iqns": norm_initiators,
+    }
+
+
+def deprovision_clone_target(
+    vg: str,
+    clone_lv: str,
+    logger: nc.RunLogger,
+    *,
+    disconnect_clients: bool = False,
+    rtslib_mod: Any | None = None,
+    configfs_root: Path = DEFAULT_CONFIGFS_ROOT,
+) -> dict[str, Any]:
+    """
+    Remove LIO / `tgt` iSCSI exports for `<vg>/<clone_lv>`, deleting empty targets
+    and persisting `saveconfig.json`.
+    """
+    effective_rtslib = rtslib_mod if rtslib_mod is not None else _import_rtslib()
+    removed_backstores: list[str] = []
+    removed_targets: list[str] = []
+
+    disconnect_cm: Any = (
+        CloneClientDisconnect(
+            vg,
+            clone_lv,
+            logger,
+            rtslib_mod=effective_rtslib,
+            configfs_root=configfs_root,
+        )
+        if disconnect_clients
+        else None
+    )
+
+    if disconnect_cm is not None:
+        disconnect_cm.__enter__()
+    try:
+        # 1. LIO cleanup
+        if effective_rtslib is not None and (rtslib_mod is not None or configfs_root.is_dir()):
+            backups, active_reasons = collect_lio_backups_for_lv(
+                vg, clone_lv, effective_rtslib, configfs_root=configfs_root
+            )
+            if active_reasons and not disconnect_clients:
+                raise nc.SafetyAbortError(
+                    f"Clone {vg}/{clone_lv} has active LIO iSCSI session(s): "
+                    f"{'; '.join(active_reasons)}. Disconnect client first or enable client disconnect."
+                )
+            if backups:
+                affected_wwns: set[str] = set()
+                for so, lun_objs, spec in backups:
+                    for lun_spec in spec.luns:
+                        affected_wwns.add(lun_spec.target_wwn)
+                    for lun in lun_objs:
+                        lun.delete()
+                    so.delete()
+                    removed_backstores.append(f"{spec.plugin}/{spec.name}")
+
+                root = effective_rtslib.RTSRoot()
+                for tgt in list(root.targets):
+                    if str(getattr(tgt, "wwn", "")) not in affected_wwns:
+                        continue
+                    has_remaining_luns = any(
+                        list(getattr(tpg, "luns", []))
+                        for tpg in list(getattr(tgt, "tpgs", []))
+                    )
+                    if not has_remaining_luns and hasattr(tgt, "delete"):
+                        tgt.delete()
+                        removed_targets.append(str(tgt.wwn))
+
+                # Clear any disabled TPG enable paths that belonged to deleted targets so
+                # CloneClientDisconnect.__exit__ does not write to removed configfs dirs.
+                if disconnect_cm is not None:
+                    disconnect_cm._lio_enable_paths = [
+                        p for p in disconnect_cm._lio_enable_paths if p.exists()
+                    ]
+
+                try:
+                    effective_rtslib.RTSRoot().save_to_file()
+                except Exception as save_exc:
+                    logger.log(f"[WARN] Could not persist LIO saveconfig.json: {save_exc}")
+                nc.udev_settle()
+
+        # 2. tgt cleanup
+        if shutil.which("tgtadm"):
+            res = nc.run_capture(
+                ["tgtadm", "--lld", "iscsi", "--op", "show", "--mode", "target"],
+                timeout=30,
+            )
+            if res.returncode == 0:
+                target_ids = nc.clone_dev_identities(vg, clone_lv)
+                all_luns = parse_tgtadm_targets(res.stdout)
+                matched = [
+                    spec
+                    for spec in all_luns
+                    if target_ids & nc.canonical_dev_identities(spec.backing_store)
+                ]
+                busy = [s for s in matched if s.active_sessions]
+                if busy and not disconnect_clients:
+                    desc = "; ".join(f"{s.target_iqn} ({len(s.active_sessions)} session(s))" for s in busy)
+                    raise nc.SafetyAbortError(
+                        f"Clone {vg}/{clone_lv} has active tgt iSCSI session(s): {desc}."
+                    )
+                tids_touched: set[int] = set()
+                for spec in matched:
+                    nc.run_capture(
+                        [
+                            "tgtadm",
+                            "--lld",
+                            "iscsi",
+                            "--op",
+                            "delete",
+                            "--mode",
+                            "logicalunit",
+                            "--tid",
+                            str(spec.tid),
+                            "--lun",
+                            str(spec.lun),
+                        ],
+                        timeout=30,
+                    )
+                    tids_touched.add(spec.tid)
+                for tid in sorted(tids_touched):
+                    other_luns = [
+                        s
+                        for s in all_luns
+                        if s.tid == tid
+                        and s.lun > 0
+                        and not (target_ids & nc.canonical_dev_identities(s.backing_store))
+                    ]
+                    if not other_luns:
+                        del_tgt = nc.run_capture(
+                            [
+                                "tgtadm",
+                                "--lld",
+                                "iscsi",
+                                "--op",
+                                "delete",
+                                "--mode",
+                                "target",
+                                "--tid",
+                                str(tid),
+                            ],
+                            timeout=30,
+                        )
+                        if del_tgt.returncode == 0:
+                            iqn_name = next((s.target_iqn for s in matched if s.tid == tid), f"tid={tid}")
+                            removed_targets.append(f"tgt:{iqn_name}")
+    finally:
+        if disconnect_cm is not None:
+            disconnect_cm.__exit__(None, None, None)
+
+    return {
+        "removed_backstores": removed_backstores,
+        "removed_targets": removed_targets,
+    }
+
+
+def _migrate_single_lio_target_iqn(
+    rtslib_mod: Any,
+    old_target: Any,
+    new_iqn: str,
+    *,
+    filter_storage_objects: set[tuple[str, str]] | None = None,
+) -> None:
+    """
+    Recreate `old_target` under `new_iqn`, preserving TPG tags, portals, attributes,
+    parameters, CHAP settings, live `storage_object`s (and their exact WWNs!), NodeACLs,
+    and MappedLUNs, with rollback if an error occurs mid-migration.
+    """
+    fabric_name = str(getattr(getattr(old_target, "fabric_module", None), "name", "iscsi") or "iscsi")
+    fabric = rtslib_mod.FabricModule(fabric_name)
+    new_target = _call_with_supported_kwargs(rtslib_mod.Target, fabric, wwn=new_iqn)
+
+    moved_old_luns: list[tuple[Any, Any, int, list[LioMappedLunSpec]]] = []
+    other_luns_remain = False
+
+    try:
+        for old_tpg in list(getattr(old_target, "tpgs", [])):
+            tag = int(getattr(old_tpg, "tag", 1))
+            old_tpg_dump = old_tpg.dump() if hasattr(old_tpg, "dump") else {}
+            was_enabled = bool(
+                getattr(
+                    old_tpg,
+                    "enable",
+                    old_tpg_dump.get("enable", True) if isinstance(old_tpg_dump, Mapping) else True,
+                )
+            )
+
+            all_old_luns = list(getattr(old_tpg, "luns", []))
+            luns_to_move: list[Any] = []
+            for lun in all_old_luns:
+                so = getattr(lun, "storage_object", None)
+                if so is None:
+                    continue
+                so_key = (str(getattr(so, "plugin", "")), str(getattr(so, "name", "")))
+                if filter_storage_objects is None or so_key in filter_storage_objects:
+                    luns_to_move.append(lun)
+                else:
+                    other_luns_remain = True
+
+            if filter_storage_objects is not None and not luns_to_move and all_old_luns:
+                continue
+
+            new_tpg = _call_with_supported_kwargs(rtslib_mod.TPG, new_target, tag=tag)
+            _copy_tpg_settings(old_tpg, new_tpg, rtslib_mod)
+
+            old_acls = list(getattr(old_tpg, "node_acls", []))
+            new_acls_by_wwn: dict[str, Any] = {}
+            for old_acl in old_acls:
+                acl_wwn = str(getattr(old_acl, "node_wwn", ""))
+                if not acl_wwn:
+                    continue
+                new_acl = _call_with_supported_kwargs(rtslib_mod.NodeACL, new_tpg, acl_wwn)
+                for chap_attr in (
+                    "chap_userid",
+                    "chap_password",
+                    "chap_mutual_userid",
+                    "chap_mutual_password",
+                ):
+                    cval = getattr(old_acl, chap_attr, None)
+                    if cval:
+                        try:
+                            setattr(new_acl, chap_attr, cval)
+                        except Exception:
+                            pass
+                new_acls_by_wwn[acl_wwn] = new_acl
+
+            for old_lun in luns_to_move:
+                lun_idx = int(old_lun.lun)
+                so = old_lun.storage_object
+                mapped_specs: list[LioMappedLunSpec] = []
+                for old_acl in old_acls:
+                    acl_wwn = str(getattr(old_acl, "node_wwn", ""))
+                    for ml in list(getattr(old_acl, "mapped_luns", [])):
+                        if _extract_mapped_tpg_lun_index(ml) == lun_idx:
+                            mapped_specs.append(
+                                LioMappedLunSpec(
+                                    initiator_wwn=acl_wwn,
+                                    mapped_lun=int(ml.mapped_lun),
+                                    write_protect=bool(getattr(ml, "write_protect", False)),
+                                )
+                            )
+
+                old_lun.delete()
+                moved_old_luns.append((old_tpg, so, lun_idx, mapped_specs))
+
+                rtslib_mod.LUN(new_tpg, storage_object=so, lun=lun_idx)
+
+                # Reconcile NodeACL MappedLUNs on new_tpg
+                wanted_by_wwn: dict[str, dict[int, LioMappedLunSpec]] = {}
+                for ml_spec in mapped_specs:
+                    wanted_by_wwn.setdefault(ml_spec.initiator_wwn, {})[ml_spec.mapped_lun] = ml_spec
+
+                for acl_wwn, new_acl in new_acls_by_wwn.items():
+                    wanted_for_acl = wanted_by_wwn.get(acl_wwn, {})
+                    for ml in list(getattr(new_acl, "mapped_luns", [])):
+                        if _extract_mapped_tpg_lun_index(ml) != lun_idx:
+                            continue
+                        if int(ml.mapped_lun) not in wanted_for_acl and hasattr(ml, "delete"):
+                            ml.delete()
+                    for mapped_idx, ml_spec in wanted_for_acl.items():
+                        existing_ml = next(
+                            (
+                                ml
+                                for ml in list(getattr(new_acl, "mapped_luns", []))
+                                if int(ml.mapped_lun) == mapped_idx
+                                and _extract_mapped_tpg_lun_index(ml) == lun_idx
+                            ),
+                            None,
+                        )
+                        if existing_ml is not None:
+                            try:
+                                existing_ml.write_protect = ml_spec.write_protect
+                            except Exception:
+                                pass
+                        else:
+                            _call_with_supported_kwargs(
+                                rtslib_mod.MappedLUN,
+                                new_acl,
+                                mapped_lun=ml_spec.mapped_lun,
+                                tpg_lun=lun_idx,
+                                write_protect=ml_spec.write_protect,
+                            )
+
+            _set_tpg_enable(new_tpg, was_enabled)
+    except BaseException:
+        # Roll back: delete new_target first, then re-attach any moved LUNs onto old_tpg
+        if hasattr(new_target, "delete"):
+            try:
+                new_target.delete()
+            except Exception:
+                pass
+        for old_tpg, so, lun_idx, mapped_specs in moved_old_luns:
+            try:
+                rtslib_mod.LUN(old_tpg, storage_object=so, lun=lun_idx)
+                for old_acl in list(getattr(old_tpg, "node_acls", [])):
+                    acl_wwn = str(getattr(old_acl, "node_wwn", ""))
+                    for ml_spec in mapped_specs:
+                        if ml_spec.initiator_wwn == acl_wwn:
+                            has_ml = any(
+                                int(ml.mapped_lun) == ml_spec.mapped_lun
+                                and _extract_mapped_tpg_lun_index(ml) == lun_idx
+                                for ml in list(getattr(old_acl, "mapped_luns", []))
+                            )
+                            if not has_ml:
+                                _call_with_supported_kwargs(
+                                    rtslib_mod.MappedLUN,
+                                    old_acl,
+                                    mapped_lun=ml_spec.mapped_lun,
+                                    tpg_lun=lun_idx,
+                                    write_protect=ml_spec.write_protect,
+                                )
+            except Exception:
+                pass
+        raise
+
+    if not other_luns_remain and hasattr(old_target, "delete"):
+        old_target.delete()
+
+
+def change_lv_target_iqn(
+    vg: str,
+    lv_name: str,
+    new_iqn: str,
+    logger: nc.RunLogger,
+    *,
+    old_iqn: str = "",
+    disconnect_clients: bool = False,
+    backup_file: Path | None = None,
+    rtslib_mod: Any | None = None,
+    configfs_root: Path = DEFAULT_CONFIGFS_ROOT,
+) -> dict[str, Any]:
+    """
+    Change the serving iSCSI target IQN for `<vg>/<lv_name>` (clone or master).
+
+    Preserves exact backstore WWNs, TPG portals/attributes/parameters/CHAP, and
+    NodeACL MappedLUNs across LIO (and `tgt` fallback), and updates `backup_file`
+    (`master_lio_backup.json`) if present or when master is currently unexposed.
+    """
+    norm_new_iqn = validate_iscsi_iqn(new_iqn, "New target IQN")
+    norm_old_iqn = validate_iscsi_iqn(old_iqn, "Current target IQN") if (old_iqn or "").strip() else ""
+
+    effective_rtslib = rtslib_mod if rtslib_mod is not None else _import_rtslib()
+
+    # 1. Check live LIO exports (or unexposed master shell target + backup_file)
+    if effective_rtslib is not None and (rtslib_mod is not None or configfs_root.is_dir()):
+        backups, active_reasons = collect_lio_backups_for_lv(
+            vg, lv_name, effective_rtslib, configfs_root=configfs_root
+        )
+        root = effective_rtslib.RTSRoot()
+        targets_by_wwn = {str(getattr(t, "wwn", "")).lower(): t for t in list(root.targets)}
+
+        if backups:
+            attached_iqns: list[str] = []
+            so_keys: set[tuple[str, str]] = set()
+            for _so, _luns, spec in backups:
+                so_keys.add((spec.plugin, spec.name))
+                for lun_spec in spec.luns:
+                    w = lun_spec.target_wwn.lower()
+                    if w not in attached_iqns:
+                        attached_iqns.append(w)
+
+            if not attached_iqns:
+                raise ValueError(
+                    f"{vg}/{lv_name} has an LIO backstore but is not attached to any iSCSI target."
+                )
+
+            if norm_old_iqn:
+                if norm_old_iqn not in attached_iqns:
+                    raise ValueError(
+                        f"Target {norm_old_iqn!r} is not attached to {vg}/{lv_name} "
+                        f"(attached: {', '.join(attached_iqns)})."
+                    )
+                chosen_old_iqn = norm_old_iqn
+            elif len(attached_iqns) == 1:
+                chosen_old_iqn = attached_iqns[0]
+            else:
+                raise ValueError(
+                    f"{vg}/{lv_name} is attached to multiple targets ({', '.join(attached_iqns)}); "
+                    "specify --old-iqn to select which target to rename."
+                )
+
+            if chosen_old_iqn == norm_new_iqn:
+                return {
+                    "changed": False,
+                    "backend": "lio",
+                    "vg": vg,
+                    "lv": lv_name,
+                    "old_iqn": chosen_old_iqn,
+                    "new_iqn": norm_new_iqn,
+                    "detail": f"Target for {vg}/{lv_name} already uses IQN {norm_new_iqn}.",
+                }
+
+            if norm_new_iqn in targets_by_wwn:
+                raise ValueError(f"Target IQN {norm_new_iqn!r} already exists in LIO.")
+
+            # Filter active sessions to the chosen target
+            chosen_active = [
+                r for r in active_reasons if r.lower().startswith(f"{chosen_old_iqn}/")
+            ]
+            if chosen_active and not disconnect_clients:
+                raise nc.SafetyAbortError(
+                    f"{vg}/{lv_name} has active iSCSI session(s) on {chosen_old_iqn}: "
+                    f"{'; '.join(chosen_active)}. Disconnect clients first."
+                )
+
+            old_target_obj = targets_by_wwn.get(chosen_old_iqn)
+            if old_target_obj is None:
+                raise RuntimeError(f"LIO target {chosen_old_iqn!r} not found in RTSRoot.")
+
+            disconnect_cm: Any = (
+                CloneClientDisconnect(
+                    vg,
+                    lv_name,
+                    logger,
+                    rtslib_mod=effective_rtslib,
+                    configfs_root=configfs_root,
+                )
+                if (chosen_active and disconnect_clients)
+                else None
+            )
+            if disconnect_cm is not None:
+                disconnect_cm.__enter__()
+            try:
+                _migrate_single_lio_target_iqn(
+                    effective_rtslib,
+                    old_target_obj,
+                    norm_new_iqn,
+                    filter_storage_objects=so_keys,
+                )
+                if disconnect_cm is not None:
+                    disconnect_cm._lio_enable_paths = [
+                        p for p in disconnect_cm._lio_enable_paths if p.exists()
+                    ]
+                effective_rtslib.RTSRoot().save_to_file()
+            finally:
+                if disconnect_cm is not None:
+                    disconnect_cm.__exit__(None, None, None)
+
+            # Keep saved backup file (if any) synchronized
+            if backup_file is not None and backup_file.is_file():
+                try:
+                    saved = load_lio_backup_file(backup_file, expected_vg=vg, expected_lv=lv_name)
+                    updated_any = False
+                    for s in saved:
+                        for ls in s.luns:
+                            if ls.target_wwn.lower() == chosen_old_iqn:
+                                ls.target_wwn = norm_new_iqn
+                                updated_any = True
+                    if updated_any:
+                        save_lio_backup_file(backup_file, vg, lv_name, saved)
+                except Exception:
+                    pass
+
+            logger.log(
+                f"[ISCSI] Changed LIO target IQN for {vg}/{lv_name}: {chosen_old_iqn} -> {norm_new_iqn}."
+            )
+            return {
+                "changed": True,
+                "backend": "lio",
+                "vg": vg,
+                "lv": lv_name,
+                "old_iqn": chosen_old_iqn,
+                "new_iqn": norm_new_iqn,
+                "detail": f"Changed LIO target IQN for {vg}/{lv_name} from {chosen_old_iqn} to {norm_new_iqn}.",
+            }
+
+        # Unexposed volume with saved LIO backup (e.g. unexposed lv_game_master)
+        if backup_file is not None and backup_file.is_file():
+            saved = load_lio_backup_file(backup_file, expected_vg=vg, expected_lv=lv_name)
+            saved_iqns: list[str] = []
+            for s in saved:
+                for ls in s.luns:
+                    w = ls.target_wwn.lower()
+                    if w not in saved_iqns:
+                        saved_iqns.append(w)
+            if saved_iqns:
+                chosen_old_iqn = norm_old_iqn or (saved_iqns[0] if len(saved_iqns) == 1 else "")
+                if not chosen_old_iqn or chosen_old_iqn not in saved_iqns:
+                    raise ValueError(
+                        f"Saved backup for {vg}/{lv_name} references {', '.join(saved_iqns)}; "
+                        "specify a matching --old-iqn."
+                    )
+                if chosen_old_iqn == norm_new_iqn:
+                    return {
+                        "changed": False,
+                        "backend": "lio-backup",
+                        "vg": vg,
+                        "lv": lv_name,
+                        "old_iqn": chosen_old_iqn,
+                        "new_iqn": norm_new_iqn,
+                        "detail": f"Saved LIO target for {vg}/{lv_name} already uses IQN {norm_new_iqn}.",
+                    }
+                if norm_new_iqn in targets_by_wwn:
+                    raise ValueError(f"Target IQN {norm_new_iqn!r} already exists in LIO.")
+
+                shell_target = targets_by_wwn.get(chosen_old_iqn)
+                if shell_target is not None:
+                    _migrate_single_lio_target_iqn(
+                        effective_rtslib,
+                        shell_target,
+                        norm_new_iqn,
+                        filter_storage_objects=None,
+                    )
+                    effective_rtslib.RTSRoot().save_to_file()
+
+                for s in saved:
+                    for ls in s.luns:
+                        if ls.target_wwn.lower() == chosen_old_iqn:
+                            ls.target_wwn = norm_new_iqn
+                save_lio_backup_file(backup_file, vg, lv_name, saved)
+                logger.log(
+                    f"[ISCSI] Updated saved LIO backup IQN for {vg}/{lv_name}: {chosen_old_iqn} -> {norm_new_iqn}."
+                )
+                return {
+                    "changed": True,
+                    "backend": "lio-backup",
+                    "vg": vg,
+                    "lv": lv_name,
+                    "old_iqn": chosen_old_iqn,
+                    "new_iqn": norm_new_iqn,
+                    "detail": f"Updated saved LIO target IQN for {vg}/{lv_name} from {chosen_old_iqn} to {norm_new_iqn}.",
+                }
+
+    # 2. Fallback: tgt (`tgtadm`)
+    if shutil.which("tgtadm"):
+        res = nc.run_capture(
+            ["tgtadm", "--lld", "iscsi", "--op", "show", "--mode", "target"],
+            timeout=30,
+        )
+        if res.returncode == 0:
+            all_luns = parse_tgtadm_targets(res.stdout)
+            target_ids = nc.clone_dev_identities(vg, lv_name)
+            matched = [
+                spec
+                for spec in all_luns
+                if target_ids & nc.canonical_dev_identities(spec.backing_store)
+            ]
+            if matched:
+                if any(s.target_iqn.lower() == norm_new_iqn for s in all_luns):
+                    chosen = matched[0]
+                    if chosen.target_iqn.lower() == norm_new_iqn:
+                        return {
+                            "changed": False,
+                            "backend": "tgt",
+                            "vg": vg,
+                            "lv": lv_name,
+                            "old_iqn": chosen.target_iqn,
+                            "new_iqn": norm_new_iqn,
+                            "detail": f"Target for {vg}/{lv_name} already uses IQN {norm_new_iqn}.",
+                        }
+                    raise ValueError(f"Target IQN {norm_new_iqn!r} already exists in tgt.")
+
+                spec = matched[0]
+                if norm_old_iqn and spec.target_iqn.lower() != norm_old_iqn:
+                    raise ValueError(
+                        f"Target {norm_old_iqn!r} does not match {spec.target_iqn!r} for {vg}/{lv_name}."
+                    )
+                if spec.active_sessions and not disconnect_clients:
+                    raise nc.SafetyAbortError(
+                        f"{vg}/{lv_name} has active tgt session(s) on {spec.target_iqn}. Disconnect clients first."
+                    )
+
+                with (
+                    CloneClientDisconnect(vg, lv_name, logger)
+                    if (spec.active_sessions and disconnect_clients)
+                    else _NullContext()
+                ):
+                    del_tgt = nc.run_capture(
+                        [
+                            "tgtadm",
+                            "--lld",
+                            "iscsi",
+                            "--op",
+                            "delete",
+                            "--mode",
+                            "target",
+                            "--tid",
+                            str(spec.tid),
+                        ],
+                        timeout=30,
+                    )
+                    if del_tgt.returncode != 0:
+                        raise RuntimeError(
+                            f"tgtadm delete target tid={spec.tid} failed: {(del_tgt.stderr or del_tgt.stdout).strip()}"
+                        )
+                    new_tgt = nc.run_capture(
+                        [
+                            "tgtadm",
+                            "--lld",
+                            "iscsi",
+                            "--op",
+                            "new",
+                            "--mode",
+                            "target",
+                            "--tid",
+                            str(spec.tid),
+                            "-T",
+                            norm_new_iqn,
+                        ],
+                        timeout=30,
+                    )
+                    if new_tgt.returncode != 0:
+                        raise RuntimeError(
+                            f"tgtadm create target {norm_new_iqn} failed: {(new_tgt.stderr or new_tgt.stdout).strip()}"
+                        )
+                    backing_dev = normalize_clone_backing_dev(spec.backing_store, vg, lv_name)
+                    nc.run_capture(
+                        [
+                            "tgtadm",
+                            "--lld",
+                            "iscsi",
+                            "--op",
+                            "new",
+                            "--mode",
+                            "logicalunit",
+                            "--tid",
+                            str(spec.tid),
+                            "--lun",
+                            str(spec.lun),
+                            "--backing-store",
+                            backing_dev,
+                        ],
+                        timeout=30,
+                    )
+                    nc.run_capture(
+                        [
+                            "tgtadm",
+                            "--lld",
+                            "iscsi",
+                            "--op",
+                            "bind",
+                            "--mode",
+                            "target",
+                            "--tid",
+                            str(spec.tid),
+                            "-I",
+                            "ALL",
+                        ],
+                        timeout=30,
+                    )
+                return {
+                    "changed": True,
+                    "backend": "tgt",
+                    "vg": vg,
+                    "lv": lv_name,
+                    "old_iqn": spec.target_iqn,
+                    "new_iqn": norm_new_iqn,
+                    "detail": f"Changed tgt target IQN for {vg}/{lv_name} from {spec.target_iqn} to {norm_new_iqn}.",
+                }
+
+    raise ValueError(
+        f"No iSCSI target found for {vg}/{lv_name}. Expose or provision an iSCSI target first."
+    )
+
+
+class _NullContext:
+    def __enter__(self) -> _NullContext:
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        return None
+
+
+# ---------------------------------------------------------------------------
 # Standalone CLI
 # ---------------------------------------------------------------------------
 
@@ -2185,28 +3149,28 @@ def _add_common_serving_flags(parser: argparse.ArgumentParser, *, is_subparser: 
 
     parser.add_argument(
         "--vg",
-        default=_default(nc.DEFAULT_VG),
-        help=f"LVM volume group (default: {nc.DEFAULT_VG})",
+        default=_default(nc.resolve_default_vg()),
+        help=f"LVM volume group (default: NAS_VG or {nc.DEFAULT_VG})",
     )
     parser.add_argument(
         "--master-lv",
-        default=_default(nc.DEFAULT_MASTER_LV),
-        help=f"Master thin LV name (default: {nc.DEFAULT_MASTER_LV})",
+        default=_default(nc.resolve_default_master_lv()),
+        help=f"Master thin LV name (default: NAS_MASTER_LV or {nc.DEFAULT_MASTER_LV})",
     )
     parser.add_argument(
         "--clones",
-        default=_default(",".join(nc.DEFAULT_CLONES)),
-        help=f"Comma-separated thin clone LV names (default: {','.join(nc.DEFAULT_CLONES)})",
+        default=_default(nc.resolve_default_clones_csv()),
+        help=f"Comma-separated thin clone LV names (default: NAS_CLONES or {','.join(nc.DEFAULT_CLONES)})",
     )
     parser.add_argument(
         "--mount-dir",
-        default=_default(nc.DEFAULT_MOUNT_DIR),
-        help=f"Linux host mountpoint for master LV (default: {nc.DEFAULT_MOUNT_DIR})",
+        default=_default(nc.resolve_default_mount_dir()),
+        help=f"Linux host mountpoint for master LV (default: NAS_MOUNT_DIR or {nc.DEFAULT_MOUNT_DIR})",
     )
     parser.add_argument(
         "--vm-name",
-        default=_default(nc.DEFAULT_VM_NAME),
-        help=f"Incus VM sharing master LV (default: {nc.DEFAULT_VM_NAME})",
+        default=_default(nc.resolve_default_vm_name()),
+        help=f"Incus VM sharing master LV (default: NAS_VM_NAME or {nc.DEFAULT_VM_NAME})",
     )
     parser.add_argument(
         "--run-as",

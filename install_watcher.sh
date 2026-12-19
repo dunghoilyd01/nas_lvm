@@ -118,7 +118,13 @@ if [[ -n "${WATCH_CLONES:-}" ]]; then
   validate_clones_csv "$WATCH_CLONES"
   WATCH_CLONES_EXPLICIT="true"
 else
-  WATCH_CLONES="lv_game_pc1,lv_game_pc2,lv_game_pc3"
+  ENV_NAS_CLONES="$("$PYTHON_BIN" "$COMMON" --get-env NAS_CLONES 2>/dev/null || true)"
+  if [[ -n "$ENV_NAS_CLONES" ]]; then
+    validate_clones_csv "$ENV_NAS_CLONES"
+    WATCH_CLONES="$ENV_NAS_CLONES"
+  else
+    WATCH_CLONES="lv_game_pc1,lv_game_pc2,lv_game_pc3"
+  fi
 fi
 
 MODE=""

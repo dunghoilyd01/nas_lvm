@@ -615,29 +615,33 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "automatically trigger refresh_clones.py after a client disconnects."
         )
     )
-    parser.add_argument("--vg", default=nc.DEFAULT_VG, help=f"LVM VG (default: {nc.DEFAULT_VG})")
+    parser.add_argument(
+        "--vg",
+        default=nc.resolve_default_vg(),
+        help=f"LVM VG (default: NAS_VG or {nc.DEFAULT_VG})",
+    )
     parser.add_argument(
         "--master-lv",
-        default=nc.DEFAULT_MASTER_LV,
-        help=f"Master thin LV name (default: {nc.DEFAULT_MASTER_LV})",
+        default=nc.resolve_default_master_lv(),
+        help=f"Master thin LV name (default: NAS_MASTER_LV or {nc.DEFAULT_MASTER_LV})",
     )
     parser.add_argument(
         "--thinpool",
-        default=nc.DEFAULT_THINPOOL_LV,
-        help=f"Thin pool LV name (default: {nc.DEFAULT_THINPOOL_LV})",
+        default=nc.resolve_default_thinpool_lv(),
+        help=f"Thin pool LV name (default: NAS_THINPOOL_LV or {nc.DEFAULT_THINPOOL_LV})",
     )
     parser.add_argument(
         "--clones",
         default=None,
         help=(
             "Comma-separated thin clone LV names to watch "
-            f"(default: WATCH_CLONES env or {','.join(nc.DEFAULT_CLONES)})"
+            f"(default: WATCH_CLONES / NAS_CLONES env or {','.join(nc.DEFAULT_CLONES)})"
         ),
     )
     parser.add_argument(
         "--vm-name",
-        default=nc.DEFAULT_VM_NAME,
-        help=f"Incus Windows updater VM name (default: {nc.DEFAULT_VM_NAME})",
+        default=nc.resolve_default_vm_name(),
+        help=f"Incus Windows updater VM name (default: NAS_VM_NAME or {nc.DEFAULT_VM_NAME})",
     )
     parser.add_argument(
         "--run-as",
@@ -721,11 +725,19 @@ def resolve_watcher_config(
 
     if args.clones is not None:
         raw_clones = args.clones
+    elif env is not None:
+        raw_clones = (
+            source_env.get("WATCH_CLONES", "").strip()
+            or source_env.get("NAS_CLONES", "").strip()
+            or source_env.get("CLONES", "").strip()
+            or ",".join(nc.DEFAULT_CLONES)
+        )
     else:
         raw_clones = (
             source_env.get("WATCH_CLONES", "").strip()
+            or source_env.get("NAS_CLONES", "").strip()
             or source_env.get("CLONES", "").strip()
-            or ",".join(nc.DEFAULT_CLONES)
+            or nc.resolve_default_clones_csv()
         )
     clones = tuple(c.strip() for c in raw_clones.split(",") if c.strip())
     if not clones:

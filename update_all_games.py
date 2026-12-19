@@ -810,41 +810,45 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "clone_serving.py and refresh_clones.py."
         )
     )
-    parser.add_argument("--vg", default=DEFAULT_VG, help=f"LVM volume group (default: {DEFAULT_VG})")
+    parser.add_argument(
+        "--vg",
+        default=nc.resolve_default_vg(),
+        help=f"LVM volume group (default: NAS_VG or {DEFAULT_VG})",
+    )
     parser.add_argument(
         "--master-lv",
-        default=DEFAULT_MASTER_LV,
-        help=f"Master thin LV name (default: {DEFAULT_MASTER_LV})",
+        default=nc.resolve_default_master_lv(),
+        help=f"Master thin LV name (default: NAS_MASTER_LV or {DEFAULT_MASTER_LV})",
     )
     parser.add_argument(
         "--thinpool",
-        default=DEFAULT_THINPOOL_LV,
-        help=f"Thin pool LV name for free-space guard (default: {DEFAULT_THINPOOL_LV})",
+        default=nc.resolve_default_thinpool_lv(),
+        help=f"Thin pool LV name for free-space guard (default: NAS_THINPOOL_LV or {DEFAULT_THINPOOL_LV})",
     )
     parser.add_argument(
         "--clones",
-        default=",".join(DEFAULT_CLONES),
-        help=f"Comma-separated thin clone LV names to refresh if idle (default: {','.join(DEFAULT_CLONES)})",
+        default=nc.resolve_default_clones_csv(),
+        help=f"Comma-separated thin clone LV names to refresh if idle (default: NAS_CLONES or {','.join(DEFAULT_CLONES)})",
     )
     parser.add_argument(
         "--mount-dir",
-        default=DEFAULT_MOUNT_DIR,
-        help=f"Temporary Linux host mountpoint for master LV (default: {DEFAULT_MOUNT_DIR})",
+        default=nc.resolve_default_mount_dir(),
+        help=f"Temporary Linux host mountpoint for master LV (default: NAS_MOUNT_DIR or {DEFAULT_MOUNT_DIR})",
     )
     parser.add_argument(
         "--hoyo-subdir",
-        default=DEFAULT_HOYO_SUBDIR,
-        help=f"HoYo games folder inside master LV (default: {DEFAULT_HOYO_SUBDIR})",
+        default=nc.resolve_default_hoyo_subdir(),
+        help=f"HoYo games folder inside master LV (default: NAS_HOYO_SUBDIR or {DEFAULT_HOYO_SUBDIR})",
     )
     parser.add_argument(
         "--steam-subdir",
-        default=DEFAULT_STEAM_SUBDIR,
-        help=f"SteamLibrary folder inside master LV (default: {DEFAULT_STEAM_SUBDIR})",
+        default=nc.resolve_default_steam_subdir(),
+        help=f"SteamLibrary folder inside master LV (default: NAS_STEAM_SUBDIR or {DEFAULT_STEAM_SUBDIR})",
     )
     parser.add_argument(
         "--vm-name",
-        default=DEFAULT_VM_NAME,
-        help=f"Incus Windows updater VM name for FCO (default: {DEFAULT_VM_NAME})",
+        default=nc.resolve_default_vm_name(),
+        help=f"Incus Windows updater VM name for FCO (default: NAS_VM_NAME or {DEFAULT_VM_NAME})",
     )
     parser.add_argument(
         "--run-as",

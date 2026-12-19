@@ -1109,41 +1109,45 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "games, and guarantee clean unmount + partition teardown on exit."
         )
     )
-    parser.add_argument("--vg", default=nc.DEFAULT_VG, help=f"LVM VG (default: {nc.DEFAULT_VG})")
+    parser.add_argument(
+        "--vg",
+        default=nc.resolve_default_vg(),
+        help=f"LVM VG (default: NAS_VG or {nc.DEFAULT_VG})",
+    )
     parser.add_argument(
         "--master-lv",
-        default=nc.DEFAULT_MASTER_LV,
-        help=f"Master LV (default: {nc.DEFAULT_MASTER_LV})",
+        default=nc.resolve_default_master_lv(),
+        help=f"Master LV (default: NAS_MASTER_LV or {nc.DEFAULT_MASTER_LV})",
     )
     parser.add_argument(
         "--thinpool",
-        default=nc.DEFAULT_THINPOOL_LV,
-        help=f"Thin pool LV (default: {nc.DEFAULT_THINPOOL_LV})",
+        default=nc.resolve_default_thinpool_lv(),
+        help=f"Thin pool LV (default: NAS_THINPOOL_LV or {nc.DEFAULT_THINPOOL_LV})",
     )
     parser.add_argument(
         "--clones",
-        default=",".join(nc.DEFAULT_CLONES),
-        help=f"Comma-separated thin clones (default: {','.join(nc.DEFAULT_CLONES)})",
+        default=nc.resolve_default_clones_csv(),
+        help=f"Comma-separated thin clones (default: NAS_CLONES or {','.join(nc.DEFAULT_CLONES)})",
     )
     parser.add_argument(
         "--mount-dir",
-        default=nc.DEFAULT_MOUNT_DIR,
-        help=f"Mountpoint (default: {nc.DEFAULT_MOUNT_DIR})",
+        default=nc.resolve_default_mount_dir(),
+        help=f"Mountpoint (default: NAS_MOUNT_DIR or {nc.DEFAULT_MOUNT_DIR})",
     )
     parser.add_argument(
         "--hoyo-subdir",
-        default=nc.DEFAULT_HOYO_SUBDIR,
-        help=f"HoYo folder inside master LV (default: {nc.DEFAULT_HOYO_SUBDIR})",
+        default=nc.resolve_default_hoyo_subdir(),
+        help=f"HoYo folder inside master LV (default: NAS_HOYO_SUBDIR or {nc.DEFAULT_HOYO_SUBDIR})",
     )
     parser.add_argument(
         "--steam-subdir",
-        default=nc.DEFAULT_STEAM_SUBDIR,
-        help=f"SteamLibrary folder inside master LV (default: {nc.DEFAULT_STEAM_SUBDIR})",
+        default=nc.resolve_default_steam_subdir(),
+        help=f"SteamLibrary folder inside master LV (default: NAS_STEAM_SUBDIR or {nc.DEFAULT_STEAM_SUBDIR})",
     )
     parser.add_argument(
         "--vm-name",
-        default=nc.DEFAULT_VM_NAME,
-        help=f"Incus VM name that shares master LV (default: {nc.DEFAULT_VM_NAME})",
+        default=nc.resolve_default_vm_name(),
+        help=f"Incus VM name that shares master LV (default: NAS_VM_NAME or {nc.DEFAULT_VM_NAME})",
     )
     parser.add_argument(
         "--run-as",
