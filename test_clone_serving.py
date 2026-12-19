@@ -918,6 +918,164 @@ Target 2: iqn.2026-01.lan.nas-host:game-pc2
                 cs._inspect_lio_clones_configfs_detailed("vg_raid0", ("lv_game_pc1",), configfs_root=cfgfs)
             )
 
+    def test_provision_deprovision_and_change_target_iqn(self) -> None:
+        cfgfs = self.tmp_path / "cfgfs_prov"
+        cfgfs.mkdir(parents=True)
+        storage_objects: list[FakeBlockSO] = []
+        targets: list[FakeTarget] = []
+        fake_rtslib = make_fake_rtslib(storage_objects, targets)
+
+        class FakePortal:
+            def __init__(self, tpg, ip_address: str, port: int = 3260) -> None:
+                self.ip_address = ip_address
+                self.port = int(port)
+                if not hasattr(tpg, "network_portals"):
+                    tpg.network_portals = []
+                tpg.network_portals.append(self)
+
+        def create_target(fabric, wwn: str):
+            t = FakeTarget(wwn, getattr(fabric, "name", "iscsi"))
+            t.delete = lambda: targets.remove(t) if t in targets else None
+            targets.append(t)
+            return t
+
+        def create_tpg(target, tag: int = 1):
+            tpg = FakeTPG(target, tag=tag)
+            tpg.attributes = {}
+            tpg.parameters = {}
+            tpg.network_portals = []
+            tpg.enable = True
+            tpg.set_attribute = lambda k, v: tpg.attributes.__setitem__(k, v)
+            tpg.set_parameter = lambda k, v: tpg.parameters.__setitem__(k, v)
+            tpg.dump = lambda: {
+                "tag": tpg.tag,
+                "enable": tpg.enable,
+                "attributes": dict(tpg.attributes),
+                "parameters": dict(tpg.parameters),
+                "portals": [
+                    {"ip_address": p.ip_address, "port": p.port}
+                    for p in tpg.network_portals
+                ],
+            }
+            return tpg
+
+        def create_node_acl(tpg, node_wwn: str):
+            acl = FakeNodeACL(node_wwn)
+            tpg.node_acls.append(acl)
+            return acl
+
+        fake_rtslib.FabricModule = FakeFabric
+        fake_rtslib.Target = create_target
+        fake_rtslib.TPG = create_tpg
+        fake_rtslib.NetworkPortal = FakePortal
+        fake_rtslib.NodeACL = create_node_acl
+
+        # 1. IQN validation and auto-suggestion
+        self.assertEqual(
+            cs.validate_iscsi_iqn("IQN.2026-01.LAN.NAS-HOST:Game-PC4"),
+            "iqn.2026-01.lan.nas-host:game-pc4",
+        )
+        with self.assertRaises(ValueError):
+            cs.validate_iscsi_iqn("not-an-iqn")
+        self.assertEqual(
+            cs.suggest_clone_iqn(
+                "lv_game_pc4",
+                ["iqn.2026-01.lan.my-nas:game-pc1/tpg1"],
+            ),
+            "iqn.2026-01.lan.my-nas:game-pc4",
+        )
+
+        # 2. Provision static-ACL clone target
+        prov = cs.provision_lio_clone_target(
+            "vg_raid0",
+            "lv_game_pc4",
+            "iqn.2026-01.lan.my-nas:game-pc4",
+            self.logger,
+            acl_mode="static",
+            initiator_iqns=["iqn.1991-05.com.microsoft:client-pc4"],
+            rtslib_mod=fake_rtslib,
+            configfs_root=cfgfs,
+        )
+        self.assertEqual(prov["target_iqn"], "iqn.2026-01.lan.my-nas:game-pc4")
+        self.assertEqual(prov["backstore"], "block/game_pc4")
+        self.assertEqual(len(storage_objects), 1)
+        orig_wwn = storage_objects[0].wwn
+        self.assertEqual(len(targets), 1)
+        self.assertEqual(targets[0].tpgs[0].attributes["generate_node_acls"], "0")
+        self.assertEqual(len(targets[0].tpgs[0].node_acls), 1)
+        self.assertEqual(len(targets[0].tpgs[0].node_acls[0].mapped_luns), 1)
+
+        # 3. Change IQN preserves exact backstore WWN, portals, attributes, and NodeACL MappedLUNs
+        renamed = cs.change_lv_target_iqn(
+            "vg_raid0",
+            "lv_game_pc4",
+            "iqn.2026-01.lan.my-nas:station-04",
+            self.logger,
+            rtslib_mod=fake_rtslib,
+            configfs_root=cfgfs,
+        )
+        self.assertTrue(renamed["changed"])
+        self.assertEqual(renamed["old_iqn"], "iqn.2026-01.lan.my-nas:game-pc4")
+        self.assertEqual(renamed["new_iqn"], "iqn.2026-01.lan.my-nas:station-04")
+        self.assertEqual([t.wwn for t in targets], ["iqn.2026-01.lan.my-nas:station-04"])
+        self.assertEqual(storage_objects[0].wwn, orig_wwn)
+        new_tpg = targets[0].tpgs[0]
+        self.assertEqual(new_tpg.attributes["generate_node_acls"], "0")
+        self.assertEqual(new_tpg.node_acls[0].node_wwn, "iqn.1991-05.com.microsoft:client-pc4")
+        self.assertEqual(len(new_tpg.node_acls[0].mapped_luns), 1)
+
+        # 4. Change IQN on unexposed master updates both shell target and master_lio_backup.json
+        backup_file = self.tmp_path / "master_lio_backup.json"
+        shell_tgt = create_target(FakeFabric("iscsi"), "iqn.2026-01.lan.my-nas:game-master")
+        create_tpg(shell_tgt, tag=1)
+        cs.save_lio_backup_file(
+            backup_file,
+            "vg_raid0",
+            "lv_game_master",
+            [
+                cs.LioStorageBackup(
+                    plugin="block",
+                    name="game_master",
+                    dev="/dev/vg_raid0/lv_game_master",
+                    wwn="master-wwn-1",
+                    luns=[
+                        cs.LioLunSpec(
+                            target_wwn="iqn.2026-01.lan.my-nas:game-master",
+                            fabric="iscsi",
+                            tpg_tag=1,
+                            lun_index=0,
+                        )
+                    ],
+                )
+            ],
+        )
+        m_res = cs.change_lv_target_iqn(
+            "vg_raid0",
+            "lv_game_master",
+            "iqn.2026-01.lan.my-nas:admin-master",
+            self.logger,
+            backup_file=backup_file,
+            rtslib_mod=fake_rtslib,
+            configfs_root=cfgfs,
+        )
+        self.assertTrue(m_res["changed"])
+        reloaded = cs.load_lio_backup_file(backup_file, "vg_raid0", "lv_game_master")
+        self.assertEqual(reloaded[0].luns[0].target_wwn, "iqn.2026-01.lan.my-nas:admin-master")
+        self.assertIn("iqn.2026-01.lan.my-nas:admin-master", [t.wwn for t in targets])
+
+        # 5. Deprovision clone target cleans LUN, backstore, and empty target
+        with patch.object(cs.shutil, "which", return_value=None):
+            dep = cs.deprovision_clone_target(
+                "vg_raid0",
+                "lv_game_pc4",
+                self.logger,
+                rtslib_mod=fake_rtslib,
+                configfs_root=cfgfs,
+            )
+        self.assertEqual(dep["removed_backstores"], ["block/game_pc4"])
+        self.assertEqual(dep["removed_targets"], ["iqn.2026-01.lan.my-nas:station-04"])
+        self.assertEqual(storage_objects, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1081,6 +1081,219 @@ def resolve_env_value(
     return default
 
 
+def resolve_default_vg(*, env_file: Path | None = None) -> str:
+    return resolve_env_value("NAS_VG", DEFAULT_VG, env_file=env_file)
+
+
+def resolve_default_master_lv(*, env_file: Path | None = None) -> str:
+    return resolve_env_value("NAS_MASTER_LV", DEFAULT_MASTER_LV, env_file=env_file)
+
+
+def resolve_default_thinpool_lv(*, env_file: Path | None = None) -> str:
+    return resolve_env_value("NAS_THINPOOL_LV", DEFAULT_THINPOOL_LV, env_file=env_file)
+
+
+def resolve_default_clones(*, env_file: Path | None = None) -> tuple[str, ...]:
+    raw = resolve_env_value(
+        "NAS_CLONES",
+        "",
+        env_file=env_file,
+        aliases=("WATCH_CLONES", "CLONES"),
+    )
+    if raw:
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for item in raw.split(","):
+            cleaned = item.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                deduped.append(cleaned)
+        if deduped:
+            return tuple(deduped)
+    return DEFAULT_CLONES
+
+
+def resolve_default_clones_csv(*, env_file: Path | None = None) -> str:
+    return ",".join(resolve_default_clones(env_file=env_file))
+
+
+def resolve_default_mount_dir(*, env_file: Path | None = None) -> str:
+    return resolve_env_value("NAS_MOUNT_DIR", DEFAULT_MOUNT_DIR, env_file=env_file)
+
+
+def resolve_default_vm_name(*, env_file: Path | None = None) -> str:
+    return resolve_env_value("NAS_VM_NAME", DEFAULT_VM_NAME, env_file=env_file)
+
+
+def resolve_default_hoyo_subdir(*, env_file: Path | None = None) -> str:
+    return resolve_env_value("NAS_HOYO_SUBDIR", DEFAULT_HOYO_SUBDIR, env_file=env_file)
+
+
+def resolve_default_steam_subdir(*, env_file: Path | None = None) -> str:
+    return resolve_env_value("NAS_STEAM_SUBDIR", DEFAULT_STEAM_SUBDIR, env_file=env_file)
+
+
+_ENV_KEY_VALID_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_COMMENTED_ENV_RE = re.compile(r"^(\s*#\s*)(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
+
+
+def format_env_assignment(key: str, value: str) -> str:
+    if not _ENV_KEY_VALID_RE.match(key):
+        raise ValueError(f"Invalid environment variable key: {key!r}")
+    if any(ch in value for ch in ("\n", "\r", "\x00")):
+        raise ValueError(f"Environment value for {key} cannot contain newlines or NUL bytes.")
+    if '"' in value:
+        raise ValueError(f"Environment value for {key} cannot contain double quotes.")
+    needs_quotes = bool(
+        not value
+        or value != value.strip()
+        or any(ch in value for ch in (" ", "\t", "#", "'"))
+    )
+    return f'{key}="{value}"' if needs_quotes else f"{key}={value}"
+
+
+def upsert_env_file(
+    path: Path,
+    updates: Mapping[str, str | None],
+    *,
+    default_mode: int = 0o600,
+    owner_user: str | None = None,
+) -> dict[str, str]:
+    """
+    Atomically update or remove `KEY=VALUE` entries in an `.env` / EnvironmentFile
+    while preserving comments, ordering, permissions, and ownership.
+
+    Passing `None` or `""` for a key removes any active assignment (commenting it out
+    if no commented placeholder exists, or dropping duplicate active lines).
+    Returns `parse_env_file(path)` after writing.
+    """
+    normalized_updates: dict[str, str | None] = {}
+    for raw_k, raw_v in updates.items():
+        k = str(raw_k).strip()
+        if not _ENV_KEY_VALID_RE.match(k):
+            raise ValueError(f"Invalid environment variable key: {raw_k!r}")
+        if raw_v is None:
+            normalized_updates[k] = None
+        else:
+            cleaned_v = str(raw_v).strip()
+            if cleaned_v:
+                format_env_assignment(k, cleaned_v)  # pre-validate
+                normalized_updates[k] = cleaned_v
+            else:
+                normalized_updates[k] = None
+
+    existing_lines: list[str] = []
+    existing_stat: os.stat_result | None = None
+    if path.is_file():
+        existing_stat = path.stat()
+        existing_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+
+    if not normalized_updates and path.is_file():
+        return parse_env_file(path)
+
+    # First inspect which updated keys already appear as active (uncommented) lines
+    active_keys_in_file: set[str] = set()
+    commented_keys_in_file: set[str] = set()
+    for raw_line in existing_lines:
+        clean = raw_line.rstrip("\r")
+        stripped = clean.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("#"):
+            cm = _COMMENTED_ENV_RE.match(clean)
+            if cm:
+                commented_keys_in_file.add(cm.group(2))
+            continue
+        am = _ENV_LINE_RE.match(stripped)
+        if am:
+            active_keys_in_file.add(am.group(1))
+
+    written_keys: set[str] = set()
+    out_lines: list[str] = []
+
+    for raw_line in existing_lines:
+        clean = raw_line.rstrip("\r")
+        stripped = clean.strip()
+        if stripped and not stripped.startswith("#"):
+            am = _ENV_LINE_RE.match(stripped)
+            if am and am.group(1) in normalized_updates:
+                k = am.group(1)
+                new_val = normalized_updates[k]
+                if new_val is None:
+                    if k not in commented_keys_in_file and k not in written_keys:
+                        out_lines.append(f"# {clean}")
+                        commented_keys_in_file.add(k)
+                    written_keys.add(k)
+                else:
+                    if k not in written_keys:
+                        out_lines.append(format_env_assignment(k, new_val))
+                        written_keys.add(k)
+                continue
+        elif stripped.startswith("#"):
+            cm = _COMMENTED_ENV_RE.match(clean)
+            if cm:
+                k = cm.group(2)
+                if (
+                    k in normalized_updates
+                    and k not in active_keys_in_file
+                    and k not in written_keys
+                ):
+                    new_val = normalized_updates[k]
+                    if new_val is not None:
+                        out_lines.append(format_env_assignment(k, new_val))
+                        written_keys.add(k)
+                        continue
+                    written_keys.add(k)
+        out_lines.append(clean)
+
+    for k, new_val in normalized_updates.items():
+        if k not in written_keys and new_val is not None:
+            out_lines.append(format_env_assignment(k, new_val))
+            written_keys.add(k)
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    target_mode = (
+        stat.S_IMODE(existing_stat.st_mode)
+        if existing_stat is not None
+        else default_mode
+    )
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fp:
+            tmp_path = Path(fp.name)
+            content = "\n".join(out_lines) + ("\n" if out_lines else "")
+            fp.write(content)
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.chmod(tmp_path, target_mode)
+        if os.geteuid() == 0:
+            if existing_stat is not None:
+                try:
+                    os.chown(tmp_path, existing_stat.st_uid, existing_stat.st_gid)
+                except OSError:
+                    pass
+            elif owner_user and owner_user != "root":
+                try:
+                    pw = pwd.getpwnam(owner_user)
+                    os.chown(tmp_path, pw.pw_uid, pw.pw_gid)
+                except (KeyError, OSError):
+                    pass
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+    return parse_env_file(path)
+
+
 def resolve_default_run_as(
     preferred: str = DEFAULT_RUN_AS,
     *,

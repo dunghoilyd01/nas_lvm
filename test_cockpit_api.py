@@ -2285,6 +2285,185 @@ class TestCockpitApi(unittest.TestCase):
         # OR check separate unpatched pass-through behavior below.
         self.assertEqual(mock_clone_statuses.call_count, 1)
 
+    def test_storage_clone_lifecycle_and_iqn_api_commands(self) -> None:
+        # 1. Verify storage.html also passes strict CSP and manifest has storage entry
+        manifest = json.loads((COCKPIT_DIR / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["menu"]["storage"]["path"], "storage.html")
+        storage_html = (COCKPIT_DIR / "storage.html").read_text(encoding="utf-8")
+        csp = _StrictCspHtmlChecker()
+        csp.feed(storage_html)
+        csp.close()
+        self.assertEqual(csp.violations, [])
+
+        # 2. save-storage-paths writes .env atomically
+        dotenv_path = self.tmp_path / ".env"
+        dotenv_path.write_text("NAS_RUN_AS_USER=nasuser\n", encoding="utf-8")
+        with (
+            patch.dict(os.environ, {"NAS_ENV_FILE": str(dotenv_path)}, clear=False),
+            patch.object(nc, "run_capture", return_value=_cp(0, "")),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                os.environ["NAS_ALLOW_NONROOT_TEST"] = "1"
+                rc_save = api.main(
+                    [
+                        "save-storage-paths",
+                        "--mount-dir",
+                        "/mnt/custom_game_master",
+                        "--steam-download-staging",
+                        "/mnt/fast_ext4_staging",
+                    ]
+                )
+            save_payload = json.loads(buf.getvalue())
+        self.assertEqual(rc_save, 0)
+        self.assertTrue(save_payload["ok"])
+        self.assertEqual(save_payload["values"]["NAS_MOUNT_DIR"], "/mnt/custom_game_master")
+        self.assertEqual(
+            save_payload["values"]["STEAM_DOWNLOAD_STAGING"], "/mnt/fast_ext4_staging"
+        )
+
+        # 3. storage-status & dry-run RAID/cache endpoints
+        fake_inv = {
+            "tools": {"lvs": True, "mkfs.ntfs": True},
+            "supported_raid_types": [],
+            "disks": [],
+            "pvs": [],
+            "vgs": [],
+            "lvs": [],
+            "paths": {"vg": "vg_raid0"},
+        }
+        with (
+            patch.object(api.sm, "collect_storage_inventory", return_value=fake_inv),
+            patch.object(cs, "get_clone_serving_statuses", return_value={}),
+            patch.object(cs, "get_master_iscsi_status", return_value={"targets": ["iqn.2026-01.lan.nas:master/tpg1"]}),
+        ):
+            rc_st, st_payload = self._run_cli(["storage-status"])
+        self.assertEqual(rc_st, 0)
+        self.assertTrue(st_payload["ok"])
+        self.assertEqual(
+            st_payload["clone_defaults"]["suggested_clone_lv"], "lv_game_pc4"
+        )
+        self.assertEqual(
+            st_payload["clone_defaults"]["suggested_iqn"],
+            "iqn.2026-01.lan.nas:game-pc4",
+        )
+
+        # 4. add-clone, set-target-iqn, and remove-clone
+        self.watch_cfg.write_text("WATCH_CLONES=lv_game_pc1,lv_game_pc2,lv_game_pc3\n", encoding="utf-8")
+        pool_lv = nc.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 30.0, 15.0)
+        master_lv = nc.LvInfo("vg_raid0", "lv_game_master", "Vwi-a-tz--", "", "thinpool_game")
+
+        def fake_lv_info(vg: str, lv: str):
+            if lv == "thinpool_game":
+                return pool_lv
+            if lv == "lv_game_master":
+                return master_lv
+            return None
+
+        with (
+            patch.object(nc, "get_lv_info", side_effect=fake_lv_info),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(nc, "is_mountpoint", return_value=False),
+            patch.object(nc, "find_mounted_children", return_value=[]),
+            patch.object(api.rc_mod, "recreate_thin_snapshot") as mock_snap,
+            patch.object(
+                cs,
+                "provision_lio_clone_target",
+                return_value={
+                    "backend": "lio",
+                    "backstore": "block/game_pc4",
+                    "target_iqn": "iqn.2026-01.lan.nas-host:game-pc4",
+                    "target": "iqn.2026-01.lan.nas-host:game-pc4/tpg1",
+                },
+            ) as mock_prov,
+            patch.object(api, "query_systemd_units", return_value={u: api._default_unit_dict(u) for u in api.ALL_STATUS_UNITS}),
+        ):
+            rc_add, add_payload = self._run_cli(
+                [
+                    "add-clone",
+                    "--clone",
+                    "lv_game_pc4",
+                    "--iqn",
+                    "iqn.2026-01.lan.nas-host:game-pc4",
+                ]
+            )
+        self.assertEqual(rc_add, 0)
+        self.assertTrue(add_payload["ok"])
+        self.assertTrue(add_payload["created_lv"])
+        mock_snap.assert_called_once()
+        mock_prov.assert_called_once()
+        self.assertEqual(
+            add_payload["clones"],
+            ["lv_game_pc1", "lv_game_pc2", "lv_game_pc3", "lv_game_pc4"],
+        )
+        self.assertIn(
+            "WATCH_CLONES=lv_game_pc1,lv_game_pc2,lv_game_pc3,lv_game_pc4",
+            self.watch_cfg.read_text(encoding="utf-8"),
+        )
+
+        # set-target-iqn
+        with (
+            patch.object(
+                cs,
+                "change_lv_target_iqn",
+                return_value={
+                    "changed": True,
+                    "backend": "lio",
+                    "vg": "vg_raid0",
+                    "lv": "lv_game_pc4",
+                    "old_iqn": "iqn.2026-01.lan.nas-host:game-pc4",
+                    "new_iqn": "iqn.2026-01.lan.nas-host:desk-4",
+                    "detail": "Changed IQN",
+                },
+            ) as mock_iqn,
+            patch.object(api, "query_systemd_units", return_value={u: api._default_unit_dict(u) for u in api.ALL_STATUS_UNITS}),
+        ):
+            rc_iqn, iqn_payload = self._run_cli(
+                [
+                    "set-target-iqn",
+                    "--target",
+                    "lv_game_pc4",
+                    "--iqn",
+                    "iqn.2026-01.lan.nas-host:desk-4",
+                ]
+            )
+        self.assertEqual(rc_iqn, 0)
+        self.assertTrue(iqn_payload["ok"])
+        mock_iqn.assert_called_once()
+
+        # remove-clone
+        closed_pc4 = nc.LvInfo("vg_raid0", "lv_game_pc4", "Vwi-a-tz--", "lv_game_master", "thinpool_game")
+        orig_run_capture = nc.run_capture
+
+        def fake_rm_capture(cmd, env=None, timeout=None):
+            if cmd[0] == "lvremove":
+                return _cp(0, "")
+            if cmd[0] == "udevadm":
+                return _cp(0, "")
+            return orig_run_capture(cmd, env=env, timeout=timeout)
+
+        with (
+            patch.object(
+                cs,
+                "deprovision_clone_target",
+                return_value={
+                    "removed_backstores": ["block/game_pc4"],
+                    "removed_targets": ["iqn.2026-01.lan.nas-host:desk-4"],
+                },
+            ),
+            patch.object(nc, "get_lv_info", return_value=closed_pc4),
+            patch.object(nc, "run_capture", side_effect=fake_rm_capture),
+            patch.object(api, "query_systemd_units", return_value={u: api._default_unit_dict(u) for u in api.ALL_STATUS_UNITS}),
+        ):
+            rc_rm, rm_payload = self._run_cli(["remove-clone", "--clone", "lv_game_pc4"])
+        self.assertEqual(rc_rm, 0)
+        self.assertTrue(rm_payload["ok"])
+        self.assertTrue(rm_payload["lv_removed"])
+        self.assertEqual(
+            rm_payload["clones"],
+            ["lv_game_pc1", "lv_game_pc2", "lv_game_pc3"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
