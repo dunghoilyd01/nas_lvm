@@ -6586,7 +6586,7 @@
             div.className = `disk-seg ${segCls}`;
             div.style.width = `${Math.max(1.5, Math.min(100, pct)).toFixed(2)}%`;
             const bytesVal = s.rawBytes !== undefined ? s.rawBytes : s.bytes;
-            const sizeText = H.formatStorageSize(bytesVal);
+            const sizeText = s.sizeText || H.formatStorageSize(bytesVal);
             div.title = `${s.label || s.role || "segment"}: ${sizeText}`;
             if (pct >= 11) {
                 div.textContent = s.shortLabel || s.label || sizeText;
@@ -8927,7 +8927,7 @@
                 : `${H.formatStorageSize(plan.usableArrayBytes)} usable RAID capacity.`;
         } else {
             capBox.className = "alert alert-info storage-wizard-banner";
-            capBox.textContent = `Raw array: ${H.formatStorageSize(plan.rawBytes)} (${plan.pvCount} PVs) -> Usable ${raidType.toUpperCase()}: ${H.formatStorageSize(plan.usableArrayBytes)} · Game allocation: ${H.formatStorageSize(plan.primaryLogicalBytes)} · Remaining VG free: ${H.formatStorageSize(plan.remainingRawBytes)} raw.`;
+            capBox.textContent = `Raw array: ${H.formatStorageSize(plan.rawBytes)} (${plan.pvCount} PVs) -> Usable ${raidType.toUpperCase()}: ${H.formatStorageSize(plan.usableArrayBytes)} · Game allocation: ${H.formatStorageSize(plan.primaryLogicalBytes)} usable (${H.formatStorageSize(plan.primaryRawBytes)} raw) · Remaining VG free: ${H.formatStorageSize(plan.remainingRawBytes)} raw.`;
         }
         barEl.hidden = false;
         legEl.hidden = false;

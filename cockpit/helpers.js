@@ -1658,7 +1658,18 @@
         const pctMatch = PCT_PARSE_RE.exec(primaryInput);
         if (pctMatch) {
             const pct = Number(pctMatch[1]);
-            const baseRaw = Math.max(0, (raidCapRawBytes > 0 ? raidCapRawBytes : rawBytes) - metaRawBytes);
+            const peBytes = 4 * 1024 * 1024;
+            const rmetaBytes = ["raid0_meta", "raid1", "raid5", "raid6", "raid10"].includes(raidType) ? peBytes : 0;
+            const metaPerPvBytes = isThinpool && raidType !== "linear"
+                ? parsedMeta + (redundantMeta ? peBytes : 0)
+                : 0;
+            const raidReserveRawBytes = (rmetaBytes + metaPerPvBytes) * pvCount;
+            const baseRaw = Math.max(
+                0,
+                raidType !== "linear" && raidCapRawBytes > 0
+                    ? raidCapRawBytes - raidReserveRawBytes
+                    : rawBytes - metaRawBytes
+            );
             primaryRawBytes = Math.floor((baseRaw * pct) / 100);
             primaryLogicalBytes = Math.floor(primaryRawBytes / primaryMult);
         } else {
@@ -1742,6 +1753,9 @@
                 label: isThinpool ? "Thin Pool (Games)" : "Master LV (Games)",
                 rawBytes: primaryRawBytes,
                 logicalBytes: primaryLogicalBytes,
+                sizeText: primaryRawBytes !== primaryLogicalBytes
+                    ? `${formatStorageSize(primaryLogicalBytes)} usable (${formatStorageSize(primaryRawBytes)} raw)`
+                    : formatStorageSize(primaryRawBytes),
                 pct: (primaryRawBytes / denom) * 100,
             });
         }
@@ -1751,6 +1765,9 @@
                 label: "Pool Metadata",
                 rawBytes: metaRawBytes,
                 logicalBytes: parsedMeta,
+                sizeText: redundantMeta
+                    ? `${formatStorageSize(parsedMeta)} (${formatStorageSize(metaRawBytes)} raw)`
+                    : formatStorageSize(metaRawBytes),
                 pct: (metaRawBytes / denom) * 100,
             });
         }
@@ -1761,6 +1778,9 @@
                     label: ex.lv_name,
                     rawBytes: ex.rawBytes,
                     logicalBytes: ex.logicalBytes,
+                    sizeText: ex.rawBytes !== ex.logicalBytes
+                        ? `${formatStorageSize(ex.logicalBytes)} usable (${formatStorageSize(ex.rawBytes)} raw)`
+                        : formatStorageSize(ex.rawBytes),
                     pct: (ex.rawBytes / denom) * 100,
                 });
             }
@@ -1771,6 +1791,9 @@
                 label: "ext4 Steam Staging",
                 rawBytes: stagingRawBytes,
                 logicalBytes: stagingLogicalBytes,
+                sizeText: stagingRawBytes !== stagingLogicalBytes
+                    ? `${formatStorageSize(stagingLogicalBytes)} usable (${formatStorageSize(stagingRawBytes)} raw)`
+                    : formatStorageSize(stagingRawBytes),
                 pct: (stagingRawBytes / denom) * 100,
             });
         }
@@ -1780,6 +1803,7 @@
                 label: "Free VG Space",
                 rawBytes: remainingRawBytes,
                 logicalBytes: remainingUsableBytes,
+                sizeText: `${formatStorageSize(remainingRawBytes)} raw`,
                 pct: (remainingRawBytes / denom) * 100,
             });
         }

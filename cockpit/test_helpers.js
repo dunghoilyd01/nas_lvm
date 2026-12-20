@@ -592,6 +592,25 @@ test("computeNasSpacePlan accurately models RAID capacity, spare LVs, and overco
     });
     assert.equal(overcommit.valid, false);
     assert.equal(overcommit.overflow, true);
+
+    // mulberry (192.168.1.200) 80%FREE RAID5 topology: reserve per-PV rmeta + meta headroom and show both usable & raw
+    const pe = 4 * 1024 * 1024;
+    const mulberryPlan = H.computeNasSpacePlan({
+        disks: [238404 * pe, 238467 * pe, 238467 * pe, 238467 * pe],
+        raidType: "raid5",
+        layout: "thinpool_master",
+        poolSize: "80%FREE",
+        metaSize: "1G",
+        lvSize: "2T",
+    });
+    assert.equal(mulberryPlan.valid, true);
+    assert.ok(mulberryPlan.primaryLogicalBytes >= 2232 * gib && mulberryPlan.primaryLogicalBytes <= 2233 * gib);
+    const primSeg = mulberryPlan.segments.find((s) => s.kind === "primary");
+    const metaSeg = mulberryPlan.segments.find((s) => s.kind === "meta");
+    const freeSeg = mulberryPlan.segments.find((s) => s.kind === "free");
+    assert.ok(primSeg && primSeg.sizeText.includes("usable") && primSeg.sizeText.includes("raw"));
+    assert.ok(metaSeg && metaSeg.sizeText.includes("raw"));
+    assert.ok(freeSeg && freeSeg.sizeText.includes("raw"));
 });
 
 test("estimateRaidUsableBytes supports mdraid vs lvm backends and suggestNextMdName picks lowest free mdN", () => {

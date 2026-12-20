@@ -3657,14 +3657,16 @@ def manage_volume_group(
     }
 
 
-def _build_raid_type_args(
+def _raid_geometry(
     raid_type: str,
     available_pv_count: int,
     *,
     stripes: int | None = None,
-    stripe_size_kb: int | None = None,
     mirrors: int | None = None,
-) -> list[str]:
+) -> tuple[str, int, int, bool]:
+    """
+    Validate RAID layout options and return `(norm_raid, data_stripes, total_legs, uses_rmeta)`.
+    """
     norm_raid = (raid_type or "linear").strip().lower()
     if norm_raid not in SUPPORTED_RAID_TYPES:
         raise StorageError(
@@ -3678,9 +3680,8 @@ def _build_raid_type_args(
             f"LVM {norm_raid} requires at least {min_pvs} PVs in the VG/selection (found {available_pv_count}).",
         )
     if norm_raid == "linear":
-        return []
+        return norm_raid, 1, 1, False
 
-    args = ["--type", norm_raid]
     if norm_raid in {"striped", "raid0", "raid0_meta"}:
         eff_stripes = stripes if stripes is not None else available_pv_count
         if eff_stripes < 2 or eff_stripes > available_pv_count:
@@ -3688,39 +3689,68 @@ def _build_raid_type_args(
                 "VALIDATION_ERROR",
                 f"Stripe count for {norm_raid} must be between 2 and {available_pv_count} (got {eff_stripes}).",
             )
-        args.extend(["-i", str(eff_stripes)])
-    elif norm_raid == "raid1":
+        return norm_raid, eff_stripes, eff_stripes, norm_raid == "raid0_meta"
+
+    if norm_raid == "raid1":
         eff_mirrors = mirrors if mirrors is not None else 1
         if eff_mirrors < 1 or (eff_mirrors + 1) > available_pv_count:
             raise StorageError(
                 "VALIDATION_ERROR",
                 f"Mirror copies (-m) for raid1 must be between 1 and {available_pv_count - 1} (got {eff_mirrors}).",
             )
-        args.extend(["-m", str(eff_mirrors)])
-    elif norm_raid == "raid5":
+        return norm_raid, 1, eff_mirrors + 1, True
+
+    if norm_raid == "raid5":
         eff_stripes = stripes if stripes is not None else (available_pv_count - 1)
         if eff_stripes < 2 or (eff_stripes + 1) > available_pv_count:
             raise StorageError(
                 "VALIDATION_ERROR",
                 f"Data stripes for raid5 must be between 2 and {available_pv_count - 1} (got {eff_stripes}).",
             )
-        args.extend(["-i", str(eff_stripes)])
-    elif norm_raid == "raid6":
+        return norm_raid, eff_stripes, eff_stripes + 1, True
+
+    if norm_raid == "raid6":
         eff_stripes = stripes if stripes is not None else (available_pv_count - 2)
         if eff_stripes < 3 or (eff_stripes + 2) > available_pv_count:
             raise StorageError(
                 "VALIDATION_ERROR",
                 f"Data stripes for raid6 must be between 3 and {available_pv_count - 2} (got {eff_stripes}).",
             )
-        args.extend(["-i", str(eff_stripes)])
+        return norm_raid, eff_stripes, eff_stripes + 2, True
+
+    eff_stripes = stripes if stripes is not None else (available_pv_count // 2)
+    if eff_stripes < 2 or (eff_stripes * 2) > available_pv_count:
+        raise StorageError(
+            "VALIDATION_ERROR",
+            f"Stripes for raid10 (with 2-way mirrors) must be between 2 and {available_pv_count // 2} (got {eff_stripes}).",
+        )
+    return norm_raid, eff_stripes, eff_stripes * 2, True
+
+
+def _build_raid_type_args(
+    raid_type: str,
+    available_pv_count: int,
+    *,
+    stripes: int | None = None,
+    stripe_size_kb: int | None = None,
+    mirrors: int | None = None,
+) -> list[str]:
+    norm_raid, data_stripes, total_legs, _ = _raid_geometry(
+        raid_type,
+        available_pv_count,
+        stripes=stripes,
+        mirrors=mirrors,
+    )
+    if norm_raid == "linear":
+        return []
+
+    args = ["--type", norm_raid]
+    if norm_raid in {"striped", "raid0", "raid0_meta", "raid5", "raid6"}:
+        args.extend(["-i", str(data_stripes)])
+    elif norm_raid == "raid1":
+        args.extend(["-m", str(total_legs - 1)])
     elif norm_raid == "raid10":
-        eff_stripes = stripes if stripes is not None else (available_pv_count // 2)
-        if eff_stripes < 2 or (eff_stripes * 2) > available_pv_count:
-            raise StorageError(
-                "VALIDATION_ERROR",
-                f"Stripes for raid10 (with 2-way mirrors) must be between 2 and {available_pv_count // 2} (got {eff_stripes}).",
-            )
-        args.extend(["-i", str(eff_stripes), "-m", "1"])
+        args.extend(["-i", str(data_stripes), "-m", "1"])
 
     if stripe_size_kb is not None and norm_raid != "raid1":
         if stripe_size_kb < 4 or stripe_size_kb > 4096 or (stripe_size_kb & (stripe_size_kb - 1)) != 0:
@@ -3731,6 +3761,146 @@ def _build_raid_type_args(
         args.extend(["-I", f"{stripe_size_kb}k"])
 
     return args
+
+
+def _format_binary_gib_tib(num_bytes: int) -> str:
+    if num_bytes >= 1024**4:
+        return f"{math.floor((num_bytes / (1024**4)) * 100) / 100:.2f} TiB"
+    if num_bytes >= 1024**3:
+        return f"{math.floor((num_bytes / (1024**3)) * 100) / 100:.2f} GiB"
+    return f"{max(0, num_bytes) // (1024**2)} MiB"
+
+
+def _resolve_raid_lv_size_args(
+    size_args: list[str],
+    *,
+    norm_raid: str,
+    data_stripes: int,
+    total_legs: int,
+    uses_rmeta: bool,
+    target_pvs: Sequence[Mapping[str, Any]],
+    vg_entry: Mapping[str, Any],
+    norm_vg: str,
+    is_thinpool: bool = False,
+    meta_bytes: int = 0,
+    redundant_meta: bool = False,
+    label: str = "LV size",
+) -> list[str]:
+    """
+    Resolve percentage size specs (`%FREE`, `%PVS`, `%VG`) for LVM RAID volumes into exact
+    logical extent counts (`-l <extents>`) and validate explicit `-L` sizes so RAID parity,
+    `_rmeta` overhead, unequal PVs, and thin-pool metadata headroom never exhaust a PV.
+
+    LVM2 treats `%FREE` as a percentage of total raw VG free space applied as an upper limit
+    on the LV's *logical* (post-parity) size, which on RAID 5/6/10/1 easily exceeds 100% of
+    the array's usable capacity and fills the smallest PV to 0 free extents.
+    """
+    if norm_raid == "linear" or not size_args:
+        return list(size_args)
+
+    extent_size = int(vg_entry.get("extent_size_bytes") or 0) or (4 * 1024 * 1024)
+    rmeta_unit_extents = max(1, math.ceil((4 * 1024 * 1024) / extent_size))
+    rmeta_extents = rmeta_unit_extents if uses_rmeta else 0
+    meta_data_extents = math.ceil(meta_bytes / extent_size) if (is_thinpool and meta_bytes > 0) else 0
+    meta_rmeta_extents = rmeta_unit_extents if (is_thinpool and redundant_meta) else 0
+    meta_leg_extents = (meta_data_extents + meta_rmeta_extents) if is_thinpool else 0
+
+    raw_pv_free = [int(p.get("pv_free_bytes") or 0) // extent_size for p in target_pvs]
+    if target_pvs and any(e > 0 for e in raw_pv_free):
+        pv_free_extents = raw_pv_free
+    elif int(vg_entry.get("vg_free_bytes") or 0) > 0:
+        eff_n = max(len(target_pvs), int(vg_entry.get("pv_count") or 0), total_legs)
+        approx = (int(vg_entry.get("vg_free_bytes") or 0) // eff_n) // extent_size
+        pv_free_extents = [approx] * eff_n
+    else:
+        if size_args[0] == "-l":
+            raise StorageError(
+                "VALIDATION_ERROR",
+                f"Cannot resolve {label} ({size_args[1]}) because Volume Group {norm_vg!r} reports no free space.",
+            )
+        return list(size_args)
+
+    if len(pv_free_extents) < total_legs:
+        raise StorageError(
+            "VALIDATION_ERROR",
+            f"{norm_raid.upper()} requires {total_legs} PVs with free space, but only {len(pv_free_extents)} were found in {norm_vg!r}.",
+        )
+
+    desc_free = sorted(pv_free_extents, reverse=True)
+    bottleneck_free = desc_free[total_legs - 1]
+    reserve_per_leg = rmeta_extents + meta_leg_extents
+    max_leg_extents = max(0, bottleneck_free - reserve_per_leg)
+    max_usable_bytes = max_leg_extents * data_stripes * extent_size
+
+    if size_args[0] == "-l":
+        m_pct = _EXTENT_PCT_RE.match(size_args[1])
+        if not m_pct:
+            return list(size_args)
+        pct = int(m_pct.group(1))
+        scope = m_pct.group(2).upper()
+        if scope == "VG" and target_pvs and all(int(p.get("pv_size_bytes") or 0) > 0 for p in target_pvs):
+            desc_size = sorted([int(p.get("pv_size_bytes") or 0) // extent_size for p in target_pvs], reverse=True)
+            base_leg_extents = max(0, desc_size[total_legs - 1] - reserve_per_leg)
+            target_leg_extents = (base_leg_extents * pct) // 100
+            if target_leg_extents > max_leg_extents:
+                raise StorageError(
+                    "VALIDATION_ERROR",
+                    f"{label} ({size_args[1]}) exceeds currently free {norm_raid.upper()} capacity on {norm_vg!r} "
+                    f"(max usable after overhead: {_format_binary_gib_tib(max_usable_bytes)}).",
+                )
+        else:
+            if max_leg_extents <= 0:
+                extra_msg = " and thin-pool metadata" if is_thinpool else ""
+                raise StorageError(
+                    "VALIDATION_ERROR",
+                    f"Not enough free space per PV in {norm_vg!r} for {norm_raid.upper()} data{extra_msg} "
+                    f"(smallest selected PV leg has {_format_binary_gib_tib(bottleneck_free * extent_size)} free; "
+                    f"at least {_format_binary_gib_tib((reserve_per_leg + 1) * extent_size)} per PV is required).",
+                )
+            target_leg_extents = (max_leg_extents * pct) // 100
+
+        if target_leg_extents < 1:
+            raise StorageError(
+                "VALIDATION_ERROR",
+                f"{label} ({size_args[1]}) allocates less than 1 usable {norm_raid.upper()} stripe extent on {norm_vg!r}.",
+            )
+        return ["-l", str(target_leg_extents * data_stripes)]
+
+    if size_args[0] == "-L":
+        req_bytes = _parse_size_to_bytes(size_args[1])
+        if req_bytes is None or req_bytes <= 0:
+            return list(size_args)
+        req_logical_extents = math.ceil(req_bytes / extent_size)
+        req_leg_extents = math.ceil(req_logical_extents / data_stripes)
+        per_pv_needed = req_leg_extents + rmeta_extents
+        if per_pv_needed > bottleneck_free:
+            max_no_meta = max(0, bottleneck_free - rmeta_extents) * data_stripes * extent_size
+            raise StorageError(
+                "VALIDATION_ERROR",
+                f"{label} ({size_args[1]}) exceeds usable {norm_raid.upper()} capacity in {norm_vg!r}.",
+                f"Smallest PV leg has {_format_binary_gib_tib(bottleneck_free * extent_size)} free "
+                f"(max usable: {_format_binary_gib_tib(max_usable_bytes if is_thinpool else max_no_meta)}"
+                + (" after reserving metadata headroom" if is_thinpool else "")
+                + ").",
+            )
+        if is_thinpool:
+            remaining = [e - per_pv_needed if idx < total_legs else e for idx, e in enumerate(desc_free)]
+            if redundant_meta:
+                pvs_with_room = sum(1 for r in remaining if r >= meta_leg_extents)
+                meta_ok = pvs_with_room >= 2
+            else:
+                meta_ok = sum(remaining) >= meta_data_extents
+            if not meta_ok:
+                raise StorageError(
+                    "VALIDATION_ERROR",
+                    f"{label} ({size_args[1]}) leaves insufficient free extents for the thin-pool metadata LV "
+                    f"({_format_binary_gib_tib(meta_bytes)}"
+                    + (" mirrored across 2 PVs" if redundant_meta else "")
+                    + ").",
+                    f"Reduce {label} to at most {_format_binary_gib_tib(max_usable_bytes)} "
+                    f"(or use a percentage such as '90%FREE', which reserves metadata headroom automatically).",
+                )
+    return list(size_args)
 
 
 def create_lvm_volume(
@@ -3854,12 +4024,12 @@ def create_lvm_volume(
                 ]
             ]
         else:
-            if size_args == ["-l", "100%FREE"]:
-                raise StorageError(
-                    "VALIDATION_ERROR",
-                    "RAID thin pools cannot allocate 100%FREE for data because extents are required for the RAID metadata LV.",
-                    "Use '90%FREE' to '95%FREE' or an explicit size (e.g. '4T').",
-                )
+            norm_raid, data_stripes, total_legs, uses_rmeta = _raid_geometry(
+                norm_raid,
+                eff_pv_count,
+                stripes=stripes,
+                mirrors=mirrors,
+            )
             raid_args = _build_raid_type_args(
                 norm_raid,
                 eff_pv_count,
@@ -3875,12 +4045,31 @@ def create_lvm_volume(
                 )
             redundant_meta = norm_raid in {"raid1", "raid5", "raid6", "raid10"} and eff_pv_count >= 2
             meta_raid_args = ["--type", "raid1", "-m", "1"] if redundant_meta else []
+            target_pv_entries = (
+                [p for p in vg_pvs if p.get("pv_name") in set(selected_pvs)]
+                if selected_pvs
+                else vg_pvs
+            )
+            resolved_size_args = _resolve_raid_lv_size_args(
+                size_args,
+                norm_raid=norm_raid,
+                data_stripes=data_stripes,
+                total_legs=total_legs,
+                uses_rmeta=uses_rmeta,
+                target_pvs=target_pv_entries,
+                vg_entry=vg_entry,
+                norm_vg=norm_vg,
+                is_thinpool=True,
+                meta_bytes=_parse_size_to_bytes(meta_args[1]) or 0,
+                redundant_meta=redundant_meta,
+                label="Thin pool data size",
+            )
             create_cmds = [
                 [
                     "lvcreate",
                     "-y",
                     *raid_args,
-                    *size_args,
+                    *resolved_size_args,
                     "-n",
                     norm_lv,
                     norm_vg,
@@ -3907,20 +4096,43 @@ def create_lvm_volume(
                 ],
             ]
     else:  # thick (linear or RAID)
-        raid_args = _build_raid_type_args(
+        norm_raid, data_stripes, total_legs, uses_rmeta = _raid_geometry(
             raid_type,
+            eff_pv_count,
+            stripes=stripes,
+            mirrors=mirrors,
+        )
+        raid_args = _build_raid_type_args(
+            norm_raid,
             eff_pv_count,
             stripes=stripes,
             stripe_size_kb=stripe_size_kb,
             mirrors=mirrors,
         )
         size_args = build_lvcreate_size_args(size, virtual=False, label="LV size")
+        target_pv_entries = (
+            [p for p in vg_pvs if p.get("pv_name") in set(selected_pvs)]
+            if selected_pvs
+            else vg_pvs
+        )
+        resolved_size_args = _resolve_raid_lv_size_args(
+            size_args,
+            norm_raid=norm_raid,
+            data_stripes=data_stripes,
+            total_legs=total_legs,
+            uses_rmeta=uses_rmeta,
+            target_pvs=target_pv_entries,
+            vg_entry=vg_entry,
+            norm_vg=norm_vg,
+            is_thinpool=False,
+            label="LV size",
+        )
         create_cmds = [
             [
                 "lvcreate",
                 "-y",
                 *raid_args,
-                *size_args,
+                *resolved_size_args,
                 "-n",
                 norm_lv,
                 norm_vg,
@@ -4790,12 +5002,40 @@ def setup_raid_lvm_stack(
         )
         commands.extend(vg_res["commands"])
         if dry_run:
-            eff_pvs: list[dict[str, Any]] = [
-                {"pv_name": d, "vg_name": norm_vg, "pv_free_bytes": 10**12}
-                for d in vg_res["devices"]
-            ]
+            dev_size_map: dict[str, int] = {}
+            for d_entry in disk_list:
+                dsz = int(d_entry.get("size_bytes") or 0)
+                if dsz > 0:
+                    for alias in nc.canonical_dev_identities(str(d_entry.get("name") or "")):
+                        dev_size_map[alias] = dsz
+                for part in d_entry.get("partitions") or []:
+                    psz = int(part.get("size_bytes") or 0)
+                    if psz > 0:
+                        for alias in nc.canonical_dev_identities(str(part.get("name") or "")):
+                            dev_size_map[alias] = psz
+            for md_entry in md_arrays or ():
+                msz = int(md_entry.get("size_bytes") or 0)
+                if msz > 0:
+                    for alias in nc.canonical_dev_identities(str(md_entry.get("name") or "")):
+                        dev_size_map[alias] = msz
+            pe_bytes = 4 * 1024 * 1024
+            eff_pvs: list[dict[str, Any]] = []
+            for d in vg_res["devices"]:
+                raw_sz = next(
+                    (dev_size_map[a] for a in nc.canonical_dev_identities(d) if a in dev_size_map),
+                    10**12,
+                )
+                pv_sz = ((raw_sz - 1024 * 1024) // pe_bytes) * pe_bytes if raw_sz > 2 * pe_bytes else raw_sz
+                eff_pvs.append({"pv_name": d, "vg_name": norm_vg, "pv_size_bytes": pv_sz, "pv_free_bytes": pv_sz})
+            total_free = sum(int(p["pv_free_bytes"]) for p in eff_pvs)
             eff_vgs: list[dict[str, Any]] = [
-                {"vg_name": norm_vg, "pv_count": len(vg_res["devices"]), "vg_free_bytes": 10**12 * len(vg_res["devices"])}
+                {
+                    "vg_name": norm_vg,
+                    "pv_count": len(vg_res["devices"]),
+                    "vg_size_bytes": total_free,
+                    "vg_free_bytes": total_free,
+                    "extent_size_bytes": pe_bytes,
+                }
             ]
             eff_lvs: list[dict[str, Any]] = []
         else:

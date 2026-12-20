@@ -430,11 +430,11 @@ class TestStorageManager(unittest.TestCase):
         self.assertIn(["kpartx", "-dvs", "/dev/vg_raid0/lv_game_master"], executed)
 
     def test_create_lvm_raid_thinpool_and_attach_detach_ssd_cache(self) -> None:
-        vgs = [{"vg_name": "vg_raid0", "pv_count": 3, "vg_free_bytes": 3_000_000_000_000}]
+        vgs = [{"vg_name": "vg_raid0", "pv_count": 3, "vg_free_bytes": 9_000_000_000_000}]
         pvs = [
-            {"pv_name": "/dev/sdc", "vg_name": "vg_raid0", "pv_free_bytes": 10**12},
-            {"pv_name": "/dev/sdd", "vg_name": "vg_raid0", "pv_free_bytes": 10**12},
-            {"pv_name": "/dev/sde", "vg_name": "vg_raid0", "pv_free_bytes": 10**12},
+            {"pv_name": "/dev/sdc", "vg_name": "vg_raid0", "pv_free_bytes": 3 * 10**12},
+            {"pv_name": "/dev/sdd", "vg_name": "vg_raid0", "pv_free_bytes": 3 * 10**12},
+            {"pv_name": "/dev/sde", "vg_name": "vg_raid0", "pv_free_bytes": 3 * 10**12},
         ]
 
         # RAID5 requires >= 3 PVs; RAID6 with 3 PVs must fail cleanly
@@ -756,6 +756,203 @@ class TestStorageManager(unittest.TestCase):
             ["lvconvert -y --uncache vg_test/thinpool_game", "lvremove -y vg_test/thinpool_game"],
         )
 
+    def test_raid_percent_size_resolution_and_metadata_headroom(self) -> None:
+        # Exact mulberry (192.168.1.200) topology: /dev/md0 (238,404 x 4 MiB) + three 1 TB HDDs (238,467 x 4 MiB)
+        pe = 4 * 1024 * 1024
+        md0_free = 238404 * pe
+        hdd_free = 238467 * pe
+        pvs = [
+            {"pv_name": "/dev/md0", "vg_name": "vg_raid0", "pv_size_bytes": md0_free, "pv_free_bytes": md0_free},
+            {"pv_name": "/dev/sdc", "vg_name": "vg_raid0", "pv_size_bytes": hdd_free, "pv_free_bytes": hdd_free},
+            {"pv_name": "/dev/sde", "vg_name": "vg_raid0", "pv_size_bytes": hdd_free, "pv_free_bytes": hdd_free},
+            {"pv_name": "/dev/sdf", "vg_name": "vg_raid0", "pv_size_bytes": hdd_free, "pv_free_bytes": hdd_free},
+        ]
+        vgs = [
+            {
+                "vg_name": "vg_raid0",
+                "pv_count": 4,
+                "vg_size_bytes": md0_free + 3 * hdd_free,
+                "vg_free_bytes": md0_free + 3 * hdd_free,
+                "extent_size_bytes": pe,
+            }
+        ]
+        pv_devs = ["/dev/md0", "/dev/sdc", "/dev/sde", "/dev/sdf"]
+
+        # 80%FREE must NOT pass raw '-l 80%FREE' to lvcreate; must resolve to 80% of usable RAID5 minus meta headroom
+        # max_leg_extents = 238404 - 1 (rmeta) - 257 (1G + 4MiB rmeta) = 238146
+        # 80% -> floor(238146 * 0.80) = 190516 per leg -> 571548 logical extents (~2.18 TiB)
+        r80 = sm.create_lvm_volume(
+            "vg_raid0",
+            "thinpool_game",
+            kind="thinpool",
+            size="80%FREE",
+            meta_size="1G",
+            raid_type="raid5",
+            pv_devices=pv_devs,
+            dry_run=True,
+            pvs=pvs,
+            vgs=vgs,
+            lvs=[],
+        )
+        self.assertIn("--type raid5 -i 3 -l 571548 -n thinpool_game vg_raid0 /dev/md0 /dev/sdc /dev/sde /dev/sdf", r80["commands"][0])
+        self.assertIn("--type raid1 -m 1 -L 1G -n thinpool_game_meta vg_raid0", r80["commands"][1])
+
+        # 90%FREE -> 214331 per leg -> 642993 logical extents (~2.45 TiB)
+        r90 = sm.create_lvm_volume(
+            "vg_raid0",
+            "thinpool_game",
+            kind="thinpool",
+            size="90%FREE",
+            meta_size="1G",
+            raid_type="raid5",
+            pv_devices=pv_devs,
+            dry_run=True,
+            pvs=pvs,
+            vgs=vgs,
+            lvs=[],
+        )
+        self.assertIn("-l 642993 ", r90["commands"][0])
+
+        # 100%FREE safely reserves metadata headroom on every PV (238146 * 3 = 714438)
+        r100 = sm.create_lvm_volume(
+            "vg_raid0",
+            "thinpool_game",
+            kind="thinpool",
+            size="100%FREE",
+            meta_size="1G",
+            raid_type="raid5",
+            pv_devices=pv_devs,
+            dry_run=True,
+            pvs=pvs,
+            vgs=vgs,
+            lvs=[],
+        )
+        self.assertIn("-l 714438 ", r100["commands"][0])
+
+        # Explicit 2.73T leaves insufficient free extents for mirrored 1G metadata on /dev/md0 + 1TB overhang
+        with self.assertRaises(sm.StorageError) as too_big:
+            sm.create_lvm_volume(
+                "vg_raid0",
+                "thinpool_game",
+                kind="thinpool",
+                size="2.73T",
+                meta_size="1G",
+                raid_type="raid5",
+                pv_devices=pv_devs,
+                dry_run=True,
+                pvs=pvs,
+                vgs=vgs,
+                lvs=[],
+            )
+        self.assertEqual(too_big.exception.code, "VALIDATION_ERROR")
+        self.assertIn("2.72 TiB", f"{too_big.exception.message} {too_big.exception.detail}")
+
+        # Explicit 2.18T passes through untouched
+        r_exp = sm.create_lvm_volume(
+            "vg_raid0",
+            "thinpool_game",
+            kind="thinpool",
+            size="2.18T",
+            meta_size="1G",
+            raid_type="raid5",
+            pv_devices=pv_devs,
+            dry_run=True,
+            pvs=pvs,
+            vgs=vgs,
+            lvs=[],
+        )
+        self.assertIn("-L 2.18T ", r_exp["commands"][0])
+
+        # Thick RAID5 LV also resolves 80%FREE against usable RAID capacity (no thin-pool meta reserve)
+        # max_leg_extents = 238404 - 1 = 238403 -> floor(238403 * 0.80) = 190722 -> 572166 logical extents
+        thick = sm.create_lvm_volume(
+            "vg_raid0",
+            "lv_media",
+            kind="thick",
+            size="80%FREE",
+            raid_type="raid5",
+            pv_devices=pv_devs,
+            dry_run=True,
+            pvs=pvs,
+            vgs=vgs,
+            lvs=[],
+        )
+        self.assertIn("--type raid5 -i 3 -l 572166 -n lv_media vg_raid0", thick["commands"][0])
+
+        # %VG on a partially filled VG rejects when target exceeds currently free symmetric PV space
+        used_pvs = [
+            {"pv_name": "/dev/md0", "vg_name": "vg_raid0", "pv_size_bytes": md0_free, "pv_free_bytes": md0_free // 2},
+            {"pv_name": "/dev/sdc", "vg_name": "vg_raid0", "pv_size_bytes": hdd_free, "pv_free_bytes": hdd_free // 2},
+            {"pv_name": "/dev/sde", "vg_name": "vg_raid0", "pv_size_bytes": hdd_free, "pv_free_bytes": hdd_free // 2},
+            {"pv_name": "/dev/sdf", "vg_name": "vg_raid0", "pv_size_bytes": hdd_free, "pv_free_bytes": hdd_free // 2},
+        ]
+        with self.assertRaises(sm.StorageError) as vg_over:
+            sm.create_lvm_volume(
+                "vg_raid0",
+                "thinpool_game",
+                kind="thinpool",
+                size="80%VG",
+                meta_size="1G",
+                raid_type="raid5",
+                pv_devices=pv_devs,
+                dry_run=True,
+                pvs=used_pvs,
+                vgs=vgs,
+                lvs=[],
+            )
+        self.assertEqual(vg_over.exception.code, "VALIDATION_ERROR")
+
+        # RAID6 (5 PVs), RAID10 (4 PVs), RAID1 (2 PVs) all resolve percentages safely
+        r10 = sm.create_lvm_volume(
+            "vg_raid0",
+            "thinpool_r10",
+            kind="thinpool",
+            size="80%FREE",
+            meta_size="1G",
+            raid_type="raid10",
+            pv_devices=pv_devs,
+            dry_run=True,
+            pvs=pvs,
+            vgs=vgs,
+            lvs=[],
+        )
+        # 190516 * 2 stripes = 381032
+        self.assertIn("--type raid10 -i 2 -m 1 -l 381032 ", r10["commands"][0])
+
+        r1 = sm.create_lvm_volume(
+            "vg_raid0",
+            "thinpool_r1",
+            kind="thinpool",
+            size="90%FREE",
+            meta_size="1G",
+            raid_type="raid1",
+            pv_devices=["/dev/sdc", "/dev/sde"],
+            dry_run=True,
+            pvs=pvs,
+            vgs=vgs,
+            lvs=[],
+        )
+        # (238467 - 1 - 257) * 90 // 100 = 214388
+        self.assertIn("--type raid1 -m 1 -l 214388 ", r1["commands"][0])
+
+        pvs5 = [*pvs, {"pv_name": "/dev/sdg", "vg_name": "vg_raid0", "pv_size_bytes": hdd_free, "pv_free_bytes": hdd_free}]
+        vgs5 = [{**vgs[0], "pv_count": 5, "vg_free_bytes": md0_free + 4 * hdd_free}]
+        r6 = sm.create_lvm_volume(
+            "vg_raid0",
+            "thinpool_r6",
+            kind="thinpool",
+            size="50%FREE",
+            meta_size="1G",
+            raid_type="raid6",
+            pv_devices=[*pv_devs, "/dev/sdg"],
+            dry_run=True,
+            pvs=pvs5,
+            vgs=vgs5,
+            lvs=[],
+        )
+        # (238404 - 1 - 257) * 50 // 100 = 119073 * 3 data stripes = 357219
+        self.assertIn("--type raid6 -i 3 -l 357219 ", r6["commands"][0])
+
     def test_mbr_ntfs_gpt_empty_and_raid_lvm_wizard(self) -> None:
         disks = [
             {"name": "/dev/sdb", "protected": False, "in_use": False, "reasons": [], "partitions": []},
@@ -797,7 +994,7 @@ class TestStorageManager(unittest.TestCase):
         )
         joined = "\n".join(wizard["commands"])
         self.assertIn("vgcreate -y vg_games /dev/sdb /dev/sdc /dev/sdd", joined)
-        self.assertIn("--type raid5 -i 2 -l 90%FREE -n thinpool_game vg_games", joined)
+        self.assertIn("--type raid5 -i 2 -l 428688 -n thinpool_game vg_games", joined)
         self.assertIn("lvcreate -y -V 2T -T vg_games/thinpool_game -n lv_game_master", joined)
         self.assertIn("kpartx -avs /dev/vg_games/lv_game_master", joined)
         self.assertIn("mkfs.ntfs -Q -F -L Games /dev/mapper/vg_games-lv_game_masterp1", joined)
