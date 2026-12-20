@@ -364,6 +364,44 @@ class TestNasCommon(unittest.TestCase):
         self.assertEqual(tracker.data["percent"], 75.0)
         self.assertEqual(tracker.data["bytes_total"], 2 * 1024**3)
 
+        # Timestamped HoYo lines (as emitted by hoyo_nas_updater.py -> manage_games.py)
+        tracker.feed_line(
+            "[2026-12-20 16:03:22] [PROGRESS] hoyo 1/2 pkg=game biz=hkrpg_global name=Honkai Star Rail"
+        )
+        self.assertEqual(tracker.data["phase"], "hoyo")
+        self.assertEqual(tracker.data["target_id"], "hkrpg_global")
+        self.assertEqual(tracker.data["target_name"], "Honkai Star Rail")
+        self.assertEqual(tracker.data["items_done"], 0)
+        self.assertEqual(tracker.data["items_total"], 2)
+        self.assertEqual(tracker.data["percent"], 0.0)
+        self.assertEqual(tracker.data["stage"], "downloading")
+
+        # Tool prefix + timestamp + stage transitions (verifying -> downloading -> patching)
+        tracker.feed_line("[HoYo] [2026-12-20 16:03:23] Verifying game: 40.0% (400.0 MiB / 1.00 GiB)")
+        self.assertEqual(tracker.data["stage"], "verifying")
+        self.assertEqual(tracker.data["percent"], 20.0)
+        tracker.feed_line("[2026-12-20 16:03:24] Downloading game: 60.0% (600.0 MiB / 1.00 GiB)")
+        self.assertEqual(tracker.data["stage"], "downloading")
+        self.assertEqual(tracker.data["percent"], 30.0)
+        tracker.feed_line("[2026-12-20 16:03:25] Patching game: 80.0% (800.0 MiB / 1.00 GiB)")
+        self.assertEqual(tracker.data["stage"], "patching")
+        self.assertEqual(tracker.data["percent"], 40.0)
+
+        # Optional pkg= for batch HoYo uninstall lines
+        uninst_tracker = nc.ProgressTracker(
+            derived,
+            action="uninstall-hoyo",
+            target_type="hoyo",
+            target_id="hk4e_global,nap_global",
+            min_write_interval_sec=0.05,
+        )
+        uninst_tracker.feed_line(
+            "[2026-12-20 16:04:00] [PROGRESS] hoyo 1/2 biz=hk4e_global name=Genshin Impact"
+        )
+        self.assertEqual(uninst_tracker.data["stage"], "uninstalling")
+        self.assertEqual(uninst_tracker.data["message"], "Removing Genshin Impact (1/2)")
+        self.assertEqual(uninst_tracker.data["percent"], 0.0)
+
         # Finish cancelled writes terminal metadata cleanly
         tracker.finish("cancelled", message="Stopped safely")
         loaded = nc.read_progress_file(derived)

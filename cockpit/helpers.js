@@ -973,6 +973,7 @@
         committing: "Committing",
         patching: "Applying patches",
         extracting: "Extracting files",
+        cleaning: "Cleaning files",
         refreshing: "Refreshing clones",
         booting_vm: "Starting VM",
         waiting_vm: "Waiting for VM",

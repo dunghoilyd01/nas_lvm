@@ -732,7 +732,7 @@ _STEAM_SUCCESS_APP_RE = re.compile(
     re.IGNORECASE,
 )
 _HOYO_PROGRESS_RE = re.compile(
-    r"^\[PROGRESS\]\s+hoyo\s+(\d+)/(\d+)\s+pkg=(\S+)\s+biz=(\S+)\s+name=(.+)$"
+    r"^\[PROGRESS\]\s+hoyo\s+(\d+)/(\d+)\s+(?:pkg=(\S+)\s+)?biz=(\S+)\s+name=(.+)$"
 )
 _STEAM_PROGRESS_RE = re.compile(
     r"^\[PROGRESS\]\s+steam\s+(\d+)/(\d+)\s+appid=(\S+)(?:\s+expected_bytes=(\d+))?\s+name=(.+)$"
@@ -759,13 +759,38 @@ _UNIT_MULT = {
 }
 
 
+_TIMESTAMP_PREFIX_RE = re.compile(
+    r"^\[\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\]\s*"
+)
+_TEXT_STAGE_PREFIXES = (
+    ("downloading ", "downloading"),
+    ("verifying ", "verifying"),
+    ("patching ", "patching"),
+    ("extracting ", "extracting"),
+    ("cleaning ", "cleaning"),
+)
+
+
 def _strip_log_prefix(line: str) -> tuple[str, str]:
-    """Strip known tool prefixes (`[Steam]`, `[HoYo]`, `[FCO]`) returning (hint_phase, rest)."""
+    """Strip known tool prefixes (`[Steam]`, `[HoYo]`, `[FCO]`, `[CLONE]`) and timestamps."""
     stripped = line.strip()
-    for prefix, phase in (("[HoYo]", "hoyo"), ("[Steam]", "steam"), ("[FCO]", "fco"), ("[CLONE]", "clones")):
-        if stripped.startswith(prefix):
-            return phase, stripped[len(prefix) :].strip()
-    return "", stripped
+    hint_phase = ""
+    while stripped:
+        m_ts = _TIMESTAMP_PREFIX_RE.match(stripped)
+        if m_ts:
+            stripped = stripped[m_ts.end() :].strip()
+            continue
+        matched_tool = False
+        for prefix, phase in (("[HoYo]", "hoyo"), ("[Steam]", "steam"), ("[FCO]", "fco"), ("[CLONE]", "clones")):
+            if stripped.startswith(prefix):
+                if not hint_phase:
+                    hint_phase = phase
+                stripped = stripped[len(prefix) :].strip()
+                matched_tool = True
+                break
+        if not matched_tool:
+            break
+    return hint_phase, stripped
 
 
 class ProgressTracker:
@@ -1056,7 +1081,7 @@ class ProgressTracker:
             idx, total, pkg, biz, name = (
                 int(m_hoyo.group(1)),
                 max(1, int(m_hoyo.group(2))),
-                m_hoyo.group(3),
+                m_hoyo.group(3) or "",
                 m_hoyo.group(4),
                 m_hoyo.group(5).strip(),
             )
@@ -1065,14 +1090,24 @@ class ProgressTracker:
             self.data["target_id"] = biz
             if name:
                 self.data["target_name"] = name
-            self.data["stage"] = "downloading"
+            if pkg:
+                self.data["stage"] = "downloading"
+            elif self.data.get("action") == "uninstall-hoyo":
+                self.data["stage"] = "uninstalling"
+            elif self.data.get("stage") in ("starting", "checking", "mounting", "preparing", "preflight"):
+                self.data["stage"] = "downloading"
             self.data["items_done"] = max(0, idx - 1)
             self.data["items_total"] = total
             self.data["bytes_done"] = None
             self.data["bytes_total"] = None
             self._pkg_pct = 0.0
             self.data["percent"] = self._compute_weighted_pct(0.0)
-            self.data["message"] = f"{name} — Downloading package {pkg} ({idx}/{total})"
+            if pkg:
+                self.data["message"] = f"{name} — Downloading package {pkg} ({idx}/{total})"
+            elif self.data["stage"] == "uninstalling":
+                self.data["message"] = f"Removing {name} ({idx}/{total})"
+            else:
+                self.data["message"] = f"{name} ({idx}/{total})"
             self._maybe_write(significant=True)
             return
 
@@ -1187,11 +1222,22 @@ class ProgressTracker:
             if item_pct is None and m_bytes and self.data.get("bytes_total"):
                 item_pct = (self.data["bytes_done"] / self.data["bytes_total"]) * 100.0
             if item_pct is not None and 0.0 <= item_pct <= 100.0:
-                if self.data.get("stage") in ("starting", "checking", "mounting", "preparing", "preflight"):
+                prev_stage = self.data.get("stage")
+                low_text = text.lower()
+                inferred_stage: str | None = None
+                for pfx, stg in _TEXT_STAGE_PREFIXES:
+                    if low_text.startswith(pfx):
+                        inferred_stage = stg
+                        break
+                if inferred_stage is not None:
+                    self.data["stage"] = inferred_stage
+                elif prev_stage in ("starting", "checking", "mounting", "preparing", "preflight"):
                     self.data["stage"] = "downloading"
                 self.data["percent"] = self._compute_weighted_pct(item_pct)
                 self.data["message"] = text[:160]
-                self._maybe_write(significant=(item_pct >= 100.0))
+                self._maybe_write(
+                    significant=(item_pct >= 100.0 or self.data.get("stage") != prev_stage)
+                )
                 return
 
         # 4) Lifecycle milestone detection

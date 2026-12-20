@@ -229,6 +229,14 @@ code {
   background: transparent;
 }
 
+.job-progress-bar.is-indeterminate::-webkit-progress-value {
+  background: transparent;
+}
+
+.job-progress-bar.is-indeterminate::-moz-progress-bar {
+  background: transparent;
+}
+
 .job-progress-bar.is-cancelling::-webkit-progress-value {
   background-color: #d9822b;
 }
@@ -245,6 +253,10 @@ code {
     var(--bg-surface) 90%
   );
   background-size: 220% 100%;
+}
+
+.job-progress-bar.is-cancelling.is-indeterminate::-moz-progress-bar {
+  background: transparent;
 }
 
 @keyframes job-bar-indeterminate {

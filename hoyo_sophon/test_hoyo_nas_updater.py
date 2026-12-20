@@ -505,6 +505,128 @@ print(f"Mock downloaded {{mode}} {{game_id}} {{pkg}} -> {{ver}}")
         self.assertIn("--delete-applied-chunks", pre_cmd)
         self.assertIn("--chunks-dir", pre_cmd)
 
+    def test_sophon_tools_json_progress_streaming(self) -> None:
+        from hoyo_nas.backends import _SophonJsonProgressAdapter, _parse_sophon_json_event
+
+        # Command preparation: injects --output-format json on default templates when non-TTY
+        backend = SophonToolsBackend("/usr/local/bin/sophon-tools")
+        base_cmd = ["/usr/local/bin/sophon-tools", "download", "--region", "global", "gid", "/out"]
+        with patch("hoyo_nas.backends.sys.stdout.isatty", return_value=False):
+            run_cmd, parse_json = backend._prepare_streaming_cmd(base_cmd, is_custom=False)
+            self.assertTrue(parse_json)
+            self.assertEqual(
+                run_cmd,
+                [
+                    "/usr/local/bin/sophon-tools",
+                    "download",
+                    "--region",
+                    "global",
+                    "--output-format",
+                    "json",
+                    "gid",
+                    "/out",
+                ],
+            )
+            # Custom template without --output-format stays untouched
+            custom_cmd, custom_parse = backend._prepare_streaming_cmd(base_cmd, is_custom=True)
+            self.assertFalse(custom_parse)
+            self.assertEqual(custom_cmd, base_cmd)
+            # Explicit --output-format text is respected
+            txt_cmd = [*base_cmd[:-2], "--output-format", "text", *base_cmd[-2:]]
+            got_cmd, got_parse = backend._prepare_streaming_cmd(txt_cmd, is_custom=False)
+            self.assertFalse(got_parse)
+            self.assertEqual(got_cmd, txt_cmd)
+            # Explicit --output-format=json enables JSON parsing even on custom templates
+            eq_cmd = [*base_cmd[:-2], "--output-format=json", *base_cmd[-2:]]
+            got_eq, got_eq_parse = backend._prepare_streaming_cmd(eq_cmd, is_custom=True)
+            self.assertTrue(got_eq_parse)
+            self.assertEqual(got_eq, eq_cmd)
+
+        with patch("hoyo_nas.backends.sys.stdout.isatty", return_value=True):
+            tty_cmd, tty_parse = backend._prepare_streaming_cmd(base_cmd, is_custom=False)
+            self.assertFalse(tty_parse)
+            self.assertEqual(tty_cmd, base_cmd)
+
+        # JSON parser handles real sophon-cli event shapes and ignores non-progress dicts
+        self.assertEqual(
+            _parse_sophon_json_event('{"download":{"current":512,"total":1024}}'),
+            ("downloading", "Downloading", 512.0, 1024.0, True),
+        )
+        self.assertEqual(
+            _parse_sophon_json_event(
+                '{"verify":{"current":1024,"path":"/tmp/a.dll","result":"valid","total":2048}}'
+            ),
+            ("verifying", "Verifying", 1024.0, 2048.0, True),
+        )
+        self.assertEqual(
+            _parse_sophon_json_event('{"patch":{"current":10,"total":20}}'),
+            ("patching", "Patching", 10.0, 20.0, True),
+        )
+        self.assertEqual(
+            _parse_sophon_json_event('{"delete_unused":{"current":3,"total":10}}'),
+            ("cleaning", "Cleaning", 3.0, 10.0, False),
+        )
+        self.assertIsNone(_parse_sophon_json_event('{"error":{"current":1,"total":2}}'))
+        self.assertIsNone(_parse_sophon_json_event('{"download":{"current":true,"total":2}}'))
+        self.assertIsNone(_parse_sophon_json_event('{"download":{"current":1,"total":0}}'))
+
+        # Adapter throttles rapid updates, flushes stage transitions and completion once, and forwards plain text
+        emitted: list[str] = []
+        adapter = _SophonJsonProgressAdapter(emitted.append, "game", min_interval_sec=1.0)
+        with patch("hoyo_nas.backends.time.monotonic", side_effect=[10.0, 10.2, 11.1, 11.2, 11.3, 11.4, 11.5]):
+            adapter('{"verify":{"current":1024,"path":"a","result":"valid","total":2048}}')
+            adapter('{"download":{"current":256,"total":1024}}')
+            adapter('{"download":{"current":512,"total":1024}}')
+            adapter('{"download":{"current":768,"total":1024}}')
+            adapter('{"download":{"current":1024,"total":1024}}')
+            adapter('{"download":{"current":1024,"total":1024}}')
+            adapter('{"download":{"current":128,"total":1024}}')
+        adapter("plain error text")
+        adapter('{"error":{"message":"boom"}}')
+        self.assertEqual(
+            emitted,
+            [
+                "Verifying game: 50.0% (1.0 KiB / 2.0 KiB)",
+                "Downloading game: 25.0% (256 B / 1.0 KiB)",
+                "Downloading game: 75.0% (768 B / 1.0 KiB)",
+                "Downloading game: 100.0% (1.0 KiB / 1.0 KiB)",
+                "Downloading game: 12.5% (128 B / 1.0 KiB)",
+                "plain error text",
+                '{"error":{"message":"boom"}}',
+            ],
+        )
+
+        # End-to-end download_packages with a fake sophon-tools emitting JSON lines
+        fake_st = self.root / "fake_sophon_tools.py"
+        fake_st.write_text(
+            """#!/usr/bin/env python3
+import json, sys
+if "--output-format" not in sys.argv or sys.argv[sys.argv.index("--output-format") + 1] != "json":
+    sys.exit(3)
+print(json.dumps({"download": {"current": 512 * 1024, "total": 1024 * 1024}}), flush=True)
+print(json.dumps({"download": {"current": 1024 * 1024, "total": 1024 * 1024}}), flush=True)
+""",
+            encoding="utf-8",
+        )
+        fake_st.chmod(0o755)
+        entry = make_catalog()[1]  # Honkai: Star Rail
+        assert entry.main_branch is not None
+        logs: list[str] = []
+        with patch("hoyo_nas.backends.sys.stdout.isatty", return_value=False):
+            SophonToolsBackend(str(fake_st)).download_packages(
+                entry,
+                entry.main_branch,
+                ["game", "ja-jp"],
+                self.root / "hsr",
+                self.root / "cache",
+                logs.append,
+            )
+        self.assertTrue(any("[PROGRESS] hoyo 1/2 pkg=game biz=hkrpg_global" in l for l in logs))
+        self.assertTrue(any("Downloading game: 50.0% (512.0 KiB / 1.0 MiB)" in l for l in logs))
+        self.assertTrue(any("Downloading game: 100.0% (1.0 MiB / 1.0 MiB)" in l for l in logs))
+        self.assertTrue(any("[PROGRESS] hoyo 2/2 pkg=ja-jp biz=hkrpg_global" in l for l in logs))
+        self.assertTrue(any("Downloading ja-jp: 100.0% (1.0 MiB / 1.0 MiB)" in l for l in logs))
+
     def test_api_response_parsing(self) -> None:
         client = HoyoApiClient()
         responses: dict[str, dict[str, Any]] = {

@@ -5,11 +5,14 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 import errno
 import json
+import math
 import os
 from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
+import time
 from typing import Callable
 
 from .api import REGIONS, BranchInfo, RemoteGameCatalogEntry, default_core_packages
@@ -30,6 +33,115 @@ def _emit_hoyo_package_progress(
 ) -> None:
     """Emit structured package progress marker consumed by ProgressTracker."""
     log_cb(f"[PROGRESS] hoyo {idx}/{total} pkg={pkg.lower()} biz={entry.biz} name={entry.name}")
+
+
+def _format_iec_bytes(num: float) -> str:
+    val = max(0.0, float(num))
+    if val < 1024:
+        return f"{int(round(val))} B"
+    if val < 1024**2:
+        return f"{val / 1024:.1f} KiB"
+    if val < 1024**3:
+        return f"{val / (1024**2):.1f} MiB"
+    if val < 1024**4:
+        return f"{val / (1024**3):.2f} GiB"
+    return f"{val / (1024**4):.2f} TiB"
+
+
+def _cmd_has_output_format(cmd: list[str]) -> bool:
+    return any(tok == "--output-format" or tok.startswith("--output-format=") for tok in cmd)
+
+
+def _cmd_requests_json_output(cmd: list[str]) -> bool:
+    for idx, tok in enumerate(cmd):
+        if tok == "--output-format" and idx + 1 < len(cmd):
+            return cmd[idx + 1].strip().lower() == "json"
+        if tok.startswith("--output-format="):
+            return tok.split("=", 1)[1].strip().lower() == "json"
+    return False
+
+
+def _parse_sophon_json_event(line: str) -> tuple[str, str, float, float, bool] | None:
+    """Parse a single-key sophon-cli `--output-format json` progress line."""
+    if not (line.startswith("{") and line.endswith("}")):
+        return None
+    try:
+        payload = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(payload, dict) or len(payload) != 1:
+        return None
+    event_raw, body = next(iter(payload.items()))
+    if not isinstance(body, dict):
+        return None
+    cur = body.get("current")
+    tot = body.get("total")
+    if (
+        isinstance(cur, bool)
+        or isinstance(tot, bool)
+        or not isinstance(cur, (int, float))
+        or not isinstance(tot, (int, float))
+        or not math.isfinite(cur)
+        or not math.isfinite(tot)
+        or cur < 0
+        or tot <= 0
+    ):
+        return None
+    ev = str(event_raw).strip().lower()
+    if "download" in ev:
+        return ("downloading", "Downloading", float(cur), float(tot), True)
+    if "verif" in ev:
+        return ("verifying", "Verifying", float(cur), float(tot), True)
+    if "patch" in ev:
+        return ("patching", "Patching", float(cur), float(tot), True)
+    if "extract" in ev:
+        return ("extracting", "Extracting", float(cur), float(tot), True)
+    if "delete" in ev or "remov" in ev:
+        return ("cleaning", "Cleaning", float(cur), float(tot), False)
+    return None
+
+
+class _SophonJsonProgressAdapter:
+    """Throttle and format sophon-cli JSON progress lines into human-readable logs."""
+
+    def __init__(
+        self,
+        log_cb: LogCallback,
+        package: str,
+        min_interval_sec: float = 1.0,
+    ) -> None:
+        self._log_cb = log_cb
+        self._package = package
+        self._min_interval_sec = max(0.0, float(min_interval_sec))
+        self._last_stage: str | None = None
+        self._last_cur: float = -1.0
+        self._last_done: bool = False
+        self._last_emit_mono: float = 0.0
+
+    def __call__(self, line: str) -> None:
+        parsed = _parse_sophon_json_event(line)
+        if parsed is None:
+            self._log_cb(line)
+            return
+        stage, label, cur, tot, is_bytes = parsed
+        now = time.monotonic()
+        done = cur >= tot
+        stage_changed = stage != self._last_stage
+        reset = (not stage_changed) and (cur < self._last_cur)
+        became_done = done and (stage_changed or not self._last_done)
+        due = (now - self._last_emit_mono) >= self._min_interval_sec
+        if not (stage_changed or reset or became_done or due):
+            return
+        pct = max(0.0, min(100.0, (cur / tot) * 100.0))
+        if is_bytes:
+            detail = f"{_format_iec_bytes(cur)} / {_format_iec_bytes(tot)}"
+        else:
+            detail = f"{int(round(cur))} / {int(round(tot))}"
+        self._last_stage = stage
+        self._last_cur = cur
+        self._last_done = done
+        self._last_emit_mono = now
+        self._log_cb(f"{label} {self._package}: {pct:.1f}% ({detail})")
 
 
 def run_streaming_command(
@@ -368,6 +480,11 @@ class SophonToolsBackend(SophonBackend):
     ) -> None:
         self.binary_path = binary_path
         self.threads = threads
+        self._custom_download = bool(download_template or os.environ.get("SOPHON_TOOLS_DOWNLOAD_CMD"))
+        self._custom_update = bool(update_template or os.environ.get("SOPHON_TOOLS_UPDATE_CMD"))
+        self._custom_predownload = bool(
+            predownload_template or os.environ.get("SOPHON_TOOLS_PREDOWNLOAD_CMD")
+        )
         # Templates match sophon-cli 0.2.x flags and allow overriding via env vars without code edits
         self.download_template = (
             download_template
@@ -400,6 +517,17 @@ class SophonToolsBackend(SophonBackend):
         rendered = template.format(**quoted)
         return shlex.split(rendered)
 
+    @staticmethod
+    def _prepare_streaming_cmd(cmd: list[str], *, is_custom: bool) -> tuple[list[str], bool]:
+        """Enable `--output-format json` when non-TTY on default sophon-cli templates."""
+        if _cmd_requests_json_output(cmd):
+            return cmd, True
+        if sys.stdout.isatty() or is_custom or _cmd_has_output_format(cmd):
+            return cmd, False
+        if len(cmd) >= 2:
+            return [*cmd[:-2], "--output-format", "json", *cmd[-2:]], True
+        return [*cmd, "--output-format", "json"], True
+
     def download_packages(
         self,
         entry: RemoteGameCatalogEntry,
@@ -412,6 +540,7 @@ class SophonToolsBackend(SophonBackend):
         game_dir.mkdir(parents=True, exist_ok=True)
         cache_dir.mkdir(parents=True, exist_ok=True)
         for idx, pkg in enumerate(packages, start=1):
+            pkg_low = pkg.lower()
             _emit_hoyo_package_progress(log_cb, entry, pkg, idx, len(packages))
             cmd = self._format_cmd(
                 self.download_template,
@@ -421,7 +550,7 @@ class SophonToolsBackend(SophonBackend):
                 biz=entry.biz,
                 game_id=entry.game_id,
                 short_id=entry.short_id,
-                package=pkg.lower(),
+                package=pkg_low,
                 branch=branch.branch,
                 package_id=branch.package_id,
                 password=branch.password,
@@ -429,7 +558,11 @@ class SophonToolsBackend(SophonBackend):
                 output_dir=str(game_dir),
                 cache_dir=str(cache_dir),
             )
-            run_streaming_command(cmd, log_cb)
+            run_cmd, parse_json = self._prepare_streaming_cmd(
+                cmd, is_custom=self._custom_download
+            )
+            stream_cb = _SophonJsonProgressAdapter(log_cb, pkg_low) if parse_json else log_cb
+            run_streaming_command(run_cmd, stream_cb)
 
     def update_live(
         self,
@@ -475,7 +608,11 @@ class SophonToolsBackend(SophonBackend):
                 output_dir=str(game_dir),
                 cache_dir=str(cache_dir),
             )
-            run_streaming_command(cmd, log_cb)
+            run_cmd, parse_json = self._prepare_streaming_cmd(
+                cmd, is_custom=self._custom_update
+            )
+            stream_cb = _SophonJsonProgressAdapter(log_cb, pkg) if parse_json else log_cb
+            run_streaming_command(run_cmd, stream_cb)
 
     def predownload(
         self,
@@ -509,7 +646,11 @@ class SophonToolsBackend(SophonBackend):
                 output_dir=str(cache_dir),
                 cache_dir=str(cache_dir),
             )
-            run_streaming_command(cmd, log_cb)
+            run_cmd, parse_json = self._prepare_streaming_cmd(
+                cmd, is_custom=self._custom_predownload
+            )
+            stream_cb = _SophonJsonProgressAdapter(log_cb, pkg) if parse_json else log_cb
+            run_streaming_command(run_cmd, stream_cb)
 
     def extract_predownload(
         self,

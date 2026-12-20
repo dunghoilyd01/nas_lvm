@@ -396,6 +396,14 @@ test("validateSteamLanguage, buildJobProgressModel, and row state classification
         H.classifyHoyoRowState({ biz: "nap_global", installed: false }, hoyoJobModel),
         "installing"
     );
+    const cleaningJobModel = H.buildJobProgressModel(job, {
+        action: "install-hoyo",
+        target_type: "hoyo",
+        target_id: "hkrpg_global",
+        target_name: "Honkai Star Rail",
+        stage: "cleaning",
+    });
+    assert.equal(cleaningJobModel.stageLabel, "Cleaning files");
     assert.equal(
         H.classifyHoyoRowState({ biz: "hk4e_global", installed: false, incomplete: true }, hoyoJobModel),
         "incomplete"
