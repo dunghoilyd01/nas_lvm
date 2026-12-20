@@ -488,3 +488,108 @@ test("storage tab routing, iSCSI IQN validation/suggestion, and RAID/cache forma
         "dm-cache (writethrough) · 64.3% used · Read hit 91.5% · 0 dirty"
     );
 });
+
+test("estimateRaidUsableBytes computes usable capacity and validation constraints", () => {
+    const tb = 1000 * 1000 * 1000 * 1000;
+    const r5 = H.estimateRaidUsableBytes("raid5", [4 * tb, 4 * tb, 4 * tb]);
+    assert.equal(r5.valid, true);
+    assert.equal(r5.usableBytes, 8 * tb);
+    assert.equal(r5.faultTolerance, 1);
+
+    const r5Short = H.estimateRaidUsableBytes("raid5", [4 * tb, 4 * tb]);
+    assert.equal(r5Short.valid, false);
+    assert.equal(r5Short.minPvs, 3);
+
+    const r1 = H.estimateRaidUsableBytes("raid1", [2 * tb, 4 * tb]);
+    assert.equal(r1.valid, true);
+    assert.equal(r1.usableBytes, 2 * tb);
+    assert.equal(r1.faultTolerance, 1);
+
+    const r10 = H.estimateRaidUsableBytes("raid10", [2 * tb, 2 * tb, 2 * tb, 2 * tb]);
+    assert.equal(r10.valid, true);
+    assert.equal(r10.usableBytes, 4 * tb);
+
+    const lin = H.estimateRaidUsableBytes("linear", [2 * tb, 4 * tb]);
+    assert.equal(lin.valid, true);
+    assert.equal(lin.usableBytes, 6 * tb);
+});
+
+test("isVmQuiescentState allows STOPPED and absent VM states while blocking RUNNING/UNKNOWN", () => {
+    assert.equal(H.isVmQuiescentState("STOPPED"), true);
+    assert.equal(H.isVmQuiescentState("NOT_FOUND"), true);
+    assert.equal(H.isVmQuiescentState("NOT_INSTALLED"), true);
+    assert.equal(H.isVmQuiescentState("NOT_CONFIGURED"), true);
+    assert.equal(H.isVmQuiescentState("RUNNING"), false);
+    assert.equal(H.isVmQuiescentState("UNKNOWN"), false);
+    assert.equal(H.isVmQuiescentState(""), false);
+});
+
+test("parseSizeInputToBytes, formatStorageSize, and computeDiskPartitionPreview handle multi-partition splits", () => {
+    const gib = 1024 ** 3;
+    const tib = 1024 ** 4;
+    assert.equal(H.parseSizeInputToBytes("500G"), 500 * gib);
+    assert.equal(H.parseSizeInputToBytes("1.5TiB"), Math.floor(1.5 * tib));
+    assert.equal(H.parseSizeInputToBytes("50%", 400 * gib), 200 * gib);
+    assert.equal(H.parseSizeInputToBytes("remaining", 400 * gib), 400 * gib);
+    assert.equal(H.formatStorageSize(2 * tib), "2.00 TiB");
+
+    const okPlan = H.computeDiskPartitionPreview(1000 * gib, [
+        { role: "lvm", size: "200G", label: "" },
+        { role: "ext4", size: "remaining", label: "SteamStage" },
+    ]);
+    assert.equal(okPlan.valid, true);
+    assert.equal(okPlan.remainingBytes, 0);
+    assert.equal(okPlan.segments[0].bytes, 200 * gib);
+    assert.equal(okPlan.segments[1].bytes, 800 * gib);
+
+    const badFillOrder = H.computeDiskPartitionPreview(1000 * gib, [
+        { role: "lvm", size: "remaining" },
+        { role: "ext4", size: "100G" },
+    ]);
+    assert.equal(badFillOrder.valid, false);
+
+    const overflowPlan = H.computeDiskPartitionPreview(500 * gib, [
+        { role: "lvm", size: "600G" },
+    ]);
+    assert.equal(overflowPlan.valid, false);
+});
+
+test("computeNasSpacePlan accurately models RAID capacity, spare LVs, and overcommit", () => {
+    const tib = 1024 ** 4;
+    const gib = 1024 ** 3;
+    const plan = H.computeNasSpacePlan({
+        disks: [4 * tib, 4 * tib, 4 * tib, 4 * tib],
+        raidType: "raid5",
+        layout: "thinpool_master",
+        poolSize: "8T",
+        metaSize: "1G",
+        lvSize: "4T",
+        extraVolumes: [
+            { lv_name: "lv_jellyfin", size: "1T", raid_type: "raid5" },
+            { lv_name: "lv_torrents", size: "500G", raid_type: "linear" },
+        ],
+        stagingOnVg: true,
+        stagingSize: "120G",
+    });
+    assert.equal(plan.valid, true);
+    assert.equal(plan.usableArrayBytes, 12 * tib);
+    assert.ok(plan.remainingRawBytes > 2 * tib);
+
+    const shortRaid6 = H.computeNasSpacePlan({
+        disks: [4 * tib, 4 * tib, 4 * tib, 4 * tib],
+        raidType: "raid6",
+        layout: "thinpool_master",
+        poolSize: "4T",
+    });
+    assert.equal(shortRaid6.valid, false);
+
+    const overcommit = H.computeNasSpacePlan({
+        disks: [1000 * gib, 1000 * gib, 1000 * gib],
+        raidType: "raid5",
+        layout: "thinpool_master",
+        poolSize: "1800G",
+        extraVolumes: [{ lv_name: "lv_extra", size: "500G", raid_type: "linear" }],
+    });
+    assert.equal(overcommit.valid, false);
+    assert.equal(overcommit.overflow, true);
+});

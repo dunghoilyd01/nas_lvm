@@ -1329,9 +1329,9 @@ def run_manager(
                 raise
         vm_state = nc.get_incus_vm_state(cfg.vm_name, cfg.run_as_user)
         logger.log(f"[PREFLIGHT] Incus VM '{cfg.vm_name}' state: {vm_state}")
-        if vm_state != "STOPPED":
+        if not nc.is_vm_quiescent_state(vm_state):
             raise nc.SafetyAbortError(
-                f"VM '{cfg.vm_name}' is '{vm_state}' (expected 'STOPPED'). "
+                f"VM '{cfg.vm_name}' is '{vm_state}' (expected 'STOPPED' or not present). "
                 "Stop tiny10 before mounting the game drive."
             )
     except nc.SafetyAbortError as exc:

@@ -1076,6 +1076,110 @@ Target 2: iqn.2026-01.lan.nas-host:game-pc2
         self.assertEqual(dep["removed_targets"], ["iqn.2026-01.lan.my-nas:station-04"])
         self.assertEqual(storage_objects, [])
 
+    def test_provision_master_lio_target_backup_and_unexpose(self) -> None:
+        cfgfs = self.tmp_path / "cfgfs_master_prov"
+        cfgfs.mkdir(parents=True)
+        storage_objects: list[FakeBlockSO] = []
+        targets: list[FakeTarget] = []
+        fake_rtslib = make_fake_rtslib(storage_objects, targets)
+
+        class FakePortal:
+            def __init__(self, tpg, ip_address: str, port: int = 3260) -> None:
+                self.ip_address = ip_address
+                self.port = int(port)
+                tpg.network_portals.append(self)
+
+        def create_target(fabric, wwn: str):
+            t = FakeTarget(wwn, getattr(fabric, "name", "iscsi"))
+            t.delete = lambda: targets.remove(t) if t in targets else None
+            targets.append(t)
+            return t
+
+        def create_tpg(target, tag: int = 1):
+            tpg = FakeTPG(target, tag=tag)
+            tpg.attributes = {}
+            tpg.parameters = {}
+            tpg.network_portals = []
+            tpg.enable = True
+            tpg.set_attribute = lambda k, v: tpg.attributes.__setitem__(k, v)
+            tpg.set_parameter = lambda k, v: tpg.parameters.__setitem__(k, v)
+            tpg.dump = lambda: {
+                "tag": tpg.tag,
+                "enable": tpg.enable,
+                "attributes": dict(tpg.attributes),
+                "parameters": dict(tpg.parameters),
+                "portals": [
+                    {"ip_address": p.ip_address, "port": p.port}
+                    for p in tpg.network_portals
+                ],
+            }
+            return tpg
+
+        def create_node_acl(tpg, node_wwn: str):
+            acl = FakeNodeACL(node_wwn)
+            tpg.node_acls.append(acl)
+            return acl
+
+        fake_rtslib.FabricModule = FakeFabric
+        fake_rtslib.Target = create_target
+        fake_rtslib.TPG = create_tpg
+        fake_rtslib.NetworkPortal = FakePortal
+        fake_rtslib.NodeACL = create_node_acl
+
+        backup_file = self.tmp_path / "master_lio_backup.json"
+        with (
+            patch.object(cs.nc, "get_lv_info", return_value=None),
+            patch.object(cs.nc, "udev_settle"),
+        ):
+            res_unexp = cs.provision_master_lio_target(
+                "vg_raid0",
+                "lv_game_master",
+                "iqn.2026-01.lan.nas:game-master",
+                backup_file,
+                self.logger,
+                expose_now=False,
+                rtslib_mod=fake_rtslib,
+                configfs_root=cfgfs,
+            )
+        self.assertFalse(res_unexp["exposed"])
+        self.assertTrue(backup_file.is_file())
+        self.assertEqual(res_unexp["target_iqn"], "iqn.2026-01.lan.nas:game-master")
+        self.assertEqual(storage_objects, [])
+        loaded = cs.load_lio_backup_file(backup_file, "vg_raid0", "lv_game_master")
+        self.assertEqual(len(loaded), 1)
+        self.assertEqual(loaded[0].luns[0].target_wwn, "iqn.2026-01.lan.nas:game-master")
+
+        # Re-provisioning when backup already exists raises ValueError
+        with self.assertRaises(ValueError):
+            cs.provision_master_lio_target(
+                "vg_raid0",
+                "lv_game_master",
+                "iqn.2026-01.lan.nas:game-master-2",
+                backup_file,
+                self.logger,
+                rtslib_mod=fake_rtslib,
+                configfs_root=cfgfs,
+            )
+
+        # Provisioning fresh backup with expose_now=True leaves master exposed
+        backup_exp = self.tmp_path / "master_lio_exposed.json"
+        storage_objects.clear()
+        targets.clear()
+        res_exp = cs.provision_master_lio_target(
+            "vg_raid0",
+            "lv_game_master",
+            "iqn.2026-01.lan.nas:game-master-exp",
+            backup_exp,
+            self.logger,
+            expose_now=True,
+            rtslib_mod=fake_rtslib,
+            configfs_root=cfgfs,
+        )
+        self.assertTrue(res_exp["exposed"])
+        self.assertTrue(backup_exp.is_file())
+        self.assertEqual(len(storage_objects), 1)
+        self.assertEqual([t.wwn for t in targets], ["iqn.2026-01.lan.nas:game-master-exp"])
+
 
 if __name__ == "__main__":
     unittest.main()

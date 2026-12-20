@@ -130,6 +130,12 @@
         addCloneCustomBackstore: false,
         removeCloneTarget: null,
         editIqnTarget: null,
+        deleteVgTarget: null,
+        deleteLvTarget: null,
+        partPlanRows: [{ role: "lvm", size: "remaining", label: "" }],
+        raidWizardExtras: [],
+        provisionMasterCustomIqn: false,
+        provisionMasterCustomBs: false,
     };
 
     const dom = {};
@@ -252,8 +258,8 @@
             "storage-vgs-datalist", "storage-thinpools-datalist", "storage-lvs-datalist",
             "storage-paths-msg", "btn-storage-paths-save", "btn-storage-paths-reset",
             "btn-storage-open-format", "storage-disks-tbody",
-            "btn-storage-open-vg", "btn-storage-open-lv",
-            "storage-vgs-tbody", "storage-lvs-tbody",
+            "btn-storage-open-raid-wizard", "btn-storage-open-vg", "btn-storage-open-lv",
+            "storage-vgs-tbody", "storage-pvs-tbody", "storage-lvs-tbody",
             "btn-storage-open-cache", "storage-cache-tbody",
             "add-clone-modal", "add-clone-lv", "add-clone-create-lv", "add-clone-serve-iscsi",
             "add-clone-iscsi-fields", "add-clone-iqn", "add-clone-backstore",
@@ -267,12 +273,12 @@
             "edit-iqn-disconnect", "edit-iqn-msg",
             "btn-edit-iqn-cancel", "btn-edit-iqn-ok",
             "storage-format-modal", "storage-fmt-device", "storage-fmt-scheme",
-            "storage-fmt-label", "storage-fmt-init-dirs-row", "storage-fmt-init-dirs",
+            "storage-fmt-label-row", "storage-fmt-label", "storage-fmt-init-dirs-row", "storage-fmt-init-dirs",
             "btn-storage-fmt-preview", "storage-fmt-preview",
             "storage-fmt-expected", "storage-fmt-confirm", "storage-fmt-msg",
             "btn-storage-fmt-cancel", "btn-storage-fmt-ok",
             "storage-vg-modal", "storage-vg-action", "storage-vg-name",
-            "storage-vg-devices-list", "btn-storage-vg-preview", "storage-vg-preview",
+            "storage-vg-devices-list", "storage-vg-wipe", "btn-storage-vg-preview", "storage-vg-preview",
             "storage-vg-msg", "btn-storage-vg-cancel", "btn-storage-vg-ok",
             "storage-lv-modal", "storage-lv-kind", "storage-lv-vg", "storage-lv-name",
             "storage-lv-size", "storage-lv-thin-parent-row", "storage-lv-thinpool",
@@ -290,6 +296,69 @@
             "storage-mount-modal", "storage-mnt-device", "storage-mnt-point",
             "storage-mnt-fstab", "storage-mnt-set-staging", "storage-mnt-msg",
             "btn-storage-mnt-cancel", "btn-storage-mnt-ok",
+            "storage-raid-wizard-modal", "storage-rw-mode", "storage-rw-vg-new-row", "storage-rw-vg",
+            "storage-rw-vg-existing-row", "storage-rw-vg-existing", "storage-rw-devices-label",
+            "storage-rw-devices-list", "storage-rw-wipe-row", "storage-rw-wipe",
+            "storage-rw-raid-type", "storage-rw-stripe-kb", "storage-rw-capacity",
+            "storage-rw-layout", "storage-rw-pool-row", "storage-rw-pool-name",
+            "storage-rw-pool-size", "storage-rw-meta-size", "storage-rw-lv-name", "storage-rw-lv-size",
+            "storage-rw-fs", "storage-rw-fs-label-row", "storage-rw-fs-label",
+            "storage-rw-init-dirs-row", "storage-rw-init-dirs", "storage-rw-update-env",
+            "btn-storage-rw-preview", "storage-rw-preview", "storage-rw-msg",
+            "btn-storage-rw-cancel", "btn-storage-rw-ok",
+            "storage-vg-delete-modal", "storage-vg-del-summary", "storage-vg-del-force-lvs",
+            "storage-vg-del-unexport", "storage-vg-del-disconnect", "storage-vg-del-unmount",
+            "storage-vg-del-wipe-pvs", "btn-storage-vg-del-preview", "storage-vg-del-preview",
+            "storage-vg-del-expected", "storage-vg-del-confirm", "storage-vg-del-msg",
+            "btn-storage-vg-del-cancel", "btn-storage-vg-del-ok",
+            "storage-lv-delete-modal", "storage-lv-del-summary", "storage-lv-del-unexport",
+            "storage-lv-del-disconnect", "storage-lv-del-force-configured-row", "storage-lv-del-force-configured",
+            "btn-storage-lv-del-preview", "storage-lv-del-preview",
+            "storage-lv-del-expected", "storage-lv-del-confirm", "storage-lv-del-msg",
+            "btn-storage-lv-del-cancel", "btn-storage-lv-del-ok",
+            "btn-master-setup-iscsi",
+            "steam-staging-badge", "btn-steam-open-staging",
+            "storage-tools-warning", "storage-setup-checklist",
+            "btn-storage-setup-staging", "btn-storage-open-part-plan",
+            "storage-host-mounts-tbody",
+            "storage-cache-wipe",
+            "storage-rw-mirrors-row", "storage-rw-mirrors",
+            "storage-rw-space-bar", "storage-rw-space-legend",
+            "btn-storage-rw-add-jellyfin", "btn-storage-rw-add-torrent",
+            "btn-storage-rw-add-transcode", "btn-storage-rw-add-extra",
+            "storage-rw-extras-list",
+            "storage-rw-cache-enable", "storage-rw-cache-fields",
+            "storage-rw-cache-dev", "storage-rw-cache-size",
+            "storage-rw-cache-type", "storage-rw-cache-mode", "storage-rw-cache-wipe",
+            "storage-rw-staging-enable", "storage-rw-staging-fields",
+            "storage-rw-staging-source", "storage-rw-staging-lv-row",
+            "storage-rw-staging-lv", "storage-rw-staging-size",
+            "storage-rw-staging-dev-row", "storage-rw-staging-dev", "storage-rw-staging-mp",
+            "provision-master-modal", "provision-master-summary",
+            "provision-master-iqn", "provision-master-backstore",
+            "provision-master-portal-ip", "provision-master-portal-port",
+            "provision-master-acl-mode", "provision-master-initiators-row",
+            "provision-master-initiators", "provision-master-expose-now",
+            "provision-master-msg", "btn-provision-master-cancel", "btn-provision-master-ok",
+            "storage-part-plan-modal", "storage-pp-device", "storage-pp-table",
+            "storage-pp-bar", "storage-pp-legend", "storage-pp-summary",
+            "btn-storage-pp-preset-lvm", "btn-storage-pp-preset-split",
+            "btn-storage-pp-preset-ssd", "btn-storage-pp-add-row", "storage-pp-rows",
+            "btn-storage-pp-preview", "storage-pp-preview",
+            "storage-pp-expected", "storage-pp-confirm", "storage-pp-msg",
+            "btn-storage-pp-cancel", "btn-storage-pp-ok",
+            "storage-part-add-modal", "storage-pa-summary", "storage-pa-device",
+            "storage-pa-role", "storage-pa-size", "storage-pa-label",
+            "btn-storage-pa-preview", "storage-pa-preview", "storage-pa-msg",
+            "btn-storage-pa-cancel", "btn-storage-pa-ok",
+            "storage-staging-modal", "storage-stg-source", "storage-stg-vg-row",
+            "storage-stg-vg", "storage-stg-lv", "storage-stg-size",
+            "storage-stg-raid-type", "storage-stg-pvs-list", "storage-stg-part-row",
+            "storage-stg-device", "storage-stg-format", "storage-stg-existing-row",
+            "storage-stg-existing-path", "storage-stg-mp-row", "storage-stg-mp",
+            "storage-stg-fstab-row", "storage-stg-fstab",
+            "btn-storage-stg-preview", "storage-stg-preview", "storage-stg-msg",
+            "btn-storage-stg-cancel", "btn-storage-stg-ok",
         ];
         for (const id of ids) {
             dom[id] = $(id);
@@ -854,7 +923,13 @@
         dom["master-lv-attr"].textContent = m.exists ? `(${m.attr})` : "(missing)";
 
         const vmVariant =
-            m.vm_state === "STOPPED" ? "ok" : m.vm_state === "RUNNING" ? "warn" : "neutral";
+            m.vm_state === "STOPPED"
+                ? "ok"
+                : m.vm_state === "RUNNING"
+                  ? "warn"
+                  : H.isVmQuiescentState(m.vm_state)
+                    ? "neutral"
+                    : "danger";
         setPill(dom["master-vm-badge"], `${m.vm_name}: ${m.vm_state}`, vmVariant);
 
         if (m.host_mounted) {
@@ -1087,6 +1162,21 @@
             actWrap.appendChild(btn);
 
             const hasTargets = Array.isArray(clone.targets) && clone.targets.length > 0;
+            if (!clone.lv_exists || !hasTargets) {
+                const provBtn = document.createElement("button");
+                provBtn.type = "button";
+                provBtn.className = "btn btn-sm btn-primary";
+                provBtn.textContent = clone.lv_exists ? "Serve iSCSI" : "Create & Serve";
+                provBtn.disabled = !canEdit || busy;
+                provBtn.title = clone.lv_exists
+                    ? `Expose standalone LV ${clone.clone_lv} via LIO iSCSI`
+                    : `Create thin snapshot ${clone.clone_lv} from master and expose via LIO iSCSI`;
+                provBtn.addEventListener("click", () => {
+                    openAddCloneModal(clone.clone_lv);
+                });
+                actWrap.appendChild(provBtn);
+            }
+
             const iqnBtn = document.createElement("button");
             iqnBtn.type = "button";
             iqnBtn.className = "btn btn-sm btn-ghost";
@@ -1965,6 +2055,18 @@
         dom["btn-steam-browse"].disabled = state.steamBrowsing;
         dom["btn-steam-install"].disabled = mutatingDisabled;
 
+        if (dom["steam-staging-badge"]) {
+            const stPath = (st.system && st.system.steam_download_staging) || "";
+            if (stPath) {
+                setPill(dom["steam-staging-badge"], `ext4 Staging: ${stPath}`, "ok");
+            } else {
+                setPill(dom["steam-staging-badge"], "ext4 Staging: disabled", "warn");
+            }
+        }
+        if (dom["btn-steam-open-staging"]) {
+            dom["btn-steam-open-staging"].disabled = !canEdit || busy;
+        }
+
         renderIntervalScheduleCard(st, "steam");
         renderSteamInstalledTable(canEdit, busy);
         renderSteamBrowseTable(canEdit, busy);
@@ -2141,7 +2243,14 @@
         const m = st.master || {};
         const vm = st.vm || {};
         const vmState = vm.state || m.vm_state || "UNKNOWN";
-        const vmVariant = vmState === "STOPPED" ? "ok" : vmState === "RUNNING" ? "info" : "warn";
+        const vmAbsent = ["NOT_FOUND", "NOT_INSTALLED", "NOT_CONFIGURED"].includes(vmState);
+        const vmVariant = vmState === "STOPPED"
+            ? "ok"
+            : vmState === "RUNNING"
+              ? "info"
+              : vmAbsent
+                ? "neutral"
+                : "warn";
 
         setPill(dom["vm-state-badge"], vmState, vmVariant);
         dom["vm-name-text"].textContent = vm.name || m.vm_name || "tiny10";
@@ -2150,9 +2259,9 @@
             : "Unmounted";
         dom["vm-safety-detail"].textContent = m.detail || "-";
 
-        dom["btn-vm-start"].disabled = !canEdit || busy || vmState === "RUNNING";
-        dom["btn-vm-stop"].disabled = !canEdit || busy || vmState === "STOPPED";
-        dom["btn-vm-force-stop"].disabled = !canEdit || busy || vmState === "STOPPED";
+        dom["btn-vm-start"].disabled = !canEdit || busy || vmState === "RUNNING" || vmAbsent;
+        dom["btn-vm-stop"].disabled = !canEdit || busy || vmState === "STOPPED" || vmAbsent;
+        dom["btn-vm-force-stop"].disabled = !canEdit || busy || vmState === "STOPPED" || vmAbsent;
         dom["btn-vm-update-all"].disabled = !canEdit || busy;
         dom["btn-vm-dry-run"].disabled = !canEdit || busy;
 
@@ -2231,6 +2340,14 @@
             dom["btn-master-edit-iqn"].title = masterTargets.length
                 ? `Change iSCSI target IQN for ${m.vg}/${m.lv}`
                 : "No live or saved LIO target configured for master LV";
+        }
+        if (dom["btn-master-setup-iscsi"]) {
+            const needsMasterSetup = !exposed && !iscsi.has_saved_backup;
+            dom["btn-master-setup-iscsi"].hidden = !needsMasterSetup;
+            dom["btn-master-setup-iscsi"].disabled = !canEdit || busy || !m.exists;
+            dom["btn-master-setup-iscsi"].title = m.exists
+                ? `Create LIO iSCSI backstore and target for ${m.vg}/${m.lv}`
+                : `Create ${m.vg}/${m.lv} on the Storage & Disks tab first`;
         }
 
         let disabled = false;
@@ -5330,24 +5447,32 @@
         return labels;
     }
 
-    function openAddCloneModal() {
+    function openAddCloneModal(preselectCloneLv) {
         if (!hasAdminAccess()) {
             showToast("Enable Administrative Access in Cockpit to add clones.", "warn");
             return;
         }
         const st = state.status || {};
-        const curClones = (st.clones || []).map((c) => c.clone_lv);
-        let nextIdx = curClones.length + 1;
-        while (curClones.includes(`lv_game_pc${nextIdx}`)) {
-            nextIdx += 1;
+        const cloneRows = Array.isArray(st.clones) ? st.clones : [];
+        const curClones = cloneRows.map((c) => c.clone_lv);
+        let suggestedLv = typeof preselectCloneLv === "string" ? preselectCloneLv.trim() : "";
+        let lvAlreadyExists = false;
+        if (suggestedLv) {
+            const matched = cloneRows.find((c) => c.clone_lv === suggestedLv);
+            lvAlreadyExists = Boolean(matched && matched.lv_exists);
+        } else {
+            let nextIdx = curClones.length + 1;
+            while (curClones.includes(`lv_game_pc${nextIdx}`)) {
+                nextIdx += 1;
+            }
+            suggestedLv = `lv_game_pc${nextIdx}`;
         }
-        const suggestedLv = `lv_game_pc${nextIdx}`;
         const existingTargets = collectExistingTargetLabels();
 
         state.addCloneCustomIqn = false;
         state.addCloneCustomBackstore = false;
         dom["add-clone-lv"].value = suggestedLv;
-        dom["add-clone-create-lv"].checked = true;
+        dom["add-clone-create-lv"].checked = !lvAlreadyExists;
         dom["add-clone-serve-iscsi"].checked = true;
         dom["add-clone-iscsi-fields"].hidden = false;
         dom["add-clone-iqn"].value = H.suggestCloneIqn(suggestedLv, existingTargets);
@@ -5698,7 +5823,14 @@
         dom["btn-storage-paths-save"].disabled = !canEdit || busy;
         dom["btn-storage-paths-reset"].disabled = !state.storagePathsDirty || busy;
         dom["btn-storage-mount-open"].disabled = !canEdit || busy;
+        if (dom["btn-storage-setup-staging"]) {
+            dom["btn-storage-setup-staging"].disabled = !canEdit || busy;
+        }
+        if (dom["btn-storage-open-part-plan"]) {
+            dom["btn-storage-open-part-plan"].disabled = !canEdit || busy;
+        }
         dom["btn-storage-open-format"].disabled = !canEdit || busy;
+        dom["btn-storage-open-raid-wizard"].disabled = !canEdit || busy;
         dom["btn-storage-open-vg"].disabled = !canEdit || busy;
         dom["btn-storage-open-lv"].disabled = !canEdit || busy;
         dom["btn-storage-open-cache"].disabled = !canEdit || busy;
@@ -5709,6 +5841,8 @@
             }
             return;
         }
+
+        renderStorageChecklist(st, inv, canEdit, busy);
 
         // Populate datalists for VG / Thin Pool / LV inputs
         const vgs = Array.isArray(inv.vgs) ? inv.vgs : [];
@@ -5755,6 +5889,304 @@
         renderStorageDisksTable(inv, canEdit, busy);
         renderStorageVgsAndLvs(inv, canEdit, busy);
         renderStorageCacheTable(inv, canEdit, busy);
+        renderStorageHostMountsTable(inv, canEdit, busy);
+    }
+
+    function renderVisualBarInto(barEl, legendEl, segments) {
+        if (!barEl) {
+            return;
+        }
+        const segs = Array.isArray(segments) ? segments : [];
+        const barChildren = [];
+        const legendChildren = [];
+        const colorByRole = {
+            os: "seg-os",
+            protected: "seg-os",
+            lvm: "seg-lvm",
+            primary: "seg-primary",
+            ext4: "seg-ext4",
+            staging: "seg-staging",
+            ntfs: "seg-ntfs",
+            cache: "seg-cache",
+            extra: "seg-extra",
+            meta: "seg-meta",
+            empty: "seg-empty",
+            free: "seg-free",
+        };
+        for (const s of segs) {
+            const pct = Math.max(0, Number(s.pct || 0));
+            if (pct <= 0 && !s.bytes && !s.rawBytes) {
+                continue;
+            }
+            const segCls = s.cssClass || colorByRole[s.segKind || s.role || s.kind] || "seg-empty";
+            const div = document.createElement("div");
+            div.className = `disk-seg ${segCls}`;
+            div.style.width = `${Math.max(1.5, Math.min(100, pct)).toFixed(2)}%`;
+            const bytesVal = s.rawBytes !== undefined ? s.rawBytes : s.bytes;
+            const sizeText = H.formatStorageSize(bytesVal);
+            div.title = `${s.label || s.role || "segment"}: ${sizeText}`;
+            if (pct >= 11) {
+                div.textContent = s.shortLabel || s.label || sizeText;
+            }
+            barChildren.push(div);
+
+            if (legendEl) {
+                const item = document.createElement("span");
+                item.className = "disk-legend-item";
+                const sw = document.createElement("span");
+                sw.className = `disk-legend-swatch ${segCls}`;
+                const txt = document.createElement("span");
+                txt.textContent = `${s.label || s.role}: ${sizeText}`;
+                item.append(sw, txt);
+                legendChildren.push(item);
+            }
+        }
+        barEl.replaceChildren(...barChildren);
+        if (legendEl) {
+            legendEl.replaceChildren(...legendChildren);
+        }
+    }
+
+    function renderStorageChecklist(st, inv, canEdit, busy) {
+        const toolsWarn = dom["storage-tools-warning"];
+        const gridEl = dom["storage-setup-checklist"];
+        if (!gridEl) {
+            return;
+        }
+        const tools = (inv && inv.tools) || {};
+        const requiredTools = ["sfdisk", "pvcreate", "vgcreate", "lvcreate", "mkfs.ntfs", "mkfs.ext4"];
+        const missing = requiredTools.filter((t) => tools[t] === false);
+        if (toolsWarn) {
+            if (missing.length) {
+                toolsWarn.hidden = false;
+                toolsWarn.textContent = `Missing host storage utilities: ${missing.join(", ")}. Install lvm2, fdisk, ntfs-3g, e2fsprogs, thin-provisioning-tools, and python3-rtslib-fb before provisioning.`;
+            } else {
+                toolsWarn.hidden = true;
+                toolsWarn.textContent = "";
+            }
+        }
+
+        const disks = Array.isArray(inv.disks) ? inv.disks : [];
+        const pvs = Array.isArray(inv.pvs) ? inv.pvs : [];
+        const vgs = Array.isArray(inv.vgs) ? inv.vgs : [];
+        const lvs = Array.isArray(inv.lvs) ? inv.lvs : [];
+        const pathsInfo = inv.paths || {};
+        const vgName = pathsInfo.vg || "vg_raid0";
+        const poolName = pathsInfo.thinpool_lv || "thinpool_game";
+        const masterName = pathsInfo.master_lv || "lv_game_master";
+
+        const hasBlankOrReadyDisk =
+            disks.some((d) => !d.protected && (d.can_partition || d.can_add_partition)) ||
+            pvs.length > 0;
+        const hasMasterLv = lvs.some((l) => l.vg_name === vgName && l.lv_name === masterName);
+        const hasVg = vgs.some((v) => v.vg_name === vgName) || vgs.length > 0;
+        const cachedPool = lvs.some(
+            (l) => l.vg_name === vgName && (l.lv_name === poolName || l.lv_name === masterName) && (l.cached || l.pool_cached)
+        );
+        const stagingMount = ((pathsInfo.mounts || {}).staging) || {};
+        const stagingReady = Boolean(pathsInfo.steam_download_staging) && !stagingMount.is_windows_fs;
+        const mIscsi = (st && st.master && st.master.iscsi) || {};
+        const masterIscsiReady = Boolean(mIscsi.exposed || mIscsi.has_saved_backup);
+        const clonesList = Array.isArray(st && st.clones) ? st.clones : [];
+        const unprovClones = ((inv.clone_defaults || {}).unprovisioned_clones) || [];
+        const clonesReady = clonesList.length > 0 && unprovClones.length === 0 && clonesList.every((c) => c.lv_exists);
+
+        const steps = [
+            {
+                title: "1. Disks & Partitions",
+                done: hasBlankOrReadyDisk,
+                status: hasBlankOrReadyDisk ? `${disks.length} disk(s) detected` : "No drives found",
+                actionLabel: "Partition Disk...",
+                actionDisabled: !canEdit || busy,
+                onClick: () => openStoragePartPlanModal(""),
+            },
+            {
+                title: "2. LVM RAID & Master LV",
+                done: hasMasterLv,
+                status: hasMasterLv ? `${vgName}/${masterName} ready` : (hasVg ? `VG ready, create ${masterName}` : "Create VG + RAID + Master"),
+                actionLabel: "RAID & Space Planner...",
+                actionDisabled: !canEdit || busy,
+                onClick: openStorageRaidWizardModal,
+            },
+            {
+                title: "3. SSD / NVMe Cache",
+                done: cachedPool,
+                optional: true,
+                status: cachedPool ? "Accelerated" : "Not attached (optional)",
+                actionLabel: "Attach Cache...",
+                actionDisabled: !canEdit || busy || !lvs.length,
+                onClick: () => openStorageCacheModal(vgName, poolName, ""),
+            },
+            {
+                title: "4. ext4 Steam Staging",
+                done: stagingReady,
+                status: stagingReady ? pathsInfo.steam_download_staging : "Not configured",
+                actionLabel: "Setup Staging...",
+                actionDisabled: !canEdit || busy,
+                onClick: () => openStorageStagingModal({}),
+            },
+            {
+                title: "5. Master iSCSI Target",
+                done: masterIscsiReady,
+                status: masterIscsiReady ? "Target backed up / exposed" : "No LIO backup yet",
+                actionLabel: "Setup Master iSCSI...",
+                actionDisabled: !canEdit || busy || !hasMasterLv,
+                onClick: openProvisionMasterModal,
+            },
+            {
+                title: "6. Client PC Clones",
+                done: clonesReady,
+                status: clonesReady ? `${clonesList.length} clone(s) ready` : `${unprovClones.length || 0} missing`,
+                actionLabel: "Manage Clones",
+                actionDisabled: false,
+                onClick: () => switchTab("clones", true),
+            },
+        ];
+
+        gridEl.replaceChildren(
+            ...steps.map((step) => {
+                const card = document.createElement("div");
+                card.className = `setup-step-card${step.done ? " is-done" : ""}`;
+                const head = document.createElement("div");
+                head.className = "setup-step-head";
+                const title = document.createElement("span");
+                title.textContent = step.title;
+                const pill = createPill(
+                    step.done ? "Done" : step.optional ? "Optional" : "Pending",
+                    step.done ? "ok" : step.optional ? "neutral" : "warn"
+                );
+                head.append(title, pill);
+                const sub = document.createElement("div");
+                sub.className = "helper-text";
+                sub.textContent = step.status;
+                const btn = document.createElement("button");
+                btn.type = "button";
+                btn.className = step.done ? "btn btn-sm btn-ghost" : "btn btn-sm btn-secondary";
+                btn.textContent = step.actionLabel;
+                btn.disabled = Boolean(step.actionDisabled);
+                btn.addEventListener("click", step.onClick);
+                card.append(head, sub, btn);
+                return card;
+            })
+        );
+    }
+
+    function renderStorageHostMountsTable(inv, canEdit, busy) {
+        const tbody = dom["storage-host-mounts-tbody"];
+        if (!tbody) {
+            return;
+        }
+        const mounts = Array.isArray(inv.host_mounts) ? inv.host_mounts : [];
+        if (!mounts.length) {
+            const tr = document.createElement("tr");
+            const td = document.createElement("td");
+            td.colSpan = 6;
+            td.className = "empty-cell";
+            td.textContent = "No non-system host mounts active (configure Jellyfin/Torrents or ext4 Steam staging above).";
+            tr.appendChild(td);
+            tbody.replaceChildren(tr);
+            return;
+        }
+        tbody.replaceChildren(
+            ...mounts.map((m) => {
+                const tr = document.createElement("tr");
+                const tdMp = document.createElement("td");
+                const mpCode = document.createElement("code");
+                mpCode.textContent = m.mountpoint;
+                tdMp.appendChild(mpCode);
+
+                const tdDev = document.createElement("td");
+                const dCode = document.createElement("code");
+                dCode.textContent = m.vg_name && m.lv_name ? `${m.vg_name}/${m.lv_name}` : m.device;
+                tdDev.appendChild(dCode);
+
+                const tdFs = document.createElement("td");
+                tdFs.appendChild(
+                    createPill(
+                        m.fstype || "-",
+                        m.is_fast_case_sensitive ? "ok" : m.is_windows_fs ? "warn" : "neutral"
+                    )
+                );
+
+                const tdSpace = document.createElement("td");
+                tdSpace.textContent =
+                    typeof m.free_bytes === "number" && typeof m.total_bytes === "number"
+                        ? `${H.formatStorageSize(m.free_bytes)} free / ${H.formatStorageSize(m.total_bytes)}`
+                        : "-";
+
+                const tdRole = document.createElement("td");
+                if (m.is_staging) {
+                    tdRole.appendChild(createPill("STEAM_DOWNLOAD_STAGING", "ok"));
+                } else if (m.is_master_mount) {
+                    tdRole.appendChild(createPill("NAS_MOUNT_DIR", "info"));
+                } else {
+                    tdRole.appendChild(createPill("Data / Spare", "neutral"));
+                }
+                if (m.in_fstab) {
+                    const fsp = createPill("fstab", "ok");
+                    fsp.classList.add("pill-ml");
+                    tdRole.appendChild(fsp);
+                }
+
+                const tdAct = document.createElement("td");
+                tdAct.className = "col-actions";
+                const wrap = document.createElement("div");
+                wrap.className = "col-actions-wrap";
+                if (!m.is_staging && !m.is_master_mount && m.is_fast_case_sensitive) {
+                    const stgBtn = document.createElement("button");
+                    stgBtn.type = "button";
+                    stgBtn.className = "btn btn-sm btn-secondary";
+                    stgBtn.textContent = "Use as Staging";
+                    stgBtn.disabled = !canEdit || busy;
+                    stgBtn.addEventListener("click", () => {
+                        openStorageStagingModal({
+                            sourceKind: "existing_mount",
+                            existingPath: m.mountpoint,
+                        });
+                    });
+                    wrap.appendChild(stgBtn);
+                }
+                const umntBtn = document.createElement("button");
+                umntBtn.type = "button";
+                umntBtn.className = "btn btn-sm btn-ghost";
+                umntBtn.textContent = "Unmount";
+                umntBtn.disabled = !canEdit || busy;
+                umntBtn.addEventListener("click", () => {
+                    confirmUnmountHostFilesystem(m);
+                });
+                wrap.appendChild(umntBtn);
+                tdAct.appendChild(wrap);
+
+                tr.append(tdMp, tdDev, tdFs, tdSpace, tdRole, tdAct);
+                return tr;
+            })
+        );
+    }
+
+    function confirmUnmountHostFilesystem(mnt) {
+        openConfirmModal(
+            "Unmount Host Filesystem",
+            `Unmount ${mnt.mountpoint} (${mnt.device})?${mnt.in_fstab ? " Also remove its /etc/fstab entry." : ""}`,
+            "Unmount",
+            async () => {
+                state.busyAction = true;
+                try {
+                    const args = ["storage-unmount", "--target", mnt.mountpoint];
+                    if (mnt.in_fstab) {
+                        args.push("--remove-fstab");
+                    }
+                    const res = await runApi(args, { requireAdmin: true });
+                    showToast(res.detail || `Unmounted ${mnt.mountpoint}.`, "ok");
+                    await loadStorageStatus({ quiet: true });
+                    await refreshStatus({ quiet: true });
+                } catch (err) {
+                    showToast(`Unmount failed: ${H.formatCockpitError(err)}`, "error");
+                } finally {
+                    state.busyAction = false;
+                }
+            },
+            false
+        );
     }
 
     function renderStorageDisksTable(inv, canEdit, busy) {
@@ -5799,6 +6231,9 @@
 
             const tdFs = document.createElement("td");
             const fsParts = [];
+            if (disk.pttype) {
+                fsParts.push(disk.pttype.toUpperCase());
+            }
             if (disk.fstype) {
                 fsParts.push(disk.fstype);
             }
@@ -5809,7 +6244,49 @@
             } else if (Array.isArray(disk.partitions) && disk.partitions.length) {
                 fsParts.push(`${disk.partitions.length} partition(s)`);
             }
-            tdFs.textContent = fsParts.join(" · ") || "unformatted";
+            const fsSummary = document.createElement("div");
+            fsSummary.textContent = fsParts.join(" · ") || "blank / unformatted";
+            tdFs.appendChild(fsSummary);
+            if (Array.isArray(disk.segments) && disk.segments.length && disk.size_bytes > 0) {
+                const segBar = document.createElement("div");
+                segBar.className = "disk-visual-bar disk-visual-bar-inline";
+                const barSegs = disk.segments.map((s) => {
+                    const sb = Number(s.size_bytes || 0);
+                    let segKind = "empty";
+                    let label = "Unformatted";
+                    if (s.kind === "free") {
+                        segKind = "free";
+                        label = "Free space";
+                    } else if (s.protected) {
+                        segKind = "os";
+                        label = `${s.name} (OS/protected)`;
+                    } else if (s.is_pv) {
+                        segKind = "lvm";
+                        label = `${s.name} (LVM PV ${s.vg_name || ""})`;
+                    } else if (s.fstype === "ext4" || s.fstype === "xfs") {
+                        segKind = "ext4";
+                        label = `${s.name} (${s.fstype})`;
+                    } else if ((s.fstype || "").includes("ntfs")) {
+                        segKind = "ntfs";
+                        label = `${s.name} (${s.fstype})`;
+                    }
+                    return {
+                        segKind,
+                        label,
+                        shortLabel: s.kind === "free" ? "Free" : (s.name || "").split("/").pop(),
+                        bytes: sb,
+                        pct: (sb / disk.size_bytes) * 100,
+                    };
+                });
+                renderVisualBarInto(segBar, null, barSegs);
+                tdFs.appendChild(segBar);
+            }
+            if (disk.unallocated_bytes >= 16 * 1024 * 1024) {
+                const freeDiv = document.createElement("div");
+                freeDiv.className = "helper-text";
+                freeDiv.textContent = `${H.formatStorageSize(disk.unallocated_bytes)} unallocated free space`;
+                tdFs.appendChild(freeDiv);
+            }
             tr.appendChild(tdFs);
 
             const tdStatus = document.createElement("td");
@@ -5830,18 +6307,44 @@
 
             const tdAct = document.createElement("td");
             tdAct.className = "col-actions";
+            const dWrap = document.createElement("div");
+            dWrap.className = "col-actions-wrap";
+            if (disk.can_add_partition) {
+                const addPartBtn = document.createElement("button");
+                addPartBtn.type = "button";
+                addPartBtn.className = "btn btn-sm btn-primary";
+                addPartBtn.textContent = "Add Partition";
+                addPartBtn.disabled = !canEdit || busy;
+                addPartBtn.title = `Create a new partition inside ${H.formatStorageSize(disk.largest_free_bytes)} unallocated space on ${disk.name}`;
+                addPartBtn.addEventListener("click", () => {
+                    openStoragePartAddModal(disk.name);
+                });
+                dWrap.appendChild(addPartBtn);
+            }
+            if (disk.can_partition) {
+                const planBtn = document.createElement("button");
+                planBtn.type = "button";
+                planBtn.className = "btn btn-sm btn-secondary";
+                planBtn.textContent = "Partition Plan...";
+                planBtn.disabled = !canEdit || busy;
+                planBtn.addEventListener("click", () => {
+                    openStoragePartPlanModal(disk.name);
+                });
+                dWrap.appendChild(planBtn);
+            }
             const fmtBtn = document.createElement("button");
             fmtBtn.type = "button";
-            fmtBtn.className = "btn btn-sm btn-secondary";
-            fmtBtn.textContent = "Partition / Format...";
+            fmtBtn.className = "btn btn-sm btn-ghost";
+            fmtBtn.textContent = "Quick Format...";
             fmtBtn.disabled = !canEdit || busy || !disk.can_partition;
             fmtBtn.title = disk.can_partition
-                ? `Create GPT partition table and format ${disk.name}`
-                : (disk.reasons || []).join("; ") || "Disk is in use or protected";
+                ? `Create single partition table and format ${disk.name}`
+                : (disk.reasons || []).join("; ") || "Whole disk has active/OS partitions";
             fmtBtn.addEventListener("click", () => {
                 openStorageFormatModal(disk.name, "gpt-ntfs");
             });
-            tdAct.appendChild(fmtBtn);
+            dWrap.appendChild(fmtBtn);
+            tdAct.appendChild(dWrap);
             tr.appendChild(tdAct);
             rows.push(tr);
 
@@ -5898,7 +6401,15 @@
                         )
                     );
                 } else {
-                    pStat.appendChild(createPill("Unused", "ok"));
+                    pStat.appendChild(
+                        createPill(part.on_os_disk ? "Unused (on OS disk)" : "Unused", "ok")
+                    );
+                }
+                if (Array.isArray(part.reasons) && part.reasons.length) {
+                    const prSub = document.createElement("div");
+                    prSub.className = "helper-text";
+                    prSub.textContent = part.reasons.join("; ");
+                    pStat.appendChild(prSub);
                 }
                 ptr.appendChild(pStat);
 
@@ -5906,6 +6417,33 @@
                 pAct.className = "col-actions";
                 const pWrap = document.createElement("div");
                 pWrap.className = "col-actions-wrap";
+                const isFastMedia = disk.media === "nvme" || disk.media === "ssd";
+                if (part.can_pvcreate && isFastMedia && !part.vg_name) {
+                    const cachePartBtn = document.createElement("button");
+                    cachePartBtn.type = "button";
+                    cachePartBtn.className = "btn btn-sm btn-secondary";
+                    cachePartBtn.textContent = "Use as Cache";
+                    cachePartBtn.disabled = !canEdit || busy || !(inv.lvs && inv.lvs.some((l) => !l.cached && (l.role === "thin-pool" || l.role === "thick")));
+                    cachePartBtn.addEventListener("click", () => {
+                        openStorageCacheModal("", "", part.name);
+                    });
+                    pWrap.appendChild(cachePartBtn);
+                }
+                if (part.can_format || (part.fstype === "ext4" && (!part.mounts || !part.mounts.length))) {
+                    const stgPartBtn = document.createElement("button");
+                    stgPartBtn.type = "button";
+                    stgPartBtn.className = "btn btn-sm btn-ghost";
+                    stgPartBtn.textContent = "Use as Staging";
+                    stgPartBtn.disabled = !canEdit || busy || part.protected || (part.mounts && part.mounts.length > 0);
+                    stgPartBtn.addEventListener("click", () => {
+                        openStorageStagingModal({
+                            sourceKind: "partition",
+                            device: part.name,
+                            formatExt4: part.fstype !== "ext4",
+                        });
+                    });
+                    pWrap.appendChild(stgPartBtn);
+                }
                 if (part.fstype === "ext4" && (!part.mounts || !part.mounts.length)) {
                     const mntBtn = document.createElement("button");
                     mntBtn.type = "button";
@@ -5924,11 +6462,23 @@
                 pFmt.disabled = !canEdit || busy || !part.can_format;
                 pFmt.title = part.can_format
                     ? `Format partition ${part.name}`
-                    : (part.reasons || []).join("; ") || "Partition is in use";
+                    : (part.reasons || []).join("; ") || "Partition is in use or protected";
                 pFmt.addEventListener("click", () => {
                     openStorageFormatModal(part.name, "raw-ntfs");
                 });
                 pWrap.appendChild(pFmt);
+
+                if (part.can_delete) {
+                    const delPartBtn = document.createElement("button");
+                    delPartBtn.type = "button";
+                    delPartBtn.className = "btn btn-sm btn-danger";
+                    delPartBtn.textContent = "Delete";
+                    delPartBtn.disabled = !canEdit || busy;
+                    delPartBtn.addEventListener("click", () => {
+                        confirmDeleteDiskPartition(part);
+                    });
+                    pWrap.appendChild(delPartBtn);
+                }
                 pAct.appendChild(pWrap);
                 ptr.appendChild(pAct);
                 rows.push(ptr);
@@ -5940,8 +6490,10 @@
 
     function renderStorageVgsAndLvs(inv, canEdit, busy) {
         const vgsTbody = dom["storage-vgs-tbody"];
+        const pvsTbody = dom["storage-pvs-tbody"];
         const lvsTbody = dom["storage-lvs-tbody"];
         const vgs = Array.isArray(inv.vgs) ? inv.vgs : [];
+        const pvs = Array.isArray(inv.pvs) ? inv.pvs : [];
         const lvs = Array.isArray(inv.lvs) ? inv.lvs : [];
         const cfgPaths = inv.paths || {};
         const protectedSet = new Set([
@@ -5953,9 +6505,9 @@
         if (!vgs.length) {
             const tr = document.createElement("tr");
             const td = document.createElement("td");
-            td.colSpan = 5;
+            td.colSpan = 6;
             td.className = "empty-cell";
-            td.textContent = "No LVM Volume Groups found. Click 'Create / Extend VG...' to create one.";
+            td.textContent = "No LVM Volume Groups found. Click 'Quick Setup RAID LVM...' or 'Create / Extend VG...' to create one.";
             tr.appendChild(td);
             vgsTbody.replaceChildren(tr);
         } else {
@@ -5965,6 +6517,9 @@
                 const code = document.createElement("code");
                 code.textContent = vg.vg_name;
                 tdName.appendChild(code);
+                if (vg.protected) {
+                    tdName.append(" ", createPill("OS Protected", "warn"));
+                }
 
                 const tdSize = document.createElement("td");
                 tdSize.textContent = H.formatBytes(vg.vg_size_bytes);
@@ -5985,10 +6540,89 @@
                 const tdLvs = document.createElement("td");
                 tdLvs.textContent = `${vg.lv_count} LV(s) (${vg.snap_count} snap)`;
 
-                tr.append(tdName, tdSize, tdFree, tdPvs, tdLvs);
+                const tdAct = document.createElement("td");
+                tdAct.className = "col-actions";
+                const delVgBtn = document.createElement("button");
+                delVgBtn.type = "button";
+                delVgBtn.className = "btn btn-sm btn-danger";
+                delVgBtn.textContent = "Delete VG...";
+                delVgBtn.disabled = !canEdit || busy || Boolean(vg.protected);
+                delVgBtn.title = vg.protected
+                    ? `OS/system Volume Group (${(vg.system_mounts || []).join(", ")})`
+                    : `Tear down and delete VG ${vg.vg_name}`;
+                delVgBtn.addEventListener("click", () => {
+                    openStorageVgDeleteModal(vg);
+                });
+                tdAct.appendChild(delVgBtn);
+
+                tr.append(tdName, tdSize, tdFree, tdPvs, tdLvs, tdAct);
                 return tr;
             });
             vgsTbody.replaceChildren(...vgRows);
+        }
+
+        if (!pvs.length) {
+            const tr = document.createElement("tr");
+            const td = document.createElement("td");
+            td.colSpan = 6;
+            td.className = "empty-cell";
+            td.textContent = "No LVM Physical Volumes detected.";
+            tr.appendChild(td);
+            pvsTbody.replaceChildren(tr);
+        } else {
+            const pvRows = pvs.map((pv) => {
+                const tr = document.createElement("tr");
+
+                const tdDev = document.createElement("td");
+                const code = document.createElement("code");
+                code.textContent = pv.pv_name;
+                tdDev.appendChild(code);
+
+                const tdMedia = document.createElement("td");
+                const mediaLbl = String(pv.media || "disk").toUpperCase();
+                tdMedia.appendChild(
+                    createPill(mediaLbl, pv.is_fast ? "info" : "neutral")
+                );
+
+                const tdVg = document.createElement("td");
+                if (pv.vg_name) {
+                    const vgCode = document.createElement("code");
+                    vgCode.textContent = pv.vg_name;
+                    tdVg.appendChild(vgCode);
+                } else {
+                    tdVg.textContent = "Unassigned";
+                    tdVg.className = "muted";
+                }
+
+                const tdSize = document.createElement("td");
+                tdSize.textContent = `${H.formatBytes(pv.pv_size_bytes)} (${H.formatBytes(pv.pv_free_bytes)} free)`;
+
+                const tdStat = document.createElement("td");
+                if (pv.protected) {
+                    tdStat.appendChild(createPill("OS Protected", "warn"));
+                } else if (pv.vg_name) {
+                    tdStat.appendChild(createPill(pv.pv_used_bytes > 0 ? "Allocated" : "In VG (empty)", "info"));
+                } else {
+                    tdStat.appendChild(createPill("Unassigned", "ok"));
+                }
+
+                const tdAct = document.createElement("td");
+                tdAct.className = "col-actions";
+                const rmPvBtn = document.createElement("button");
+                rmPvBtn.type = "button";
+                rmPvBtn.className = "btn btn-sm btn-danger";
+                rmPvBtn.textContent = "Remove / Wipe PV";
+                rmPvBtn.disabled = !canEdit || busy || !pv.can_remove;
+                rmPvBtn.title = pv.remove_reason || `Remove PV label and wipe signatures on ${pv.pv_name}`;
+                rmPvBtn.addEventListener("click", () => {
+                    confirmRemovePv(pv);
+                });
+                tdAct.appendChild(rmPvBtn);
+
+                tr.append(tdDev, tdMedia, tdVg, tdSize, tdStat, tdAct);
+                return tr;
+            });
+            pvsTbody.replaceChildren(...pvRows);
         }
 
         if (!lvs.length) {
@@ -6054,6 +6688,12 @@
                 const cSub = document.createElement("div");
                 cSub.className = "helper-text";
                 cSub.textContent = H.formatCacheSummary(lv.cache);
+                tdCache.appendChild(cSub);
+            } else if (lv.pool_cached && lv.pool_cache) {
+                tdCache.appendChild(createPill(`via pool (${lv.pool_cache.mode || "cached"})`, "info"));
+                const cSub = document.createElement("div");
+                cSub.className = "helper-text";
+                cSub.textContent = `Accelerated via ${lv.pool_lv}`;
                 tdCache.appendChild(cSub);
             } else {
                 tdCache.textContent = "-";
@@ -6132,15 +6772,13 @@
             const delBtn = document.createElement("button");
             delBtn.type = "button";
             delBtn.className = "btn btn-sm btn-danger";
-            delBtn.textContent = "Delete";
-            delBtn.disabled = !canEdit || busy || lv.is_open || isProtectedConfigured;
+            delBtn.textContent = "Delete...";
+            delBtn.disabled = !canEdit || busy;
             delBtn.title = isProtectedConfigured
-                ? "Active configured NAS volume (remove clone or change configured LV path first)"
-                : lv.is_open
-                  ? "Volume is currently open"
-                  : `Delete ${lv.vg_name}/${lv.lv_name}`;
+                ? `Delete configured NAS volume ${lv.vg_name}/${lv.lv_name} (requires typed confirmation)`
+                : `Delete ${lv.vg_name}/${lv.lv_name}`;
             delBtn.addEventListener("click", () => {
-                confirmDeleteLv(lv.vg_name, lv.lv_name);
+                openStorageLvDeleteModal(lv, isProtectedConfigured);
             });
             wrap.appendChild(delBtn);
 
@@ -6339,7 +6977,8 @@
     function syncStorageFormatModalState() {
         const dev = dom["storage-fmt-device"].value || "";
         const scheme = dom["storage-fmt-scheme"].value || "gpt-ntfs";
-        const isNtfs = scheme === "gpt-ntfs" || scheme === "raw-ntfs";
+        const isNtfs = scheme === "gpt-ntfs" || scheme === "mbr-ntfs" || scheme === "raw-ntfs";
+        dom["storage-fmt-label-row"].hidden = scheme === "gpt-empty";
         dom["storage-fmt-init-dirs-row"].hidden = !isNtfs;
         dom["storage-fmt-expected"].textContent = dev || "-";
         dom["btn-storage-fmt-ok"].disabled =
@@ -6349,7 +6988,8 @@
     async function runStorageFormat(dryRun) {
         const dev = dom["storage-fmt-device"].value;
         const scheme = dom["storage-fmt-scheme"].value;
-        const label = String(dom["storage-fmt-label"].value || "").trim();
+        const isNtfs = scheme === "gpt-ntfs" || scheme === "mbr-ntfs" || scheme === "raw-ntfs";
+        const label = scheme === "gpt-empty" ? "" : String(dom["storage-fmt-label"].value || "").trim();
         const args = [
             "storage-partition-format",
             "--device",
@@ -6360,7 +7000,7 @@
         if (label) {
             args.push("--label", label);
         }
-        if ((scheme === "gpt-ntfs" || scheme === "raw-ntfs") && dom["storage-fmt-init-dirs"].checked) {
+        if (isNtfs && dom["storage-fmt-init-dirs"].checked) {
             args.push("--init-game-dirs");
         }
         if (dryRun) {
@@ -6399,28 +7039,34 @@
             if (!pv.vg_name) {
                 candidates.push({
                     dev: pv.pv_name,
+                    hasPartitions: false,
                     text: `${pv.pv_name} — Unassigned LVM PV (${String(pv.media || "").toUpperCase()} ${H.formatBytes(pv.pv_size_bytes)})`,
                 });
             }
         }
         for (const d of inv.disks || []) {
-            if (d.can_pvcreate) {
+            if (d.can_pvcreate || d.can_pvcreate_with_wipe) {
+                const partCount = Array.isArray(d.partitions) ? d.partitions.length : 0;
+                const suffix = partCount > 0 ? ` — has ${partCount} unused partition(s), auto-wipes if checked` : "";
                 candidates.push({
                     dev: d.name,
-                    text: `${d.name} — Whole ${String(d.media || "disk").toUpperCase()} ${H.formatBytes(d.size_bytes)} (${d.model || "disk"})`,
+                    hasPartitions: partCount > 0,
+                    text: `${d.name} — Whole ${String(d.media || "disk").toUpperCase()} ${H.formatBytes(d.size_bytes)} (${d.model || "disk"})${suffix}`,
                 });
             }
             for (const p of d.partitions || []) {
                 if (p.can_pvcreate && !p.vg_name && !candidates.some((c) => c.dev === p.name)) {
                     candidates.push({
                         dev: p.name,
-                        text: `${p.name} — Partition ${H.formatBytes(p.size_bytes)} (${String(d.media || "disk").toUpperCase()})`,
+                        hasPartitions: false,
+                        text: `${p.name} — Partition ${H.formatBytes(p.size_bytes)} (${String(d.media || "disk").toUpperCase()}${p.on_os_disk ? ", on OS disk" : ""})`,
                     });
                 }
             }
         }
 
         const listEl = dom["storage-vg-devices-list"];
+        dom["storage-vg-wipe"].checked = false;
         if (!candidates.length) {
             const p = document.createElement("p");
             p.className = "muted";
@@ -6434,6 +7080,12 @@
                     const cb = document.createElement("input");
                     cb.type = "checkbox";
                     cb.value = item.dev;
+                    cb.dataset.hasPartitions = item.hasPartitions ? "1" : "0";
+                    cb.addEventListener("change", () => {
+                        if (cb.checked && cb.dataset.hasPartitions === "1") {
+                            dom["storage-vg-wipe"].checked = true;
+                        }
+                    });
                     const sp = document.createElement("span");
                     sp.textContent = item.text;
                     lbl.append(cb, sp);
@@ -6476,6 +7128,9 @@
             "--devices",
             selected.join(","),
         ];
+        if (dom["storage-vg-wipe"].checked) {
+            args.push("--wipe-signatures");
+        }
         if (dryRun) {
             args.push("--dry-run");
         }
@@ -6547,8 +7202,9 @@
         dom["storage-lv-fs-section"].hidden = kind === "thinpool";
 
         const fs = dom["storage-lv-fs"].value;
+        const isNtfs = fs === "gpt-ntfs" || fs === "mbr-ntfs" || fs === "ntfs";
         dom["storage-lv-init-dirs-row"].hidden =
-            kind === "thinpool" || (fs !== "gpt-ntfs" && fs !== "ntfs");
+            kind === "thinpool" || !isNtfs;
 
         // Populate parent thin pools for selected VG
         const pools = (inv.lvs || []).filter(
@@ -6636,12 +7292,13 @@
         }
         if (kind !== "thinpool") {
             const fs = dom["storage-lv-fs"].value || "none";
+            const isNtfs = fs === "gpt-ntfs" || fs === "mbr-ntfs" || fs === "ntfs";
             args.push("--filesystem", fs);
             const fsLabel = String(dom["storage-lv-fs-label"].value || "").trim();
             if (fsLabel) {
                 args.push("--fs-label", fsLabel);
             }
-            if ((fs === "gpt-ntfs" || fs === "ntfs") && dom["storage-lv-init-dirs"].checked) {
+            if (isNtfs && dom["storage-lv-init-dirs"].checked) {
                 args.push("--init-game-dirs");
             }
         }
@@ -6669,23 +7326,26 @@
         }
     }
 
-    function confirmDeleteLv(vgName, lvName) {
+    function confirmRemovePv(pv) {
+        const vgNote = pv.vg_name
+            ? `Detach empty Physical Volume ${pv.pv_name} from VG '${pv.vg_name}' (vgreduce) and wipe its LVM PV label & disk signatures?`
+            : `Remove LVM PV label and wipe disk signatures on unassigned PV ${pv.pv_name}?`;
         openConfirmModal(
-            "Delete Logical Volume",
-            `Permanently delete LVM Logical Volume ${vgName}/${lvName}? All data on this volume will be lost.`,
-            "Delete Volume",
+            "Remove & Wipe Physical Volume",
+            vgNote,
+            "Remove / Wipe PV",
             async () => {
                 state.busyAction = true;
                 try {
                     const res = await runApi(
-                        ["storage-lv-remove", "--vg", vgName, "--lv", lvName],
+                        ["storage-pv-remove", "--device", pv.pv_name],
                         { requireAdmin: true }
                     );
-                    showToast(res.detail || `Removed ${vgName}/${lvName}.`, "ok");
+                    showToast(res.detail || `Removed PV ${pv.pv_name}.`, "ok");
                     await loadStorageStatus({ quiet: true });
                     await refreshStatus({ quiet: true });
                 } catch (err) {
-                    showToast(`Delete LV failed: ${H.formatCockpitError(err)}`, "error");
+                    showToast(`Remove PV failed: ${H.formatCockpitError(err)}`, "error");
                 } finally {
                     state.busyAction = false;
                 }
@@ -6694,7 +7354,784 @@
         );
     }
 
-    function openStorageCacheModal(preselectVg, preselectLv) {
+    function openStorageVgDeleteModal(vg) {
+        state.deleteVgTarget = vg;
+        const summaryParts = [
+            `Volume Group: ${vg.vg_name} (${H.formatBytes(vg.vg_size_bytes)})`,
+            `Member PVs: ${(vg.pv_names && vg.pv_names.join(", ")) || vg.pv_count}`,
+            `Contained LVs: ${vg.lv_count} (${vg.snap_count} snapshots)`,
+        ];
+        dom["storage-vg-del-summary"].textContent = summaryParts.join(" · ");
+        dom["storage-vg-del-force-lvs"].checked = true;
+        dom["storage-vg-del-unexport"].checked = true;
+        dom["storage-vg-del-disconnect"].checked = false;
+        dom["storage-vg-del-unmount"].checked = true;
+        dom["storage-vg-del-wipe-pvs"].checked = true;
+        dom["storage-vg-del-preview"].hidden = true;
+        dom["storage-vg-del-preview"].textContent = "";
+        dom["storage-vg-del-expected"].textContent = vg.vg_name;
+        dom["storage-vg-del-confirm"].value = "";
+        setValidationMessage(dom["storage-vg-del-msg"], "");
+        syncStorageVgDeleteState();
+        dom["storage-vg-delete-modal"].hidden = false;
+    }
+
+    function closeStorageVgDeleteModal() {
+        dom["storage-vg-delete-modal"].hidden = true;
+        state.deleteVgTarget = null;
+    }
+
+    function syncStorageVgDeleteState() {
+        const vg = state.deleteVgTarget;
+        const expected = vg ? vg.vg_name : "";
+        const typed = String(dom["storage-vg-del-confirm"].value || "").trim();
+        dom["btn-storage-vg-del-ok"].disabled = !expected || typed !== expected || state.busyAction;
+    }
+
+    async function runStorageVgDelete(dryRun) {
+        const vg = state.deleteVgTarget;
+        if (!vg) {
+            return;
+        }
+        const args = ["storage-vg-remove", "--vg", vg.vg_name];
+        if (dom["storage-vg-del-force-lvs"].checked) {
+            args.push("--force-remove-lvs");
+        }
+        if (dom["storage-vg-del-unexport"].checked) {
+            args.push("--unexport-iscsi");
+        }
+        if (dom["storage-vg-del-disconnect"].checked) {
+            args.push("--disconnect-clients");
+        }
+        if (dom["storage-vg-del-unmount"].checked) {
+            args.push("--unmount-non-system");
+        }
+        if (!dom["storage-vg-del-wipe-pvs"].checked) {
+            args.push("--keep-pvs");
+        }
+        if (dryRun) {
+            args.push("--dry-run");
+        }
+
+        state.busyAction = true;
+        syncStorageVgDeleteState();
+        try {
+            const res = await runApi(args, { requireAdmin: !dryRun });
+            if (dryRun) {
+                dom["storage-vg-del-preview"].textContent = (res.commands || []).join("\n");
+                dom["storage-vg-del-preview"].hidden = false;
+                setValidationMessage(dom["storage-vg-del-msg"], "Dry-run preview ready.", "ok");
+            } else {
+                closeStorageVgDeleteModal();
+                showToast(res.detail || `Deleted VG ${vg.vg_name}.`, "ok");
+                await loadStorageStatus({ quiet: true });
+                await refreshStatus({ quiet: true });
+            }
+        } catch (err) {
+            setValidationMessage(dom["storage-vg-del-msg"], H.formatCockpitError(err), "error");
+        } finally {
+            state.busyAction = false;
+            syncStorageVgDeleteState();
+        }
+    }
+
+    function openStorageLvDeleteModal(lv, isProtectedConfigured) {
+        state.deleteLvTarget = { lv, isProtectedConfigured: Boolean(isProtectedConfigured) };
+        const fullKey = `${lv.vg_name}/${lv.lv_name}`;
+        dom["storage-lv-del-summary"].textContent =
+            `Volume: ${fullKey} · Role: ${lv.role} · Size: ${H.formatBytes(lv.lv_size_bytes)}` +
+            (lv.is_open ? " · Currently OPEN" : "");
+        dom["storage-lv-del-unexport"].checked = Boolean(lv.is_open);
+        dom["storage-lv-del-disconnect"].checked = false;
+        dom["storage-lv-del-force-configured-row"].hidden = !isProtectedConfigured;
+        dom["storage-lv-del-force-configured"].checked = false;
+        dom["storage-lv-del-preview"].hidden = true;
+        dom["storage-lv-del-preview"].textContent = "";
+        dom["storage-lv-del-expected"].textContent = fullKey;
+        dom["storage-lv-del-confirm"].value = "";
+        setValidationMessage(dom["storage-lv-del-msg"], "");
+        syncStorageLvDeleteState();
+        dom["storage-lv-delete-modal"].hidden = false;
+    }
+
+    function closeStorageLvDeleteModal() {
+        dom["storage-lv-delete-modal"].hidden = true;
+        state.deleteLvTarget = null;
+    }
+
+    function syncStorageLvDeleteState() {
+        const target = state.deleteLvTarget;
+        const expected = target ? `${target.lv.vg_name}/${target.lv.lv_name}` : "";
+        const typed = String(dom["storage-lv-del-confirm"].value || "").trim();
+        const cfgOk = !target || !target.isProtectedConfigured || dom["storage-lv-del-force-configured"].checked;
+        dom["btn-storage-lv-del-ok"].disabled = !expected || typed !== expected || !cfgOk || state.busyAction;
+    }
+
+    async function runStorageLvDelete(dryRun) {
+        const target = state.deleteLvTarget;
+        if (!target) {
+            return;
+        }
+        const lv = target.lv;
+        const args = ["storage-lv-remove", "--vg", lv.vg_name, "--lv", lv.lv_name];
+        if (dom["storage-lv-del-unexport"].checked) {
+            args.push("--unexport-iscsi");
+        }
+        if (dom["storage-lv-del-disconnect"].checked) {
+            args.push("--disconnect-clients");
+        }
+        if (target.isProtectedConfigured && dom["storage-lv-del-force-configured"].checked) {
+            args.push("--force-configured");
+        }
+        if (dryRun) {
+            args.push("--dry-run");
+        }
+
+        state.busyAction = true;
+        syncStorageLvDeleteState();
+        try {
+            const res = await runApi(args, { requireAdmin: !dryRun });
+            if (dryRun) {
+                dom["storage-lv-del-preview"].textContent = (res.commands || []).join("\n");
+                dom["storage-lv-del-preview"].hidden = false;
+                setValidationMessage(dom["storage-lv-del-msg"], "Dry-run preview ready.", "ok");
+            } else {
+                closeStorageLvDeleteModal();
+                showToast(res.detail || `Removed ${lv.vg_name}/${lv.lv_name}.`, "ok");
+                await loadStorageStatus({ quiet: true });
+                await refreshStatus({ quiet: true });
+            }
+        } catch (err) {
+            setValidationMessage(dom["storage-lv-del-msg"], H.formatCockpitError(err), "error");
+        } finally {
+            state.busyAction = false;
+            syncStorageLvDeleteState();
+        }
+    }
+
+    function openStorageRaidWizardModal() {
+        const inv = state.storageData;
+        if (!inv) {
+            loadStorageStatus({ quiet: false });
+            return;
+        }
+        const vgs = Array.isArray(inv.vgs) ? inv.vgs : [];
+        const cfgPaths = inv.paths || {};
+        dom["storage-rw-vg-existing"].replaceChildren(
+            ...vgs.map((v) => {
+                const o = document.createElement("option");
+                o.value = v.vg_name;
+                o.textContent = `${v.vg_name} (${H.formatBytes(v.vg_free_bytes)} free, ${v.pv_count} PVs)`;
+                return o;
+            })
+        );
+
+        // Count how many free whole disks / unassigned PVs exist
+        const hasFreeDisks = (inv.disks || []).some((d) => d.can_pvcreate || d.can_pvcreate_with_wipe) ||
+            (inv.pvs || []).some((pv) => !pv.vg_name);
+        dom["storage-rw-mode"].value = (!hasFreeDisks && vgs.length > 0) ? "existing_vg" : "new_vg";
+
+        const defVg = cfgPaths.vg || "vg_games";
+        const vgNames = new Set(vgs.map((v) => v.vg_name));
+        dom["storage-rw-vg"].value = vgNames.has(defVg)
+            ? (defVg === "vg_games" ? "vg_raid5" : "vg_games")
+            : defVg;
+        if (vgs.length > 0) {
+            dom["storage-rw-vg-existing"].value = vgNames.has(defVg) ? defVg : vgs[0].vg_name;
+        }
+        dom["storage-rw-wipe"].checked = false;
+        dom["storage-rw-raid-type"].value = "raid5";
+        dom["storage-rw-stripe-kb"].value = "";
+        dom["storage-rw-mirrors"].value = "1";
+        dom["storage-rw-layout"].value = "thinpool_master";
+        dom["storage-rw-pool-name"].value = cfgPaths.thinpool_lv || "thinpool_game";
+        dom["storage-rw-pool-size"].value = "80%FREE";
+        dom["storage-rw-meta-size"].value = "1G";
+        dom["storage-rw-lv-name"].value = cfgPaths.master_lv || "lv_game_master";
+        dom["storage-rw-lv-size"].value = "2T";
+        dom["storage-rw-fs"].value = "gpt-ntfs";
+        dom["storage-rw-fs-label"].value = "Games";
+        dom["storage-rw-init-dirs"].checked = true;
+        dom["storage-rw-update-env"].checked = true;
+        state.raidWizardExtras = [];
+        dom["storage-rw-cache-enable"].checked = false;
+        dom["storage-rw-cache-size"].value = "80%PVS";
+        dom["storage-rw-cache-type"].value = "cache";
+        dom["storage-rw-cache-mode"].value = "writethrough";
+        dom["storage-rw-cache-wipe"].checked = false;
+        dom["storage-rw-staging-enable"].checked = false;
+        dom["storage-rw-staging-source"].value = "vg_lv";
+        dom["storage-rw-staging-lv"].value = "lv_steam_staging";
+        dom["storage-rw-staging-size"].value = "120G";
+        dom["storage-rw-staging-mp"].value = cfgPaths.steam_download_staging || "/mnt/steam-staging";
+        dom["storage-rw-preview"].hidden = true;
+        dom["storage-rw-preview"].textContent = "";
+        setValidationMessage(dom["storage-rw-msg"], "");
+
+        populateStorageRaidWizardDevices();
+        populateRaidWizardFastAndStagingDevices();
+        renderRaidWizardExtras();
+        syncStorageRaidWizardState();
+        dom["storage-raid-wizard-modal"].hidden = false;
+    }
+
+    function populateRaidWizardFastAndStagingDevices() {
+        const inv = state.storageData || {};
+        const cacheDevs = [];
+        const stgDevs = [];
+        for (const pv of inv.pvs || []) {
+            if (!pv.vg_name && pv.pv_free_bytes > 0) {
+                cacheDevs.push({
+                    value: pv.pv_name,
+                    fast: Boolean(pv.is_fast),
+                    hasFs: false,
+                    label: `${pv.pv_name} — Unassigned ${String(pv.media || "PV").toUpperCase()} PV (${H.formatStorageSize(pv.pv_size_bytes)})`,
+                });
+            }
+        }
+        for (const d of inv.disks || []) {
+            const isFast = d.media === "nvme" || d.media === "ssd";
+            if (d.can_pvcreate || d.can_pvcreate_with_wipe) {
+                cacheDevs.push({
+                    value: d.name,
+                    fast: isFast,
+                    hasFs: Boolean(d.fstype || (d.partitions && d.partitions.length)),
+                    label: `${d.name} — Whole ${String(d.media || "disk").toUpperCase()} ${H.formatStorageSize(d.size_bytes)} (${d.model || "disk"})`,
+                });
+            }
+            if (d.can_partition) {
+                stgDevs.push({
+                    value: d.name,
+                    fast: isFast,
+                    label: `${d.name} — Whole ${String(d.media || "disk").toUpperCase()} ${H.formatStorageSize(d.size_bytes)}`,
+                });
+            }
+            for (const p of d.partitions || []) {
+                if (p.can_pvcreate && !p.vg_name && !cacheDevs.some((x) => x.value === p.name)) {
+                    cacheDevs.push({
+                        value: p.name,
+                        fast: isFast,
+                        hasFs: Boolean(p.fstype),
+                        label: `${p.name} — Unused ${String(d.media || "disk").toUpperCase()} Partition ${H.formatStorageSize(p.size_bytes)}${p.on_os_disk ? " (on OS disk)" : ""}`,
+                    });
+                }
+                if (p.can_format && !p.vg_name && !stgDevs.some((x) => x.value === p.name)) {
+                    stgDevs.push({
+                        value: p.name,
+                        fast: isFast,
+                        label: `${p.name} — Partition ${H.formatStorageSize(p.size_bytes)}${p.fstype ? ` (${p.fstype})` : ""}${p.on_os_disk ? " (on OS disk)" : ""}`,
+                    });
+                }
+            }
+        }
+        cacheDevs.sort((a, b) => Number(b.fast) - Number(a.fast));
+        stgDevs.sort((a, b) => Number(b.fast) - Number(a.fast));
+        dom["storage-rw-cache-dev"].replaceChildren(
+            ...(cacheDevs.length ? cacheDevs : [{ value: "", label: "(no unused SSD/partition available)" }]).map((c) => {
+                const o = document.createElement("option");
+                o.value = c.value;
+                o.dataset.hasFs = c.hasFs ? "1" : "0";
+                o.textContent = c.label;
+                return o;
+            })
+        );
+        dom["storage-rw-staging-dev"].replaceChildren(
+            ...(stgDevs.length ? stgDevs : [{ value: "", label: "(no unused partition/disk available)" }]).map((c) => {
+                const o = document.createElement("option");
+                o.value = c.value;
+                o.textContent = c.label;
+                return o;
+            })
+        );
+    }
+
+    function addRaidWizardExtraPreset(presetKey) {
+        const curNames = new Set(state.raidWizardExtras.map((e) => e.lv_name));
+        let entry;
+        if (presetKey === "jellyfin") {
+            entry = { lv_name: "lv_jellyfin", size: "1T", raid_type: "raid5", filesystem: "ext4", mount_point: "/mnt/jellyfin", persist_fstab: true };
+        } else if (presetKey === "torrent") {
+            entry = { lv_name: "lv_torrents", size: "500G", raid_type: "linear", filesystem: "ext4", mount_point: "/mnt/torrents", persist_fstab: true };
+        } else if (presetKey === "transcode") {
+            entry = { lv_name: "lv_transcode", size: "100G", raid_type: "linear", filesystem: "ext4", mount_point: "/mnt/transcode", persist_fstab: true };
+        } else {
+            let n = state.raidWizardExtras.length + 1;
+            while (curNames.has(`lv_extra_${n}`)) {
+                n += 1;
+            }
+            entry = { lv_name: `lv_extra_${n}`, size: "200G", raid_type: "linear", filesystem: "ext4", mount_point: `/mnt/data${n}`, persist_fstab: true };
+        }
+        if (curNames.has(entry.lv_name)) {
+            entry.lv_name = `${entry.lv_name}_${state.raidWizardExtras.length + 1}`;
+        }
+        state.raidWizardExtras.push(entry);
+        renderRaidWizardExtras();
+        syncStorageRaidWizardState();
+    }
+
+    function renderRaidWizardExtras() {
+        const container = dom["storage-rw-extras-list"];
+        if (!state.raidWizardExtras.length) {
+            const p = document.createElement("p");
+            p.className = "helper-text";
+            p.textContent = "No extra spare volumes configured (click a preset button above to carve out Jellyfin/Torrents/Transcoding volumes on remaining VG space).";
+            container.replaceChildren(p);
+            return;
+        }
+        container.replaceChildren(
+            ...state.raidWizardExtras.map((item, idx) => {
+                const row = document.createElement("div");
+                row.className = "plan-row-grid";
+
+                const fName = document.createElement("div");
+                const l1 = document.createElement("label");
+                l1.className = "form-label";
+                l1.textContent = "LV Name";
+                const iName = document.createElement("input");
+                iName.type = "text";
+                iName.className = "form-control";
+                iName.value = item.lv_name;
+                iName.addEventListener("input", () => {
+                    item.lv_name = iName.value.trim();
+                    syncStorageRaidWizardState();
+                });
+                fName.append(l1, iName);
+
+                const fSize = document.createElement("div");
+                const l2 = document.createElement("label");
+                l2.className = "form-label";
+                l2.textContent = "Size";
+                const iSize = document.createElement("input");
+                iSize.type = "text";
+                iSize.className = "form-control";
+                iSize.value = item.size;
+                iSize.addEventListener("input", () => {
+                    item.size = iSize.value.trim();
+                    syncStorageRaidWizardState();
+                });
+                fSize.append(l2, iSize);
+
+                const fRaid = document.createElement("div");
+                const l3 = document.createElement("label");
+                l3.className = "form-label";
+                l3.textContent = "RAID";
+                const sRaid = document.createElement("select");
+                sRaid.className = "form-control";
+                for (const rt of ["linear", "raid5", "raid1", "raid0", "raid6", "raid10"]) {
+                    const o = document.createElement("option");
+                    o.value = rt;
+                    o.textContent = rt;
+                    sRaid.appendChild(o);
+                }
+                sRaid.value = item.raid_type || "linear";
+                sRaid.addEventListener("change", () => {
+                    item.raid_type = sRaid.value;
+                    syncStorageRaidWizardState();
+                });
+                fRaid.append(l3, sRaid);
+
+                const fFs = document.createElement("div");
+                const l4 = document.createElement("label");
+                l4.className = "form-label";
+                l4.textContent = "FS";
+                const sFs = document.createElement("select");
+                sFs.className = "form-control";
+                for (const fsOpt of ["ext4", "ntfs", "none"]) {
+                    const o = document.createElement("option");
+                    o.value = fsOpt;
+                    o.textContent = fsOpt;
+                    sFs.appendChild(o);
+                }
+                sFs.value = item.filesystem || "ext4";
+                sFs.addEventListener("change", () => {
+                    item.filesystem = sFs.value;
+                });
+                fFs.append(l4, sFs);
+
+                const fMp = document.createElement("div");
+                const l5 = document.createElement("label");
+                l5.className = "form-label";
+                l5.textContent = "Mount Point (optional)";
+                const iMp = document.createElement("input");
+                iMp.type = "text";
+                iMp.className = "form-control";
+                iMp.value = item.mount_point || "";
+                iMp.placeholder = "/mnt/jellyfin";
+                iMp.addEventListener("input", () => {
+                    item.mount_point = iMp.value.trim();
+                });
+                fMp.append(l5, iMp);
+
+                const rmBtn = document.createElement("button");
+                rmBtn.type = "button";
+                rmBtn.className = "btn btn-sm btn-danger";
+                rmBtn.textContent = "Remove";
+                rmBtn.addEventListener("click", () => {
+                    state.raidWizardExtras.splice(idx, 1);
+                    renderRaidWizardExtras();
+                    syncStorageRaidWizardState();
+                });
+
+                row.append(fName, fSize, fRaid, fFs, fMp, rmBtn);
+                return row;
+            })
+        );
+    }
+
+    function closeStorageRaidWizardModal() {
+        dom["storage-raid-wizard-modal"].hidden = true;
+    }
+
+    function populateStorageRaidWizardDevices() {
+        const inv = state.storageData || {};
+        const mode = dom["storage-rw-mode"].value;
+        const listEl = dom["storage-rw-devices-list"];
+        const candidates = [];
+
+        if (mode === "new_vg") {
+            dom["storage-rw-devices-label"].textContent = "Select Physical Disks / Unassigned PVs";
+            for (const pv of inv.pvs || []) {
+                if (!pv.vg_name) {
+                    candidates.push({
+                        dev: pv.pv_name,
+                        sizeBytes: Number(pv.pv_size_bytes) || 0,
+                        hasPartitions: false,
+                        checked: false,
+                        text: `${pv.pv_name} — Unassigned LVM PV (${String(pv.media || "").toUpperCase()} ${H.formatBytes(pv.pv_size_bytes)})`,
+                    });
+                }
+            }
+            for (const d of inv.disks || []) {
+                if (d.can_pvcreate || d.can_pvcreate_with_wipe) {
+                    const partCount = Array.isArray(d.partitions) ? d.partitions.length : 0;
+                    const suffix = partCount > 0 ? ` [has ${partCount} partition(s) — auto-wipes]` : "";
+                    candidates.push({
+                        dev: d.name,
+                        sizeBytes: Number(d.size_bytes) || 0,
+                        hasPartitions: partCount > 0,
+                        checked: false,
+                        text: `${d.name} — Whole ${String(d.media || "disk").toUpperCase()} ${H.formatBytes(d.size_bytes)} (${d.model || "disk"})${suffix}`,
+                    });
+                }
+            }
+        } else {
+            const selVg = dom["storage-rw-vg-existing"].value;
+            dom["storage-rw-devices-label"].textContent = "PVs in Selected VG (leave all unchecked to span entire VG, or choose specific PVs)";
+            for (const pv of inv.pvs || []) {
+                if (pv.vg_name === selVg) {
+                    candidates.push({
+                        dev: pv.pv_name,
+                        sizeBytes: Number(pv.pv_free_bytes) || Number(pv.pv_size_bytes) || 0,
+                        hasPartitions: false,
+                        checked: false,
+                        text: `${pv.pv_name} — ${String(pv.media || "disk").toUpperCase()} (${H.formatBytes(pv.pv_free_bytes)} free / ${H.formatBytes(pv.pv_size_bytes)})`,
+                    });
+                }
+            }
+        }
+
+        if (!candidates.length) {
+            const p = document.createElement("p");
+            p.className = "muted";
+            p.textContent = mode === "new_vg"
+                ? "No free physical disks detected (Delete the old VG first to free disks)."
+                : "No Physical Volumes found in the selected Volume Group.";
+            listEl.replaceChildren(p);
+            return;
+        }
+
+        listEl.replaceChildren(
+            ...candidates.map((item) => {
+                const lbl = document.createElement("label");
+                lbl.className = "check-label";
+                const cb = document.createElement("input");
+                cb.type = "checkbox";
+                cb.value = item.dev;
+                cb.checked = item.checked;
+                cb.dataset.sizeBytes = String(item.sizeBytes);
+                cb.dataset.hasPartitions = item.hasPartitions ? "1" : "0";
+                cb.addEventListener("change", () => {
+                    if (cb.checked && cb.dataset.hasPartitions === "1") {
+                        dom["storage-rw-wipe"].checked = true;
+                    }
+                    syncStorageRaidWizardState();
+                });
+                const sp = document.createElement("span");
+                sp.textContent = item.text;
+                lbl.append(cb, sp);
+                return lbl;
+            })
+        );
+    }
+
+    function syncStorageRaidWizardState() {
+        const inv = state.storageData || {};
+        const mode = dom["storage-rw-mode"].value;
+        const layout = dom["storage-rw-layout"].value;
+        const fs = dom["storage-rw-fs"].value;
+        const raidType = dom["storage-rw-raid-type"].value;
+        const mirrors = Math.max(1, Number(dom["storage-rw-mirrors"].value || 1));
+
+        dom["storage-rw-vg-new-row"].hidden = mode !== "new_vg";
+        dom["storage-rw-vg-existing-row"].hidden = mode !== "existing_vg";
+        dom["storage-rw-wipe-row"].hidden = mode !== "new_vg";
+        dom["storage-rw-mirrors-row"].hidden = raidType !== "raid1";
+        dom["storage-rw-pool-row"].hidden = layout !== "thinpool_master";
+        dom["storage-rw-fs-label-row"].hidden = fs === "none";
+        dom["storage-rw-init-dirs-row"].hidden =
+            !(fs === "gpt-ntfs" || fs === "mbr-ntfs" || fs === "raw-ntfs");
+
+        dom["storage-rw-cache-fields"].hidden = !dom["storage-rw-cache-enable"].checked;
+        dom["storage-rw-staging-fields"].hidden = !dom["storage-rw-staging-enable"].checked;
+        const stgSource = dom["storage-rw-staging-source"].value || "vg_lv";
+        dom["storage-rw-staging-lv-row"].hidden = stgSource !== "vg_lv" && stgSource !== "vg_lv_ssd";
+        dom["storage-rw-staging-dev-row"].hidden = stgSource !== "partition";
+
+        const checkedBoxes = Array.from(
+            dom["storage-rw-devices-list"].querySelectorAll("input[type='checkbox']:checked")
+        );
+        let sizes = checkedBoxes.map((el) => Number(el.dataset.sizeBytes || 0)).filter((n) => n > 0);
+        if (mode === "existing_vg" && !sizes.length) {
+            const selVg = dom["storage-rw-vg-existing"].value;
+            sizes = (inv.pvs || [])
+                .filter((pv) => pv.vg_name === selVg)
+                .map((pv) => Number(pv.pv_free_bytes) || Number(pv.pv_size_bytes) || 0)
+                .filter((n) => n > 0);
+        }
+
+        const plan = H.computeNasSpacePlan({
+            disks: sizes,
+            raidType,
+            mirrors,
+            layout,
+            poolSize: dom["storage-rw-pool-size"].value,
+            metaSize: dom["storage-rw-meta-size"].value,
+            lvSize: dom["storage-rw-lv-size"].value,
+            extraVolumes: state.raidWizardExtras,
+            stagingOnVg: dom["storage-rw-staging-enable"].checked && stgSource === "vg_lv",
+            stagingSize: dom["storage-rw-staging-size"].value,
+        });
+
+        const capBox = dom["storage-rw-capacity"];
+        const barEl = dom["storage-rw-space-bar"];
+        const legEl = dom["storage-rw-space-legend"];
+        if (!sizes.length) {
+            capBox.className = "alert alert-info storage-wizard-banner";
+            capBox.textContent = mode === "new_vg"
+                ? `Select at least ${plan.raidInfo.minPvs} disk(s) above for ${raidType.toUpperCase()}.`
+                : "Select or create a Volume Group with PVs to inspect capacity.";
+            barEl.hidden = true;
+            legEl.hidden = true;
+            return;
+        }
+
+        if (!plan.valid || plan.warnings.length) {
+            capBox.className = plan.valid
+                ? "alert alert-info storage-wizard-banner"
+                : "alert alert-warning storage-wizard-banner";
+            capBox.textContent = plan.warnings.length
+                ? plan.warnings.join(" ")
+                : `${H.formatStorageSize(plan.usableArrayBytes)} usable RAID capacity.`;
+        } else {
+            capBox.className = "alert alert-info storage-wizard-banner";
+            capBox.textContent = `Raw array: ${H.formatStorageSize(plan.rawBytes)} (${plan.pvCount} PVs) -> Usable ${raidType.toUpperCase()}: ${H.formatStorageSize(plan.usableArrayBytes)} · Game allocation: ${H.formatStorageSize(plan.primaryLogicalBytes)} · Remaining VG free: ${H.formatStorageSize(plan.remainingRawBytes)} raw.`;
+        }
+        barEl.hidden = false;
+        legEl.hidden = false;
+        renderVisualBarInto(barEl, legEl, plan.segments);
+    }
+
+    async function runStorageRaidWizard(dryRun) {
+        const mode = dom["storage-rw-mode"].value;
+        const vg = mode === "existing_vg"
+            ? dom["storage-rw-vg-existing"].value
+            : String(dom["storage-rw-vg"].value || "").trim();
+        const selected = Array.from(
+            dom["storage-rw-devices-list"].querySelectorAll("input[type='checkbox']:checked")
+        ).map((el) => el.value);
+        const layout = dom["storage-rw-layout"].value;
+        const raidType = dom["storage-rw-raid-type"].value || "raid5";
+        const lvName = String(dom["storage-rw-lv-name"].value || "").trim();
+        const lvSize = String(dom["storage-rw-lv-size"].value || "").trim();
+        const poolName = String(dom["storage-rw-pool-name"].value || "").trim();
+        const poolSize = String(dom["storage-rw-pool-size"].value || "").trim();
+
+        if (!vg || !lvName || !lvSize || (layout === "thinpool_master" && (!poolName || !poolSize))) {
+            setValidationMessage(
+                dom["storage-rw-msg"],
+                "Volume Group, Thin Pool name/size, and Target LV name/size are required.",
+                "error"
+            );
+            return;
+        }
+        if (mode === "new_vg" && !selected.length) {
+            setValidationMessage(
+                dom["storage-rw-msg"],
+                "Select at least one physical disk or unassigned PV.",
+                "error"
+            );
+            return;
+        }
+
+        const planObj = {};
+        if (state.raidWizardExtras.length) {
+            planObj.extra_volumes = state.raidWizardExtras
+                .filter((e) => e && e.lv_name)
+                .map((e) => ({
+                    lv_name: e.lv_name,
+                    size: e.size,
+                    raid_type: e.raid_type || "linear",
+                    filesystem: e.filesystem || "ext4",
+                    mount_point: e.mount_point || "",
+                    persist_fstab: e.persist_fstab !== false,
+                }));
+        }
+        if (dom["storage-rw-cache-enable"].checked) {
+            const fastDev = dom["storage-rw-cache-dev"].value;
+            if (!fastDev) {
+                setValidationMessage(dom["storage-rw-msg"], "Select a fast SSD/NVMe device or partition for LVM cache.", "error");
+                return;
+            }
+            planObj.cache_config = {
+                fast_device: fastDev,
+                cache_size: String(dom["storage-rw-cache-size"].value || "100%PVS").trim() || "100%PVS",
+                cache_type: dom["storage-rw-cache-type"].value || "cache",
+                cache_mode: dom["storage-rw-cache-mode"].value || "writethrough",
+                wipe_signatures: dom["storage-rw-cache-wipe"].checked,
+            };
+        }
+        if (dom["storage-rw-staging-enable"].checked) {
+            const stSource = dom["storage-rw-staging-source"].value || "vg_lv";
+            const stMp = String(dom["storage-rw-staging-mp"].value || "/mnt/steam-staging").trim();
+            if (!stMp) {
+                setValidationMessage(dom["storage-rw-msg"], "Enter a mount point for ext4 Steam staging.", "error");
+                return;
+            }
+            const stCfg = {
+                source_kind: stSource === "vg_lv_ssd" ? "vg_lv" : stSource,
+                mount_point: stMp,
+                persist_fstab: true,
+            };
+            if (stSource === "vg_lv" || stSource === "vg_lv_ssd") {
+                stCfg.lv_name = String(dom["storage-rw-staging-lv"].value || "lv_steam_staging").trim();
+                stCfg.lv_size = String(dom["storage-rw-staging-size"].value || "120G").trim();
+                if (stSource === "vg_lv_ssd") {
+                    if (!planObj.cache_config || !planObj.cache_config.fast_device) {
+                        setValidationMessage(
+                            dom["storage-rw-msg"],
+                            "Enable 'Attach SSD / NVMe LVM Cache' and choose a cache SSD/partition to share it with ext4 Steam staging.",
+                            "error"
+                        );
+                        return;
+                    }
+                    const cSize = String(planObj.cache_config.cache_size || "").trim().toUpperCase();
+                    if (cSize === "100%PVS" || cSize === "100%FREE" || cSize === "100%VG") {
+                        setValidationMessage(
+                            dom["storage-rw-msg"],
+                            "Set Cache Allocation Size below 100%PVS (e.g. 80%PVS) to leave free extents on the SSD for ext4 Steam staging.",
+                            "error"
+                        );
+                        return;
+                    }
+                    stCfg.pv_devices = [planObj.cache_config.fast_device];
+                }
+            } else if (stSource === "partition") {
+                const stDev = dom["storage-rw-staging-dev"].value;
+                if (!stDev) {
+                    setValidationMessage(dom["storage-rw-msg"], "Select a partition/disk for ext4 Steam staging.", "error");
+                    return;
+                }
+                stCfg.device = stDev;
+                stCfg.format_ext4 = true;
+            } else {
+                stCfg.existing_path = stMp;
+            }
+            planObj.staging_config = stCfg;
+        }
+
+        const args = [
+            "storage-raid-setup",
+            "--vg",
+            vg,
+            "--raid-type",
+            raidType,
+            "--layout",
+            layout,
+            "--lv-name",
+            lvName,
+            "--lv-size",
+            lvSize,
+            "--filesystem",
+            dom["storage-rw-fs"].value || "gpt-ntfs",
+        ];
+        if (mode === "existing_vg") {
+            args.push("--use-existing-vg");
+        }
+        if (selected.length) {
+            args.push("--devices", selected.join(","));
+        }
+        if (mode === "new_vg" && dom["storage-rw-wipe"].checked) {
+            args.push("--wipe-signatures");
+        }
+        if (raidType === "raid1") {
+            const mirrors = String(dom["storage-rw-mirrors"].value || "1").trim();
+            if (mirrors) {
+                args.push("--mirrors", mirrors);
+            }
+        }
+        const stripeKb = String(dom["storage-rw-stripe-kb"].value || "").trim();
+        if (stripeKb) {
+            args.push("--stripe-size-kb", stripeKb);
+        }
+        if (layout === "thinpool_master") {
+            args.push(
+                "--pool-name",
+                poolName,
+                "--pool-size",
+                poolSize,
+                "--meta-size",
+                String(dom["storage-rw-meta-size"].value || "1G").trim() || "1G"
+            );
+        }
+        const fs = dom["storage-rw-fs"].value || "gpt-ntfs";
+        const fsLabel = String(dom["storage-rw-fs-label"].value || "").trim();
+        if (fs !== "none" && fsLabel) {
+            args.push("--fs-label", fsLabel);
+        }
+        if ((fs === "gpt-ntfs" || fs === "mbr-ntfs" || fs === "raw-ntfs") && dom["storage-rw-init-dirs"].checked) {
+            args.push("--init-game-dirs");
+        }
+        if (dom["storage-rw-update-env"].checked) {
+            args.push("--update-env-paths");
+        }
+        if (Object.keys(planObj).length > 0) {
+            args.push("--plan-json", JSON.stringify(planObj));
+        }
+        if (dryRun) {
+            args.push("--dry-run");
+        }
+
+        state.busyAction = true;
+        try {
+            const res = await runApi(args, { requireAdmin: !dryRun });
+            if (dryRun) {
+                dom["storage-rw-preview"].textContent = (res.commands || []).join("\n");
+                dom["storage-rw-preview"].hidden = false;
+                setValidationMessage(dom["storage-rw-msg"], "Dry-run preview ready.", "ok");
+            } else {
+                closeStorageRaidWizardModal();
+                showToast(res.detail || `Provisioned RAID LVM in ${vg}.`, "ok");
+                await loadStorageStatus({ quiet: true });
+                await refreshStatus({ quiet: true });
+            }
+        } catch (err) {
+            setValidationMessage(dom["storage-rw-msg"], H.formatCockpitError(err), "error");
+        } finally {
+            state.busyAction = false;
+        }
+    }
+
+    function openStorageCacheModal(preselectVg, preselectLv, preselectFastDev) {
         const inv = state.storageData;
         if (!inv) {
             loadStorageStatus({ quiet: false });
@@ -6722,6 +8159,15 @@
             }
         }
         populateStorageCacheFastDevices();
+        if (preselectFastDev) {
+            const opts = Array.from(dom["storage-cache-fast-dev"].options);
+            const matched = opts.find((o) => o.value === preselectFastDev);
+            if (matched) {
+                dom["storage-cache-fast-dev"].value = preselectFastDev;
+            }
+        }
+        const selOpt = dom["storage-cache-fast-dev"].selectedOptions[0];
+        dom["storage-cache-wipe"].checked = Boolean(selOpt && selOpt.dataset.hasFs === "1");
         dom["storage-cache-size"].value = "100%PVS";
         dom["storage-cache-lv"].value = "";
         dom["storage-cache-type"].value = "cache";
@@ -6745,16 +8191,18 @@
                 devs.push({
                     value: pv.pv_name,
                     fast: Boolean(pv.is_fast),
+                    hasFs: false,
                     label: `${pv.pv_name} — ${tag} in ${pv.vg_name || "free"} (${H.formatBytes(pv.pv_free_bytes)} free)`,
                 });
             }
         }
         for (const d of inv.disks || []) {
             const isFast = d.media === "nvme" || d.media === "ssd";
-            if (d.can_pvcreate) {
+            if (d.can_pvcreate || d.can_pvcreate_with_wipe) {
                 devs.push({
                     value: d.name,
                     fast: isFast,
+                    hasFs: Boolean(d.fstype || (d.partitions && d.partitions.length)),
                     label: `${d.name} — Unused ${String(d.media).toUpperCase()} ${H.formatBytes(d.size_bytes)} (${d.model || "disk"})`,
                 });
             }
@@ -6763,7 +8211,8 @@
                     devs.push({
                         value: p.name,
                         fast: isFast,
-                        label: `${p.name} — Unused ${String(d.media).toUpperCase()} Partition ${H.formatBytes(p.size_bytes)}`,
+                        hasFs: Boolean(p.fstype),
+                        label: `${p.name} — Unused ${String(d.media).toUpperCase()} Partition ${H.formatBytes(p.size_bytes)}${p.on_os_disk ? " (on OS disk)" : ""}`,
                     });
                 }
             }
@@ -6773,6 +8222,7 @@
             ...devs.map((d) => {
                 const o = document.createElement("option");
                 o.value = d.value;
+                o.dataset.hasFs = d.hasFs ? "1" : "0";
                 o.textContent = d.label;
                 return o;
             })
@@ -6823,6 +8273,9 @@
         }
         if (!dom["storage-cache-auto-extend"].checked) {
             args.push("--no-auto-extend-vg");
+        }
+        if (dom["storage-cache-wipe"].checked) {
+            args.push("--wipe-signatures");
         }
         if (dryRun) {
             args.push("--dry-run");
@@ -6953,6 +8406,558 @@
             await loadStorageStatus({ quiet: true });
         } catch (err) {
             setValidationMessage(dom["storage-mnt-msg"], H.formatCockpitError(err), "error");
+        } finally {
+            state.busyAction = false;
+        }
+    }
+
+    function confirmDeleteDiskPartition(part) {
+        openConfirmModal(
+            "Delete Unused Partition",
+            `Delete unused partition ${part.name} (${H.formatStorageSize(part.size_bytes)}) and wipe any stale filesystem signatures on it?${part.on_os_disk ? " Sibling OS partitions on this disk are not modified." : ""}`,
+            "Delete Partition",
+            async () => {
+                state.busyAction = true;
+                try {
+                    const res = await runApi(
+                        ["storage-part-delete", "--device", part.name],
+                        { requireAdmin: true }
+                    );
+                    showToast(res.detail || `Deleted partition ${part.name}.`, "ok");
+                    await loadStorageStatus({ quiet: true });
+                    await refreshStatus({ quiet: true });
+                } catch (err) {
+                    showToast(`Delete partition failed: ${H.formatCockpitError(err)}`, "error");
+                } finally {
+                    state.busyAction = false;
+                }
+            },
+            true
+        );
+    }
+
+    // --- Provision Master iSCSI Modal ---
+
+    function openProvisionMasterModal() {
+        if (!hasAdminAccess()) {
+            showToast("Enable Administrative Access in Cockpit to setup master iSCSI.", "warn");
+            return;
+        }
+        const st = state.status || {};
+        const m = st.master || {};
+        const inv = state.storageData || {};
+        const defaults = inv.master_defaults || {};
+        const existingTargets = collectExistingTargetLabels();
+        const sugIqn = defaults.suggested_iqn || H.suggestCloneIqn(m.lv || "lv_game_master", existingTargets);
+        const sugBs = defaults.suggested_backstore || H.suggestBackstoreName(m.lv || "lv_game_master");
+
+        state.provisionMasterCustomIqn = false;
+        state.provisionMasterCustomBs = false;
+        dom["provision-master-summary"].textContent = `Volume: ${m.vg || "vg_raid0"}/${m.lv || "lv_game_master"}`;
+        dom["provision-master-iqn"].value = sugIqn;
+        dom["provision-master-backstore"].value = sugBs;
+        dom["provision-master-portal-ip"].value = "0.0.0.0";
+        dom["provision-master-portal-port"].value = "3260";
+        dom["provision-master-acl-mode"].value = "demo";
+        dom["provision-master-initiators-row"].hidden = true;
+        dom["provision-master-initiators"].value = "";
+        dom["provision-master-expose-now"].checked = false;
+        setValidationMessage(dom["provision-master-msg"], "");
+        dom["provision-master-modal"].hidden = false;
+    }
+
+    function closeProvisionMasterModal() {
+        dom["provision-master-modal"].hidden = true;
+    }
+
+    async function submitProvisionMaster() {
+        let normIqn;
+        let normBs;
+        try {
+            normIqn = H.validateIscsiIqn(dom["provision-master-iqn"].value, "Master target IQN");
+            normBs = H.validateBackstoreName(dom["provision-master-backstore"].value);
+        } catch (err) {
+            setValidationMessage(dom["provision-master-msg"], err.message, "error");
+            return;
+        }
+        const aclMode = dom["provision-master-acl-mode"].value || "demo";
+        const args = [
+            "provision-master-iscsi",
+            "--iqn",
+            normIqn,
+            "--backstore",
+            normBs,
+            "--portal-ip",
+            String(dom["provision-master-portal-ip"].value || "0.0.0.0").trim(),
+            "--portal-port",
+            String(dom["provision-master-portal-port"].value || "3260").trim(),
+            "--acl-mode",
+            aclMode,
+        ];
+        if (aclMode === "static") {
+            const rawInits = String(dom["provision-master-initiators"].value || "")
+                .split(",")
+                .map((s) => s.trim())
+                .filter(Boolean);
+            if (!rawInits.length) {
+                setValidationMessage(dom["provision-master-msg"], "Enter at least one allowed initiator IQN.", "error");
+                return;
+            }
+            args.push("--initiators", rawInits.join(","));
+        }
+        if (dom["provision-master-expose-now"].checked) {
+            args.push("--expose-now");
+        }
+
+        state.busyAction = true;
+        dom["btn-provision-master-ok"].disabled = true;
+        try {
+            const res = await runApi(args, { requireAdmin: true });
+            closeProvisionMasterModal();
+            showToast(res.message || `Provisioned master iSCSI target ${normIqn}.`, "ok");
+            await refreshStatus({ quiet: true });
+            await loadStorageStatus({ quiet: true });
+        } catch (err) {
+            setValidationMessage(dom["provision-master-msg"], H.formatCockpitError(err), "error");
+        } finally {
+            state.busyAction = false;
+            dom["btn-provision-master-ok"].disabled = false;
+        }
+    }
+
+    // --- Interactive Disk Partitioner Modal ---
+
+    function openStoragePartPlanModal(preselectDev) {
+        const inv = state.storageData;
+        if (!inv) {
+            loadStorageStatus({ quiet: false });
+            return;
+        }
+        const candidates = (inv.disks || []).filter((d) => d.can_partition);
+        if (!candidates.length) {
+            showToast("No unused whole physical disks available (use 'Add Partition' for unallocated free space on existing disks).", "warn");
+            return;
+        }
+        dom["storage-pp-device"].replaceChildren(
+            ...candidates.map((d) => {
+                const o = document.createElement("option");
+                o.value = d.name;
+                o.textContent = `${d.name} — ${String(d.media || "disk").toUpperCase()} ${H.formatStorageSize(d.size_bytes)} (${d.model || "disk"})`;
+                return o;
+            })
+        );
+        if (preselectDev && candidates.some((d) => d.name === preselectDev)) {
+            dom["storage-pp-device"].value = preselectDev;
+        }
+        dom["storage-pp-table"].value = "gpt";
+        state.partPlanRows = [{ role: "lvm", size: "remaining", label: "" }];
+        dom["storage-pp-confirm"].value = "";
+        dom["storage-pp-preview"].hidden = true;
+        dom["storage-pp-preview"].textContent = "";
+        setValidationMessage(dom["storage-pp-msg"], "");
+        renderStoragePartPlanRows();
+        syncStoragePartPlanState();
+        dom["storage-part-plan-modal"].hidden = false;
+    }
+
+    function closeStoragePartPlanModal() {
+        dom["storage-part-plan-modal"].hidden = true;
+    }
+
+    function applyStoragePartPlanPreset(preset) {
+        if (preset === "lvm") {
+            state.partPlanRows = [{ role: "lvm", size: "remaining", label: "" }];
+        } else if (preset === "split") {
+            state.partPlanRows = [
+                { role: "ext4", size: "500G", label: "Data" },
+                { role: "lvm", size: "remaining", label: "" },
+            ];
+        } else if (preset === "ssd") {
+            state.partPlanRows = [
+                { role: "lvm", size: "150G", label: "" },
+                { role: "ext4", size: "remaining", label: "SteamStage" },
+            ];
+        }
+        renderStoragePartPlanRows();
+        syncStoragePartPlanState();
+    }
+
+    function renderStoragePartPlanRows() {
+        const container = dom["storage-pp-rows"];
+        container.replaceChildren(
+            ...state.partPlanRows.map((rowData, idx) => {
+                const row = document.createElement("div");
+                row.className = "plan-row-grid";
+
+                const fRole = document.createElement("div");
+                const l1 = document.createElement("label");
+                l1.className = "form-label";
+                l1.textContent = `Part #${idx + 1} Role`;
+                const sRole = document.createElement("select");
+                sRole.className = "form-control";
+                for (const [val, txt] of [
+                    ["lvm", "LVM PV"],
+                    ["ext4", "ext4 FS"],
+                    ["ntfs", "NTFS FS"],
+                    ["empty", "Empty Partition"],
+                ]) {
+                    const o = document.createElement("option");
+                    o.value = val;
+                    o.textContent = txt;
+                    sRole.appendChild(o);
+                }
+                sRole.value = rowData.role || "lvm";
+                sRole.addEventListener("change", () => {
+                    rowData.role = sRole.value;
+                    syncStoragePartPlanState();
+                });
+                fRole.append(l1, sRole);
+
+                const fSize = document.createElement("div");
+                const l2 = document.createElement("label");
+                l2.className = "form-label";
+                l2.textContent = "Size (or 'remaining')";
+                const iSize = document.createElement("input");
+                iSize.type = "text";
+                iSize.className = "form-control";
+                iSize.value = rowData.size || "";
+                iSize.placeholder = "remaining / 200G / 512M";
+                iSize.addEventListener("input", () => {
+                    rowData.size = iSize.value;
+                    syncStoragePartPlanState();
+                });
+                fSize.append(l2, iSize);
+
+                const fLbl = document.createElement("div");
+                const l3 = document.createElement("label");
+                l3.className = "form-label";
+                l3.textContent = "FS Label (optional)";
+                const iLbl = document.createElement("input");
+                iLbl.type = "text";
+                iLbl.className = "form-control";
+                iLbl.value = rowData.label || "";
+                iLbl.addEventListener("input", () => {
+                    rowData.label = iLbl.value;
+                });
+                fLbl.append(l3, iLbl);
+
+                const rmBtn = document.createElement("button");
+                rmBtn.type = "button";
+                rmBtn.className = "btn btn-sm btn-danger";
+                rmBtn.textContent = "Remove";
+                rmBtn.disabled = state.partPlanRows.length <= 1;
+                rmBtn.addEventListener("click", () => {
+                    state.partPlanRows.splice(idx, 1);
+                    renderStoragePartPlanRows();
+                    syncStoragePartPlanState();
+                });
+
+                row.append(fRole, fSize, fLbl, rmBtn);
+                return row;
+            })
+        );
+    }
+
+    function syncStoragePartPlanState() {
+        const inv = state.storageData || {};
+        const dev = dom["storage-pp-device"].value || "";
+        const disk = (inv.disks || []).find((d) => d.name === dev);
+        const totalBytes = disk ? Number(disk.size_bytes || 0) : 0;
+        const preview = H.computeDiskPartitionPreview(totalBytes, state.partPlanRows);
+        renderVisualBarInto(dom["storage-pp-bar"], dom["storage-pp-legend"], preview.segments);
+        dom["storage-pp-summary"].textContent = preview.valid
+            ? `Disk size: ${H.formatStorageSize(totalBytes)} · Planned partitions: ${state.partPlanRows.length} · Unallocated: ${H.formatStorageSize(preview.remainingBytes)}`
+            : preview.error;
+        dom["storage-pp-expected"].textContent = dev || "-";
+        const typed = String(dom["storage-pp-confirm"].value || "").trim();
+        dom["btn-storage-pp-ok"].disabled = !dev || !preview.valid || typed !== dev || state.busyAction;
+    }
+
+    async function runStoragePartPlan(dryRun) {
+        const dev = dom["storage-pp-device"].value || "";
+        const table = dom["storage-pp-table"].value || "gpt";
+        if (!dev) {
+            return;
+        }
+        const args = [
+            "storage-disk-plan",
+            "--device",
+            dev,
+            "--table-type",
+            table,
+            "--plan-json",
+            JSON.stringify(state.partPlanRows),
+        ];
+        if (dryRun) {
+            args.push("--dry-run");
+        }
+        state.busyAction = true;
+        syncStoragePartPlanState();
+        try {
+            const res = await runApi(args, { requireAdmin: !dryRun });
+            if (dryRun) {
+                dom["storage-pp-preview"].textContent = (res.commands || []).join("\n");
+                dom["storage-pp-preview"].hidden = false;
+                setValidationMessage(dom["storage-pp-msg"], "Dry-run preview ready.", "ok");
+            } else {
+                closeStoragePartPlanModal();
+                showToast(res.detail || `Applied partition plan on ${dev}.`, "ok");
+                await loadStorageStatus({ quiet: true });
+                await refreshStatus({ quiet: true });
+            }
+        } catch (err) {
+            setValidationMessage(dom["storage-pp-msg"], H.formatCockpitError(err), "error");
+        } finally {
+            state.busyAction = false;
+            syncStoragePartPlanState();
+        }
+    }
+
+    // --- Add Partition in Free Space Modal ---
+
+    function openStoragePartAddModal(preselectDev) {
+        const inv = state.storageData;
+        if (!inv) {
+            loadStorageStatus({ quiet: false });
+            return;
+        }
+        const candidates = (inv.disks || []).filter((d) => d.can_add_partition);
+        if (!candidates.length) {
+            showToast("No disks with usable unallocated free space (>= 16 MiB) found.", "warn");
+            return;
+        }
+        dom["storage-pa-device"].replaceChildren(
+            ...candidates.map((d) => {
+                const o = document.createElement("option");
+                o.value = d.name;
+                o.textContent = `${d.name} — ${H.formatStorageSize(d.largest_free_bytes)} largest free gap${d.protected ? " (OS disk — safe append)" : ""}`;
+                return o;
+            })
+        );
+        if (preselectDev && candidates.some((d) => d.name === preselectDev)) {
+            dom["storage-pa-device"].value = preselectDev;
+        }
+        dom["storage-pa-role"].value = "lvm";
+        dom["storage-pa-size"].value = "";
+        dom["storage-pa-label"].value = "";
+        dom["storage-pa-preview"].hidden = true;
+        dom["storage-pa-preview"].textContent = "";
+        setValidationMessage(dom["storage-pa-msg"], "");
+        syncStoragePartAddSummary();
+        dom["storage-part-add-modal"].hidden = false;
+    }
+
+    function closeStoragePartAddModal() {
+        dom["storage-part-add-modal"].hidden = true;
+    }
+
+    function syncStoragePartAddSummary() {
+        const inv = state.storageData || {};
+        const dev = dom["storage-pa-device"].value || "";
+        const disk = (inv.disks || []).find((d) => d.name === dev);
+        dom["storage-pa-summary"].textContent = disk
+            ? `Unallocated space on ${disk.name}: ${H.formatStorageSize(disk.unallocated_bytes)} total (${H.formatStorageSize(disk.largest_free_bytes)} largest contiguous gap). Existing partitions remain untouched.`
+            : "";
+    }
+
+    async function runStoragePartAdd(dryRun) {
+        const dev = dom["storage-pa-device"].value || "";
+        const role = dom["storage-pa-role"].value || "lvm";
+        const size = String(dom["storage-pa-size"].value || "").trim();
+        const label = String(dom["storage-pa-label"].value || "").trim();
+        if (!dev) {
+            return;
+        }
+        const args = ["storage-part-add", "--device", dev, "--role", role];
+        if (size) {
+            args.push("--size", size);
+        }
+        if (label) {
+            args.push("--fs-label", label);
+        }
+        if (dryRun) {
+            args.push("--dry-run");
+        }
+        state.busyAction = true;
+        try {
+            const res = await runApi(args, { requireAdmin: !dryRun });
+            if (dryRun) {
+                dom["storage-pa-preview"].textContent = (res.commands || []).join("\n");
+                dom["storage-pa-preview"].hidden = false;
+                setValidationMessage(dom["storage-pa-msg"], "Dry-run preview ready.", "ok");
+            } else {
+                closeStoragePartAddModal();
+                showToast(res.detail || `Created partition ${res.partition || ""} on ${dev}.`, "ok");
+                await loadStorageStatus({ quiet: true });
+                await refreshStatus({ quiet: true });
+            }
+        } catch (err) {
+            setValidationMessage(dom["storage-pa-msg"], H.formatCockpitError(err), "error");
+        } finally {
+            state.busyAction = false;
+        }
+    }
+
+    // --- Setup ext4 Steam Staging Modal ---
+
+    function renderStorageStagingPvCheckboxes() {
+        const inv = state.storageData || {};
+        const selVg = dom["storage-stg-vg"].value;
+        const vgPvs = (inv.pvs || []).filter((pv) => pv.vg_name === selVg);
+        dom["storage-stg-pvs-list"].replaceChildren(
+            ...vgPvs.map((pv) => {
+                const lbl = document.createElement("label");
+                lbl.className = "check-label";
+                const cb = document.createElement("input");
+                cb.type = "checkbox";
+                cb.value = pv.pv_name;
+                cb.checked = Boolean(pv.is_fast);
+                const sp = document.createElement("span");
+                sp.textContent = `${pv.pv_name} (${String(pv.media || "disk").toUpperCase()}, ${H.formatStorageSize(pv.pv_free_bytes)} free)`;
+                lbl.append(cb, sp);
+                return lbl;
+            })
+        );
+    }
+
+    function openStorageStagingModal(opts) {
+        const inv = state.storageData;
+        if (!inv) {
+            loadStorageStatus({ quiet: false });
+            return;
+        }
+        const cfg = opts || {};
+        const vgs = Array.isArray(inv.vgs) ? inv.vgs : [];
+        const cfgPaths = inv.paths || {};
+        dom["storage-stg-vg"].replaceChildren(
+            ...(vgs.length ? vgs : [{ vg_name: cfgPaths.vg || "vg_games", vg_free_bytes: 0 }]).map((v) => {
+                const o = document.createElement("option");
+                o.value = v.vg_name;
+                o.textContent = `${v.vg_name} (${H.formatStorageSize(v.vg_free_bytes)} free)`;
+                return o;
+            })
+        );
+        if (cfgPaths.vg && vgs.some((v) => v.vg_name === cfgPaths.vg)) {
+            dom["storage-stg-vg"].value = cfgPaths.vg;
+        }
+        renderStorageStagingPvCheckboxes();
+
+        const partOptions = [];
+        for (const d of inv.disks || []) {
+            const isFast = d.media === "nvme" || d.media === "ssd";
+            if (d.can_partition) {
+                partOptions.push({
+                    value: d.name,
+                    fast: isFast,
+                    label: `${d.name} — Whole ${String(d.media || "disk").toUpperCase()} ${H.formatStorageSize(d.size_bytes)}`,
+                });
+            }
+            for (const p of d.partitions || []) {
+                if ((p.can_format || p.fstype === "ext4") && !p.protected && !p.is_pv && (!p.mounts || !p.mounts.length)) {
+                    partOptions.push({
+                        value: p.name,
+                        fast: isFast,
+                        label: `${p.name} — Partition ${H.formatStorageSize(p.size_bytes)}${p.fstype ? ` (${p.fstype})` : ""}${p.on_os_disk ? " (on OS disk)" : ""}`,
+                    });
+                }
+            }
+        }
+        partOptions.sort((a, b) => Number(b.fast) - Number(a.fast));
+        dom["storage-stg-device"].replaceChildren(
+            ...(partOptions.length ? partOptions : [{ value: "", label: "(no unused partition/disk available)" }]).map((o) => {
+                const el = document.createElement("option");
+                el.value = o.value;
+                el.textContent = o.label;
+                return el;
+            })
+        );
+
+        const sourceKind = cfg.sourceKind || (vgs.length > 0 ? "vg_lv" : (partOptions.length > 0 ? "partition" : "existing_mount"));
+        dom["storage-stg-source"].value = sourceKind;
+        if (cfg.device && partOptions.some((o) => o.value === cfg.device)) {
+            dom["storage-stg-device"].value = cfg.device;
+        }
+        dom["storage-stg-format"].checked = cfg.formatExt4 !== undefined ? Boolean(cfg.formatExt4) : true;
+        dom["storage-stg-lv"].value = "lv_steam_staging";
+        dom["storage-stg-size"].value = "120G";
+        dom["storage-stg-raid-type"].value = "linear";
+        dom["storage-stg-mp"].value = cfgPaths.steam_download_staging || "/mnt/steam-staging";
+        dom["storage-stg-existing-path"].value = cfg.existingPath || cfgPaths.steam_download_staging || "/mnt/steam-staging";
+        dom["storage-stg-fstab"].checked = true;
+        dom["storage-stg-preview"].hidden = true;
+        dom["storage-stg-preview"].textContent = "";
+        setValidationMessage(dom["storage-stg-msg"], "");
+        syncStorageStagingState();
+        dom["storage-staging-modal"].hidden = false;
+    }
+
+    function closeStorageStagingModal() {
+        dom["storage-staging-modal"].hidden = true;
+    }
+
+    function syncStorageStagingState() {
+        const src = dom["storage-stg-source"].value || "vg_lv";
+        dom["storage-stg-vg-row"].hidden = src !== "vg_lv";
+        dom["storage-stg-part-row"].hidden = src !== "partition";
+        dom["storage-stg-existing-row"].hidden = src !== "existing_mount";
+        dom["storage-stg-mp-row"].hidden = src === "existing_mount";
+        dom["storage-stg-fstab-row"].hidden = src === "existing_mount";
+    }
+
+    async function runStorageStagingSetup(dryRun) {
+        const src = dom["storage-stg-source"].value || "vg_lv";
+        const args = ["storage-setup-staging", "--source-kind", src];
+        if (src === "vg_lv") {
+            const vg = dom["storage-stg-vg"].value;
+            const lv = String(dom["storage-stg-lv"].value || "lv_steam_staging").trim();
+            const sz = String(dom["storage-stg-size"].value || "120G").trim();
+            const mp = String(dom["storage-stg-mp"].value || "/mnt/steam-staging").trim();
+            args.push("--vg", vg, "--lv", lv, "--size", sz, "--raid-type", dom["storage-stg-raid-type"].value || "linear", "--mount-point", mp);
+            const pvs = Array.from(dom["storage-stg-pvs-list"].querySelectorAll("input[type='checkbox']:checked")).map((el) => el.value);
+            if (pvs.length) {
+                args.push("--pvs", pvs.join(","));
+            }
+        } else if (src === "partition") {
+            const dev = dom["storage-stg-device"].value;
+            const mp = String(dom["storage-stg-mp"].value || "/mnt/steam-staging").trim();
+            if (!dev || !mp) {
+                setValidationMessage(dom["storage-stg-msg"], "Select a partition/disk and enter a mount point.", "error");
+                return;
+            }
+            args.push("--device", dev, "--mount-point", mp);
+            if (!dom["storage-stg-format"].checked) {
+                args.push("--no-format");
+            }
+        } else {
+            const ep = String(dom["storage-stg-existing-path"].value || "").trim();
+            if (!ep) {
+                setValidationMessage(dom["storage-stg-msg"], "Enter the existing ext4/xfs directory path.", "error");
+                return;
+            }
+            args.push("--existing-path", ep);
+        }
+        if (src !== "existing_mount" && dom["storage-stg-fstab"].checked) {
+            args.push("--persist-fstab");
+        }
+        if (dryRun) {
+            args.push("--dry-run");
+        }
+        state.busyAction = true;
+        try {
+            const res = await runApi(args, { requireAdmin: !dryRun });
+            if (dryRun) {
+                dom["storage-stg-preview"].textContent = (res.commands || []).join("\n");
+                dom["storage-stg-preview"].hidden = false;
+                setValidationMessage(dom["storage-stg-msg"], "Dry-run preview ready.", "ok");
+            } else {
+                closeStorageStagingModal();
+                showToast(res.detail || "Configured ext4 Steam download staging.", "ok");
+                state.storagePathsDirty = false;
+                await loadStorageStatus({ quiet: true });
+                await refreshStatus({ quiet: true });
+            }
+        } catch (err) {
+            setValidationMessage(dom["storage-stg-msg"], H.formatCockpitError(err), "error");
         } finally {
             state.busyAction = false;
         }
@@ -7723,7 +9728,9 @@
         });
 
         // Clone Add / Remove & IQN Modal bindings
-        dom["btn-clones-add"].addEventListener("click", openAddCloneModal);
+        dom["btn-clones-add"].addEventListener("click", () => {
+            openAddCloneModal("");
+        });
         dom["btn-add-clone-cancel"].addEventListener("click", closeAddCloneModal);
         dom["btn-add-clone-ok"].addEventListener("click", submitAddClone);
         dom["add-clone-lv"].addEventListener("input", syncAddCloneAutoFields);
@@ -7753,6 +9760,24 @@
             const active = Array.isArray(iscsi.active_sessions) && iscsi.active_sessions.length > 0;
             openEditIqnModal("master", `${st.master.vg}/${st.master.lv}`, targets, active);
         });
+        if (dom["btn-master-setup-iscsi"]) {
+            dom["btn-master-setup-iscsi"].addEventListener("click", openProvisionMasterModal);
+        }
+        dom["provision-master-acl-mode"].addEventListener("change", () => {
+            dom["provision-master-initiators-row"].hidden = dom["provision-master-acl-mode"].value !== "static";
+        });
+        dom["btn-provision-master-cancel"].addEventListener("click", closeProvisionMasterModal);
+        dom["btn-provision-master-ok"].addEventListener("click", submitProvisionMaster);
+
+        if (dom["btn-steam-open-staging"]) {
+            dom["btn-steam-open-staging"].addEventListener("click", () => {
+                if (!state.storageLoadedOnce) {
+                    loadStorageStatus({ quiet: true }).then(() => openStorageStagingModal({}));
+                } else {
+                    openStorageStagingModal({});
+                }
+            });
+        }
         dom["btn-edit-iqn-cancel"].addEventListener("click", closeEditIqnModal);
         dom["btn-edit-iqn-ok"].addEventListener("click", submitEditIqn);
         dom["edit-iqn-old"].addEventListener("change", () => {
@@ -7797,6 +9822,61 @@
         });
         dom["btn-storage-fmt-cancel"].addEventListener("click", closeStorageFormatModal);
 
+        dom["btn-storage-open-raid-wizard"].addEventListener("click", openStorageRaidWizardModal);
+        dom["storage-rw-mode"].addEventListener("change", () => {
+            populateStorageRaidWizardDevices();
+            syncStorageRaidWizardState();
+        });
+        dom["storage-rw-vg-existing"].addEventListener("change", () => {
+            populateStorageRaidWizardDevices();
+            syncStorageRaidWizardState();
+        });
+        dom["storage-rw-raid-type"].addEventListener("change", syncStorageRaidWizardState);
+        dom["storage-rw-layout"].addEventListener("change", syncStorageRaidWizardState);
+        dom["storage-rw-fs"].addEventListener("change", syncStorageRaidWizardState);
+        dom["storage-rw-mirrors"].addEventListener("input", syncStorageRaidWizardState);
+        dom["storage-rw-pool-size"].addEventListener("input", syncStorageRaidWizardState);
+        dom["storage-rw-meta-size"].addEventListener("input", syncStorageRaidWizardState);
+        dom["storage-rw-lv-size"].addEventListener("input", syncStorageRaidWizardState);
+        dom["storage-rw-cache-enable"].addEventListener("change", syncStorageRaidWizardState);
+        dom["storage-rw-cache-dev"].addEventListener("change", () => {
+            const opt = dom["storage-rw-cache-dev"].selectedOptions[0];
+            dom["storage-rw-cache-wipe"].checked = Boolean(opt && opt.dataset.hasFs === "1");
+        });
+        dom["storage-rw-staging-enable"].addEventListener("change", syncStorageRaidWizardState);
+        dom["storage-rw-staging-source"].addEventListener("change", syncStorageRaidWizardState);
+        dom["storage-rw-staging-size"].addEventListener("input", syncStorageRaidWizardState);
+        dom["btn-storage-rw-add-jellyfin"].addEventListener("click", () => addRaidWizardExtraPreset("jellyfin"));
+        dom["btn-storage-rw-add-torrent"].addEventListener("click", () => addRaidWizardExtraPreset("torrent"));
+        dom["btn-storage-rw-add-transcode"].addEventListener("click", () => addRaidWizardExtraPreset("transcode"));
+        dom["btn-storage-rw-add-extra"].addEventListener("click", () => addRaidWizardExtraPreset("custom"));
+        dom["btn-storage-rw-preview"].addEventListener("click", () => {
+            runStorageRaidWizard(true);
+        });
+        dom["btn-storage-rw-ok"].addEventListener("click", () => {
+            runStorageRaidWizard(false);
+        });
+        dom["btn-storage-rw-cancel"].addEventListener("click", closeStorageRaidWizardModal);
+
+        dom["storage-vg-del-confirm"].addEventListener("input", syncStorageVgDeleteState);
+        dom["btn-storage-vg-del-preview"].addEventListener("click", () => {
+            runStorageVgDelete(true);
+        });
+        dom["btn-storage-vg-del-ok"].addEventListener("click", () => {
+            runStorageVgDelete(false);
+        });
+        dom["btn-storage-vg-del-cancel"].addEventListener("click", closeStorageVgDeleteModal);
+
+        dom["storage-lv-del-confirm"].addEventListener("input", syncStorageLvDeleteState);
+        dom["storage-lv-del-force-configured"].addEventListener("change", syncStorageLvDeleteState);
+        dom["btn-storage-lv-del-preview"].addEventListener("click", () => {
+            runStorageLvDelete(true);
+        });
+        dom["btn-storage-lv-del-ok"].addEventListener("click", () => {
+            runStorageLvDelete(false);
+        });
+        dom["btn-storage-lv-del-cancel"].addEventListener("click", closeStorageLvDeleteModal);
+
         dom["btn-storage-open-vg"].addEventListener("click", openStorageVgModal);
         dom["btn-storage-vg-preview"].addEventListener("click", () => {
             runStorageVg(true);
@@ -7822,8 +9902,17 @@
             openStorageCacheModal("", "");
         });
         dom["storage-cache-target"].addEventListener("change", populateStorageCacheFastDevices);
+        dom["storage-cache-fast-dev"].addEventListener("change", () => {
+            const opt = dom["storage-cache-fast-dev"].selectedOptions[0];
+            dom["storage-cache-wipe"].checked = Boolean(opt && opt.dataset.hasFs === "1");
+        });
         dom["storage-cache-type"].addEventListener("change", syncStorageCacheModalState);
         dom["storage-cache-mode"].addEventListener("change", syncStorageCacheModalState);
+        for (const presetBtn of document.querySelectorAll(".js-cache-size-preset")) {
+            presetBtn.addEventListener("click", () => {
+                dom["storage-cache-size"].value = presetBtn.dataset.size || "100%PVS";
+            });
+        }
         dom["btn-storage-cache-preview"].addEventListener("click", () => {
             runStorageCacheAttach(true);
         });
@@ -7838,15 +9927,52 @@
         dom["btn-storage-mnt-ok"].addEventListener("click", submitStorageMount);
         dom["btn-storage-mnt-cancel"].addEventListener("click", closeStorageMountModal);
 
+        dom["btn-storage-open-part-plan"].addEventListener("click", () => {
+            openStoragePartPlanModal("");
+        });
+        dom["storage-pp-device"].addEventListener("change", syncStoragePartPlanState);
+        dom["storage-pp-table"].addEventListener("change", syncStoragePartPlanState);
+        dom["storage-pp-confirm"].addEventListener("input", syncStoragePartPlanState);
+        dom["btn-storage-pp-preset-lvm"].addEventListener("click", () => applyStoragePartPlanPreset("lvm"));
+        dom["btn-storage-pp-preset-split"].addEventListener("click", () => applyStoragePartPlanPreset("split"));
+        dom["btn-storage-pp-preset-ssd"].addEventListener("click", () => applyStoragePartPlanPreset("ssd"));
+        dom["btn-storage-pp-add-row"].addEventListener("click", () => {
+            state.partPlanRows.push({ role: "ext4", size: "100G", label: "" });
+            renderStoragePartPlanRows();
+            syncStoragePartPlanState();
+        });
+        dom["btn-storage-pp-preview"].addEventListener("click", () => runStoragePartPlan(true));
+        dom["btn-storage-pp-ok"].addEventListener("click", () => runStoragePartPlan(false));
+        dom["btn-storage-pp-cancel"].addEventListener("click", closeStoragePartPlanModal);
+
+        dom["storage-pa-device"].addEventListener("change", syncStoragePartAddSummary);
+        dom["btn-storage-pa-preview"].addEventListener("click", () => runStoragePartAdd(true));
+        dom["btn-storage-pa-ok"].addEventListener("click", () => runStoragePartAdd(false));
+        dom["btn-storage-pa-cancel"].addEventListener("click", closeStoragePartAddModal);
+
+        dom["btn-storage-setup-staging"].addEventListener("click", () => openStorageStagingModal({}));
+        dom["storage-stg-vg"].addEventListener("change", renderStorageStagingPvCheckboxes);
+        dom["storage-stg-source"].addEventListener("change", syncStorageStagingState);
+        dom["btn-storage-stg-preview"].addEventListener("click", () => runStorageStagingSetup(true));
+        dom["btn-storage-stg-ok"].addEventListener("click", () => runStorageStagingSetup(false));
+        dom["btn-storage-stg-cancel"].addEventListener("click", closeStorageStagingModal);
+
         for (const [modalId, closeFn] of [
             ["add-clone-modal", closeAddCloneModal],
             ["remove-clone-modal", closeRemoveCloneModal],
             ["edit-iqn-modal", closeEditIqnModal],
+            ["provision-master-modal", closeProvisionMasterModal],
             ["storage-format-modal", closeStorageFormatModal],
             ["storage-vg-modal", closeStorageVgModal],
             ["storage-lv-modal", closeStorageLvModal],
             ["storage-cache-modal", closeStorageCacheModal],
             ["storage-mount-modal", closeStorageMountModal],
+            ["storage-raid-wizard-modal", closeStorageRaidWizardModal],
+            ["storage-vg-delete-modal", closeStorageVgDeleteModal],
+            ["storage-lv-delete-modal", closeStorageLvDeleteModal],
+            ["storage-part-plan-modal", closeStoragePartPlanModal],
+            ["storage-part-add-modal", closeStoragePartAddModal],
+            ["storage-staging-modal", closeStorageStagingModal],
         ]) {
             dom[modalId].addEventListener("click", (ev) => {
                 if (ev.target === dom[modalId]) {
@@ -7871,6 +9997,8 @@
                     closeRemoveCloneModal();
                 } else if (!dom["edit-iqn-modal"].hidden) {
                     closeEditIqnModal();
+                } else if (!dom["provision-master-modal"].hidden) {
+                    closeProvisionMasterModal();
                 } else if (!dom["storage-format-modal"].hidden) {
                     closeStorageFormatModal();
                 } else if (!dom["storage-vg-modal"].hidden) {
@@ -7881,6 +10009,18 @@
                     closeStorageCacheModal();
                 } else if (!dom["storage-mount-modal"].hidden) {
                     closeStorageMountModal();
+                } else if (!dom["storage-raid-wizard-modal"].hidden) {
+                    closeStorageRaidWizardModal();
+                } else if (!dom["storage-vg-delete-modal"].hidden) {
+                    closeStorageVgDeleteModal();
+                } else if (!dom["storage-lv-delete-modal"].hidden) {
+                    closeStorageLvDeleteModal();
+                } else if (!dom["storage-part-plan-modal"].hidden) {
+                    closeStoragePartPlanModal();
+                } else if (!dom["storage-part-add-modal"].hidden) {
+                    closeStoragePartAddModal();
+                } else if (!dom["storage-staging-modal"].hidden) {
+                    closeStorageStagingModal();
                 }
             }
         });

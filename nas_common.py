@@ -1438,10 +1438,25 @@ def run_streaming(
 # ---------------------------------------------------------------------------
 
 
+VM_QUIESCENT_STATES = frozenset({"STOPPED", "NOT_FOUND", "NOT_INSTALLED", "NOT_CONFIGURED"})
+VM_ABSENT_STATES = frozenset({"NOT_FOUND", "NOT_INSTALLED", "NOT_CONFIGURED"})
+
+
+def is_vm_quiescent_state(vm_state: str) -> bool:
+    """Return True when the updater VM is STOPPED or not yet installed/created."""
+    return str(vm_state or "").strip().upper() in VM_QUIESCENT_STATES
+
+
 def get_incus_vm_state(vm_name: str, run_as_user: str) -> str:
-    """Return Incus instance state (e.g. 'STOPPED', 'RUNNING', or 'UNKNOWN')."""
+    """Return Incus instance state ('STOPPED', 'RUNNING', 'NOT_FOUND', 'NOT_INSTALLED', 'NOT_CONFIGURED', or 'UNKNOWN')."""
+    cleaned_vm = (vm_name or "").strip()
+    if not cleaned_vm or cleaned_vm.lower() in {"none", "disabled", "-"}:
+        return "NOT_CONFIGURED"
+    search_path = build_base_env().get("PATH", ENRICHED_PATH)
+    if not shutil.which("incus", path=search_path):
+        return "NOT_INSTALLED"
     cmd, env = build_user_command(
-        ["incus", "list", f"^{vm_name}$", "--format", "csv", "--columns", "s"],
+        ["incus", "list", f"^{cleaned_vm}$", "--format", "csv", "--columns", "s"],
         run_as_user=run_as_user,
     )
     try:
@@ -1451,7 +1466,7 @@ def get_incus_vm_state(vm_name: str, run_as_user: str) -> str:
     if res.returncode != 0:
         return "UNKNOWN"
     first = next((ln.strip() for ln in res.stdout.splitlines() if ln.strip()), "")
-    return first or "UNKNOWN"
+    return first or "NOT_FOUND"
 
 
 def _parse_optional_float(raw: str) -> float | None:

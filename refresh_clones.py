@@ -347,9 +347,9 @@ def _run_refresh_inner(cfg: RefreshConfig, logger: nc.RunLogger, start_ts: float
         nc.check_thinpool_headroom(cfg, logger)
         vm_state = nc.get_incus_vm_state(cfg.vm_name, cfg.run_as_user)
         logger.log(f"[PREFLIGHT] Incus VM '{cfg.vm_name}' state: {vm_state}")
-        if vm_state != "STOPPED":
+        if not nc.is_vm_quiescent_state(vm_state):
             raise nc.SafetyAbortError(
-                f"VM '{cfg.vm_name}' is '{vm_state}' (expected 'STOPPED'). Aborting."
+                f"VM '{cfg.vm_name}' is '{vm_state}' (expected 'STOPPED' or not present). Aborting."
             )
     except nc.SafetyAbortError as exc:
         logger.log(f"[ABORT] {exc}")

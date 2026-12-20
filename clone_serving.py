@@ -34,6 +34,7 @@ import shutil
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 from typing import Any
 
 # Avoid writing root-owned __pycache__/*.pyc inside the user's repo when invoked via sudo/systemd
@@ -938,9 +939,9 @@ def verify_master_quiescent(
         if vm_state is not None
         else nc.get_incus_vm_state(cfg.vm_name, cfg.run_as_user)
     )
-    if resolved_vm_state != "STOPPED":
+    if not nc.is_vm_quiescent_state(resolved_vm_state):
         raise nc.SafetyAbortError(
-            f"VM '{cfg.vm_name}' is in state '{resolved_vm_state}' (expected 'STOPPED')."
+            f"VM '{cfg.vm_name}' is in state '{resolved_vm_state}' (expected 'STOPPED' or not present)."
         )
     resolved_host_mounted = (
         host_mounted if host_mounted is not None else nc.is_mountpoint(cfg.mount_dir)
@@ -1460,9 +1461,9 @@ class MasterIscsiQuiesce:
             vm_state = nc.get_incus_vm_state(self.cfg.vm_name, self.cfg.run_as_user)
             host_mounted = nc.is_mountpoint(self.cfg.mount_dir)
             mounted_kids = nc.find_mounted_children(self.cfg.master_dev_path)
-            if vm_state != "STOPPED" or host_mounted or mounted_kids:
+            if not nc.is_vm_quiescent_state(vm_state) or host_mounted or mounted_kids:
                 reasons: list[str] = []
-                if vm_state != "STOPPED":
+                if not nc.is_vm_quiescent_state(vm_state):
                     reasons.append(f"VM '{self.cfg.vm_name}' is {vm_state}")
                 if host_mounted:
                     reasons.append(f"{self.cfg.mount_dir} is still mounted")
@@ -2476,6 +2477,86 @@ def provision_lio_clone_target(
         "portal": f"{norm_portal_ip}:{int(portal_port)}",
         "acl_mode": norm_acl_mode,
         "initiator_iqns": norm_initiators,
+    }
+
+
+def provision_master_lio_target(
+    vg: str,
+    master_lv: str,
+    target_iqn: str,
+    backup_file: Path,
+    logger: nc.RunLogger,
+    *,
+    backstore_name: str = "",
+    portal_ip: str = "0.0.0.0",
+    portal_port: int = 3260,
+    acl_mode: str = "demo",
+    initiator_iqns: Sequence[str] = (),
+    expose_now: bool = False,
+    rtslib_mod: Any | None = None,
+    configfs_root: Path = DEFAULT_CONFIGFS_ROOT,
+) -> dict[str, Any]:
+    """
+    Provision an LIO block backstore + iSCSI target for the master LV (`<vg>/<master_lv>`),
+    save its backup specification (`backup_file`), and optionally unexpose it right away so host
+    updates remain safe until an iSCSI client or VM explicitly exposes it.
+    """
+    if backup_file.is_file():
+        try:
+            existing_specs = load_lio_backup_file(
+                backup_file, expected_vg=vg, expected_lv=master_lv
+            )
+        except Exception:
+            existing_specs = []
+        if existing_specs:
+            raise ValueError(
+                f"Master {vg}/{master_lv} already has a saved LIO target backup ({backup_file}); "
+                "expose it or rename its IQN instead."
+            )
+
+    effective_rtslib = rtslib_mod if rtslib_mod is not None else _import_rtslib()
+    eff_bs = validate_backstore_name(backstore_name or suggest_backstore_name(master_lv))
+    info = provision_lio_clone_target(
+        vg,
+        master_lv,
+        target_iqn,
+        logger,
+        backstore_name=eff_bs,
+        portal_ip=portal_ip,
+        portal_port=portal_port,
+        acl_mode=acl_mode,
+        initiator_iqns=initiator_iqns,
+        rtslib_mod=effective_rtslib,
+        configfs_root=configfs_root,
+    )
+    backups, _ = collect_lio_backups_for_lv(
+        vg,
+        master_lv,
+        effective_rtslib,
+        configfs_root=configfs_root,
+    )
+    specs = [spec for _, _, spec in backups]
+    save_lio_backup_file(backup_file, vg, master_lv, specs)
+
+    if not expose_now:
+        unexpose_master_lio(
+            SimpleNamespace(vg=vg, master_lv=master_lv),
+            logger,
+            backup_file=backup_file,
+            rtslib_mod=effective_rtslib,
+            configfs_root=configfs_root,
+        )
+
+    return {
+        **info,
+        "backstore_name": eff_bs,
+        "exposed": bool(expose_now),
+        "backup_file": str(backup_file),
+        "saved_targets": _collect_target_labels(specs),
+        "detail": (
+            f"Provisioned master iSCSI target {info['target_iqn']} ({vg}/{master_lv}) "
+            + ("and left exposed." if expose_now else "and saved unexposed backup for safe updates.")
+        ),
     }
 
 

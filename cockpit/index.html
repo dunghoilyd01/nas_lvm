@@ -196,6 +196,9 @@
                 </label>
                 <div id="master-iscsi-target" class="helper-text">-</div>
                 <div class="btn-row">
+                  <button id="btn-master-setup-iscsi" type="button" class="btn btn-sm btn-primary" hidden>
+                    Setup Master iSCSI...
+                  </button>
                   <button id="btn-master-edit-iqn" type="button" class="btn btn-sm btn-ghost">
                     Edit Master IQN
                   </button>
@@ -465,6 +468,10 @@
                 <span>Expose <code>game_master</code></span>
               </label>
               <span class="muted">Last scan: <strong id="steam-last-scanned">Not scanned yet</strong></span>
+              <span id="steam-staging-badge" class="pill pill-neutral">ext4 Staging: -</span>
+              <button id="btn-steam-open-staging" type="button" class="btn btn-sm btn-ghost">
+                Configure ext4 Staging...
+              </button>
               <label class="check-label">
                 <input id="steam-refresh-clones" type="checkbox" checked>
                 <span>Refresh idle PC clones after install/remove</span>
@@ -1430,6 +1437,27 @@
 
       <!-- TAB 8: Storage & Disk Management -->
       <section id="panel-storage" class="tab-panel" role="tabpanel" aria-labelledby="tab-storage" hidden>
+        <!-- Card 0: Guided From-Scratch NAS Setup Readiness -->
+        <article class="card card-full">
+          <div class="card-header">
+            <div>
+              <h2>From-Scratch NAS Setup Checklist</h2>
+              <p class="helper-text">
+                Step-by-step readiness from blank drives &amp; SSD partitions to cached LVM RAID, <code>ext4</code> Steam staging, master iSCSI, and PC clones.
+              </p>
+            </div>
+            <div class="btn-row">
+              <button id="btn-storage-reload" type="button" class="btn btn-secondary">
+                Reload Storage
+              </button>
+            </div>
+          </div>
+          <div class="card-body">
+            <div id="storage-tools-warning" class="alert alert-warning" hidden></div>
+            <div id="storage-setup-checklist" class="setup-checklist-grid"></div>
+          </div>
+        </article>
+
         <!-- Card 1: Mount Points & NAS Code Paths -->
         <article class="card card-full">
           <div class="card-header">
@@ -1445,8 +1473,8 @@
               <button id="btn-storage-mount-open" type="button" class="btn btn-secondary">
                 Mount ext4 Volume...
               </button>
-              <button id="btn-storage-reload" type="button" class="btn btn-secondary">
-                Reload Storage
+              <button id="btn-storage-setup-staging" type="button" class="btn btn-primary">
+                Setup ext4 Steam Staging...
               </button>
             </div>
           </div>
@@ -1517,8 +1545,11 @@
               </p>
             </div>
             <div class="btn-row">
+              <button id="btn-storage-open-part-plan" type="button" class="btn btn-primary">
+                Interactive Disk Partitioner...
+              </button>
               <button id="btn-storage-open-format" type="button" class="btn btn-secondary">
-                Partition / Format Device...
+                Quick Partition / Format...
               </button>
             </div>
           </div>
@@ -1554,15 +1585,19 @@
               </p>
             </div>
             <div class="btn-row">
+              <button id="btn-storage-open-raid-wizard" type="button" class="btn btn-primary">
+                Quick Setup RAID LVM...
+              </button>
               <button id="btn-storage-open-vg" type="button" class="btn btn-secondary">
                 Create / Extend VG...
               </button>
-              <button id="btn-storage-open-lv" type="button" class="btn btn-primary">
+              <button id="btn-storage-open-lv" type="button" class="btn btn-secondary">
                 + Create LV / RAID / Thin Pool...
               </button>
             </div>
           </div>
           <div class="card-body">
+            <h3 class="storage-subtable-heading">Volume Groups (VGs)</h3>
             <div class="table-wrap">
               <table class="data-table">
                 <thead>
@@ -1572,16 +1607,39 @@
                     <th>Free Space</th>
                     <th>Physical Volumes</th>
                     <th>LVs / Snapshots</th>
+                    <th class="col-actions">Actions</th>
                   </tr>
                 </thead>
                 <tbody id="storage-vgs-tbody">
                   <tr>
-                    <td colspan="5" class="empty-cell">Loading LVM Volume Groups...</td>
+                    <td colspan="6" class="empty-cell">Loading LVM Volume Groups...</td>
                   </tr>
                 </tbody>
               </table>
             </div>
 
+            <h3 class="storage-subtable-heading">Physical Volumes (PVs)</h3>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>PV Device</th>
+                    <th>Media</th>
+                    <th>Volume Group</th>
+                    <th>Size / Free</th>
+                    <th>Status</th>
+                    <th class="col-actions">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="storage-pvs-tbody">
+                  <tr>
+                    <td colspan="6" class="empty-cell">Loading LVM Physical Volumes...</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <h3 class="storage-subtable-heading">Logical Volumes &amp; Thin Pools (LVs)</h3>
             <div class="table-wrap">
               <table class="data-table">
                 <thead>
@@ -1636,6 +1694,37 @@
               <tbody id="storage-cache-tbody">
                 <tr>
                   <td colspan="7" class="empty-cell">No LVM cache attached yet. Click "+ Attach SSD Cache..." to accelerate a thin pool or LV.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </article>
+
+        <!-- Card 5: Host Filesystem Mounts (Media, Torrents, Transcode & Steam Staging) -->
+        <article class="card card-full">
+          <div class="card-header">
+            <div>
+              <h2>Host Data Mounts &amp; ext4 Steam Download Staging</h2>
+              <p class="helper-text">
+                Active host mounts for Jellyfin, torrents, transcoding, and fast case-sensitive <code>ext4</code> temporary SteamCMD staging (<code>STEAM_DOWNLOAD_STAGING</code>).
+              </p>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Mount Point</th>
+                  <th>Device / LV</th>
+                  <th>Filesystem</th>
+                  <th>Free / Total</th>
+                  <th>Role / fstab</th>
+                  <th class="col-actions">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="storage-host-mounts-tbody">
+                <tr>
+                  <td colspan="6" class="empty-cell">Loading host mounts...</td>
                 </tr>
               </tbody>
             </table>
@@ -1947,11 +2036,14 @@
             <option value="gpt-ntfs">GPT Partition Table + Microsoft Basic Data + NTFS (Quick Format — Windows / Game Master)</option>
             <option value="gpt-ext4">GPT Partition Table + Linux Partition + ext4 (Linux / Steam Staging)</option>
             <option value="gpt-lvm">GPT Partition Table + Linux LVM Partition + pvcreate</option>
+            <option value="gpt-empty">GPT Empty Partition Table (initialize GPT only, no filesystem)</option>
+            <option value="mbr-ntfs">MBR/DOS Partition Table + Primary Partition + NTFS (Legacy Windows)</option>
+            <option value="mbr-ext4">MBR/DOS Partition Table + Primary Partition + ext4</option>
             <option value="raw-ext4">Raw ext4 Filesystem (on existing partition or thick LV)</option>
             <option value="raw-ntfs">Raw NTFS Filesystem (Quick Format, no partition table)</option>
           </select>
         </div>
-        <div class="form-row">
+        <div id="storage-fmt-label-row" class="form-row">
           <label for="storage-fmt-label" class="form-label">Volume Label (optional)</label>
           <input id="storage-fmt-label" type="text" class="form-control" placeholder="Games or SteamStaging">
         </div>
@@ -2003,6 +2095,10 @@
           <span class="form-label">Select Available Disks / Partitions / Unassigned PVs</span>
           <div id="storage-vg-devices-list" class="pv-checklist"></div>
         </div>
+        <label class="check-label">
+          <input id="storage-vg-wipe" type="checkbox">
+          <span>Wipe existing unused partition tables &amp; filesystem signatures (<code>wipefs -a</code>) before <code>pvcreate</code></span>
+        </label>
         <div class="btn-row">
           <button id="btn-storage-vg-preview" type="button" class="btn btn-sm btn-secondary">
             Preview Commands
@@ -2094,7 +2190,9 @@
               <select id="storage-lv-fs" class="form-control">
                 <option value="none">None (unformatted LV)</option>
                 <option value="gpt-ntfs">GPT + Microsoft Basic Data + NTFS (Quick Format)</option>
-                <option value="ext4">ext4 Filesystem (Linux / Steam Staging)</option>
+                <option value="mbr-ntfs">MBR/DOS + Primary Partition + NTFS</option>
+                <option value="gpt-ext4">GPT + Linux Partition + ext4</option>
+                <option value="ext4">Raw ext4 Filesystem (Linux / Steam Staging)</option>
                 <option value="ntfs">Raw NTFS (no GPT table)</option>
               </select>
             </div>
@@ -2148,6 +2246,12 @@
           <div class="form-row">
             <label for="storage-cache-size" class="form-label">Cache Size (e.g. <code>100%PVS</code>, <code>120G</code>)</label>
             <input id="storage-cache-size" type="text" class="form-control" value="100%PVS">
+            <div class="preset-btn-row">
+              <button type="button" class="btn btn-sm btn-ghost js-cache-size-preset" data-size="50%PVS">50% PV (split SSD)</button>
+              <button type="button" class="btn btn-sm btn-ghost js-cache-size-preset" data-size="80%PVS">80% PV</button>
+              <button type="button" class="btn btn-sm btn-ghost js-cache-size-preset" data-size="100%PVS">100% PV</button>
+              <button type="button" class="btn btn-sm btn-ghost js-cache-size-preset" data-size="100G">100 GiB</button>
+            </div>
           </div>
           <div class="form-row">
             <label for="storage-cache-lv" class="form-label">Cache LV Name (optional)</label>
@@ -2176,6 +2280,10 @@
         <label class="check-label">
           <input id="storage-cache-auto-extend" type="checkbox" checked>
           <span>Automatically initialize PV and extend Volume Group if the SSD/NVMe device is not yet in the VG</span>
+        </label>
+        <label class="check-label">
+          <input id="storage-cache-wipe" type="checkbox">
+          <span>Wipe existing partition tables / filesystem signatures (<code>wipefs -a</code>) on raw SSD/partition before <code>pvcreate</code></span>
         </label>
         <div class="btn-row">
           <button id="btn-storage-cache-preview" type="button" class="btn btn-sm btn-secondary">
@@ -2223,6 +2331,576 @@
       <div class="modal-footer">
         <button id="btn-storage-mnt-cancel" type="button" class="btn btn-ghost">Cancel</button>
         <button id="btn-storage-mnt-ok" type="button" class="btn btn-primary">Mount Filesystem</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Quick Setup RAID LVM Wizard Modal -->
+  <div id="storage-raid-wizard-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="storage-rw-title" hidden>
+    <div class="modal-dialog modal-dialog-wide">
+      <div class="modal-header">
+        <h3 id="storage-rw-title">Quick Setup New RAID LVM Storage</h3>
+      </div>
+      <div class="modal-body">
+        <p class="helper-text">
+          Guided one-shot provisioning: create a Volume Group from physical disks, build an LVM RAID array
+          (<code>raid5</code>, <code>raid1</code>, <code>raid0</code>, <code>raid6</code>, <code>raid10</code>, etc.),
+          create the Thin Pool &amp; Master LV, and format GPT + NTFS (or ext4).
+        </p>
+
+        <div class="cards-grid cards-grid-2">
+          <div class="form-row">
+            <label for="storage-rw-mode" class="form-label">Target Volume Group Source</label>
+            <select id="storage-rw-mode" class="form-control">
+              <option value="new_vg">Create New Volume Group from Physical Disks</option>
+              <option value="existing_vg">Use Existing Volume Group</option>
+            </select>
+          </div>
+          <div id="storage-rw-vg-new-row" class="form-row">
+            <label for="storage-rw-vg" class="form-label">New Volume Group Name</label>
+            <input id="storage-rw-vg" type="text" class="form-control" value="vg_games" placeholder="vg_games">
+          </div>
+          <div id="storage-rw-vg-existing-row" class="form-row" hidden>
+            <label for="storage-rw-vg-existing" class="form-label">Existing Volume Group</label>
+            <select id="storage-rw-vg-existing" class="form-control"></select>
+          </div>
+        </div>
+
+        <div class="form-row">
+          <span id="storage-rw-devices-label" class="form-label">Select Physical Disks / Unassigned PVs</span>
+          <div id="storage-rw-devices-list" class="pv-checklist"></div>
+        </div>
+
+        <label id="storage-rw-wipe-row" class="check-label">
+          <input id="storage-rw-wipe" type="checkbox">
+          <span>Wipe existing unused partition tables &amp; signatures before <code>pvcreate</code></span>
+        </label>
+
+        <div class="cards-grid cards-grid-2">
+          <div class="form-row">
+            <label for="storage-rw-raid-type" class="form-label">RAID Level / Layout</label>
+            <select id="storage-rw-raid-type" class="form-control">
+              <option value="raid5">RAID 5 — single parity (3+ disks)</option>
+              <option value="raid1">RAID 1 — mirrored (2+ disks)</option>
+              <option value="raid0">RAID 0 — dm-raid striped (2+ disks)</option>
+              <option value="raid0_meta">RAID 0 with metadata (2+ disks)</option>
+              <option value="striped">Striped — classic LVM striped (2+ disks)</option>
+              <option value="raid10">RAID 10 — striped mirrors (4+ disks)</option>
+              <option value="raid6">RAID 6 — dual parity (5+ disks)</option>
+              <option value="linear">Linear — concatenated (1+ disk)</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="storage-rw-stripe-kb" class="form-label">Stripe Size KiB (optional)</label>
+            <input id="storage-rw-stripe-kb" type="number" min="4" max="4096" step="4" class="form-control" placeholder="64 (default)">
+          </div>
+          <div id="storage-rw-mirrors-row" class="form-row" hidden>
+            <label for="storage-rw-mirrors" class="form-label">RAID 1 Mirror Copies (-m)</label>
+            <input id="storage-rw-mirrors" type="number" min="1" max="4" value="1" class="form-control">
+          </div>
+        </div>
+
+        <div id="storage-rw-capacity" class="alert alert-info storage-wizard-banner">
+          Select disks above to preview usable RAID capacity.
+        </div>
+        <div id="storage-rw-space-bar" class="disk-visual-bar bar-lg" hidden></div>
+        <div id="storage-rw-space-legend" class="disk-legend" hidden></div>
+
+        <div class="form-row">
+          <label for="storage-rw-layout" class="form-label">Volume Layout</label>
+          <select id="storage-rw-layout" class="form-control">
+            <option value="thinpool_master">RAID Thin Pool + Master LV (Recommended for iSCSI Game Clones)</option>
+            <option value="direct_lv">Direct RAID Thick LV (No Thin Pool — standalone formatted disk)</option>
+          </select>
+        </div>
+
+        <div id="storage-rw-pool-row" class="cards-grid cards-grid-3">
+          <div class="form-row">
+            <label for="storage-rw-pool-name" class="form-label">Thin Pool LV Name</label>
+            <input id="storage-rw-pool-name" type="text" class="form-control" value="thinpool_game" placeholder="thinpool_game">
+          </div>
+          <div class="form-row">
+            <label for="storage-rw-pool-size" class="form-label">Thin Pool Data Size</label>
+            <input id="storage-rw-pool-size" type="text" class="form-control" value="90%FREE" placeholder="90%FREE or 4T">
+          </div>
+          <div class="form-row">
+            <label for="storage-rw-meta-size" class="form-label">Pool Metadata Size</label>
+            <input id="storage-rw-meta-size" type="text" class="form-control" value="1G" placeholder="1G">
+          </div>
+        </div>
+
+        <div class="cards-grid cards-grid-2">
+          <div class="form-row">
+            <label for="storage-rw-lv-name" class="form-label">Target LV Name</label>
+            <input id="storage-rw-lv-name" type="text" class="form-control" value="lv_game_master" placeholder="lv_game_master">
+          </div>
+          <div class="form-row">
+            <label for="storage-rw-lv-size" class="form-label">LV Size (virtual for Thin LV)</label>
+            <input id="storage-rw-lv-size" type="text" class="form-control" value="2T" placeholder="2T or 90%FREE">
+          </div>
+        </div>
+
+        <div class="cards-grid cards-grid-2">
+          <div class="form-row">
+            <label for="storage-rw-fs" class="form-label">Partition Table &amp; Format</label>
+            <select id="storage-rw-fs" class="form-control">
+              <option value="gpt-ntfs">GPT Partition Table + NTFS (Quick Format)</option>
+              <option value="mbr-ntfs">MBR/DOS Partition Table + NTFS</option>
+              <option value="gpt-ext4">GPT Partition Table + ext4</option>
+              <option value="raw-ext4">Raw ext4 (no partition table)</option>
+              <option value="raw-ntfs">Raw NTFS (no partition table)</option>
+              <option value="none">None (leave LV unformatted)</option>
+            </select>
+          </div>
+          <div id="storage-rw-fs-label-row" class="form-row">
+            <label for="storage-rw-fs-label" class="form-label">Volume Label</label>
+            <input id="storage-rw-fs-label" type="text" class="form-control" value="Games" placeholder="Games">
+          </div>
+        </div>
+
+        <label id="storage-rw-init-dirs-row" class="check-label">
+          <input id="storage-rw-init-dirs" type="checkbox" checked>
+          <span>Create initial <code>SteamLibrary/</code> and <code>hoyo/</code> folders on formatted NTFS volume</span>
+        </label>
+        <label class="check-label">
+          <input id="storage-rw-update-env" type="checkbox" checked>
+          <span>Update <code>NAS_VG</code>, <code>NAS_THINPOOL_LV</code>, and <code>NAS_MASTER_LV</code> in <code>.env</code> automatically</span>
+        </label>
+
+        <!-- Spare VG Volumes Builder (Jellyfin, Torrents, Transcode, etc.) -->
+        <div class="plan-card">
+          <div class="plan-card-header">
+            <strong>Optional: Carve Out Spare LVs on Same VG (Jellyfin, Torrents, Transcoding)</strong>
+            <div class="preset-btn-row">
+              <button id="btn-storage-rw-add-jellyfin" type="button" class="btn btn-sm btn-secondary">+ Jellyfin Media</button>
+              <button id="btn-storage-rw-add-torrent" type="button" class="btn btn-sm btn-secondary">+ Torrents</button>
+              <button id="btn-storage-rw-add-transcode" type="button" class="btn btn-sm btn-secondary">+ Transcode</button>
+              <button id="btn-storage-rw-add-extra" type="button" class="btn btn-sm btn-ghost">+ Custom LV</button>
+            </div>
+          </div>
+          <div id="storage-rw-extras-list" class="plan-card-body"></div>
+        </div>
+
+        <!-- Optional SSD Cache inside Wizard -->
+        <div class="plan-card">
+          <label class="check-label">
+            <input id="storage-rw-cache-enable" type="checkbox">
+            <span><strong>Attach SSD / NVMe LVM Cache</strong> to the Thin Pool / LV during setup</span>
+          </label>
+          <div id="storage-rw-cache-fields" class="plan-card-body" hidden>
+            <div class="cards-grid cards-grid-2">
+              <div class="form-row">
+                <label for="storage-rw-cache-dev" class="form-label">Fast SSD / NVMe Disk or Unused Partition</label>
+                <select id="storage-rw-cache-dev" class="form-control"></select>
+              </div>
+              <div class="form-row">
+                <label for="storage-rw-cache-size" class="form-label">Cache Allocation Size</label>
+                <input id="storage-rw-cache-size" type="text" class="form-control" value="80%PVS" placeholder="80%PVS, 100%PVS, 120G">
+              </div>
+            </div>
+            <div class="cards-grid cards-grid-2">
+              <div class="form-row">
+                <label for="storage-rw-cache-type" class="form-label">Cache Engine</label>
+                <select id="storage-rw-cache-type" class="form-control">
+                  <option value="cache">dm-cache (recommended)</option>
+                  <option value="writecache">dm-writecache</option>
+                </select>
+              </div>
+              <div class="form-row">
+                <label for="storage-rw-cache-mode" class="form-label">Cache Mode</label>
+                <select id="storage-rw-cache-mode" class="form-control">
+                  <option value="writethrough">writethrough (safe default)</option>
+                  <option value="writeback">writeback</option>
+                </select>
+              </div>
+            </div>
+            <label class="check-label">
+              <input id="storage-rw-cache-wipe" type="checkbox">
+              <span>Wipe existing signatures on cache SSD/partition before <code>pvcreate</code></span>
+            </label>
+          </div>
+        </div>
+
+        <!-- Optional ext4 Steam Staging inside Wizard -->
+        <div class="plan-card">
+          <label class="check-label">
+            <input id="storage-rw-staging-enable" type="checkbox">
+            <span><strong>Provision &amp; Mount ext4 Steam Download Staging</strong> (<code>STEAM_DOWNLOAD_STAGING</code>)</span>
+          </label>
+          <div id="storage-rw-staging-fields" class="plan-card-body" hidden>
+            <div class="cards-grid cards-grid-2">
+              <div class="form-row">
+                <label for="storage-rw-staging-source" class="form-label">Staging Storage Source</label>
+                <select id="storage-rw-staging-source" class="form-control">
+                  <option value="vg_lv">Create ext4 LV on RAID / VG data array</option>
+                  <option value="vg_lv_ssd">Create ext4 LV on remaining space of Cache SSD PV (set Cache Size &lt; 100%PVS)</option>
+                  <option value="partition">Format &amp; mount unused SSD/HDD partition</option>
+                  <option value="existing_mount">Use existing Linux mount path</option>
+                </select>
+              </div>
+              <div class="form-row">
+                <label for="storage-rw-staging-mp" class="form-label">Staging Host Path / Mount Point</label>
+                <input id="storage-rw-staging-mp" type="text" class="form-control" value="/mnt/steam-staging" placeholder="/mnt/steam-staging">
+              </div>
+            </div>
+            <div id="storage-rw-staging-lv-row" class="cards-grid cards-grid-2">
+              <div class="form-row">
+                <label for="storage-rw-staging-lv" class="form-label">Staging LV Name</label>
+                <input id="storage-rw-staging-lv" type="text" class="form-control" value="lv_steam_staging" placeholder="lv_steam_staging">
+              </div>
+              <div class="form-row">
+                <label for="storage-rw-staging-size" class="form-label">Staging LV Size</label>
+                <input id="storage-rw-staging-size" type="text" class="form-control" value="120G" placeholder="120G">
+              </div>
+            </div>
+            <div id="storage-rw-staging-dev-row" class="form-row" hidden>
+              <label for="storage-rw-staging-dev" class="form-label">Unused Partition / Disk for ext4 Staging</label>
+              <select id="storage-rw-staging-dev" class="form-control"></select>
+            </div>
+          </div>
+        </div>
+
+        <div class="btn-row">
+          <button id="btn-storage-rw-preview" type="button" class="btn btn-sm btn-secondary">
+            Preview Commands (Dry Run)
+          </button>
+        </div>
+        <pre id="storage-rw-preview" class="cmd-preview-box" hidden></pre>
+        <p id="storage-rw-msg" class="validation-msg"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-storage-rw-cancel" type="button" class="btn btn-ghost">Cancel</button>
+        <button id="btn-storage-rw-ok" type="button" class="btn btn-primary">Create RAID LVM</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Delete LVM Volume Group Modal -->
+  <div id="storage-vg-delete-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="storage-vg-del-title" hidden>
+    <div class="modal-dialog modal-dialog-wide">
+      <div class="modal-header">
+        <h3 id="storage-vg-del-title">Delete LVM Volume Group</h3>
+      </div>
+      <div class="modal-body">
+        <p id="storage-vg-del-summary" class="helper-text"></p>
+        <label class="check-label">
+          <input id="storage-vg-del-force-lvs" type="checkbox" checked>
+          <span>Delete all Logical Volumes, thin clones &amp; Thin Pools inside this VG</span>
+        </label>
+        <label class="check-label">
+          <input id="storage-vg-del-unexport" type="checkbox" checked>
+          <span>Unexport active LIO/tgt iSCSI targets for LVs in this VG first</span>
+        </label>
+        <label class="check-label">
+          <input id="storage-vg-del-disconnect" type="checkbox">
+          <span>Disconnect active iSCSI client sessions if connected</span>
+        </label>
+        <label class="check-label">
+          <input id="storage-vg-del-unmount" type="checkbox" checked>
+          <span>Unmount non-system filesystems belonging to this VG before removal</span>
+        </label>
+        <label class="check-label">
+          <input id="storage-vg-del-wipe-pvs" type="checkbox" checked>
+          <span>Remove PV labels (<code>pvremove</code> + <code>wipefs -a</code>) so member disks return to Available</span>
+        </label>
+        <div class="btn-row">
+          <button id="btn-storage-vg-del-preview" type="button" class="btn btn-sm btn-secondary">
+            Preview Commands (Dry Run)
+          </button>
+        </div>
+        <pre id="storage-vg-del-preview" class="cmd-preview-box" hidden></pre>
+        <div class="danger-confirm-box">
+          <strong>Destructive operation:</strong> Deleting a Volume Group destroys all volumes and data inside it.
+          <div class="form-row">
+            <label for="storage-vg-del-confirm" class="form-label">Type the exact VG name (<code id="storage-vg-del-expected">-</code>) to enable deletion:</label>
+            <input id="storage-vg-del-confirm" type="text" class="form-control" autocomplete="off" placeholder="vg_raid0">
+          </div>
+        </div>
+        <p id="storage-vg-del-msg" class="validation-msg"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-storage-vg-del-cancel" type="button" class="btn btn-ghost">Cancel</button>
+        <button id="btn-storage-vg-del-ok" type="button" class="btn btn-danger" disabled>Delete Volume Group</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Delete LVM Logical Volume Modal -->
+  <div id="storage-lv-delete-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="storage-lv-del-title" hidden>
+    <div class="modal-dialog modal-dialog-wide">
+      <div class="modal-header">
+        <h3 id="storage-lv-del-title">Delete Logical Volume</h3>
+      </div>
+      <div class="modal-body">
+        <p id="storage-lv-del-summary" class="helper-text"></p>
+        <label class="check-label">
+          <input id="storage-lv-del-unexport" type="checkbox">
+          <span>Unexport active LIO/tgt iSCSI targets for this LV before deleting</span>
+        </label>
+        <label class="check-label">
+          <input id="storage-lv-del-disconnect" type="checkbox">
+          <span>Disconnect active iSCSI client sessions if connected</span>
+        </label>
+        <label id="storage-lv-del-force-configured-row" class="check-label" hidden>
+          <input id="storage-lv-del-force-configured" type="checkbox">
+          <span>Confirm deletion of active configured NAS volume (<code>.env</code> / clone config)</span>
+        </label>
+        <div class="btn-row">
+          <button id="btn-storage-lv-del-preview" type="button" class="btn btn-sm btn-secondary">
+            Preview Commands (Dry Run)
+          </button>
+        </div>
+        <pre id="storage-lv-del-preview" class="cmd-preview-box" hidden></pre>
+        <div class="danger-confirm-box">
+          <strong>Destructive operation:</strong> All data on this Logical Volume will be permanently erased.
+          <div class="form-row">
+            <label for="storage-lv-del-confirm" class="form-label">Type the exact volume (<code id="storage-lv-del-expected">-</code>) to enable deletion:</label>
+            <input id="storage-lv-del-confirm" type="text" class="form-control" autocomplete="off" placeholder="vg_raid0/lv_name">
+          </div>
+        </div>
+        <p id="storage-lv-del-msg" class="validation-msg"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-storage-lv-del-cancel" type="button" class="btn btn-ghost">Cancel</button>
+        <button id="btn-storage-lv-del-ok" type="button" class="btn btn-danger" disabled>Delete Logical Volume</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notifications -->
+  <div id="provision-master-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="provision-master-title" hidden>
+    <div class="modal-dialog modal-dialog-wide">
+      <div class="modal-header">
+        <h3 id="provision-master-title">Setup Master Volume LIO iSCSI Target</h3>
+      </div>
+      <div class="modal-body">
+        <p id="provision-master-summary" class="helper-text">
+          Create an LIO block backstore and iSCSI target for the master LV and save its metadata backup so you can toggle Host Maintenance / Windows VM iSCSI updates anytime.
+        </p>
+        <div class="cards-grid cards-grid-2">
+          <div class="form-row">
+            <label for="provision-master-iqn" class="form-label">Master Target IQN (RFC 3720)</label>
+            <input id="provision-master-iqn" type="text" class="form-control" placeholder="iqn.2026-01.lan.nas:lv_game_master">
+          </div>
+          <div class="form-row">
+            <label for="provision-master-backstore" class="form-label">LIO Block Backstore Name</label>
+            <input id="provision-master-backstore" type="text" class="form-control" placeholder="lv_game_master_bs">
+          </div>
+        </div>
+        <div class="cards-grid cards-grid-2">
+          <div class="form-row">
+            <label for="provision-master-portal-ip" class="form-label">Portal Listen IP</label>
+            <input id="provision-master-portal-ip" type="text" class="form-control" value="0.0.0.0">
+          </div>
+          <div class="form-row">
+            <label for="provision-master-portal-port" class="form-label">Portal Port</label>
+            <input id="provision-master-portal-port" type="number" class="form-control" value="3260" min="1" max="65535">
+          </div>
+        </div>
+        <div class="form-row">
+          <label for="provision-master-acl-mode" class="form-label">ACL Security Mode</label>
+          <select id="provision-master-acl-mode" class="form-control">
+            <option value="demo">Demo Mode (auto-allow VM/PC initiators)</option>
+            <option value="static">Static NodeACLs (restrict to specific Initiator IQNs)</option>
+          </select>
+        </div>
+        <div id="provision-master-initiators-row" class="form-row" hidden>
+          <label for="provision-master-initiators" class="form-label">Allowed Initiator IQNs (comma-separated)</label>
+          <input id="provision-master-initiators" type="text" class="form-control" placeholder="iqn.1991-05.com.microsoft:tiny10">
+        </div>
+        <label class="check-label">
+          <input id="provision-master-expose-now" type="checkbox">
+          <span>Keep master iSCSI target exposed immediately after saving (leave unchecked if hosting Steam/HoYo updates first)</span>
+        </label>
+        <p id="provision-master-msg" class="validation-msg"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-provision-master-cancel" type="button" class="btn btn-ghost">Cancel</button>
+        <button id="btn-provision-master-ok" type="button" class="btn btn-primary">Setup Master iSCSI</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Interactive Disk Partitioner Modal -->
+  <div id="storage-part-plan-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="storage-pp-title" hidden>
+    <div class="modal-dialog modal-dialog-wide">
+      <div class="modal-header">
+        <h3 id="storage-pp-title">Interactive Disk Partitioner (Whole Unused Disk)</h3>
+      </div>
+      <div class="modal-body">
+        <p class="helper-text">
+          Split a blank or unused disk into multiple partitions — for example an <code>LVM PV</code> partition plus a spare <code>ext4</code> data or Steam staging partition.
+        </p>
+        <div class="cards-grid cards-grid-2">
+          <div class="form-row">
+            <label for="storage-pp-device" class="form-label">Target Unused Whole Disk</label>
+            <select id="storage-pp-device" class="form-control"></select>
+          </div>
+          <div class="form-row">
+            <label for="storage-pp-table" class="form-label">Partition Table Type</label>
+            <select id="storage-pp-table" class="form-control">
+              <option value="gpt">GPT (GUID Partition Table — recommended)</option>
+              <option value="mbr">MBR / DOS (Legacy — max 4 partitions)</option>
+            </select>
+          </div>
+        </div>
+        <div id="storage-pp-bar" class="disk-visual-bar bar-lg"></div>
+        <div id="storage-pp-legend" class="disk-legend"></div>
+        <p id="storage-pp-summary" class="helper-text mt-sm"></p>
+        <div class="preset-btn-row">
+          <button id="btn-storage-pp-preset-lvm" type="button" class="btn btn-sm btn-secondary">Preset: 100% LVM PV</button>
+          <button id="btn-storage-pp-preset-split" type="button" class="btn btn-sm btn-secondary">Preset: LVM + ext4 Data</button>
+          <button id="btn-storage-pp-preset-ssd" type="button" class="btn btn-sm btn-secondary">Preset: SSD Cache PV + ext4 Staging</button>
+          <button id="btn-storage-pp-add-row" type="button" class="btn btn-sm btn-ghost">+ Add Partition Row</button>
+        </div>
+        <div id="storage-pp-rows" class="mt-md"></div>
+        <div class="btn-row">
+          <button id="btn-storage-pp-preview" type="button" class="btn btn-sm btn-secondary">Preview Commands (Dry Run)</button>
+        </div>
+        <pre id="storage-pp-preview" class="cmd-preview-box" hidden></pre>
+        <div class="danger-confirm-box">
+          <strong>Destructive operation:</strong> Applying a partition plan erases all data currently on the disk.
+          <div class="form-row">
+            <label for="storage-pp-confirm" class="form-label">Type the exact disk path (<code id="storage-pp-expected">-</code>) to enable:</label>
+            <input id="storage-pp-confirm" type="text" class="form-control" autocomplete="off" placeholder="/dev/sdX">
+          </div>
+        </div>
+        <p id="storage-pp-msg" class="validation-msg"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-storage-pp-cancel" type="button" class="btn btn-ghost">Cancel</button>
+        <button id="btn-storage-pp-ok" type="button" class="btn btn-danger" disabled>Apply Partition Plan</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Add Partition in Unallocated Free Space Modal (Safe for OS SSD Free Space) -->
+  <div id="storage-part-add-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="storage-pa-title" hidden>
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="storage-pa-title">Create Partition in Unallocated Free Space</h3>
+      </div>
+      <div class="modal-body">
+        <p id="storage-pa-summary" class="helper-text"></p>
+        <div class="form-row">
+          <label for="storage-pa-device" class="form-label">Target Disk</label>
+          <select id="storage-pa-device" class="form-control"></select>
+        </div>
+        <div class="cards-grid cards-grid-2">
+          <div class="form-row">
+            <label for="storage-pa-role" class="form-label">Initialize Partition As</label>
+            <select id="storage-pa-role" class="form-control">
+              <option value="lvm">LVM Physical Volume (Cache / VG member)</option>
+              <option value="ext4">ext4 Linux Filesystem (Staging / Media)</option>
+              <option value="ntfs">NTFS Volume</option>
+              <option value="empty">Empty Unformatted Partition</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="storage-pa-size" class="form-label">Size (blank = all remaining free space)</label>
+            <input id="storage-pa-size" type="text" class="form-control" placeholder="remaining (or e.g. 120G)">
+          </div>
+        </div>
+        <div class="form-row">
+          <label for="storage-pa-label" class="form-label">Volume Label (optional)</label>
+          <input id="storage-pa-label" type="text" class="form-control" placeholder="optional label">
+        </div>
+        <div class="btn-row">
+          <button id="btn-storage-pa-preview" type="button" class="btn btn-sm btn-secondary">Preview Commands (Dry Run)</button>
+        </div>
+        <pre id="storage-pa-preview" class="cmd-preview-box" hidden></pre>
+        <p id="storage-pa-msg" class="validation-msg"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-storage-pa-cancel" type="button" class="btn btn-ghost">Cancel</button>
+        <button id="btn-storage-pa-ok" type="button" class="btn btn-primary">Create Partition</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Setup ext4 Steam Download Staging Modal -->
+  <div id="storage-staging-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="storage-stg-title" hidden>
+    <div class="modal-dialog modal-dialog-wide">
+      <div class="modal-header">
+        <h3 id="storage-stg-title">Setup ext4 Steam Download Staging</h3>
+      </div>
+      <div class="modal-body">
+        <p class="helper-text">
+          <code>update_steam_library.py</code> routes SteamCMD's <code>downloading/</code> and <code>temp/</code> directories onto <code>STEAM_DOWNLOAD_STAGING</code> (a fast Linux <code>ext4</code> filesystem outside <code>NAS_MOUNT_DIR</code>) to eliminate NTFS case-folding stalls.
+        </p>
+        <div class="form-row">
+          <label for="storage-stg-source" class="form-label">Staging Storage Source</label>
+          <select id="storage-stg-source" class="form-control">
+            <option value="vg_lv">Create dedicated ext4 LV in Volume Group</option>
+            <option value="partition">Use / format an unused SSD or HDD partition (including OS SSD partition)</option>
+            <option value="existing_mount">Use an existing mounted Linux directory</option>
+          </select>
+        </div>
+        <div id="storage-stg-vg-row">
+          <div class="cards-grid cards-grid-3">
+            <div class="form-row">
+              <label for="storage-stg-vg" class="form-label">Volume Group</label>
+              <select id="storage-stg-vg" class="form-control"></select>
+            </div>
+            <div class="form-row">
+              <label for="storage-stg-lv" class="form-label">Staging LV Name</label>
+              <input id="storage-stg-lv" type="text" class="form-control" value="lv_steam_staging">
+            </div>
+            <div class="form-row">
+              <label for="storage-stg-size" class="form-label">LV Size</label>
+              <input id="storage-stg-size" type="text" class="form-control" value="120G" placeholder="120G">
+            </div>
+          </div>
+          <div class="cards-grid cards-grid-2">
+            <div class="form-row">
+              <label for="storage-stg-raid-type" class="form-label">LV Layout</label>
+              <select id="storage-stg-raid-type" class="form-control">
+                <option value="linear">linear (recommended — pin to SSD PV if available)</option>
+                <option value="striped">striped</option>
+                <option value="raid0">raid0</option>
+                <option value="raid1">raid1</option>
+                <option value="raid5">raid5</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <span class="form-label">Pin to specific PVs (optional — pick SSD PV if split)</span>
+              <div id="storage-stg-pvs-list" class="pv-checklist"></div>
+            </div>
+          </div>
+        </div>
+        <div id="storage-stg-part-row" hidden>
+          <div class="form-row">
+            <label for="storage-stg-device" class="form-label">Target Partition or Disk</label>
+            <select id="storage-stg-device" class="form-control"></select>
+          </div>
+          <label class="check-label">
+            <input id="storage-stg-format" type="checkbox" checked>
+            <span>Format device as <code>ext4</code> before mounting (uncheck only if already ext4)</span>
+          </label>
+        </div>
+        <div id="storage-stg-existing-row" hidden>
+          <div class="form-row">
+            <label for="storage-stg-existing-path" class="form-label">Existing Case-Sensitive Linux Directory</label>
+            <input id="storage-stg-existing-path" type="text" class="form-control" placeholder="/mnt/steam-staging">
+          </div>
+        </div>
+        <div id="storage-stg-mp-row" class="form-row">
+          <label for="storage-stg-mp" class="form-label">Host Mount Point</label>
+          <input id="storage-stg-mp" type="text" class="form-control" value="/mnt/steam-staging">
+        </div>
+        <label id="storage-stg-fstab-row" class="check-label">
+          <input id="storage-stg-fstab" type="checkbox" checked>
+          <span>Persist mount in <code>/etc/fstab</code> and save <code>STEAM_DOWNLOAD_STAGING</code> in <code>.env</code></span>
+        </label>
+        <div class="btn-row">
+          <button id="btn-storage-stg-preview" type="button" class="btn btn-sm btn-secondary">Preview Commands (Dry Run)</button>
+        </div>
+        <pre id="storage-stg-preview" class="cmd-preview-box" hidden></pre>
+        <p id="storage-stg-msg" class="validation-msg"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-storage-stg-cancel" type="button" class="btn btn-ghost">Cancel</button>
+        <button id="btn-storage-stg-ok" type="button" class="btn btn-primary">Setup Staging</button>
       </div>
     </div>
   </div>

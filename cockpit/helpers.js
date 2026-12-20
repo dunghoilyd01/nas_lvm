@@ -1290,6 +1290,473 @@
         return parts.join(" · ");
     }
 
+    const RAID_MIN_PVS = {
+        linear: 1,
+        striped: 2,
+        raid0: 2,
+        raid0_meta: 2,
+        raid1: 2,
+        raid5: 3,
+        raid6: 5,
+        raid10: 4,
+    };
+
+    function estimateRaidUsableBytes(raidType, diskSizesBytes) {
+        const norm = String(raidType || "linear").trim().toLowerCase();
+        const sizes = (Array.isArray(diskSizesBytes) ? diskSizesBytes : [])
+            .map((v) => Number(v))
+            .filter((n) => Number.isFinite(n) && n > 0);
+        const pvCount = sizes.length;
+        const rawBytes = sizes.reduce((sum, n) => sum + n, 0);
+
+        if (!Object.prototype.hasOwnProperty.call(RAID_MIN_PVS, norm)) {
+            return {
+                valid: false,
+                raidType: norm,
+                minPvs: 1,
+                pvCount,
+                rawBytes,
+                usableBytes: 0,
+                faultTolerance: 0,
+                note: `Unsupported RAID type '${norm}'.`,
+            };
+        }
+
+        const minPvs = RAID_MIN_PVS[norm];
+        if (pvCount < minPvs) {
+            return {
+                valid: false,
+                raidType: norm,
+                minPvs,
+                pvCount,
+                rawBytes,
+                usableBytes: 0,
+                faultTolerance: 0,
+                note: `${norm.toUpperCase()} requires at least ${minPvs} disk(s)/PV(s) (${pvCount} selected).`,
+            };
+        }
+
+        const minSize = Math.min(...sizes);
+        const maxSize = Math.max(...sizes);
+        let usableBytes = 0;
+        let faultTolerance = 0;
+        let note = "";
+
+        if (norm === "linear") {
+            usableBytes = rawBytes;
+            note = `Concatenates ${pvCount} disk(s) for maximum capacity (no redundancy).`;
+        } else if (norm === "striped" || norm === "raid0" || norm === "raid0_meta") {
+            usableBytes = minSize * pvCount;
+            note = `Striped across ${pvCount} disk(s) for maximum throughput (no redundancy).`;
+        } else if (norm === "raid1") {
+            usableBytes = minSize;
+            faultTolerance = pvCount - 1;
+            note = `2-way/N-way mirror across ${pvCount} disk(s) (tolerates ${faultTolerance} failure(s)).`;
+        } else if (norm === "raid5") {
+            usableBytes = minSize * (pvCount - 1);
+            faultTolerance = 1;
+            note = `RAID 5 single parity (${pvCount - 1} data + 1 parity; tolerates 1 disk failure).`;
+        } else if (norm === "raid6") {
+            usableBytes = minSize * (pvCount - 2);
+            faultTolerance = 2;
+            note = `RAID 6 dual parity (${pvCount - 2} data + 2 parity; tolerates 2 disk failures).`;
+        } else if (norm === "raid10") {
+            const pairs = Math.floor(pvCount / 2);
+            usableBytes = minSize * pairs;
+            faultTolerance = 1;
+            note = `RAID 10 (${pairs} mirrored pair(s); tolerates 1+ disk failure).`;
+        }
+
+        if (norm !== "linear" && maxSize > minSize) {
+            note += ` Mixed disk sizes cap LVM RAID stripes at ${formatBytes(minSize)}/disk.`;
+        }
+
+        return {
+            valid: true,
+            raidType: norm,
+            minPvs,
+            pvCount,
+            rawBytes,
+            usableBytes,
+            faultTolerance,
+            note,
+        };
+    }
+
+    const VM_QUIESCENT_STATES = new Set([
+        "STOPPED",
+        "NOT_FOUND",
+        "NOT_INSTALLED",
+        "NOT_CONFIGURED",
+    ]);
+
+    function isVmQuiescentState(vmState) {
+        const norm = String(vmState || "").trim().toUpperCase();
+        return VM_QUIESCENT_STATES.has(norm);
+    }
+
+    function formatStorageSize(bytes) {
+        if (bytes === null || bytes === undefined || bytes === "") {
+            return "-";
+        }
+        const n = Number(bytes);
+        if (!Number.isFinite(n) || n < 0) {
+            return "-";
+        }
+        if (n >= 1024 ** 4) {
+            return `${(n / (1024 ** 4)).toFixed(2)} TiB`;
+        }
+        return formatBytes(n);
+    }
+
+    const SIZE_PARSE_RE = /^\s*(\d+(?:\.\d+)?)\s*([bkmgtpe])?(?:i?b)?\s*$/i;
+    const PCT_PARSE_RE = /^\s*(\d{1,3}(?:\.\d+)?)\s*%(?:FREE|VG|PVS|ORIGIN)?\s*$/i;
+    const SIZE_MULT = {
+        b: 1,
+        k: 1024,
+        m: 1024 ** 2,
+        g: 1024 ** 3,
+        t: 1024 ** 4,
+        p: 1024 ** 5,
+        e: 1024 ** 6,
+    };
+
+    function parseSizeInputToBytes(raw, referenceBytes) {
+        const text = String(raw || "").trim();
+        if (!text) {
+            return null;
+        }
+        const lower = text.toLowerCase();
+        if (lower === "remaining" || lower === "max") {
+            const ref = Number(referenceBytes);
+            return Number.isFinite(ref) && ref > 0 ? Math.floor(ref) : null;
+        }
+        const pctMatch = PCT_PARSE_RE.exec(text);
+        if (pctMatch) {
+            const pct = Number(pctMatch[1]);
+            const ref = Number(referenceBytes);
+            if (!Number.isFinite(pct) || pct <= 0 || pct > 100 || !Number.isFinite(ref) || ref <= 0) {
+                return null;
+            }
+            return Math.floor((ref * pct) / 100);
+        }
+        const match = SIZE_PARSE_RE.exec(text);
+        if (!match) {
+            return null;
+        }
+        const num = Number(match[1]);
+        const unit = (match[2] || "b").toLowerCase();
+        const mult = SIZE_MULT[unit] || 1;
+        if (!Number.isFinite(num) || num <= 0) {
+            return null;
+        }
+        return Math.floor(num * mult);
+    }
+
+    function computeDiskPartitionPreview(totalBytes, partitions) {
+        const total = Math.max(0, Number(totalBytes) || 0);
+        const list = Array.isArray(partitions) ? partitions : [];
+        if (!list.length) {
+            return {
+                valid: false,
+                error: "Add at least one partition entry.",
+                totalBytes: total,
+                usedBytes: 0,
+                remainingBytes: total,
+                remainingPct: total > 0 ? 100 : 0,
+                segments: total > 0
+                    ? [{ kind: "free", isFree: true, role: "free", label: "Unallocated", bytes: total, pct: 100 }]
+                    : [],
+            };
+        }
+
+        let error = "";
+        let fixedBytes = 0;
+        const parsed = [];
+        for (let i = 0; i < list.length; i++) {
+            const item = list[i] || {};
+            const role = String(item.role || "lvm").trim().toLowerCase() || "lvm";
+            const label = String(item.label || item.partlabel || "").trim();
+            const rawSize = String(item.size || "").trim();
+            const isFill = !rawSize || ["remaining", "max", "100%", "100%free"].includes(rawSize.toLowerCase());
+            if (isFill) {
+                if (i < list.length - 1 && !error) {
+                    error = `Partition #${i + 1} uses remaining space; only the final partition may omit an explicit size.`;
+                }
+                parsed.push({ index: i + 1, role, label, bytes: 0, isFill: true, isFree: false });
+            } else {
+                const bytes = parseSizeInputToBytes(rawSize);
+                if (bytes === null || bytes < 16 * 1024 * 1024) {
+                    if (!error) {
+                        error = `Partition #${i + 1} size '${rawSize}' must be valid and at least 16 MiB (e.g. 200G, 512M).`;
+                    }
+                    parsed.push({ index: i + 1, role, label, bytes: 0, isFill: false, isFree: false });
+                } else {
+                    fixedBytes += bytes;
+                    parsed.push({ index: i + 1, role, label, bytes, isFill: false, isFree: false });
+                }
+            }
+        }
+
+        if (total > 0 && fixedBytes > total && !error) {
+            error = `Fixed partitions (${formatStorageSize(fixedBytes)}) exceed disk capacity (${formatStorageSize(total)}).`;
+        }
+
+        let usedBytes = fixedBytes;
+        const hasTailFill = parsed.some((p) => p.isFill);
+        if (hasTailFill) {
+            const tail = parsed.find((p) => p.isFill);
+            const fillBytes = total > 0 ? Math.max(0, total - fixedBytes) : 0;
+            tail.bytes = fillBytes;
+            usedBytes += fillBytes;
+        }
+
+        const remainingBytes = total > 0 ? Math.max(0, total - usedBytes) : 0;
+        const segments = parsed.map((seg) => ({
+            ...seg,
+            kind: "part",
+        }));
+        if (total > 0 && remainingBytes > 0) {
+            segments.push({
+                kind: "free",
+                isFree: true,
+                role: "free",
+                label: "Unallocated",
+                bytes: remainingBytes,
+            });
+        }
+
+        const denom = Math.max(total, usedBytes, 1);
+        for (const seg of segments) {
+            seg.pct = Math.max(0, (seg.bytes / denom) * 100);
+        }
+
+        return {
+            valid: !error && (total === 0 || fixedBytes <= total),
+            error,
+            totalBytes: total,
+            usedBytes,
+            remainingBytes,
+            remainingPct: total > 0 ? (remainingBytes / denom) * 100 : 0,
+            segments,
+        };
+    }
+
+    function _raidPhysicalMultiplier(raidType, pvCount, mirrors) {
+        const norm = String(raidType || "linear").trim().toLowerCase();
+        const n = Math.max(0, Number(pvCount) || 0);
+        if (norm === "raid1") {
+            const m = Math.max(1, Number(mirrors) || 1);
+            return n > 0 ? Math.min(n, m + 1) : (m + 1);
+        }
+        if (norm === "raid5") {
+            return n >= 3 ? n / (n - 1) : 1;
+        }
+        if (norm === "raid6") {
+            return n >= 5 ? n / (n - 2) : 1;
+        }
+        if (norm === "raid10") {
+            return 2;
+        }
+        return 1;
+    }
+
+    function computeNasSpacePlan(options) {
+        const opts = options || {};
+        const rawDisks = Array.isArray(opts.disks) ? opts.disks : [];
+        const diskSizes = rawDisks
+            .map((d) => {
+                if (typeof d === "number") {
+                    return d;
+                }
+                if (d && typeof d === "object") {
+                    return Number(d.size_bytes ?? d.pv_free_bytes ?? d.pv_size_bytes ?? d.size ?? 0);
+                }
+                return 0;
+            })
+            .filter((n) => Number.isFinite(n) && n > 0);
+
+        const raidType = String(opts.raidType || "raid5").trim().toLowerCase();
+        const mirrors = opts.mirrors !== undefined && opts.mirrors !== null ? Number(opts.mirrors) : 1;
+        const layout = String(opts.layout || "thinpool_master").trim().toLowerCase();
+        const raidInfo = estimateRaidUsableBytes(raidType, diskSizes);
+        const pvCount = raidInfo.pvCount;
+        const rawBytes = raidInfo.rawBytes;
+        const minSize = pvCount > 0 ? Math.min(...diskSizes) : 0;
+        const raidCapRawBytes = raidType === "linear" ? rawBytes : minSize * pvCount;
+        const primaryMult = _raidPhysicalMultiplier(raidType, pvCount, mirrors);
+
+        let usableArrayBytes = raidInfo.usableBytes;
+        if (raidType === "raid1" && raidInfo.valid) {
+            usableArrayBytes = minSize;
+        }
+
+        const warnings = [];
+        if (!raidInfo.valid) {
+            warnings.push(raidInfo.note);
+        } else if (raidType === "raid1" && (mirrors + 1) > pvCount) {
+            warnings.push(`RAID 1 with ${mirrors} extra mirror copy (-m ${mirrors}) requires at least ${mirrors + 1} PVs.`);
+        }
+
+        const isThinpool = layout === "thinpool_master";
+        const redundantMeta = isThinpool && ["raid1", "raid5", "raid6", "raid10"].includes(raidType) && pvCount >= 2;
+        const parsedMeta = isThinpool ? (parseSizeInputToBytes(opts.metaSize || "1G", rawBytes) || 0) : 0;
+        const metaRawBytes = isThinpool ? parsedMeta * (redundantMeta ? 2 : 1) : 0;
+
+        let primaryRawBytes = 0;
+        let primaryLogicalBytes = 0;
+        const primaryInput = String((isThinpool ? opts.poolSize : opts.lvSize) || "").trim();
+        const pctMatch = PCT_PARSE_RE.exec(primaryInput);
+        if (pctMatch) {
+            const pct = Number(pctMatch[1]);
+            const baseRaw = Math.max(0, (raidCapRawBytes > 0 ? raidCapRawBytes : rawBytes) - metaRawBytes);
+            primaryRawBytes = Math.floor((baseRaw * pct) / 100);
+            primaryLogicalBytes = Math.floor(primaryRawBytes / primaryMult);
+        } else {
+            const explicitLogical = parseSizeInputToBytes(primaryInput, usableArrayBytes) || 0;
+            primaryLogicalBytes = explicitLogical;
+            primaryRawBytes = Math.round(explicitLogical * primaryMult);
+        }
+
+        let usedRaw = metaRawBytes + primaryRawBytes;
+        const extraItems = [];
+        for (const rawEx of (Array.isArray(opts.extraVolumes) ? opts.extraVolumes : [])) {
+            if (!rawEx || !String(rawEx.lv_name || "").trim()) {
+                continue;
+            }
+            const exRaid = String(rawEx.raid_type || "linear").trim().toLowerCase();
+            const exMult = _raidPhysicalMultiplier(exRaid, pvCount, 1);
+            const remRaw = Math.max(0, rawBytes - usedRaw);
+            const exPctMatch = PCT_PARSE_RE.exec(String(rawEx.size || ""));
+            let exLogicalBytes = 0;
+            let exRawBytes = 0;
+            if (exPctMatch) {
+                const exPct = Number(exPctMatch[1]);
+                const availForEx = exRaid === "linear"
+                    ? remRaw
+                    : Math.max(0, raidCapRawBytes - usedRaw);
+                exRawBytes = Math.floor((availForEx * exPct) / 100);
+                exLogicalBytes = Math.floor(exRawBytes / exMult);
+            } else {
+                exLogicalBytes = parseSizeInputToBytes(rawEx.size, remRaw) || 0;
+                exRawBytes = Math.round(exLogicalBytes * exMult);
+            }
+            usedRaw += exRawBytes;
+            extraItems.push({
+                lv_name: String(rawEx.lv_name).trim(),
+                raid_type: exRaid,
+                logicalBytes: exLogicalBytes,
+                rawBytes: exRawBytes,
+                mount_point: String(rawEx.mount_point || "").trim(),
+            });
+        }
+
+        let stagingRawBytes = 0;
+        let stagingLogicalBytes = 0;
+        if (opts.stagingOnVg) {
+            const stRaid = String(opts.stagingRaidType || "linear").trim().toLowerCase();
+            const stMult = _raidPhysicalMultiplier(stRaid, pvCount, 1);
+            const remRaw = Math.max(0, rawBytes - usedRaw);
+            stagingLogicalBytes = parseSizeInputToBytes(opts.stagingSize || "120G", remRaw) || 0;
+            stagingRawBytes = Math.round(stagingLogicalBytes * stMult);
+            usedRaw += stagingRawBytes;
+        }
+
+        const remainingRawBytes = rawBytes > 0 ? Math.max(0, rawBytes - usedRaw) : 0;
+        const remainingUsableBytes = Math.floor(remainingRawBytes / primaryMult);
+        const overflow = rawBytes > 0 && usedRaw > rawBytes;
+        if (overflow) {
+            warnings.push(
+                `Allocated VG extents (${formatStorageSize(usedRaw)}) exceed selected PV raw capacity (${formatStorageSize(rawBytes)}).`
+            );
+        }
+        if (raidType !== "linear" && raidCapRawBytes > 0 && primaryRawBytes + metaRawBytes > raidCapRawBytes) {
+            warnings.push(
+                `Primary ${raidType.toUpperCase()} allocation exceeds symmetric stripe capacity (${formatStorageSize(raidCapRawBytes)}).`
+            );
+        }
+
+        const thinVirtualBytes = isThinpool
+            ? (parseSizeInputToBytes(opts.lvSize || "", primaryLogicalBytes) || 0)
+            : primaryLogicalBytes;
+        if (isThinpool && primaryLogicalBytes > 0 && thinVirtualBytes > primaryLogicalBytes) {
+            warnings.push(
+                `Note: Thin Master virtual size (${formatStorageSize(thinVirtualBytes)}) is thinly over-provisioned beyond Thin Pool data size (${formatStorageSize(primaryLogicalBytes)}).`
+            );
+        }
+
+        const denom = Math.max(rawBytes, usedRaw, 1);
+        const segments = [];
+        if (primaryRawBytes > 0) {
+            segments.push({
+                kind: "primary",
+                label: isThinpool ? "Thin Pool (Games)" : "Master LV (Games)",
+                rawBytes: primaryRawBytes,
+                logicalBytes: primaryLogicalBytes,
+                pct: (primaryRawBytes / denom) * 100,
+            });
+        }
+        if (metaRawBytes > 0) {
+            segments.push({
+                kind: "meta",
+                label: "Pool Metadata",
+                rawBytes: metaRawBytes,
+                logicalBytes: parsedMeta,
+                pct: (metaRawBytes / denom) * 100,
+            });
+        }
+        for (const ex of extraItems) {
+            if (ex.rawBytes > 0) {
+                segments.push({
+                    kind: "extra",
+                    label: ex.lv_name,
+                    rawBytes: ex.rawBytes,
+                    logicalBytes: ex.logicalBytes,
+                    pct: (ex.rawBytes / denom) * 100,
+                });
+            }
+        }
+        if (stagingRawBytes > 0) {
+            segments.push({
+                kind: "staging",
+                label: "ext4 Steam Staging",
+                rawBytes: stagingRawBytes,
+                logicalBytes: stagingLogicalBytes,
+                pct: (stagingRawBytes / denom) * 100,
+            });
+        }
+        if (remainingRawBytes > 0) {
+            segments.push({
+                kind: "free",
+                label: "Free VG Space",
+                rawBytes: remainingRawBytes,
+                logicalBytes: remainingUsableBytes,
+                pct: (remainingRawBytes / denom) * 100,
+            });
+        }
+
+        return {
+            valid: raidInfo.valid && !overflow,
+            raidInfo,
+            pvCount,
+            rawBytes,
+            usableArrayBytes,
+            metaRawBytes,
+            primaryLogicalBytes,
+            primaryRawBytes,
+            thinVirtualBytes,
+            extraItems,
+            stagingRawBytes,
+            stagingLogicalBytes,
+            usedRawBytes: usedRaw,
+            remainingRawBytes,
+            remainingUsableBytes,
+            overflow,
+            warnings,
+            segments,
+        };
+    }
+
     return {
         WATCHER_SLIDER_MIN_SEC,
         WATCHER_SLIDER_MAX_SEC,
@@ -1341,5 +1808,11 @@
         suggestCloneIqn,
         formatRaidBadgeLabel,
         formatCacheSummary,
+        estimateRaidUsableBytes,
+        isVmQuiescentState,
+        formatStorageSize,
+        parseSizeInputToBytes,
+        computeDiskPartitionPreview,
+        computeNasSpacePlan,
     };
 }));

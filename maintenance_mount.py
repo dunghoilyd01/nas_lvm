@@ -201,7 +201,7 @@ def _require_lv(cfg: MaintenanceConfig, lv: str, kind: str) -> nc.LvInfo:
         )
     if kind == MASTER_TARGET:
         vm_state = nc.get_incus_vm_state(cfg.vm_name, cfg.run_as_user)
-        if vm_state != "STOPPED":
+        if not nc.is_vm_quiescent_state(vm_state):
             raise MaintenanceMountError(
                 f"VM '{cfg.vm_name}' is {vm_state}; stop it before mounting "
                 f"{cfg.vg}/{cfg.master_lv} on the host."

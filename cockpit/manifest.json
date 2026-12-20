@@ -22,19 +22,7 @@
             "clone",
             "clones",
             "vm",
-            "tiny10"
-          ]
-        }
-      ]
-    },
-    "storage": {
-      "label": "NAS Disk Management",
-      "path": "storage.html",
-      "order": 66,
-      "keywords": [
-        {
-          "matches": [
-            "nas",
+            "tiny10",
             "disk",
             "disks",
             "storage",
@@ -46,7 +34,6 @@
             "raid",
             "cache",
             "mount",
-            "iscsi",
             "iqn"
           ]
         }

@@ -26,7 +26,9 @@ commands that would be executed without modifying the host.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import pwd
@@ -52,6 +54,24 @@ import update_all_games as uag
 GPT_GUID_MS_BASIC_DATA = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"
 GPT_GUID_LINUX_FS = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
 GPT_GUID_LINUX_LVM = "E6D6D379-F507-44C2-A23C-238F2A3DF928"
+
+PROTECTED_PARTTYPE_GUIDS: dict[str, str] = {
+    "C12A7328-F81F-11D2-BA4B-00A0C93EC93B": "EFI System Partition",
+    "21686148-6449-6E6F-744E-656564454649": "BIOS boot partition",
+    "BC13C2FF-59E6-4262-A352-B275FD6F7172": "Linux extended boot partition",
+    "E3C9E316-0B5C-4DB8-817D-F92DF00215AE": "Microsoft Reserved (MSR)",
+    "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC": "Windows Recovery Environment",
+    "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F": "Linux swap partition",
+}
+PROTECTED_MBR_PARTTYPES: dict[str, str] = {
+    "0x82": "Linux swap partition",
+    "82": "Linux swap partition",
+    "0xef": "EFI System Partition",
+    "ef": "EFI System Partition",
+    "0x27": "Windows Recovery Environment",
+    "27": "Windows Recovery Environment",
+}
+_MIN_FREE_GAP_BYTES = 16 * 1024 * 1024
 
 PROTECTED_SYSTEM_MOUNTS = frozenset(
     {
@@ -425,20 +445,34 @@ def detect_host_tools() -> dict[str, bool]:
         "sfdisk",
         "wipefs",
         "partprobe",
+        "partx",
         "kpartx",
         "pvs",
         "vgs",
         "lvs",
         "pvcreate",
+        "pvremove",
         "vgcreate",
+        "vgchange",
+        "vgremove",
+        "vgreduce",
         "lvcreate",
         "lvconvert",
+        "lvremove",
+        "lvchange",
         "mkfs.ext4",
         "mkfs.ntfs",
         "thin_check",
         "cache_check",
+        "targetcli",
+        "umount",
     )
-    return {name: bool(shutil.which(name)) for name in tools}
+    out = {name: bool(shutil.which(name)) for name in tools}
+    try:
+        out["rtslib_fb"] = importlib.util.find_spec("rtslib_fb") is not None
+    except Exception:
+        out["rtslib_fb"] = False
+    return out
 
 
 def _extract_node_mounts(node: Mapping[str, Any]) -> list[str]:
@@ -753,10 +787,236 @@ def query_lvs() -> list[dict[str, Any]]:
                 "metadata_percent": _parse_float_safe(item.get("metadata_percent")),
                 "cached": cache_info is not None,
                 "cache": cache_info,
+                "pool_cached": False,
+                "pool_cache": None,
+                "fstype": "",
+                "mountpoints": [],
                 "devices": ", ".join(item.get("_devices_list") or []),
             }
         )
+
+    pool_cache_map: dict[tuple[str, str], dict[str, Any]] = {
+        (lv["vg_name"], lv["lv_name"]): dict(lv["cache"])
+        for lv in visible
+        if lv.get("role") == "thin-pool" and lv.get("cached") and isinstance(lv.get("cache"), Mapping)
+    }
+    for lv in visible:
+        if lv.get("role") == "thin" and lv.get("pool_lv"):
+            pcache = pool_cache_map.get((lv["vg_name"], lv["pool_lv"]))
+            if pcache is not None:
+                lv["pool_cached"] = True
+                lv["pool_cache"] = dict(pcache)
+
     return visible
+
+
+def _protected_parttype_reason(parttype: str) -> str:
+    raw = (parttype or "").strip()
+    if not raw:
+        return ""
+    up = raw.upper()
+    if up in PROTECTED_PARTTYPE_GUIDS:
+        return f"Protected partition type ({PROTECTED_PARTTYPE_GUIDS[up]})"
+    lo = raw.lower()
+    if lo in PROTECTED_MBR_PARTTYPES:
+        return f"Protected partition type ({PROTECTED_MBR_PARTTYPES[lo]})"
+    return ""
+
+
+def _extract_part_number(name: str, raw_partn: Any) -> int | None:
+    parsed = _parse_int_safe(raw_partn)
+    if parsed is not None and parsed > 0:
+        return parsed
+    m = re.search(r"(\d+)$", (name or "").strip())
+    return int(m.group(1)) if m else None
+
+
+def inspect_disk_segments(disk: Mapping[str, Any]) -> dict[str, Any]:
+    """
+    Compute ordered partition and usable unallocated free-space segments for `disk`.
+
+    Uses `sfdisk -J` when available and valid; otherwise falls back cleanly to `lsblk`
+    partition sizes and disk capacity so mocked or uninitialized disks behave smoothly.
+    """
+    dname = str(disk.get("name") or "").strip()
+    total_bytes = max(0, int(disk.get("size_bytes") or 0))
+    pttype = str(disk.get("pttype") or "").strip().lower()
+    ro = bool(disk.get("readonly"))
+    partitions = [dict(p) for p in (disk.get("partitions") or []) if isinstance(p, Mapping)]
+
+    part_by_canon: dict[str, Mapping[str, Any]] = {}
+    for part in partitions:
+        for alias in nc.canonical_dev_identities(str(part.get("name") or "")):
+            part_by_canon[alias] = part
+
+    def _build_part_seg(
+        start_b: int,
+        size_b: int,
+        *,
+        name: str,
+        partn: int | None,
+        part_meta: Mapping[str, Any] | None,
+    ) -> dict[str, Any]:
+        meta = part_meta or {}
+        return {
+            "kind": "part",
+            "name": name,
+            "partn": partn,
+            "start_bytes": start_b,
+            "size_bytes": size_b,
+            "end_bytes": start_b + size_b,
+            "fstype": str(meta.get("fstype") or ""),
+            "label": str(meta.get("label") or ""),
+            "partlabel": str(meta.get("partlabel") or ""),
+            "parttype": str(meta.get("parttype") or ""),
+            "is_pv": bool(meta.get("is_pv")),
+            "vg_name": str(meta.get("vg_name") or ""),
+            "mounts": list(meta.get("mounts") or []),
+            "protected": bool(meta.get("protected")),
+            "in_use": bool(meta.get("in_use")),
+            "on_os_disk": bool(meta.get("on_os_disk")),
+        }
+
+    segments: list[dict[str, Any]] = []
+    sector_size = 512
+    used_sfdisk = False
+
+    if dname and total_bytes > 0 and shutil.which("sfdisk"):
+        res = nc.run_capture(["sfdisk", "-J", dname], timeout=15)
+        if res.returncode == 0 and res.stdout.strip():
+            try:
+                payload = json.loads(res.stdout)
+            except json.JSONDecodeError:
+                payload = None
+            pt = payload.get("partitiontable") if isinstance(payload, Mapping) else None
+            if isinstance(pt, Mapping):
+                used_sfdisk = True
+                pt_label = str(pt.get("label") or "").strip().lower()
+                if pt_label:
+                    pttype = pt_label
+                sector_size = _parse_int_safe(pt.get("sectorsize")) or 512
+                firstlba = _parse_int_safe(pt.get("firstlba"))
+                lastlba = _parse_int_safe(pt.get("lastlba"))
+                usable_start = (
+                    max(0, firstlba * sector_size)
+                    if firstlba is not None
+                    else min(total_bytes, 2048 * sector_size)
+                )
+                usable_end = (
+                    min(total_bytes, (lastlba + 1) * sector_size)
+                    if (lastlba is not None and (firstlba is None or lastlba >= firstlba))
+                    else total_bytes
+                )
+
+                raw_parts = pt.get("partitions")
+                part_segs: list[dict[str, Any]] = []
+                if isinstance(raw_parts, list):
+                    for idx, sp in enumerate(raw_parts, start=1):
+                        if not isinstance(sp, Mapping):
+                            continue
+                        start_sec = _parse_int_safe(sp.get("start"))
+                        size_sec = _parse_int_safe(sp.get("size"))
+                        if start_sec is None or size_sec is None or size_sec <= 0:
+                            continue
+                        sp_type = str(sp.get("type") or "").strip().lower()
+                        if pttype == "dos" and sp_type in {"5", "05", "f", "0f", "85"}:
+                            continue
+                        node = str(sp.get("node") or "").strip()
+                        matched_meta: Mapping[str, Any] | None = None
+                        if node:
+                            for alias in nc.canonical_dev_identities(node):
+                                if alias in part_by_canon:
+                                    matched_meta = part_by_canon[alias]
+                                    break
+                        pnum = _extract_part_number(node, matched_meta.get("partn") if matched_meta else idx)
+                        part_segs.append(
+                            _build_part_seg(
+                                start_sec * sector_size,
+                                size_sec * sector_size,
+                                name=node or str((matched_meta or {}).get("name") or ""),
+                                partn=pnum,
+                                part_meta=matched_meta,
+                            )
+                        )
+                part_segs.sort(key=lambda item: (item["start_bytes"], item["end_bytes"]))
+                cursor = usable_start
+                for pe in part_segs:
+                    if pe["start_bytes"] - cursor >= _MIN_FREE_GAP_BYTES:
+                        segments.append(
+                            {
+                                "kind": "free",
+                                "start_bytes": cursor,
+                                "size_bytes": pe["start_bytes"] - cursor,
+                                "end_bytes": pe["start_bytes"],
+                                "usable": True,
+                            }
+                        )
+                    segments.append(pe)
+                    cursor = max(cursor, pe["end_bytes"])
+                if usable_end - cursor >= _MIN_FREE_GAP_BYTES:
+                    segments.append(
+                        {
+                            "kind": "free",
+                            "start_bytes": cursor,
+                            "size_bytes": usable_end - cursor,
+                            "end_bytes": usable_end,
+                            "usable": True,
+                        }
+                    )
+
+    if not used_sfdisk and total_bytes > 0:
+        ordered_parts = sorted(
+            partitions,
+            key=lambda p: (
+                _extract_part_number(str(p.get("name") or ""), p.get("partn")) or 9999,
+                str(p.get("name") or ""),
+            ),
+        )
+        cursor = 0
+        for idx, p in enumerate(ordered_parts, start=1):
+            sz = max(0, int(p.get("size_bytes") or 0))
+            pname = str(p.get("name") or "").strip()
+            pnum = _extract_part_number(pname, p.get("partn")) or idx
+            segments.append(
+                _build_part_seg(cursor, sz, name=pname, partn=pnum, part_meta=p)
+            )
+            cursor += sz
+        if total_bytes - cursor >= _MIN_FREE_GAP_BYTES:
+            segments.append(
+                {
+                    "kind": "free",
+                    "start_bytes": cursor,
+                    "size_bytes": total_bytes - cursor,
+                    "end_bytes": total_bytes,
+                    "usable": True,
+                }
+            )
+
+    allocated_bytes = sum(int(s["size_bytes"]) for s in segments if s.get("kind") == "part")
+    free_segs = [s for s in segments if s.get("kind") == "free" and s.get("usable", True)]
+    unallocated_bytes = sum(int(s["size_bytes"]) for s in free_segs)
+    largest_free_bytes = max((int(s["size_bytes"]) for s in free_segs), default=0)
+
+    can_add = bool(not ro and largest_free_bytes >= _MIN_FREE_GAP_BYTES)
+    if pttype == "dos" and len(partitions) >= 4:
+        # Without an existing extended partition container, MBR supports at most 4 primary partitions.
+        has_logical = any(
+            (_extract_part_number(str(p.get("name") or ""), p.get("partn")) or 0) >= 5
+            for p in partitions
+        )
+        if not has_logical:
+            can_add = False
+
+    return {
+        "pttype": pttype,
+        "sector_size": sector_size,
+        "total_bytes": total_bytes,
+        "allocated_bytes": allocated_bytes,
+        "unallocated_bytes": unallocated_bytes,
+        "largest_free_bytes": largest_free_bytes,
+        "can_add_partition": can_add,
+        "segments": segments,
+    }
 
 
 def query_block_devices(pvs: Sequence[Mapping[str, Any]] | None = None) -> list[dict[str, Any]]:
@@ -771,7 +1031,7 @@ def query_block_devices(pvs: Sequence[Mapping[str, Any]] | None = None) -> list[
             "-o",
             (
                 "NAME,KNAME,PKNAME,TYPE,SIZE,MODEL,SERIAL,TRAN,ROTA,RM,RO,"
-                "FSTYPE,LABEL,UUID,PARTTYPE,PARTLABEL,MOUNTPOINT,MOUNTPOINTS"
+                "FSTYPE,LABEL,UUID,PARTTYPE,PARTLABEL,PARTN,PTTYPE,MOUNTPOINT,MOUNTPOINTS"
             ),
         ],
         timeout=30,
@@ -893,63 +1153,80 @@ def query_block_devices(pvs: Sequence[Mapping[str, Any]] | None = None) -> list[
             if cro:
                 c_reasons.append("Read-only")
 
+            ptype_str = str(child.get("parttype") or "").strip()
+            ptype_prot_reason = _protected_parttype_reason(ptype_str)
+            part_own_protected = bool(csub["system_mounts"]) or bool(ptype_prot_reason)
+            if ptype_prot_reason and not csub["system_mounts"]:
+                c_reasons.append(ptype_prot_reason)
+
             holders_names = [
                 str(gc.get("name") or "").strip()
                 for gc in (child.get("children") or [])
                 if isinstance(gc, Mapping) and gc.get("name")
             ]
 
+            part_num = _extract_part_number(cname, child.get("partn"))
             partitions.append(
                 {
                     "name": cname,
                     "kname": str(child.get("kname") or ""),
+                    "partn": part_num,
                     "size_bytes": _parse_int_safe(child.get("size")) or 0,
                     "fstype": str(child.get("fstype") or "").strip(),
                     "label": str(child.get("label") or "").strip(),
                     "partlabel": str(child.get("partlabel") or "").strip(),
-                    "parttype": str(child.get("parttype") or "").strip(),
+                    "parttype": ptype_str,
                     "uuid": str(child.get("uuid") or "").strip(),
                     "mounts": csub["mounts"],
                     "holders": holders_names,
                     "is_pv": cpv is not None,
                     "vg_name": str(cpv.get("vg_name") or "") if cpv else "",
                     "media": media,
-                    "protected": bool(csub["system_mounts"]) or is_system,
+                    "protected": part_own_protected,
+                    "on_os_disk": is_system,
                     "in_use": bool(c_reasons),
                     "reasons": c_reasons,
-                    "can_format": not bool(c_reasons) and not is_system,
-                    "can_pvcreate": not bool(c_reasons) and not is_system,
+                    "can_format": not bool(c_reasons) and not part_own_protected,
+                    "can_pvcreate": not bool(c_reasons) and not part_own_protected,
+                    "can_delete": not bool(c_reasons) and not part_own_protected,
                 }
             )
 
         disk_pv = disk_sub["pv"]
-        disks.append(
-            {
-                "name": dname,
-                "kname": str(raw_disk.get("kname") or ""),
-                "size_bytes": _parse_int_safe(raw_disk.get("size")) or 0,
-                "model": str(raw_disk.get("model") or "").strip(),
-                "serial": str(raw_disk.get("serial") or "").strip(),
-                "tran": str(raw_disk.get("tran") or "").strip(),
-                "media": media,
-                "rotational": media == "hdd",
-                "removable": _parse_bool_lsblk(raw_disk.get("rm")),
-                "readonly": ro,
-                "fstype": str(raw_disk.get("fstype") or "").strip(),
-                "label": str(raw_disk.get("label") or "").strip(),
-                "uuid": str(raw_disk.get("uuid") or "").strip(),
-                "mounts": disk_sub["mounts"],
-                "is_pv": disk_pv is not None,
-                "vg_name": str(disk_pv.get("vg_name") or "") if disk_pv else "",
-                "vgs": disk_sub["vgs"],
-                "protected": is_system,
-                "in_use": in_use,
-                "reasons": reasons,
-                "can_partition": not in_use and not is_system,
-                "can_pvcreate": not in_use and not is_system and len(partitions) == 0,
-                "partitions": partitions,
-            }
-        )
+        disk_entry: dict[str, Any] = {
+            "name": dname,
+            "kname": str(raw_disk.get("kname") or ""),
+            "size_bytes": _parse_int_safe(raw_disk.get("size")) or 0,
+            "model": str(raw_disk.get("model") or "").strip(),
+            "serial": str(raw_disk.get("serial") or "").strip(),
+            "tran": str(raw_disk.get("tran") or "").strip(),
+            "pttype": str(raw_disk.get("pttype") or "").strip().lower(),
+            "media": media,
+            "rotational": media == "hdd",
+            "removable": _parse_bool_lsblk(raw_disk.get("rm")),
+            "readonly": ro,
+            "fstype": str(raw_disk.get("fstype") or "").strip(),
+            "label": str(raw_disk.get("label") or "").strip(),
+            "uuid": str(raw_disk.get("uuid") or "").strip(),
+            "mounts": disk_sub["mounts"],
+            "is_pv": disk_pv is not None,
+            "vg_name": str(disk_pv.get("vg_name") or "") if disk_pv else "",
+            "vgs": disk_sub["vgs"],
+            "protected": is_system,
+            "in_use": in_use,
+            "reasons": reasons,
+            "can_partition": not in_use and not is_system,
+            "can_pvcreate": not in_use and not is_system and len(partitions) == 0,
+            "can_pvcreate_with_wipe": not in_use and not is_system,
+            "partitions": partitions,
+        }
+        seg_info = inspect_disk_segments(disk_entry)
+        disk_entry["pttype"] = seg_info["pttype"] or disk_entry["pttype"]
+        disk_entry["unallocated_bytes"] = seg_info["unallocated_bytes"]
+        disk_entry["largest_free_bytes"] = seg_info["largest_free_bytes"]
+        disk_entry["can_add_partition"] = seg_info["can_add_partition"]
+        disk_entry["segments"] = seg_info["segments"]
+        disks.append(disk_entry)
 
     return disks
 
@@ -1067,6 +1344,174 @@ def inspect_mount_path(
     }
 
 
+def _find_vg_mounts(
+    vg_name: str,
+    lvs: Sequence[Mapping[str, Any]],
+    pvs: Sequence[Mapping[str, Any]],
+    disks: Sequence[Mapping[str, Any]],
+    proc_mounts: Sequence[Mapping[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Inspect active host mounts (both OS/system and non-system) across all LVs and PVs in `vg_name`."""
+    mounts = list(proc_mounts) if proc_mounts is not None else parse_proc_mounts()
+    vg_lvs = [lv for lv in lvs if lv.get("vg_name") == vg_name]
+    vg_pvs = [pv for pv in pvs if pv.get("vg_name") == vg_name]
+
+    system_mounts: list[str] = []
+    non_system_mounts: list[tuple[str, str, str]] = []  # (dev, mountpoint, lv_dev_path)
+    seen_sys: set[str] = set()
+    seen_non_sys: set[tuple[str, str]] = set()
+
+    def _add_sys(mp: str) -> None:
+        if mp and mp not in seen_sys:
+            seen_sys.add(mp)
+            system_mounts.append(mp)
+
+    def _add_non_sys(dev: str, mp: str, lv_dev_path: str) -> None:
+        key = (dev, mp)
+        if mp and key not in seen_non_sys:
+            seen_non_sys.add(key)
+            non_system_mounts.append((dev, mp, lv_dev_path))
+
+    # Check protected PV disks/partitions (allow unused partitions on an OS disk)
+    protected_identities: set[str] = set()
+    for d in disks:
+        if d.get("protected"):
+            protected_identities |= nc.canonical_dev_identities(d["name"])
+        for part in d.get("partitions") or []:
+            if part.get("protected"):
+                protected_identities |= nc.canonical_dev_identities(part["name"])
+    for pv in vg_pvs:
+        if nc.canonical_dev_identities(pv["pv_name"]) & protected_identities:
+            _add_sys(f"OS/system disk ({pv['pv_name']})")
+
+    # Check mounted children and /proc/mounts for each LV in the VG
+    for lv in vg_lvs:
+        lv_dev = str(lv.get("dev_path") or f"/dev/{vg_name}/{lv['lv_name']}")
+        lv_ids = nc.clone_dev_identities(vg_name, lv["lv_name"])
+        for m_dev, m_mp in nc.find_mounted_children(lv_dev):
+            if _is_protected_mount(m_mp):
+                _add_sys(m_mp)
+            else:
+                _add_non_sys(m_dev, m_mp, lv_dev)
+        for entry in mounts:
+            m_dev = str(entry.get("device") or "")
+            m_mp = str(entry.get("mountpoint") or "")
+            if not m_dev or not m_mp or not m_dev.startswith("/dev/"):
+                continue
+            if nc.canonical_dev_identities(m_dev) & lv_ids:
+                if _is_protected_mount(m_mp):
+                    _add_sys(m_mp)
+                else:
+                    _add_non_sys(m_dev, m_mp, lv_dev)
+
+    return {
+        "system_mounts": system_mounts,
+        "non_system_mounts": non_system_mounts,
+    }
+
+
+_PSEUDO_FS_TYPES = frozenset(
+    {
+        "proc",
+        "sysfs",
+        "devtmpfs",
+        "devpts",
+        "tmpfs",
+        "cgroup",
+        "cgroup2",
+        "pstore",
+        "securityfs",
+        "debugfs",
+        "tracefs",
+        "configfs",
+        "fusectl",
+        "hugetlbfs",
+        "mqueue",
+        "binfmt_misc",
+        "autofs",
+        "efivarfs",
+        "bpf",
+        "ramfs",
+        "rpc_pipefs",
+        "nsfs",
+        "overlay",
+        "squashfs",
+    }
+)
+
+
+def collect_host_data_mounts(
+    proc_mounts: Sequence[Mapping[str, str]],
+    lvs: Sequence[Mapping[str, Any]],
+    *,
+    fstab_path: Path = Path("/etc/fstab"),
+    mount_dir_cfg: str = "",
+    staging_cfg: str = "",
+) -> list[dict[str, Any]]:
+    """Summarize mounted non-system host filesystems (media, torrents, Steam staging, master)."""
+    lv_by_canon: dict[str, Mapping[str, Any]] = {}
+    for lv in lvs:
+        for alias in nc.clone_dev_identities(str(lv.get("vg_name") or ""), str(lv.get("lv_name") or "")):
+            lv_by_canon[alias] = lv
+
+    norm_master = os.path.normpath(mount_dir_cfg) if mount_dir_cfg else ""
+    norm_staging = os.path.normpath(staging_cfg) if staging_cfg else ""
+
+    out: list[dict[str, Any]] = []
+    seen_mps: set[str] = set()
+    for entry in proc_mounts:
+        dev = str(entry.get("device") or "").strip()
+        mp = str(entry.get("mountpoint") or "").strip()
+        fs = str(entry.get("fstype") or "").strip()
+        fs_lower = fs.lower()
+        if not mp or not dev.startswith("/dev/") or fs_lower in _PSEUDO_FS_TYPES:
+            continue
+        if _is_protected_mount(mp) or any(
+            mp.startswith(p) for p in ("/dev/", "/proc/", "/sys/", "/run/", "/tmp/", "/home/", "/root/", "/opt/")
+        ):
+            continue
+        norm_mp = os.path.normpath(mp)
+        if norm_mp in seen_mps:
+            continue
+        seen_mps.add(norm_mp)
+
+        matched_lv: Mapping[str, Any] | None = None
+        for alias in nc.canonical_dev_identities(dev):
+            if alias in lv_by_canon:
+                matched_lv = lv_by_canon[alias]
+                break
+
+        total_b: int | None = None
+        free_b: int | None = None
+        used_b: int | None = None
+        try:
+            st = os.statvfs(norm_mp)
+            total_b = int(st.f_frsize * st.f_blocks)
+            free_b = int(st.f_frsize * st.f_bavail)
+            used_b = max(0, total_b - int(st.f_frsize * st.f_bfree))
+        except OSError:
+            pass
+
+        out.append(
+            {
+                "mountpoint": norm_mp,
+                "device": dev,
+                "fstype": fs,
+                "vg_name": str(matched_lv.get("vg_name") or "") if matched_lv else "",
+                "lv_name": str(matched_lv.get("lv_name") or "") if matched_lv else "",
+                "total_bytes": total_b,
+                "free_bytes": free_b,
+                "used_bytes": used_b,
+                "in_fstab": _is_mountpoint_in_fstab(Path(norm_mp), fstab_path=fstab_path),
+                "is_fast_case_sensitive": fs_lower in FAST_CASE_SENSITIVE_FS_TYPES,
+                "is_windows_fs": fs_lower in CASE_INSENSITIVE_OR_WINDOWS_FS_TYPES,
+                "is_staging": bool(norm_staging and norm_mp == norm_staging),
+                "is_master_mount": bool(norm_master and norm_mp == norm_master),
+            }
+        )
+    return out
+
+
 def collect_storage_inventory(
     *,
     env_file: Path | None = None,
@@ -1079,39 +1524,92 @@ def collect_storage_inventory(
     vgs = query_vgs()
     lvs = query_lvs()
     disks = query_block_devices(pvs=pvs)
+    proc_mounts = parse_proc_mounts()
+
+    # Enrich LVs with active mountpoints & fstype from /proc/mounts
+    for lv in lvs:
+        lv_ids = nc.clone_dev_identities(lv["vg_name"], lv["lv_name"])
+        lv_mps: list[str] = []
+        lv_fs = str(lv.get("fstype") or "")
+        for entry in proc_mounts:
+            m_dev = str(entry.get("device") or "")
+            m_mp = str(entry.get("mountpoint") or "")
+            if not m_dev.startswith("/dev/") or not m_mp:
+                continue
+            if nc.canonical_dev_identities(m_dev) & lv_ids:
+                if m_mp not in lv_mps:
+                    lv_mps.append(m_mp)
+                if not lv_fs and entry.get("fstype"):
+                    lv_fs = str(entry["fstype"])
+        lv["mountpoints"] = lv_mps
+        lv["fstype"] = lv_fs
 
     # Enrich PVs with media type (nvme/ssd/hdd) and model from lsblk
-    media_by_canon: dict[str, tuple[str, str]] = {}
+    media_by_canon: dict[str, tuple[str, str, bool]] = {}
     for d in disks:
         d_media = str(d.get("media") or "hdd")
         d_model = str(d.get("model") or "")
+        d_prot = bool(d.get("protected"))
         for alias in nc.canonical_dev_identities(d["name"]):
-            media_by_canon[alias] = (d_media, d_model)
+            media_by_canon[alias] = (d_media, d_model, d_prot)
         for part in d.get("partitions") or []:
+            p_prot = bool(part.get("protected"))
             for alias in nc.canonical_dev_identities(part["name"]):
-                media_by_canon[alias] = (d_media, d_model)
+                media_by_canon[alias] = (d_media, d_model, p_prot)
 
+    # Summarize PV media breakdown & OS protection per VG
+    pvs_by_vg: dict[str, list[dict[str, Any]]] = {}
     for pv in pvs:
         pv_media = "unknown"
         pv_model = ""
+        pv_disk_prot = False
         for alias in nc.canonical_dev_identities(pv["pv_name"]):
             if alias in media_by_canon:
-                pv_media, pv_model = media_by_canon[alias]
+                pv_media, pv_model, pv_disk_prot = media_by_canon[alias]
                 break
         pv["media"] = pv_media
         pv["is_fast"] = pv_media in {"nvme", "ssd"}
         pv["model"] = pv_model
-
-    # Summarize PV media breakdown per VG
-    pvs_by_vg: dict[str, list[dict[str, Any]]] = {}
-    for pv in pvs:
+        pv["_disk_protected"] = pv_disk_prot
         if pv.get("vg_name"):
             pvs_by_vg.setdefault(pv["vg_name"], []).append(pv)
+
+    vg_by_name: dict[str, dict[str, Any]] = {}
     for vg in vgs:
         vg_pvs = pvs_by_vg.get(vg["vg_name"], [])
         vg["fast_pv_count"] = sum(1 for item in vg_pvs if item.get("is_fast"))
         vg["hdd_pv_count"] = sum(1 for item in vg_pvs if item.get("media") == "hdd")
         vg["pv_names"] = [item["pv_name"] for item in vg_pvs]
+        mount_info = _find_vg_mounts(
+            vg["vg_name"], lvs, pvs, disks, proc_mounts=proc_mounts
+        )
+        vg["system_mounts"] = mount_info["system_mounts"]
+        vg["has_system_mounts"] = bool(mount_info["system_mounts"])
+        vg["protected"] = bool(mount_info["system_mounts"])
+        vg_by_name[vg["vg_name"]] = vg
+
+    for pv in pvs:
+        pv_vg = str(pv.get("vg_name") or "").strip()
+        vg_entry = vg_by_name.get(pv_vg) if pv_vg else None
+        pv_prot = bool(pv.pop("_disk_protected", False)) or bool(vg_entry and vg_entry.get("protected"))
+        pv["protected"] = pv_prot
+        pv_used = int(pv.get("pv_used_bytes") or 0)
+        vg_pv_count = int(vg_entry.get("pv_count") or 0) if vg_entry else 0
+        if pv_prot:
+            pv["can_remove"] = False
+            pv["remove_reason"] = "Contains OS/system mounts"
+        elif not pv_vg:
+            pv["can_remove"] = True
+            pv["remove_reason"] = ""
+        elif pv_used > 0:
+            pv["can_remove"] = False
+            pv["remove_reason"] = "PV has allocated extents (delete LVs or Delete VG instead)"
+        elif vg_pv_count <= 1:
+            pv["can_remove"] = False
+            pv["remove_reason"] = "Only PV in VG (use Delete VG instead)"
+        else:
+            pv["can_remove"] = True
+            pv["remove_reason"] = ""
 
     target_env = nc.get_dotenv_path(env_file)
     dotenv_vals = nc.parse_env_file(target_env) if target_env else {}
@@ -1138,7 +1636,6 @@ def collect_storage_inventory(
     else:
         clones_cfg = list(nc.resolve_default_clones(env_file=env_file))
 
-    proc_mounts = parse_proc_mounts()
     master_mount_info = inspect_mount_path(
         mount_dir_cfg, proc_mounts=proc_mounts, fstab_path=fstab_path
     )
@@ -1163,6 +1660,14 @@ def collect_storage_inventory(
                 f"({free_b / (1024**3):.1f} GiB available)."
             )
 
+    host_mounts = collect_host_data_mounts(
+        proc_mounts,
+        lvs,
+        fstab_path=fstab_path,
+        mount_dir_cfg=mount_dir_cfg,
+        staging_cfg=staging_cfg,
+    )
+
     return {
         "tools": tools,
         "supported_raid_types": [
@@ -1172,6 +1677,7 @@ def collect_storage_inventory(
         "pvs": pvs,
         "vgs": vgs,
         "lvs": lvs,
+        "host_mounts": host_mounts,
         "paths": {
             "env_file": str(target_env) if target_env else "",
             "env_file_exists": bool(target_env and target_env.is_file()),
@@ -1233,11 +1739,11 @@ def verify_device_safe_for_destructive_op(
 
         for part in d.get("partitions") or []:
             if target_ids & nc.canonical_dev_identities(part["name"]):
-                if part.get("protected") or d.get("protected"):
+                if part.get("protected"):
                     raise StorageError(
                         "PROTECTED_DEVICE",
-                        f"Refusing destructive operation on partition {part['name']} on protected disk {d['name']}.",
-                        "; ".join(part.get("reasons") or d.get("reasons") or []),
+                        f"Refusing destructive operation on protected partition {part['name']}.",
+                        "; ".join(part.get("reasons") or []),
                     )
                 if part.get("in_use"):
                     raise StorageError(
@@ -1285,11 +1791,47 @@ def verify_device_safe_for_destructive_op(
 # ---------------------------------------------------------------------------
 
 
-def _first_partition_for_disk(disk_dev: str) -> str:
-    """Predict `/dev/sdX1` vs `/dev/nvme0n1p1` / `/dev/mmcblk0p1` partition node."""
+def _partition_node_for_number(disk_dev: str, partn: int) -> str:
+    """Predict `/dev/sdX<N>` vs `/dev/nvme0n1p<N>` / `/dev/mmcblk0p<N>` partition node."""
     base = Path(disk_dev).name
     sep = "p" if base and base[-1].isdigit() else ""
-    return f"{disk_dev}{sep}1"
+    return f"{disk_dev}{sep}{partn}"
+
+
+def _first_partition_for_disk(disk_dev: str) -> str:
+    """Predict `/dev/sdX1` vs `/dev/nvme0n1p1` / `/dev/mmcblk0p1` partition node."""
+    return _partition_node_for_number(disk_dev, 1)
+
+
+def _notify_kernel_partition_table(disk_dev: str) -> None:
+    """Ask kernel to re-read partition table, tolerating EBUSY when sibling partitions are mounted."""
+    if shutil.which("partx"):
+        res = nc.run_capture(["partx", "-u", disk_dev], timeout=30)
+        if res.returncode == 0:
+            nc.udev_settle()
+            return
+    if shutil.which("partprobe"):
+        nc.run_capture(["partprobe", disk_dev], timeout=30)
+    nc.udev_settle()
+
+
+def _parse_size_to_bytes(raw: str) -> int | None:
+    """Parse human storage size (`500G`, `1.5TiB`, `512M`) using binary 1024 units."""
+    m = _SIZE_BYTES_RE.match((raw or "").strip())
+    if not m:
+        return None
+    val = float(m.group(1))
+    unit = (m.group(2) or "B").upper()
+    mult_map = {
+        "B": 1,
+        "K": 1024,
+        "M": 1024**2,
+        "G": 1024**3,
+        "T": 1024**4,
+        "P": 1024**5,
+        "E": 1024**6,
+    }
+    return int(val * mult_map[unit])
 
 
 def _discover_first_partition_node(disk_dev: str) -> str:
@@ -1319,14 +1861,26 @@ def partition_and_format_device(
     Create a partition scheme and/or format `device` safely.
 
     Supported `scheme` presets:
-      - `'gpt-ntfs'` : GPT table + 1 MiB-aligned Microsoft Basic Data partition + `mkfs.ntfs -Q`
-                       (works on both physical disks and LVM LVs via `kpartx`!).
-      - `'gpt-ext4'` : GPT table + 1 MiB-aligned Linux filesystem partition + `mkfs.ext4 -F`.
-      - `'gpt-lvm'`  : GPT table + 1 MiB-aligned Linux LVM partition + `pvcreate -y`.
-      - `'raw-ntfs'` : Direct `mkfs.ntfs -Q` on an existing partition or LV (no partition table).
-      - `'raw-ext4'` : Direct `mkfs.ext4 -F` on an existing partition or LV (no partition table).
+      - `'gpt-ntfs'`  : GPT table + 1 MiB-aligned Microsoft Basic Data partition + `mkfs.ntfs -Q`
+                        (works on both physical disks and LVM LVs via `kpartx`!).
+      - `'gpt-ext4'`  : GPT table + 1 MiB-aligned Linux filesystem partition + `mkfs.ext4 -F`.
+      - `'gpt-lvm'`   : GPT table + 1 MiB-aligned Linux LVM partition + `pvcreate -y`.
+      - `'gpt-empty'` : GPT empty partition table only (no partition or filesystem).
+      - `'mbr-ntfs'`  : MBR/DOS table + primary NTFS partition (type 7) + `mkfs.ntfs -Q`.
+      - `'mbr-ext4'`  : MBR/DOS table + primary Linux partition (type 83) + `mkfs.ext4 -F`.
+      - `'raw-ntfs'`  : Direct `mkfs.ntfs -Q` on an existing partition or LV (no partition table).
+      - `'raw-ext4'`  : Direct `mkfs.ext4 -F` on an existing partition or LV (no partition table).
     """
-    valid_schemes = ("gpt-ntfs", "gpt-ext4", "gpt-lvm", "raw-ntfs", "raw-ext4")
+    valid_schemes = (
+        "gpt-ntfs",
+        "gpt-ext4",
+        "gpt-lvm",
+        "gpt-empty",
+        "mbr-ntfs",
+        "mbr-ext4",
+        "raw-ntfs",
+        "raw-ext4",
+    )
     norm_scheme = (scheme or "").strip().lower()
     if norm_scheme not in valid_schemes:
         raise StorageError(
@@ -1341,20 +1895,23 @@ def partition_and_format_device(
     dev_path = target["device"]
     fs_label = validate_fs_label(label)
 
-    if norm_scheme.startswith("gpt-") and kind == "part":
+    is_table_scheme = norm_scheme.startswith(("gpt-", "mbr-"))
+    has_partition = norm_scheme in {"gpt-ntfs", "gpt-ext4", "gpt-lvm", "mbr-ntfs", "mbr-ext4"}
+
+    if is_table_scheme and kind == "part":
         raise StorageError(
             "VALIDATION_ERROR",
-            f"Cannot write a nested GPT partition table onto partition {dev_path}; use 'raw-ntfs' or 'raw-ext4', or select the whole disk.",
+            f"Cannot write a nested partition table onto partition {dev_path}; use 'raw-ntfs' or 'raw-ext4', or select the whole disk.",
         )
 
-    needs_ntfs = norm_scheme in {"gpt-ntfs", "raw-ntfs"}
-    needs_ext4 = norm_scheme in {"gpt-ext4", "raw-ext4"}
+    needs_ntfs = norm_scheme in {"gpt-ntfs", "mbr-ntfs", "raw-ntfs"}
+    needs_ext4 = norm_scheme in {"gpt-ext4", "mbr-ext4", "raw-ext4"}
     needs_lvm = norm_scheme == "gpt-lvm"
 
     if not dry_run:
-        if norm_scheme.startswith("gpt-"):
+        if is_table_scheme:
             _require_tool("sfdisk", "fdisk")
-            if kind == "lv":
+            if has_partition and kind == "lv":
                 _require_tool("kpartx", "kpartx")
         if needs_ntfs:
             _require_tool("mkfs.ntfs", "ntfs-3g")
@@ -1364,6 +1921,11 @@ def partition_and_format_device(
             _require_tool("pvcreate", "lvm2")
 
     commands: list[str] = []
+    child_parts = [
+        str(p.get("name") or "")
+        for p in (target["info"].get("partitions") or [])
+        if kind == "disk" and p.get("name")
+    ]
     sfdisk_script = ""
     if norm_scheme == "gpt-ntfs":
         sfdisk_script = f"label: gpt\nstart=2048, type={GPT_GUID_MS_BASIC_DATA}\n"
@@ -1371,23 +1933,37 @@ def partition_and_format_device(
         sfdisk_script = f"label: gpt\nstart=2048, type={GPT_GUID_LINUX_FS}\n"
     elif norm_scheme == "gpt-lvm":
         sfdisk_script = f"label: gpt\nstart=2048, type={GPT_GUID_LINUX_LVM}\n"
+    elif norm_scheme == "gpt-empty":
+        sfdisk_script = "label: gpt\n"
+    elif norm_scheme == "mbr-ntfs":
+        sfdisk_script = "label: dos\nstart=2048, type=7\n"
+    elif norm_scheme == "mbr-ext4":
+        sfdisk_script = "label: dos\nstart=2048, type=83\n"
 
     if shutil.which("wipefs") or dry_run:
+        if is_table_scheme and child_parts:
+            for cp in child_parts:
+                commands.append(format_cmd(["wipefs", "-a", cp]))
         commands.append(format_cmd(["wipefs", "-a", dev_path]))
 
-    if norm_scheme.startswith("gpt-"):
-        part_guid = sfdisk_script.splitlines()[1]
+    if is_table_scheme:
+        escaped_script = sfdisk_script.replace("\n", "\\n")
         commands.append(
-            f"printf 'label: gpt\\n{part_guid}\\n' | {format_cmd(['sfdisk', '--wipe', 'always', dev_path])}"
+            f"printf '{escaped_script}' | {format_cmd(['sfdisk', '--wipe', 'always', dev_path])}"
         )
-        if kind == "lv":
-            vg_name = target["info"]["vg_name"]
-            lv_name = target["info"]["lv_name"]
-            part_dev_preview = f"{nc.lv_mapper_path(vg_name, lv_name)}p1"
-            commands.append(format_cmd(["kpartx", "-avs", dev_path]))
+        if has_partition:
+            if kind == "lv":
+                vg_name = target["info"]["vg_name"]
+                lv_name = target["info"]["lv_name"]
+                part_dev_preview = f"{nc.lv_mapper_path(vg_name, lv_name)}p1"
+                commands.append(format_cmd(["kpartx", "-avs", dev_path]))
+            else:
+                part_dev_preview = _first_partition_for_disk(dev_path)
+                if shutil.which("partprobe") or dry_run:
+                    commands.append(format_cmd(["partprobe", dev_path]))
         else:
-            part_dev_preview = _first_partition_for_disk(dev_path)
-            if shutil.which("partprobe") or dry_run:
+            part_dev_preview = dev_path
+            if kind == "disk" and (shutil.which("partprobe") or dry_run):
                 commands.append(format_cmd(["partprobe", dev_path]))
     else:
         part_dev_preview = dev_path
@@ -1411,7 +1987,7 @@ def partition_and_format_device(
     elif needs_lvm:
         commands.append(format_cmd(["pvcreate", "-y", part_dev_preview]))
 
-    if norm_scheme.startswith("gpt-") and kind == "lv":
+    if has_partition and kind == "lv":
         commands.append(format_cmd(["kpartx", "-dvs", dev_path]))
 
     if dry_run:
@@ -1427,40 +2003,48 @@ def partition_and_format_device(
 
     # Execute destructive sequence safely
     if shutil.which("wipefs"):
+        if is_table_scheme and child_parts:
+            for cp in child_parts:
+                nc.run_capture(["wipefs", "-a", cp], timeout=30)
         _run_checked(["wipefs", "-a", dev_path], error_code="WIPEFS_FAILED")
 
     kpartx_mapped = False
     formatted_dev = dev_path
     try:
-        if norm_scheme.startswith("gpt-"):
+        if is_table_scheme:
             _run_checked(
                 ["sfdisk", "--wipe", "always", dev_path],
                 stdin_text=sfdisk_script,
                 error_code="PARTITION_FAILED",
             )
             nc.udev_settle()
-            if kind == "lv":
-                kp_res = _run_checked(["kpartx", "-avs", dev_path], error_code="KPARTX_FAILED")
-                kpartx_mapped = True
-                nc.udev_settle()
-                mapped_parts = uag.parse_kpartx_output(kp_res.stdout)
-                if not mapped_parts:
-                    vg_name = target["info"]["vg_name"]
-                    lv_name = target["info"]["lv_name"]
-                    candidate = f"{nc.lv_mapper_path(vg_name, lv_name)}p1"
-                    if Path(candidate).exists():
-                        mapped_parts = [candidate]
-                if not mapped_parts:
-                    raise StorageError(
-                        "KPARTX_FAILED",
-                        f"kpartx did not expose a partition mapping for {dev_path}.",
-                    )
-                formatted_dev = mapped_parts[0]
-            else:
+            if has_partition:
+                if kind == "lv":
+                    kp_res = _run_checked(["kpartx", "-avs", dev_path], error_code="KPARTX_FAILED")
+                    kpartx_mapped = True
+                    nc.udev_settle()
+                    mapped_parts = uag.parse_kpartx_output(kp_res.stdout)
+                    if not mapped_parts:
+                        vg_name = target["info"]["vg_name"]
+                        lv_name = target["info"]["lv_name"]
+                        candidate = f"{nc.lv_mapper_path(vg_name, lv_name)}p1"
+                        if Path(candidate).exists():
+                            mapped_parts = [candidate]
+                    if not mapped_parts:
+                        raise StorageError(
+                            "KPARTX_FAILED",
+                            f"kpartx did not expose a partition mapping for {dev_path}.",
+                        )
+                    formatted_dev = mapped_parts[0]
+                else:
+                    if shutil.which("partprobe"):
+                        nc.run_capture(["partprobe", dev_path], timeout=30)
+                    nc.udev_settle()
+                    formatted_dev = _discover_first_partition_node(dev_path)
+            elif kind == "disk":
                 if shutil.which("partprobe"):
                     nc.run_capture(["partprobe", dev_path], timeout=30)
                 nc.udev_settle()
-                formatted_dev = _discover_first_partition_node(dev_path)
 
         if needs_ntfs:
             mkfs_cmd = ["mkfs.ntfs", "-Q", "-F"]
@@ -1497,6 +2081,537 @@ def partition_and_format_device(
         "formatted_device": formatted_dev,
         "commands": commands,
         "detail": f"Configured {dev_path} with {norm_scheme} ({formatted_dev}).",
+    }
+
+
+def _resolve_partition_role_spec(
+    role: str, table_type: str, partlabel: str = ""
+) -> tuple[str, str]:
+    norm_role = (role or "").strip().lower()
+    if norm_role == "lvm_pv":
+        norm_role = "lvm"
+    if norm_role not in {"lvm", "ext4", "ntfs", "empty"}:
+        raise StorageError(
+            "VALIDATION_ERROR",
+            f"Unsupported partition role {role!r} (expected 'lvm', 'ext4', 'ntfs', or 'empty').",
+        )
+    if table_type == "gpt":
+        type_map = {
+            "lvm": GPT_GUID_LINUX_LVM,
+            "ext4": GPT_GUID_LINUX_FS,
+            "ntfs": GPT_GUID_MS_BASIC_DATA,
+            "empty": GPT_GUID_LINUX_FS,
+        }
+        line_suffix = f"type={type_map[norm_role]}"
+        clean_pl = validate_fs_label(partlabel) if partlabel else ""
+        if clean_pl:
+            line_suffix += f', name="{clean_pl}"'
+        return norm_role, line_suffix
+    mbr_map = {"lvm": "8e", "ext4": "83", "ntfs": "7", "empty": "83"}
+    return norm_role, f"type={mbr_map[norm_role]}"
+
+
+def apply_disk_partition_plan(
+    device: str,
+    *,
+    table_type: str = "gpt",
+    partitions: Sequence[Mapping[str, Any]] = (),
+    dry_run: bool = False,
+    disks: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """
+    Create a custom multi-partition layout on a blank/unused whole physical disk (`sfdisk`)
+    and initialize each partition according to its role (`lvm`, `ext4`, `ntfs`, or `empty`).
+    """
+    eff_table = (table_type or "gpt").strip().lower()
+    if eff_table == "mbr":
+        eff_table = "dos"
+    if eff_table not in {"gpt", "dos"}:
+        raise StorageError(
+            "VALIDATION_ERROR",
+            f"Unsupported partition table type {table_type!r} (expected 'gpt' or 'mbr').",
+        )
+
+    target = verify_device_safe_for_destructive_op(
+        device, allow_lvm_lv=False, disks=disks
+    )
+    if target["kind"] != "disk":
+        raise StorageError(
+            "VALIDATION_ERROR",
+            f"Multi-partition layout requires a whole physical disk (got partition {target['device']}).",
+        )
+    dev_path = target["device"]
+    disk_info = target["info"]
+    total_bytes = int(disk_info.get("size_bytes") or 0)
+
+    specs = [dict(p) for p in partitions if isinstance(p, Mapping)]
+    if not specs:
+        raise StorageError(
+            "VALIDATION_ERROR",
+            "Specify at least one partition entry in the disk partition plan.",
+        )
+    max_parts = 4 if eff_table == "dos" else 16
+    if len(specs) > max_parts:
+        raise StorageError(
+            "VALIDATION_ERROR",
+            f"{eff_table.upper()} plan supports at most {max_parts} partitions (requested {len(specs)}).",
+        )
+
+    normalized_specs: list[dict[str, Any]] = []
+    fixed_bytes_total = 0
+    for idx, spec in enumerate(specs, start=1):
+        raw_role = str(spec.get("role") or "lvm")
+        raw_partlabel = str(spec.get("partlabel") or "")
+        norm_role, type_clause = _resolve_partition_role_spec(raw_role, eff_table, raw_partlabel)
+        fs_label = validate_fs_label(str(spec.get("label") or ""))
+        raw_size = str(spec.get("size") or "").strip()
+        is_fill = not raw_size or raw_size.lower() in {"remaining", "max", "100%", "100%free"}
+        if is_fill and idx < len(specs):
+            raise StorageError(
+                "VALIDATION_ERROR",
+                f"Partition #{idx} uses remaining free space; only the final partition may omit an explicit size.",
+            )
+        size_bytes: int | None = None
+        if not is_fill:
+            parsed_b = _parse_size_to_bytes(raw_size)
+            if parsed_b is None or parsed_b < _MIN_FREE_GAP_BYTES:
+                raise StorageError(
+                    "VALIDATION_ERROR",
+                    f"Partition #{idx} size {raw_size!r} is invalid or smaller than 16 MiB.",
+                )
+            size_bytes = parsed_b
+            fixed_bytes_total += parsed_b
+        normalized_specs.append(
+            {
+                "partn": idx,
+                "node": _partition_node_for_number(dev_path, idx),
+                "role": norm_role,
+                "type_clause": type_clause,
+                "label": fs_label,
+                "size_bytes": size_bytes,
+                "is_fill": is_fill,
+            }
+        )
+
+    if total_bytes > 0 and fixed_bytes_total > max(0, total_bytes - 2 * 1024 * 1024):
+        raise StorageError(
+            "VALIDATION_ERROR",
+            f"Requested fixed partition sizes ({fixed_bytes_total / (1024**3):.2f} GiB) exceed disk capacity ({total_bytes / (1024**3):.2f} GiB).",
+        )
+
+    needs_ext4 = any(s["role"] == "ext4" for s in normalized_specs)
+    needs_ntfs = any(s["role"] == "ntfs" for s in normalized_specs)
+    needs_lvm = any(s["role"] == "lvm" for s in normalized_specs)
+
+    if not dry_run:
+        _require_tool("sfdisk", "fdisk")
+        if needs_ext4:
+            _require_tool("mkfs.ext4", "e2fsprogs")
+        if needs_ntfs:
+            _require_tool("mkfs.ntfs", "ntfs-3g")
+        if needs_lvm:
+            _require_tool("pvcreate", "lvm2")
+
+    sfdisk_lines = [f"label: {eff_table}"]
+    for s in normalized_specs:
+        fields: list[str] = []
+        if s["partn"] == 1:
+            fields.append("start=2048")
+        if not s["is_fill"] and s["size_bytes"]:
+            size_mib = max(16, int(s["size_bytes"] // (1024 * 1024)))
+            fields.append(f"size={size_mib}MiB")
+        fields.append(s["type_clause"])
+        sfdisk_lines.append(", ".join(fields))
+    sfdisk_script = "\n".join(sfdisk_lines) + "\n"
+
+    commands: list[str] = []
+    child_parts = [
+        str(p.get("name") or "")
+        for p in (disk_info.get("partitions") or [])
+        if p.get("name")
+    ]
+    if shutil.which("wipefs") or dry_run:
+        for cp in child_parts:
+            commands.append(format_cmd(["wipefs", "-a", cp]))
+        commands.append(format_cmd(["wipefs", "-a", dev_path]))
+    escaped_script = sfdisk_script.replace("\n", "\\n")
+    commands.append(
+        f"printf '{escaped_script}' | {format_cmd(['sfdisk', '--wipe', 'always', dev_path])}"
+    )
+    notify_tool = "partx" if (shutil.which("partx") or not shutil.which("partprobe")) else "partprobe"
+    commands.append(
+        format_cmd(["partx", "-u", dev_path] if notify_tool == "partx" else ["partprobe", dev_path])
+    )
+    for s in normalized_specs:
+        pnode = s["node"]
+        if s["role"] == "lvm":
+            commands.append(format_cmd(["pvcreate", "-y", pnode]))
+        elif s["role"] == "ext4":
+            cmd = ["mkfs.ext4", "-F"]
+            if s["label"]:
+                cmd.extend(["-L", s["label"]])
+            cmd.append(pnode)
+            commands.append(format_cmd(cmd))
+        elif s["role"] == "ntfs":
+            cmd = ["mkfs.ntfs", "-Q", "-F"]
+            if s["label"]:
+                cmd.extend(["-L", s["label"]])
+            cmd.append(pnode)
+            commands.append(format_cmd(cmd))
+
+    if dry_run:
+        return {
+            "dry_run": True,
+            "device": dev_path,
+            "table_type": eff_table,
+            "created_partitions": [
+                {"node": s["node"], "role": s["role"], "size_bytes": s["size_bytes"], "is_fill": s["is_fill"], "label": s["label"]}
+                for s in normalized_specs
+            ],
+            "commands": commands,
+            "detail": f"Dry-run preview to partition {dev_path} ({eff_table.upper()}) into {len(normalized_specs)} partition(s).",
+        }
+
+    if shutil.which("wipefs"):
+        for cp in child_parts:
+            nc.run_capture(["wipefs", "-a", cp], timeout=30)
+        _run_checked(["wipefs", "-a", dev_path], error_code="WIPEFS_FAILED")
+
+    _run_checked(
+        ["sfdisk", "--wipe", "always", dev_path],
+        stdin_text=sfdisk_script,
+        error_code="PARTITION_FAILED",
+    )
+    _notify_kernel_partition_table(dev_path)
+
+    for s in normalized_specs:
+        pnode = s["node"]
+        if not Path(pnode).exists():
+            raise StorageError(
+                "PARTITION_NOT_VISIBLE",
+                f"Expected new partition node {pnode} did not appear after partitioning {dev_path}.",
+            )
+        if shutil.which("wipefs"):
+            nc.run_capture(["wipefs", "-a", pnode], timeout=30)
+        if s["role"] == "lvm":
+            _run_checked(["pvcreate", "-y", pnode], error_code="PVCREATE_FAILED")
+        elif s["role"] == "ext4":
+            cmd = ["mkfs.ext4", "-F"]
+            if s["label"]:
+                cmd.extend(["-L", s["label"]])
+            cmd.append(pnode)
+            _run_checked(cmd, timeout=300, error_code="MKFS_FAILED")
+        elif s["role"] == "ntfs":
+            cmd = ["mkfs.ntfs", "-Q", "-F"]
+            if s["label"]:
+                cmd.extend(["-L", s["label"]])
+            cmd.append(pnode)
+            _run_checked(cmd, timeout=300, error_code="MKFS_FAILED")
+    nc.udev_settle()
+
+    return {
+        "dry_run": False,
+        "device": dev_path,
+        "table_type": eff_table,
+        "created_partitions": [
+            {"node": s["node"], "role": s["role"], "size_bytes": s["size_bytes"], "is_fill": s["is_fill"], "label": s["label"]}
+            for s in normalized_specs
+        ],
+        "commands": commands,
+        "detail": f"Created {len(normalized_specs)} {eff_table.upper()} partition(s) on {dev_path}.",
+    }
+
+
+def add_disk_partition(
+    device: str,
+    *,
+    role: str = "lvm",
+    size: str = "",
+    fs_label: str = "",
+    part_label: str = "",
+    dry_run: bool = False,
+    disks: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """
+    Create a new partition inside unallocated free space on `device` (including an OS SSD
+    with free space after existing partitions) and format/initialize it without touching siblings.
+    """
+    cleaned = validate_dev_path(device, "Disk device")
+    disk_list = list(disks) if disks is not None else query_block_devices()
+    target_disk = next(
+        (d for d in disk_list if nc.canonical_dev_identities(cleaned) & nc.canonical_dev_identities(d["name"])),
+        None,
+    )
+    if target_disk is None:
+        raise StorageError("DEVICE_NOT_FOUND", f"Whole disk {cleaned} was not found.")
+    if target_disk.get("readonly"):
+        raise StorageError("DEVICE_BUSY", f"Disk {target_disk['name']} is read-only.")
+    existing_parts = list(target_disk.get("partitions") or [])
+    if not existing_parts and (target_disk.get("protected") or target_disk.get("in_use")):
+        raise StorageError(
+            "PROTECTED_DEVICE" if target_disk.get("protected") else "DEVICE_BUSY",
+            f"Disk {target_disk['name']} has no partition table and is already in use.",
+            "; ".join(target_disk.get("reasons") or []),
+        )
+
+    seg_info = inspect_disk_segments(target_disk)
+    if not seg_info["can_add_partition"]:
+        raise StorageError(
+            "VALIDATION_ERROR",
+            f"Disk {target_disk['name']} has no usable unallocated free space (or reached MBR 4-partition limit).",
+        )
+    pttype = seg_info["pttype"] or "gpt"
+    eff_table = "dos" if pttype in {"dos", "mbr"} else "gpt"
+    norm_role, type_clause = _resolve_partition_role_spec(role, eff_table, part_label)
+    clean_label = validate_fs_label(fs_label)
+
+    free_segs = [s for s in seg_info["segments"] if s.get("kind") == "free" and s.get("usable", True)]
+    if not free_segs:
+        raise StorageError(
+            "VALIDATION_ERROR",
+            f"No usable unallocated free space segments >= 16 MiB found on {target_disk['name']}.",
+        )
+
+    raw_size = (size or "").strip()
+    is_fill = not raw_size or raw_size.lower() in {"remaining", "max", "100%", "100%free"}
+    sector_size = max(512, int(seg_info.get("sector_size") or 512))
+    align_bytes = 2048 * sector_size
+
+    if is_fill:
+        chosen_gap = max(free_segs, key=lambda s: int(s["size_bytes"]))
+        req_bytes = int(chosen_gap["size_bytes"])
+    else:
+        parsed_b = _parse_size_to_bytes(raw_size)
+        if parsed_b is None or parsed_b < _MIN_FREE_GAP_BYTES:
+            raise StorageError(
+                "VALIDATION_ERROR",
+                f"Partition size {raw_size!r} is invalid or smaller than 16 MiB.",
+            )
+        chosen_gap = next(
+            (s for s in free_segs if int(s["size_bytes"]) >= parsed_b),
+            None,
+        )
+        if chosen_gap is None:
+            max_free_gib = seg_info["largest_free_bytes"] / (1024**3)
+            raise StorageError(
+                "VALIDATION_ERROR",
+                f"Requested partition size ({parsed_b / (1024**3):.2f} GiB) exceeds largest contiguous free gap ({max_free_gib:.2f} GiB).",
+            )
+        req_bytes = parsed_b
+
+    start_aligned = max(align_bytes, ((int(chosen_gap["start_bytes"]) + align_bytes - 1) // align_bytes) * align_bytes)
+    gap_end = int(chosen_gap["end_bytes"])
+    if gap_end - start_aligned < _MIN_FREE_GAP_BYTES:
+        start_aligned = int(chosen_gap["start_bytes"])
+    avail_aligned = max(0, gap_end - start_aligned)
+    alloc_bytes = min(req_bytes, avail_aligned) if is_fill else min(req_bytes, avail_aligned)
+
+    used_nums = {
+        num
+        for p in existing_parts
+        if (num := _extract_part_number(str(p.get("name") or ""), p.get("partn"))) is not None
+    }
+    next_partn = 1
+    while next_partn in used_nums:
+        next_partn += 1
+    predicted_part = _partition_node_for_number(target_disk["name"], next_partn)
+
+    if not dry_run:
+        _require_tool("sfdisk", "fdisk")
+        if norm_role == "ext4":
+            _require_tool("mkfs.ext4", "e2fsprogs")
+        elif norm_role == "ntfs":
+            _require_tool("mkfs.ntfs", "ntfs-3g")
+        elif norm_role == "lvm":
+            _require_tool("pvcreate", "lvm2")
+
+    start_sec = start_aligned // sector_size
+    size_mib = max(16, alloc_bytes // (1024 * 1024))
+    is_uninit = not seg_info["pttype"] and len(existing_parts) == 0
+
+    if is_uninit:
+        part_line = (
+            f"start=2048, {type_clause}"
+            if is_fill
+            else f"start=2048, size={size_mib}MiB, {type_clause}"
+        )
+        sfdisk_script = f"label: {eff_table}\n{part_line}\n"
+        sfdisk_cmd = ["sfdisk", "--wipe", "always", target_disk["name"]]
+    else:
+        part_line = (
+            f"start={start_sec}, size={max(1, (gap_end - start_aligned) // sector_size)}, {type_clause}"
+            if is_fill
+            else f"start={start_sec}, size={size_mib}MiB, {type_clause}"
+        )
+        sfdisk_script = f"{part_line}\n"
+        sfdisk_cmd = ["sfdisk", "--append", "--no-reread", target_disk["name"]]
+
+    commands: list[str] = []
+    escaped_script = sfdisk_script.replace("\n", "\\n")
+    commands.append(f"printf '{escaped_script}' | {format_cmd(sfdisk_cmd)}")
+    notify_tool = "partx" if (shutil.which("partx") or not shutil.which("partprobe")) else "partprobe"
+    commands.append(
+        format_cmd(
+            ["partx", "-u", target_disk["name"]]
+            if notify_tool == "partx"
+            else ["partprobe", target_disk["name"]]
+        )
+    )
+    if norm_role == "lvm":
+        commands.append(format_cmd(["pvcreate", "-y", predicted_part]))
+    elif norm_role == "ext4":
+        cmd = ["mkfs.ext4", "-F"]
+        if clean_label:
+            cmd.extend(["-L", clean_label])
+        cmd.append(predicted_part)
+        commands.append(format_cmd(cmd))
+    elif norm_role == "ntfs":
+        cmd = ["mkfs.ntfs", "-Q", "-F"]
+        if clean_label:
+            cmd.extend(["-L", clean_label])
+        cmd.append(predicted_part)
+        commands.append(format_cmd(cmd))
+
+    if dry_run:
+        return {
+            "dry_run": True,
+            "device": target_disk["name"],
+            "partition": predicted_part,
+            "partn": next_partn,
+            "role": norm_role,
+            "size_bytes": alloc_bytes,
+            "commands": commands,
+            "detail": f"Dry-run preview to create {predicted_part} ({norm_role}, {alloc_bytes / (1024**3):.1f} GiB) in free space on {target_disk['name']}.",
+        }
+
+    old_canons: set[str] = set()
+    for p in existing_parts:
+        old_canons |= nc.canonical_dev_identities(str(p.get("name") or ""))
+
+    _run_checked(sfdisk_cmd, stdin_text=sfdisk_script, error_code="PARTITION_FAILED")
+    _notify_kernel_partition_table(target_disk["name"])
+
+    actual_part = predicted_part
+    res_lsblk = nc.run_capture(["lsblk", "-nrpo", "NAME,TYPE", target_disk["name"]], timeout=15)
+    if res_lsblk.returncode == 0:
+        disk_ids = nc.canonical_dev_identities(target_disk["name"])
+        for line in res_lsblk.stdout.splitlines():
+            cols = line.split()
+            if len(cols) >= 2 and cols[1] == "part":
+                p_ids = nc.canonical_dev_identities(cols[0])
+                if not (disk_ids & p_ids) and not (old_canons & p_ids):
+                    actual_part = cols[0]
+                    break
+
+    if not Path(actual_part).exists():
+        raise StorageError(
+            "PARTITION_NOT_VISIBLE",
+            f"New partition {actual_part} did not become visible after partitioning {target_disk['name']}.",
+        )
+    if shutil.which("wipefs"):
+        nc.run_capture(["wipefs", "-a", actual_part], timeout=30)
+    if norm_role == "lvm":
+        _run_checked(["pvcreate", "-y", actual_part], error_code="PVCREATE_FAILED")
+    elif norm_role == "ext4":
+        cmd = ["mkfs.ext4", "-F"]
+        if clean_label:
+            cmd.extend(["-L", clean_label])
+        cmd.append(actual_part)
+        _run_checked(cmd, timeout=300, error_code="MKFS_FAILED")
+    elif norm_role == "ntfs":
+        cmd = ["mkfs.ntfs", "-Q", "-F"]
+        if clean_label:
+            cmd.extend(["-L", clean_label])
+        cmd.append(actual_part)
+        _run_checked(cmd, timeout=300, error_code="MKFS_FAILED")
+    nc.udev_settle()
+
+    return {
+        "dry_run": False,
+        "device": target_disk["name"],
+        "partition": actual_part,
+        "partn": next_partn,
+        "role": norm_role,
+        "size_bytes": alloc_bytes,
+        "commands": commands,
+        "detail": f"Created partition {actual_part} ({norm_role}) on {target_disk['name']}.",
+    }
+
+
+def delete_disk_partition(
+    partition_device: str,
+    *,
+    wipe_signatures: bool = True,
+    dry_run: bool = False,
+    disks: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """
+    Safely delete an unused partition (including an unused extra partition on an OS disk),
+    hard-blocking protected OS/EFI/boot/swap/Recovery or mounted/LVM partitions.
+    """
+    disk_list = list(disks) if disks is not None else query_block_devices()
+    target = verify_device_safe_for_destructive_op(
+        partition_device, allow_lvm_lv=False, disks=disk_list
+    )
+    if target["kind"] != "part":
+        raise StorageError(
+            "VALIDATION_ERROR",
+            f"Expected a partition device path (got whole disk {target['device']}).",
+        )
+    part_dev = target["device"]
+    part_info = target["info"]
+    target_ids = nc.canonical_dev_identities(part_dev)
+
+    parent_disk = ""
+    for d in disk_list:
+        for p in d.get("partitions") or []:
+            if target_ids & nc.canonical_dev_identities(str(p.get("name") or "")):
+                parent_disk = str(d.get("name") or "")
+                break
+        if parent_disk:
+            break
+    if not parent_disk:
+        raise StorageError("DEVICE_NOT_FOUND", f"Could not determine parent disk for {part_dev}.")
+
+    partn = _extract_part_number(part_dev, part_info.get("partn"))
+    if partn is None or partn < 1:
+        raise StorageError("VALIDATION_ERROR", f"Could not determine partition number for {part_dev}.")
+
+    if not dry_run:
+        _require_tool("sfdisk", "fdisk")
+
+    commands: list[str] = []
+    if wipe_signatures and (shutil.which("wipefs") or dry_run):
+        commands.append(format_cmd(["wipefs", "-a", part_dev]))
+    del_cmd = ["sfdisk", "--no-reread", "--delete", parent_disk, str(partn)]
+    commands.append(format_cmd(del_cmd))
+    notify_tool = "partx" if (shutil.which("partx") or not shutil.which("partprobe")) else "partprobe"
+    commands.append(
+        format_cmd(["partx", "-u", parent_disk] if notify_tool == "partx" else ["partprobe", parent_disk])
+    )
+
+    if dry_run:
+        return {
+            "dry_run": True,
+            "device": part_dev,
+            "disk": parent_disk,
+            "partn": partn,
+            "commands": commands,
+            "detail": f"Dry-run preview to delete unused partition {part_dev} (partition #{partn} on {parent_disk}).",
+        }
+
+    if wipe_signatures and shutil.which("wipefs"):
+        nc.run_capture(["wipefs", "-a", part_dev], timeout=30)
+    _run_checked(del_cmd, error_code="PARTITION_DELETE_FAILED")
+    _notify_kernel_partition_table(parent_disk)
+
+    return {
+        "dry_run": False,
+        "device": part_dev,
+        "disk": parent_disk,
+        "partn": partn,
+        "commands": commands,
+        "detail": f"Deleted partition {part_dev} from {parent_disk}.",
     }
 
 
@@ -1541,6 +2656,7 @@ def manage_volume_group(
     devices: Sequence[str],
     *,
     action: str = "create",
+    wipe_signatures: bool = False,
     dry_run: bool = False,
     disks: Sequence[Mapping[str, Any]] | None = None,
     pvs: Sequence[Mapping[str, Any]] | None = None,
@@ -1578,6 +2694,7 @@ def manage_volume_group(
             pv_by_canon[alias] = pv
 
     needs_pvcreate: list[str] = []
+    needs_wipe: list[tuple[str, str, list[str]]] = []
     for dev in cleaned_devs:
         matched_pv = None
         for alias in nc.canonical_dev_identities(dev):
@@ -1592,14 +2709,36 @@ def manage_volume_group(
                     f"Device {dev} already belongs to Volume Group {pv_vg!r}.",
                 )
         else:
-            verify_device_safe_for_destructive_op(dev, allow_lvm_lv=False, disks=disk_list)
+            target = verify_device_safe_for_destructive_op(
+                dev, allow_lvm_lv=False, disks=disk_list
+            )
+            child_parts = [
+                str(p["name"])
+                for p in (target["info"].get("partitions") or [])
+                if p.get("name")
+            ]
+            if target["kind"] == "disk" and child_parts and not wipe_signatures:
+                raise StorageError(
+                    "DEVICE_HAS_PARTITIONS",
+                    f"Disk {dev} has existing partition(s) ({', '.join(child_parts)}); enable 'Wipe existing signatures' before pvcreate, or select a specific partition.",
+                )
+            if wipe_signatures:
+                needs_wipe.append((dev, target["kind"], child_parts))
             needs_pvcreate.append(dev)
 
     if not dry_run:
+        if needs_wipe:
+            _require_tool("wipefs", "util-linux")
         _require_tool("pvcreate", "lvm2")
         _require_tool("vgcreate" if norm_action == "create" else "vgextend", "lvm2")
 
     commands: list[str] = []
+    for dev, dev_kind, child_parts in needs_wipe:
+        for pdev in child_parts:
+            commands.append(format_cmd(["wipefs", "-a", pdev]))
+        commands.append(format_cmd(["wipefs", "-a", dev]))
+        if dev_kind == "disk" and child_parts and (shutil.which("partprobe") or dry_run):
+            commands.append(format_cmd(["partprobe", dev]))
     for dev in needs_pvcreate:
         commands.append(format_cmd(["pvcreate", "-y", dev]))
     vg_cmd = [
@@ -1616,10 +2755,19 @@ def manage_volume_group(
             "action": norm_action,
             "vg": norm_vg,
             "devices": cleaned_devs,
+            "wipe_signatures": wipe_signatures,
             "commands": commands,
             "detail": f"Dry-run preview to {norm_action} VG {norm_vg}.",
         }
 
+    for dev, dev_kind, child_parts in needs_wipe:
+        for pdev in child_parts:
+            _run_checked(["wipefs", "-a", pdev], error_code="WIPEFS_FAILED")
+        _run_checked(["wipefs", "-a", dev], error_code="WIPEFS_FAILED")
+        if dev_kind == "disk" and child_parts:
+            if shutil.which("partprobe"):
+                nc.run_capture(["partprobe", dev], timeout=30)
+            nc.udev_settle()
     for dev in needs_pvcreate:
         _run_checked(["pvcreate", "-y", dev], error_code="PVCREATE_FAILED")
     _run_checked(vg_cmd, error_code="VG_OP_FAILED")
@@ -1629,6 +2777,7 @@ def manage_volume_group(
         "action": norm_action,
         "vg": norm_vg,
         "devices": cleaned_devs,
+        "wipe_signatures": wipe_signatures,
         "commands": commands,
         "detail": f"{'Created' if norm_action == 'create' else 'Extended'} Volume Group {norm_vg} ({', '.join(cleaned_devs)}).",
     }
@@ -1640,6 +2789,7 @@ def _build_raid_type_args(
     *,
     stripes: int | None = None,
     stripe_size_kb: int | None = None,
+    mirrors: int | None = None,
 ) -> list[str]:
     norm_raid = (raid_type or "linear").strip().lower()
     if norm_raid not in SUPPORTED_RAID_TYPES:
@@ -1666,7 +2816,13 @@ def _build_raid_type_args(
             )
         args.extend(["-i", str(eff_stripes)])
     elif norm_raid == "raid1":
-        args.extend(["-m", "1"])
+        eff_mirrors = mirrors if mirrors is not None else 1
+        if eff_mirrors < 1 or (eff_mirrors + 1) > available_pv_count:
+            raise StorageError(
+                "VALIDATION_ERROR",
+                f"Mirror copies (-m) for raid1 must be between 1 and {available_pv_count - 1} (got {eff_mirrors}).",
+            )
+        args.extend(["-m", str(eff_mirrors)])
     elif norm_raid == "raid5":
         eff_stripes = stripes if stripes is not None else (available_pv_count - 1)
         if eff_stripes < 2 or (eff_stripes + 1) > available_pv_count:
@@ -1714,6 +2870,7 @@ def create_lvm_volume(
     meta_size: str = "1G",
     stripes: int | None = None,
     stripe_size_kb: int | None = None,
+    mirrors: int | None = None,
     pv_devices: Sequence[str] = (),
     filesystem: str = "none",
     fs_label: str = "",
@@ -1737,10 +2894,10 @@ def create_lvm_volume(
             f"Invalid LV kind {kind!r} (expected 'thinpool', 'thin', or 'thick').",
         )
     norm_fs = (filesystem or "none").strip().lower()
-    if norm_fs not in {"none", "gpt-ntfs", "ext4", "ntfs"}:
+    if norm_fs not in {"none", "gpt-ntfs", "mbr-ntfs", "gpt-ext4", "ext4", "ntfs"}:
         raise StorageError(
             "VALIDATION_ERROR",
-            f"Unsupported filesystem option {filesystem!r} (expected 'none', 'gpt-ntfs', 'ext4', or 'ntfs').",
+            f"Unsupported filesystem option {filesystem!r} (expected 'none', 'gpt-ntfs', 'mbr-ntfs', 'gpt-ext4', 'ext4', or 'ntfs').",
         )
     if norm_kind == "thinpool" and norm_fs != "none":
         raise StorageError(
@@ -1823,11 +2980,18 @@ def create_lvm_volume(
                 ]
             ]
         else:
+            if size_args == ["-l", "100%FREE"]:
+                raise StorageError(
+                    "VALIDATION_ERROR",
+                    "RAID thin pools cannot allocate 100%FREE for data because extents are required for the RAID metadata LV.",
+                    "Use '90%FREE' to '95%FREE' or an explicit size (e.g. '4T').",
+                )
             raid_args = _build_raid_type_args(
                 norm_raid,
                 eff_pv_count,
                 stripes=stripes,
                 stripe_size_kb=stripe_size_kb,
+                mirrors=mirrors,
             )
             meta_lv = f"{norm_lv}_meta"
             if meta_lv in existing_lvs:
@@ -1874,6 +3038,7 @@ def create_lvm_volume(
             eff_pv_count,
             stripes=stripes,
             stripe_size_kb=stripe_size_kb,
+            mirrors=mirrors,
         )
         size_args = build_lvcreate_size_args(size, virtual=False, label="LV size")
         create_cmds = [
@@ -1895,6 +3060,8 @@ def create_lvm_volume(
     dev_path = f"/dev/{norm_vg}/{norm_lv}"
     format_scheme = {
         "gpt-ntfs": "gpt-ntfs",
+        "mbr-ntfs": "mbr-ntfs",
+        "gpt-ext4": "gpt-ext4",
         "ext4": "raw-ext4",
         "ntfs": "raw-ntfs",
     }.get(norm_fs)
@@ -1994,18 +3161,21 @@ def remove_lvm_volume(
     lv_name: str,
     *,
     protected_lvs: Sequence[str] = (),
+    allow_configured: bool = False,
+    detach_cache: bool = True,
+    assume_unexported_for_dry_run: bool = False,
     dry_run: bool = False,
     lvs: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Safely remove an unused, closed LVM Logical Volume."""
+    """Safely remove an unused, closed LVM Logical Volume (auto-detaching cache when requested)."""
     norm_vg = validate_lvm_name(vg_name, "Volume Group")
     norm_lv = validate_lvm_name(lv_name, "Logical Volume")
 
-    if norm_lv in set(protected_lvs):
+    if not allow_configured and norm_lv in set(protected_lvs):
         raise StorageError(
             "PROTECTED_LV",
             f"Refusing to delete active configured volume {norm_vg}/{norm_lv}.",
-            "Remove it from served clones or switch configured NAS paths before deleting.",
+            "Confirm deletion of configured NAS volumes, remove it from served clones, or switch configured NAS paths first.",
         )
 
     lv_list = list(lvs) if lvs is not None else query_lvs()
@@ -2030,37 +3200,1027 @@ def remove_lvm_volume(
 
     mounted_kids = nc.find_mounted_children(entry["dev_path"])
     if mounted_kids:
+        sys_mounts = [mp for _d, mp in mounted_kids if _is_protected_mount(mp)]
+        if sys_mounts:
+            raise StorageError(
+                "PROTECTED_DEVICE",
+                f"Refusing to delete {norm_vg}/{norm_lv}: contains protected OS/system mount(s) ({', '.join(sys_mounts)}).",
+            )
         desc = ", ".join(f"{dev}->{mp}" for dev, mp in mounted_kids)
         raise StorageError(
             "DEVICE_BUSY",
             f"Logical Volume {norm_vg}/{norm_lv} is currently mounted ({desc}).",
         )
-    if entry.get("is_open"):
+    if entry.get("is_open") and not (dry_run and assume_unexported_for_dry_run):
         raise StorageError(
             "DEVICE_BUSY",
             f"Logical Volume {norm_vg}/{norm_lv} is currently open (attr={entry.get('lv_attr')}).",
+            "Unexport active iSCSI target or close mounts/VM first.",
         )
 
-    cmd = ["lvremove", "-y", f"{norm_vg}/{norm_lv}"]
-    commands = [format_cmd(cmd)]
+    is_cached = bool(entry.get("cached"))
+    if is_cached and not detach_cache:
+        raise StorageError(
+            "DEVICE_BUSY",
+            f"Logical Volume {norm_vg}/{norm_lv} has an active LVM cache; detach cache first.",
+        )
+
+    commands: list[str] = []
+    uncache_cmd = ["lvconvert", "-y", "--uncache", f"{norm_vg}/{norm_lv}"]
+    if is_cached:
+        commands.append(format_cmd(uncache_cmd))
+    rm_cmd = ["lvremove", "-y", f"{norm_vg}/{norm_lv}"]
+    commands.append(format_cmd(rm_cmd))
+
     if dry_run:
         return {
             "dry_run": True,
             "vg": norm_vg,
             "lv": norm_lv,
+            "detached_cache": is_cached,
             "commands": commands,
             "detail": f"Dry-run preview to remove {norm_vg}/{norm_lv}.",
         }
 
+    if is_cached:
+        _require_tool("lvconvert", "lvm2")
     _require_tool("lvremove", "lvm2")
-    _run_checked(cmd, timeout=60, error_code="LVREMOVE_FAILED")
+    if is_cached:
+        res_uc = nc.run_capture(uncache_cmd, timeout=600)
+        if res_uc.returncode != 0 and entry.get("role") == "thin-pool":
+            fb_cmd = ["lvconvert", "-y", "--uncache", f"{norm_vg}/{norm_lv}_tdata"]
+            res_fb = nc.run_capture(fb_cmd, timeout=600)
+            if res_fb.returncode != 0:
+                detail = (res_uc.stderr or res_uc.stdout or res_fb.stderr or res_fb.stdout).strip()
+                raise StorageError("LVCONVERT_UNCACHE_FAILED", f"Failed to detach cache: {detail}")
+        elif res_uc.returncode != 0:
+            detail = (res_uc.stderr or res_uc.stdout).strip()
+            raise StorageError("LVCONVERT_UNCACHE_FAILED", f"Failed to detach cache: {detail}")
+
+    _run_checked(rm_cmd, timeout=60, error_code="LVREMOVE_FAILED")
     nc.udev_settle()
     return {
         "dry_run": False,
         "vg": norm_vg,
         "lv": norm_lv,
+        "detached_cache": is_cached,
         "commands": commands,
         "detail": f"Removed Logical Volume {norm_vg}/{norm_lv}.",
+    }
+
+
+def remove_volume_group(
+    vg_name: str,
+    *,
+    force_remove_lvs: bool = False,
+    unmount_non_system: bool = False,
+    wipe_pvs: bool = True,
+    assume_unexported_for_dry_run: bool = False,
+    dry_run: bool = False,
+    disks: Sequence[Mapping[str, Any]] | None = None,
+    pvs: Sequence[Mapping[str, Any]] | None = None,
+    vgs: Sequence[Mapping[str, Any]] | None = None,
+    lvs: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """
+    Safely tear down and delete an LVM Volume Group (`vgremove`) and optionally wipe its member PVs.
+    Never overridable if any LV or member PV in the VG holds an OS/system mount (`/`, `/boot`, `/usr`, etc.).
+    """
+    norm_vg = validate_lvm_name(vg_name, "Volume Group")
+    vg_list = list(vgs) if vgs is not None else query_vgs()
+    vg_entry = next((v for v in vg_list if v["vg_name"] == norm_vg), None)
+    if vg_entry is None:
+        raise StorageError("VG_NOT_FOUND", f"Volume Group {norm_vg!r} was not found.")
+
+    pv_list = list(pvs) if pvs is not None else query_pvs()
+    lv_list = list(lvs) if lvs is not None else query_lvs()
+    disk_list = list(disks) if disks is not None else query_block_devices(pvs=pv_list)
+
+    vg_pvs = [pv for pv in pv_list if pv.get("vg_name") == norm_vg]
+    vg_lvs = [lv for lv in lv_list if lv.get("vg_name") == norm_vg]
+
+    mount_info = _find_vg_mounts(norm_vg, lv_list, pv_list, disk_list)
+    if mount_info["system_mounts"]:
+        raise StorageError(
+            "PROTECTED_DEVICE",
+            f"Refusing to delete Volume Group {norm_vg!r}: contains protected OS/system mount(s) ({', '.join(mount_info['system_mounts'])}).",
+        )
+
+    non_sys_mounts = sorted(
+        mount_info["non_system_mounts"],
+        key=lambda item: len(item[1]),
+        reverse=True,
+    )
+    if non_sys_mounts and not unmount_non_system:
+        desc = ", ".join(f"{dev}->{mp}" for dev, mp, _lvp in non_sys_mounts)
+        raise StorageError(
+            "DEVICE_BUSY",
+            f"Volume Group {norm_vg!r} has mounted filesystem(s): {desc}.",
+            "Unmount filesystems first or enable unmount_non_system.",
+        )
+
+    if vg_lvs and not force_remove_lvs:
+        lv_names = ", ".join(lv["lv_name"] for lv in vg_lvs)
+        raise StorageError(
+            "VG_NOT_EMPTY",
+            f"Volume Group {norm_vg!r} still contains {len(vg_lvs)} Logical Volume(s): {lv_names}.",
+            "Enable 'Delete all LVs inside VG' to tear down volumes automatically.",
+        )
+
+    mounted_lv_paths = {lv_dev for _d, _mp, lv_dev in non_sys_mounts}
+    thin_pool_with_children = {
+        str(lv.get("pool_lv") or "")
+        for lv in vg_lvs
+        if lv.get("role") == "thin" and lv.get("pool_lv")
+    }
+    for lv in vg_lvs:
+        if not lv.get("is_open"):
+            continue
+        lv_dev = str(lv.get("dev_path") or f"/dev/{norm_vg}/{lv['lv_name']}")
+        if unmount_non_system and lv_dev in mounted_lv_paths:
+            continue
+        if lv.get("role") == "thin-pool" and lv["lv_name"] in thin_pool_with_children:
+            continue
+        if dry_run and assume_unexported_for_dry_run:
+            continue
+        raise StorageError(
+            "DEVICE_BUSY",
+            f"Logical Volume {norm_vg}/{lv['lv_name']} is currently open (attr={lv.get('lv_attr')}).",
+            "Unexport active iSCSI targets, stop the updater VM, or close holders before deleting the VG.",
+        )
+
+    # Order LV removals cleanly: snapshots -> remaining thin LVs -> cached pools/thick -> thin-pools -> thick LVs
+    thin_snaps = [lv for lv in vg_lvs if lv.get("role") == "thin" and lv.get("origin")]
+    thin_roots = [lv for lv in vg_lvs if lv.get("role") == "thin" and not lv.get("origin")]
+    thin_pools = [lv for lv in vg_lvs if lv.get("role") == "thin-pool"]
+    thick_lvs = [lv for lv in vg_lvs if lv.get("role") not in {"thin", "thin-pool"}]
+
+    ordered_lvs_to_uncache = [lv for lv in (*thin_pools, *thick_lvs) if lv.get("cached")]
+    ordered_lvs_to_remove = [*thin_snaps, *thin_roots, *thin_pools, *thick_lvs]
+    pv_names = [pv["pv_name"] for pv in vg_pvs]
+
+    commands: list[str] = []
+    for _dev, mp, _lvp in non_sys_mounts:
+        commands.append(format_cmd(["umount", mp]))
+    for lv in [*thin_snaps, *thin_roots]:
+        commands.append(format_cmd(["lvremove", "-y", f"{norm_vg}/{lv['lv_name']}"]))
+    for lv in ordered_lvs_to_uncache:
+        commands.append(format_cmd(["lvconvert", "-y", "--uncache", f"{norm_vg}/{lv['lv_name']}"]))
+    for lv in [*thin_pools, *thick_lvs]:
+        commands.append(format_cmd(["lvremove", "-y", f"{norm_vg}/{lv['lv_name']}"]))
+    commands.append(format_cmd(["vgchange", "-an", norm_vg]))
+    commands.append(format_cmd(["vgremove", "-y", norm_vg]))
+    if wipe_pvs:
+        for pv_dev in pv_names:
+            commands.append(format_cmd(["pvremove", "-y", pv_dev]))
+            if shutil.which("wipefs") or dry_run:
+                commands.append(format_cmd(["wipefs", "-a", pv_dev]))
+
+    if dry_run:
+        return {
+            "dry_run": True,
+            "vg": norm_vg,
+            "removed_lvs": [lv["lv_name"] for lv in ordered_lvs_to_remove],
+            "wiped_pvs": pv_names if wipe_pvs else [],
+            "commands": commands,
+            "detail": f"Dry-run preview to delete VG {norm_vg}"
+            + (f" ({len(ordered_lvs_to_remove)} LV(s))" if ordered_lvs_to_remove else "")
+            + ".",
+        }
+
+    _require_tool("vgremove", "lvm2")
+    _require_tool("vgchange", "lvm2")
+    if ordered_lvs_to_remove:
+        _require_tool("lvremove", "lvm2")
+    if ordered_lvs_to_uncache:
+        _require_tool("lvconvert", "lvm2")
+    if wipe_pvs and pv_names:
+        _require_tool("pvremove", "lvm2")
+
+    for _dev, mp, _lvp in non_sys_mounts:
+        _run_checked(["umount", mp], timeout=60, error_code="UMOUNT_FAILED")
+    for lv in [*thin_snaps, *thin_roots]:
+        _run_checked(["lvremove", "-y", f"{norm_vg}/{lv['lv_name']}"], timeout=60, error_code="LVREMOVE_FAILED")
+    for lv in ordered_lvs_to_uncache:
+        uc_cmd = ["lvconvert", "-y", "--uncache", f"{norm_vg}/{lv['lv_name']}"]
+        res_uc = nc.run_capture(uc_cmd, timeout=600)
+        if res_uc.returncode != 0 and lv.get("role") == "thin-pool":
+            res_fb = nc.run_capture(["lvconvert", "-y", "--uncache", f"{norm_vg}/{lv['lv_name']}_tdata"], timeout=600)
+            if res_fb.returncode != 0:
+                detail = (res_uc.stderr or res_uc.stdout or res_fb.stderr or res_fb.stdout).strip()
+                raise StorageError("LVCONVERT_UNCACHE_FAILED", f"Failed to detach cache from {norm_vg}/{lv['lv_name']}: {detail}")
+        elif res_uc.returncode != 0:
+            detail = (res_uc.stderr or res_uc.stdout).strip()
+            raise StorageError("LVCONVERT_UNCACHE_FAILED", f"Failed to detach cache from {norm_vg}/{lv['lv_name']}: {detail}")
+    for lv in [*thin_pools, *thick_lvs]:
+        _run_checked(["lvremove", "-y", f"{norm_vg}/{lv['lv_name']}"], timeout=60, error_code="LVREMOVE_FAILED")
+
+    _run_checked(["vgchange", "-an", norm_vg], timeout=60, error_code="VG_OP_FAILED")
+    _run_checked(["vgremove", "-y", norm_vg], timeout=60, error_code="VG_OP_FAILED")
+    if wipe_pvs:
+        for pv_dev in pv_names:
+            _run_checked(["pvremove", "-y", pv_dev], timeout=30, error_code="PVREMOVE_FAILED")
+            if shutil.which("wipefs"):
+                _run_checked(["wipefs", "-a", pv_dev], timeout=30, error_code="WIPEFS_FAILED")
+    nc.udev_settle()
+    return {
+        "dry_run": False,
+        "vg": norm_vg,
+        "removed_lvs": [lv["lv_name"] for lv in ordered_lvs_to_remove],
+        "wiped_pvs": pv_names if wipe_pvs else [],
+        "commands": commands,
+        "detail": f"Deleted Volume Group {norm_vg}"
+        + (f" and wiped {len(pv_names)} PV(s)" if wipe_pvs and pv_names else "")
+        + ".",
+    }
+
+
+def manage_physical_volume(
+    device: str,
+    *,
+    wipe_signatures: bool = True,
+    dry_run: bool = False,
+    disks: Sequence[Mapping[str, Any]] | None = None,
+    pvs: Sequence[Mapping[str, Any]] | None = None,
+    vgs: Sequence[Mapping[str, Any]] | None = None,
+    lvs: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Safely detach an empty PV from its VG (`vgreduce`) and remove its PV label (`pvremove`)."""
+    cleaned_dev = validate_dev_path(device, "PV device")
+    pv_list = list(pvs) if pvs is not None else query_pvs()
+    matched_pv = next(
+        (pv for pv in pv_list if nc.canonical_dev_identities(cleaned_dev) & nc.canonical_dev_identities(pv["pv_name"])),
+        None,
+    )
+    if matched_pv is None:
+        raise StorageError("DEVICE_NOT_FOUND", f"Device {cleaned_dev} is not an active LVM Physical Volume.")
+
+    pv_dev = str(matched_pv["pv_name"])
+    pv_vg = str(matched_pv.get("vg_name") or "").strip()
+    vg_list = list(vgs) if vgs is not None else query_vgs()
+    lv_list = list(lvs) if lvs is not None else query_lvs()
+    disk_list = list(disks) if disks is not None else query_block_devices(pvs=pv_list)
+
+    # Hard block OS/system disks or VGs with OS/system mounts
+    target_ids = nc.canonical_dev_identities(pv_dev)
+    for d in disk_list:
+        if d.get("protected") and (target_ids & nc.canonical_dev_identities(d["name"])):
+            raise StorageError("PROTECTED_DEVICE", f"Refusing PV removal on protected OS disk {pv_dev}.")
+        for part in d.get("partitions") or []:
+            if part.get("protected") and (target_ids & nc.canonical_dev_identities(part["name"])):
+                raise StorageError("PROTECTED_DEVICE", f"Refusing PV removal on protected OS partition {pv_dev}.")
+
+    if pv_vg:
+        mount_info = _find_vg_mounts(pv_vg, lv_list, pv_list, disk_list)
+        if mount_info["system_mounts"]:
+            raise StorageError(
+                "PROTECTED_DEVICE",
+                f"Refusing PV removal from VG {pv_vg!r}: contains protected OS/system mount(s) ({', '.join(mount_info['system_mounts'])}).",
+            )
+        if int(matched_pv.get("pv_used_bytes") or 0) > 0:
+            raise StorageError(
+                "DEVICE_BUSY",
+                f"PV {pv_dev} in VG {pv_vg!r} still has allocated extents.",
+                "Remove LVs using this PV or use 'Delete VG' instead.",
+            )
+        vg_entry = next((v for v in vg_list if v["vg_name"] == pv_vg), None)
+        vg_pv_count = int(vg_entry.get("pv_count") or 0) if vg_entry else sum(
+            1 for item in pv_list if item.get("vg_name") == pv_vg
+        )
+        if vg_pv_count <= 1:
+            raise StorageError(
+                "VALIDATION_ERROR",
+                f"PV {pv_dev} is the last Physical Volume in VG {pv_vg!r}.",
+                "Use 'Delete VG' to remove the Volume Group instead.",
+            )
+
+    commands: list[str] = []
+    if pv_vg:
+        commands.append(format_cmd(["vgreduce", pv_vg, pv_dev]))
+    commands.append(format_cmd(["pvremove", "-y", pv_dev]))
+    if wipe_signatures and (shutil.which("wipefs") or dry_run):
+        commands.append(format_cmd(["wipefs", "-a", pv_dev]))
+
+    if dry_run:
+        return {
+            "dry_run": True,
+            "device": pv_dev,
+            "vg": pv_vg or None,
+            "wipe_signatures": wipe_signatures,
+            "commands": commands,
+            "detail": f"Dry-run preview to remove PV {pv_dev}" + (f" from VG {pv_vg}" if pv_vg else "") + ".",
+        }
+
+    _require_tool("pvremove", "lvm2")
+    if pv_vg:
+        _require_tool("vgreduce", "lvm2")
+        _run_checked(["vgreduce", pv_vg, pv_dev], timeout=30, error_code="VG_OP_FAILED")
+    _run_checked(["pvremove", "-y", pv_dev], timeout=30, error_code="PVREMOVE_FAILED")
+    if wipe_signatures and shutil.which("wipefs"):
+        _run_checked(["wipefs", "-a", pv_dev], timeout=30, error_code="WIPEFS_FAILED")
+    nc.udev_settle()
+    return {
+        "dry_run": False,
+        "device": pv_dev,
+        "vg": pv_vg or None,
+        "wipe_signatures": wipe_signatures,
+        "commands": commands,
+        "detail": f"Removed PV label on {pv_dev}" + (f" (detached from VG {pv_vg})" if pv_vg else "") + ".",
+    }
+
+
+def setup_steam_staging_volume(
+    *,
+    source_kind: str = "vg_lv",
+    vg_name: str = "",
+    lv_name: str = "lv_steam_staging",
+    lv_size: str = "120G",
+    raid_type: str = "linear",
+    pv_devices: Sequence[str] = (),
+    device: str = "",
+    format_ext4: bool = True,
+    fs_label: str = "SteamStage",
+    mount_point: str = "/mnt/steam-staging",
+    existing_path: str = "",
+    persist_fstab: bool = True,
+    run_as_user: str = "",
+    dry_run: bool = False,
+    env_file: Path | None = None,
+    fstab_path: Path = Path("/etc/fstab"),
+    disks: Sequence[Mapping[str, Any]] | None = None,
+    pvs: Sequence[Mapping[str, Any]] | None = None,
+    vgs: Sequence[Mapping[str, Any]] | None = None,
+    lvs: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """
+    Create and/or bind an `ext4` fast temporary staging mount (`STEAM_DOWNLOAD_STAGING`)
+    from either an existing mounted path, an unused partition/disk, or a dedicated LVM LV.
+    """
+    norm_kind = (source_kind or "vg_lv").strip().lower()
+    if norm_kind not in {"vg_lv", "partition", "existing_mount"}:
+        raise StorageError(
+            "VALIDATION_ERROR",
+            f"Unsupported Steam staging source_kind {source_kind!r} (expected 'vg_lv', 'partition', or 'existing_mount').",
+        )
+
+    eff_env = nc.get_dotenv_path(env_file)
+    if norm_kind == "existing_mount":
+        target_path = validate_mount_path(existing_path or mount_point, "STEAM_DOWNLOAD_STAGING")
+        info = inspect_mount_path(str(target_path), fstab_path=fstab_path)
+        if not dry_run:
+            if not info.get("exists") and not info.get("is_mountpoint"):
+                raise StorageError(
+                    "PATH_NOT_FOUND",
+                    f"Directory {target_path} does not exist.",
+                )
+            if info.get("is_windows_fs"):
+                raise StorageError(
+                    "VALIDATION_ERROR",
+                    f"{target_path} uses Windows/case-insensitive filesystem ({info.get('fstype')}); ext4/xfs is required for SteamCMD staging.",
+                )
+        commands = [f"# Configure STEAM_DOWNLOAD_STAGING={target_path}"]
+        if dry_run:
+            return {
+                "dry_run": True,
+                "source_kind": norm_kind,
+                "mount_point": str(target_path),
+                "device": info.get("device"),
+                "commands": commands,
+                "detail": f"Dry-run preview to configure STEAM_DOWNLOAD_STAGING={target_path}.",
+            }
+        if eff_env:
+            save_storage_paths_config(
+                eff_env,
+                steam_download_staging=str(target_path),
+                owner_user=run_as_user or None,
+            )
+        return {
+            "dry_run": False,
+            "source_kind": norm_kind,
+            "mount_point": str(target_path),
+            "device": info.get("device"),
+            "commands": commands,
+            "detail": f"Configured STEAM_DOWNLOAD_STAGING={target_path}.",
+        }
+
+    norm_mp = validate_mount_path(mount_point or "/mnt/steam-staging", "STEAM_DOWNLOAD_STAGING")
+    if eff_env:
+        master_mnt = Path(nc.resolve_default_mount_dir(env_file=eff_env))
+        if norm_mp == master_mnt or master_mnt in norm_mp.parents:
+            raise StorageError(
+                "VALIDATION_ERROR",
+                f"STEAM_DOWNLOAD_STAGING ({norm_mp}) must be outside NAS_MOUNT_DIR ({master_mnt}).",
+            )
+
+    commands: list[str] = []
+    block_dev = ""
+    if norm_kind == "partition":
+        disk_list = list(disks) if disks is not None else query_block_devices(pvs=pvs)
+        cleaned_dev = validate_dev_path(device, "Staging SSD/disk device")
+        cleaned_ids = nc.canonical_dev_identities(cleaned_dev)
+        for d in disk_list:
+            if (cleaned_ids & nc.canonical_dev_identities(d["name"])) and d.get("protected"):
+                raise StorageError(
+                    "PROTECTED_DEVICE",
+                    f"Refusing to use protected OS disk {d['name']} for Steam staging.",
+                )
+            for part in d.get("partitions") or []:
+                if (cleaned_ids & nc.canonical_dev_identities(part["name"])) and part.get("protected"):
+                    raise StorageError(
+                        "PROTECTED_DEVICE",
+                        f"Refusing to use protected OS/boot/swap partition {part['name']} for Steam staging.",
+                    )
+        # Check if device is whole disk vs partition
+        target = verify_device_safe_for_destructive_op(cleaned_dev, allow_lvm_lv=True, disks=disk_list, lvs=lvs) if format_ext4 else None
+        is_whole_disk = bool(target and target["kind"] == "disk")
+        if format_ext4:
+            fmt_res = partition_and_format_device(
+                cleaned_dev,
+                scheme="gpt-ext4" if is_whole_disk else "raw-ext4",
+                label=fs_label or "SteamStage",
+                dry_run=dry_run,
+                disks=disk_list,
+                lvs=lvs,
+            )
+            commands.extend(fmt_res["commands"])
+            block_dev = str(fmt_res["formatted_device"])
+        else:
+            block_dev = cleaned_dev
+            if not dry_run:
+                detected_fs = _probe_blkid_field(block_dev, "TYPE").lower()
+                if detected_fs and detected_fs not in FAST_CASE_SENSITIVE_FS_TYPES:
+                    raise StorageError(
+                        "VALIDATION_ERROR",
+                        f"{block_dev} has filesystem {detected_fs!r}; enable Format as ext4 first.",
+                    )
+        mnt_res = mount_host_filesystem(
+            block_dev,
+            str(norm_mp),
+            fstype="ext4",
+            persist_fstab=persist_fstab,
+            chown_user=run_as_user,
+            dry_run=dry_run,
+            fstab_path=fstab_path,
+        )
+        commands.extend(mnt_res["commands"])
+    else:  # vg_lv
+        norm_vg = validate_lvm_name(vg_name, "Volume Group name")
+        norm_lv = validate_lvm_name(lv_name or "lv_steam_staging", "Staging LV name")
+        lv_res = create_lvm_volume(
+            norm_vg,
+            norm_lv,
+            kind="thick",
+            size=lv_size or "120G",
+            raid_type=raid_type or "linear",
+            pv_devices=pv_devices,
+            filesystem="ext4",
+            fs_label=fs_label or "SteamStage",
+            run_as_user=run_as_user,
+            dry_run=dry_run,
+            pvs=pvs,
+            vgs=vgs,
+            lvs=lvs,
+        )
+        commands.extend(lv_res["commands"])
+        block_dev = str(lv_res["dev_path"])
+        try:
+            mnt_res = mount_host_filesystem(
+                block_dev,
+                str(norm_mp),
+                fstype="ext4",
+                persist_fstab=persist_fstab,
+                chown_user=run_as_user,
+                dry_run=dry_run,
+                fstab_path=fstab_path,
+            )
+            commands.extend(mnt_res["commands"])
+        except BaseException:
+            if not dry_run:
+                nc.run_capture(["lvremove", "-y", f"{norm_vg}/{norm_lv}"], timeout=60)
+            raise
+
+    if eff_env:
+        commands.append(f"# Persist STEAM_DOWNLOAD_STAGING={norm_mp} in {eff_env}")
+        if not dry_run:
+            save_storage_paths_config(
+                eff_env,
+                steam_download_staging=str(norm_mp),
+                owner_user=run_as_user or None,
+            )
+
+    return {
+        "dry_run": dry_run,
+        "source_kind": norm_kind,
+        "device": block_dev,
+        "mount_point": str(norm_mp),
+        "persist_fstab": persist_fstab,
+        "commands": commands,
+        "detail": (
+            f"{'Dry-run preview to provision' if dry_run else 'Provisioned'} ext4 Steam staging "
+            f"{block_dev} -> {norm_mp}."
+        ),
+    }
+
+
+def setup_raid_lvm_stack(
+    vg_name: str,
+    *,
+    use_existing_vg: bool = False,
+    devices: Sequence[str] = (),
+    wipe_signatures: bool = False,
+    raid_type: str = "raid5",
+    stripe_size_kb: int | None = None,
+    mirrors: int | None = None,
+    layout: str = "thinpool_master",
+    pool_name: str = "thinpool_game",
+    pool_size: str = "90%FREE",
+    meta_size: str = "1G",
+    lv_name: str = "lv_game_master",
+    lv_size: str = "2T",
+    filesystem: str = "gpt-ntfs",
+    fs_label: str = "Games",
+    init_game_dirs: bool = True,
+    run_as_user: str = "",
+    cache_config: Mapping[str, Any] | None = None,
+    extra_volumes: Sequence[Mapping[str, Any]] = (),
+    staging_config: Mapping[str, Any] | None = None,
+    save_env_paths: bool = False,
+    env_file: Path | None = None,
+    fstab_path: Path = Path("/etc/fstab"),
+    dry_run: bool = False,
+    disks: Sequence[Mapping[str, Any]] | None = None,
+    pvs: Sequence[Mapping[str, Any]] | None = None,
+    vgs: Sequence[Mapping[str, Any]] | None = None,
+    lvs: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """
+    One-shot guided provisioning for an LVM RAID stack from physical disks or an existing VG:
+      1. Optionally create a new VG (`wipefs` + `pvcreate` + `vgcreate`) from selected physical disks.
+      2. Create either a RAID Thin Pool + formatted Thin LV (`layout='thinpool_master'`) OR
+         a direct RAID Thick LV + filesystem (`layout='direct_lv'`).
+      3. Optionally attach SSD/NVMe cache to the Thin Pool / LV (`cache_config`).
+      4. Optionally create additional spare LVs (`extra_volumes`, e.g. Jellyfin/Torrents) + mounts.
+      5. Optionally provision & mount ext4 SteamCMD staging (`staging_config`).
+    """
+    norm_vg = validate_lvm_name(vg_name, "Volume Group name")
+    norm_layout = (layout or "thinpool_master").strip().lower()
+    if norm_layout not in {"thinpool_master", "direct_lv"}:
+        raise StorageError(
+            "VALIDATION_ERROR",
+            f"Unsupported LVM layout {layout!r} (expected 'thinpool_master' or 'direct_lv').",
+        )
+    norm_lv = validate_lvm_name(lv_name, "Logical Volume name")
+    norm_pool = validate_lvm_name(pool_name, "Thin Pool LV name") if norm_layout == "thinpool_master" else ""
+
+    norm_fs = (filesystem or "gpt-ntfs").strip().lower()
+    if norm_fs not in {"none", "gpt-ntfs", "mbr-ntfs", "gpt-ext4", "ext4", "ntfs", "raw-ntfs", "raw-ext4"}:
+        raise StorageError(
+            "VALIDATION_ERROR",
+            f"Unsupported filesystem preset {filesystem!r}.",
+        )
+    lv_fs = {"raw-ntfs": "ntfs", "raw-ext4": "ext4"}.get(norm_fs, norm_fs)
+
+    # Pre-validate extra volumes, cache config, and staging config before making any changes.
+    used_lv_names = {norm_lv}
+    if norm_pool:
+        used_lv_names.add(norm_pool)
+        used_lv_names.add(f"{norm_pool}_meta")
+    used_mounts: set[str] = set()
+    validated_extras: list[dict[str, Any]] = []
+    for idx, raw_ex in enumerate(extra_volumes or (), start=1):
+        if not isinstance(raw_ex, Mapping):
+            raise StorageError("VALIDATION_ERROR", f"Extra volume #{idx} must be a mapping.")
+        ex_name = validate_lvm_name(str(raw_ex.get("lv_name") or ""), f"Extra volume #{idx} LV name")
+        if ex_name in used_lv_names:
+            raise StorageError(
+                "VALIDATION_ERROR",
+                f"Duplicate LV name {ex_name!r} across primary and extra volumes.",
+            )
+        used_lv_names.add(ex_name)
+        ex_raid = str(raw_ex.get("raid_type") or "linear").strip().lower()
+        ex_size = str(raw_ex.get("size") or "").strip()
+        if not ex_size:
+            raise StorageError("VALIDATION_ERROR", f"Extra volume {ex_name!r} requires a size.")
+        ex_fs = str(raw_ex.get("filesystem") or "ext4").strip().lower()
+        if ex_fs not in {"none", "gpt-ntfs", "mbr-ntfs", "gpt-ext4", "ext4", "ntfs"}:
+            raise StorageError(
+                "VALIDATION_ERROR",
+                f"Unsupported filesystem {ex_fs!r} for extra volume {ex_name!r}.",
+            )
+        ex_label = validate_fs_label(str(raw_ex.get("fs_label") or ""))
+        ex_mp = str(raw_ex.get("mount_point") or "").strip()
+        norm_ex_mp = ""
+        if ex_mp:
+            if ex_fs in {"none", "gpt-ntfs", "mbr-ntfs", "gpt-ext4"}:
+                raise StorageError(
+                    "VALIDATION_ERROR",
+                    f"Host mount point {ex_mp!r} for {ex_name!r} requires direct 'ext4' or 'ntfs' filesystem (got {ex_fs!r}).",
+                )
+            norm_ex_mp = str(validate_mount_path(ex_mp, f"Mount point for {ex_name}"))
+            if norm_ex_mp in used_mounts:
+                raise StorageError("VALIDATION_ERROR", f"Duplicate mount point {norm_ex_mp!r}.")
+            used_mounts.add(norm_ex_mp)
+        validated_extras.append(
+            {
+                "lv_name": ex_name,
+                "raid_type": ex_raid,
+                "size": ex_size,
+                "filesystem": ex_fs,
+                "fs_label": ex_label,
+                "mount_point": norm_ex_mp,
+                "persist_fstab": bool(raw_ex.get("persist_fstab", True)),
+                "chown_user": str(raw_ex.get("chown_user") or run_as_user or ""),
+                "stripe_size_kb": raw_ex.get("stripe_size_kb"),
+            }
+        )
+
+    pv_list = list(pvs) if pvs is not None else query_pvs()
+    vg_list = list(vgs) if vgs is not None else query_vgs()
+    lv_list = list(lvs) if lvs is not None else query_lvs()
+    disk_list = list(disks) if disks is not None else query_block_devices(pvs=pv_list)
+
+    commands: list[str] = []
+    selected_devs = [validate_dev_path(d) for d in devices if str(d).strip()]
+    selected_canons: set[str] = set()
+    for d in selected_devs:
+        selected_canons |= nc.canonical_dev_identities(d)
+
+    validated_cache: dict[str, Any] | None = None
+    if cache_config:
+        c_dev = validate_dev_path(str(cache_config.get("fast_device") or ""), "Cache SSD/NVMe device")
+        if nc.canonical_dev_identities(c_dev) & selected_canons:
+            raise StorageError(
+                "VALIDATION_ERROR",
+                f"Cache device {c_dev} cannot also be selected as a data array PV in the same step.",
+            )
+        c_lv = validate_lvm_name(
+            str(cache_config.get("cache_lv_name") or f"cache_{norm_pool or norm_lv}"),
+            "Cache LV name",
+        )
+        if c_lv in used_lv_names:
+            raise StorageError("VALIDATION_ERROR", f"Cache LV name {c_lv!r} collides with another volume.")
+        used_lv_names.add(c_lv)
+        validated_cache = {
+            "fast_device": c_dev,
+            "cache_size": str(cache_config.get("cache_size") or "100%PVS"),
+            "cache_lv_name": c_lv,
+            "cache_type": str(cache_config.get("cache_type") or "cache"),
+            "cache_mode": str(cache_config.get("cache_mode") or "writethrough"),
+            "wipe_signatures": bool(cache_config.get("wipe_signatures", False)),
+        }
+
+    validated_staging: dict[str, Any] | None = None
+    if staging_config:
+        st_kind = str(staging_config.get("source_kind") or "vg_lv").strip().lower()
+        st_mp = str(staging_config.get("mount_point") or "/mnt/steam-staging").strip()
+        norm_st_mp = str(validate_mount_path(st_mp, "STEAM_DOWNLOAD_STAGING"))
+        if norm_st_mp in used_mounts:
+            raise StorageError("VALIDATION_ERROR", f"Duplicate mount point {norm_st_mp!r} with Steam staging.")
+        used_mounts.add(norm_st_mp)
+        st_lv = validate_lvm_name(
+            str(staging_config.get("lv_name") or "lv_steam_staging"),
+            "Staging LV name",
+        )
+        if st_kind == "vg_lv":
+            if st_lv in used_lv_names:
+                raise StorageError("VALIDATION_ERROR", f"Staging LV name {st_lv!r} collides with another LV.")
+            used_lv_names.add(st_lv)
+        validated_staging = {
+            **dict(staging_config),
+            "source_kind": st_kind,
+            "lv_name": st_lv,
+            "mount_point": norm_st_mp,
+            "lv_size": str(staging_config.get("lv_size") or "120G"),
+            "raid_type": str(staging_config.get("raid_type") or "linear"),
+            "persist_fstab": bool(staging_config.get("persist_fstab", True)),
+            "run_as_user": str(staging_config.get("run_as_user") or run_as_user or ""),
+        }
+
+    if not use_existing_vg:
+        if not selected_devs:
+            raise StorageError(
+                "VALIDATION_ERROR",
+                "Select at least one physical disk or unassigned PV to create the new Volume Group.",
+            )
+        vg_res = manage_volume_group(
+            norm_vg,
+            selected_devs,
+            action="create",
+            wipe_signatures=wipe_signatures,
+            dry_run=dry_run,
+            disks=disk_list,
+            pvs=pv_list,
+            vgs=vg_list,
+        )
+        commands.extend(vg_res["commands"])
+        if dry_run:
+            eff_pvs: list[dict[str, Any]] = [
+                {"pv_name": d, "vg_name": norm_vg, "pv_free_bytes": 10**12}
+                for d in vg_res["devices"]
+            ]
+            eff_vgs: list[dict[str, Any]] = [
+                {"vg_name": norm_vg, "pv_count": len(vg_res["devices"]), "vg_free_bytes": 10**12 * len(vg_res["devices"])}
+            ]
+            eff_lvs: list[dict[str, Any]] = []
+        else:
+            eff_pvs = query_pvs()
+            eff_vgs = query_vgs()
+            eff_lvs = query_lvs()
+    else:
+        eff_pvs = list(pv_list)
+        eff_vgs = list(vg_list)
+        eff_lvs = list(lv_list)
+
+    # Restrict primary RAID & extra VG LVs to slow/data PVs so SSD cache/staging PVs aren't accidentally mixed into HDD RAID stripes.
+    data_pv_filter = selected_devs if selected_devs else ()
+    created_lvs_in_stack: list[str] = []
+    mounted_in_stack: list[str] = []
+    created_extras_summary: list[dict[str, Any]] = []
+    cache_result: dict[str, Any] | None = None
+    staging_result: dict[str, Any] | None = None
+
+    try:
+        if norm_layout == "thinpool_master":
+            pool_res = create_lvm_volume(
+                norm_vg,
+                norm_pool,
+                kind="thinpool",
+                size=pool_size,
+                raid_type=raid_type,
+                meta_size=meta_size,
+                stripe_size_kb=stripe_size_kb,
+                mirrors=mirrors,
+                pv_devices=data_pv_filter,
+                filesystem="none",
+                dry_run=dry_run,
+                pvs=eff_pvs,
+                vgs=eff_vgs,
+                lvs=eff_lvs,
+            )
+            commands.extend(pool_res["commands"])
+            if not dry_run:
+                created_lvs_in_stack.append(norm_pool)
+                eff_lvs = query_lvs()
+            else:
+                eff_lvs = [
+                    *eff_lvs,
+                    {
+                        "vg_name": norm_vg,
+                        "lv_name": norm_pool,
+                        "dev_path": f"/dev/{norm_vg}/{norm_pool}",
+                        "role": "thin-pool",
+                        "is_open": False,
+                        "is_active": True,
+                    },
+                ]
+            lv_res = create_lvm_volume(
+                norm_vg,
+                norm_lv,
+                kind="thin",
+                size=lv_size,
+                thinpool_lv=norm_pool,
+                filesystem=lv_fs,
+                fs_label=fs_label,
+                init_game_dirs=init_game_dirs,
+                run_as_user=run_as_user,
+                dry_run=dry_run,
+                pvs=eff_pvs,
+                vgs=eff_vgs,
+                lvs=eff_lvs,
+            )
+            commands.extend(lv_res["commands"])
+            if not dry_run:
+                created_lvs_in_stack.append(norm_lv)
+                eff_lvs = query_lvs()
+            else:
+                eff_lvs = [
+                    *eff_lvs,
+                    {
+                        "vg_name": norm_vg,
+                        "lv_name": norm_lv,
+                        "dev_path": f"/dev/{norm_vg}/{norm_lv}",
+                        "role": "thin",
+                        "pool_lv": norm_pool,
+                        "is_open": False,
+                        "is_active": True,
+                    },
+                ]
+        else:
+            lv_res = create_lvm_volume(
+                norm_vg,
+                norm_lv,
+                kind="thick",
+                size=lv_size,
+                raid_type=raid_type,
+                stripe_size_kb=stripe_size_kb,
+                mirrors=mirrors,
+                pv_devices=data_pv_filter,
+                filesystem=lv_fs,
+                fs_label=fs_label,
+                init_game_dirs=init_game_dirs,
+                run_as_user=run_as_user,
+                dry_run=dry_run,
+                pvs=eff_pvs,
+                vgs=eff_vgs,
+                lvs=eff_lvs,
+            )
+            commands.extend(lv_res["commands"])
+            if not dry_run:
+                created_lvs_in_stack.append(norm_lv)
+                eff_lvs = query_lvs()
+            else:
+                eff_lvs = [
+                    *eff_lvs,
+                    {
+                        "vg_name": norm_vg,
+                        "lv_name": norm_lv,
+                        "dev_path": f"/dev/{norm_vg}/{norm_lv}",
+                        "role": "thick",
+                        "is_open": False,
+                        "is_active": True,
+                    },
+                ]
+
+        # Step 3: Extra spare LVs (Jellyfin, Torrents, Transcoding, etc.) BEFORE extending VG with cache SSD!
+        for ex in validated_extras:
+            ex_res = create_lvm_volume(
+                norm_vg,
+                ex["lv_name"],
+                kind="thick",
+                size=ex["size"],
+                raid_type=ex["raid_type"],
+                stripe_size_kb=ex["stripe_size_kb"],
+                pv_devices=data_pv_filter,
+                filesystem=ex["filesystem"],
+                fs_label=ex["fs_label"],
+                run_as_user=ex["chown_user"],
+                dry_run=dry_run,
+                pvs=eff_pvs,
+                vgs=eff_vgs,
+                lvs=eff_lvs,
+            )
+            commands.extend(ex_res["commands"])
+            if not dry_run:
+                created_lvs_in_stack.append(ex["lv_name"])
+                eff_lvs = query_lvs()
+            else:
+                eff_lvs = [
+                    *eff_lvs,
+                    {
+                        "vg_name": norm_vg,
+                        "lv_name": ex["lv_name"],
+                        "dev_path": ex_res["dev_path"],
+                        "role": "thick",
+                        "is_open": False,
+                        "is_active": True,
+                    },
+                ]
+            if ex["mount_point"]:
+                mnt_res = mount_host_filesystem(
+                    ex_res["dev_path"],
+                    ex["mount_point"],
+                    fstype=ex["filesystem"],
+                    persist_fstab=ex["persist_fstab"],
+                    chown_user=ex["chown_user"],
+                    dry_run=dry_run,
+                    fstab_path=fstab_path,
+                )
+                commands.extend(mnt_res["commands"])
+                if not dry_run:
+                    mounted_in_stack.append(ex["mount_point"])
+            created_extras_summary.append(
+                {
+                    "lv_name": ex["lv_name"],
+                    "dev_path": ex_res["dev_path"],
+                    "filesystem": ex["filesystem"],
+                    "mount_point": ex["mount_point"] or None,
+                }
+            )
+
+        # Step 4: Attach SSD/NVMe Cache if requested
+        if validated_cache is not None:
+            cache_target = norm_pool if norm_layout == "thinpool_master" else norm_lv
+            cache_result = attach_lvm_cache(
+                norm_vg,
+                cache_target,
+                validated_cache["fast_device"],
+                cache_size=validated_cache["cache_size"],
+                cache_lv_name=validated_cache["cache_lv_name"],
+                cache_type=validated_cache["cache_type"],
+                cache_mode=validated_cache["cache_mode"],
+                auto_extend_vg=True,
+                wipe_signatures=validated_cache["wipe_signatures"],
+                dry_run=dry_run,
+                disks=disk_list,
+                pvs=eff_pvs,
+                lvs=eff_lvs,
+            )
+            commands.extend(cache_result["commands"])
+            if not dry_run:
+                eff_pvs = query_pvs()
+                eff_lvs = query_lvs()
+            else:
+                fast_ids = nc.canonical_dev_identities(validated_cache["fast_device"])
+                already_pv = any(
+                    pv.get("vg_name") == norm_vg
+                    and (nc.canonical_dev_identities(str(pv.get("pv_name") or "")) & fast_ids)
+                    for pv in eff_pvs
+                )
+                if not already_pv:
+                    eff_pvs = [
+                        *eff_pvs,
+                        {
+                            "pv_name": validated_cache["fast_device"],
+                            "vg_name": norm_vg,
+                            "pv_free_bytes": 10**12,
+                        },
+                    ]
+
+        # Step 5: Optional ext4 Steam Staging setup
+        if validated_staging is not None:
+            st_kind = validated_staging["source_kind"]
+            st_kwargs: dict[str, Any] = {
+                "source_kind": st_kind,
+                "mount_point": validated_staging["mount_point"],
+                "persist_fstab": validated_staging["persist_fstab"],
+                "run_as_user": validated_staging["run_as_user"],
+                "dry_run": dry_run,
+                "env_file": env_file,
+                "fstab_path": fstab_path,
+                "disks": disk_list,
+                "pvs": eff_pvs,
+                "vgs": eff_vgs,
+                "lvs": eff_lvs,
+            }
+            if st_kind == "vg_lv":
+                st_pv_filter = (
+                    list(validated_staging.get("pv_devices") or ())
+                    or data_pv_filter
+                )
+                st_kwargs.update(
+                    vg_name=validated_staging.get("vg_name") or norm_vg,
+                    lv_name=validated_staging["lv_name"],
+                    lv_size=validated_staging["lv_size"],
+                    raid_type=validated_staging["raid_type"],
+                    pv_devices=st_pv_filter,
+                )
+            elif st_kind == "partition":
+                st_kwargs.update(
+                    device=str(validated_staging.get("device") or ""),
+                    format_ext4=bool(validated_staging.get("format_ext4", True)),
+                )
+            staging_result = setup_steam_staging_volume(**st_kwargs)
+            commands.extend(staging_result["commands"])
+            if not dry_run:
+                if st_kind == "vg_lv" and (validated_staging.get("vg_name") or norm_vg) == norm_vg:
+                    created_lvs_in_stack.append(validated_staging["lv_name"])
+                if st_kind in {"vg_lv", "partition"}:
+                    mounted_in_stack.append(validated_staging["mount_point"])
+    except BaseException:
+        if not dry_run:
+            for mp in reversed(mounted_in_stack):
+                nc.run_capture(["umount", mp], timeout=30)
+            for created_name in reversed(created_lvs_in_stack):
+                nc.run_capture(["lvremove", "-y", f"{norm_vg}/{created_name}"], timeout=60)
+        raise
+
+    if save_env_paths:
+        eff_env = nc.get_dotenv_path(env_file)
+        if eff_env:
+            commands.append(f"# Persist NAS_VG={norm_vg}, NAS_MASTER_LV={norm_lv} in {eff_env}")
+            if not dry_run:
+                save_storage_paths_config(
+                    eff_env,
+                    vg=norm_vg,
+                    master_lv=norm_lv,
+                    thinpool_lv=norm_pool if norm_layout == "thinpool_master" else None,
+                    owner_user=run_as_user or None,
+                )
+
+    dev_path = f"/dev/{norm_vg}/{norm_lv}"
+    return {
+        "dry_run": dry_run,
+        "vg": norm_vg,
+        "use_existing_vg": use_existing_vg,
+        "layout": norm_layout,
+        "raid_type": raid_type,
+        "pool_name": norm_pool if norm_layout == "thinpool_master" else None,
+        "lv_name": norm_lv,
+        "dev_path": dev_path,
+        "filesystem": norm_fs,
+        "cache": cache_result,
+        "extra_volumes": created_extras_summary,
+        "staging": staging_result,
+        "commands": commands,
+        "detail": (
+            f"{'Dry-run preview for' if dry_run else 'Provisioned'} {raid_type.upper()} LVM "
+            f"{norm_vg}/{norm_pool + ' -> ' if norm_pool else ''}{norm_lv}"
+            + (f" ({norm_fs})" if norm_fs != "none" else "")
+            + (f" + {len(created_extras_summary)} spare LV(s)" if created_extras_summary else "")
+            + (" + SSD cache" if cache_result else "")
+            + (" + ext4 staging" if staging_result else "")
+            + "."
+        ),
     }
 
 
@@ -2074,6 +4234,7 @@ def attach_lvm_cache(
     cache_type: str = "cache",
     cache_mode: str = "writethrough",
     auto_extend_vg: bool = True,
+    wipe_signatures: bool = False,
     dry_run: bool = False,
     disks: Sequence[Mapping[str, Any]] | None = None,
     pvs: Sequence[Mapping[str, Any]] | None = None,
@@ -2150,6 +4311,7 @@ def attach_lvm_cache(
     needs_pvcreate = False
     needs_vgextend = False
     fast_pv_arg = fast_dev
+    fast_child_parts: list[str] = []
 
     if matched_pv is not None:
         fast_pv_arg = matched_pv["pv_name"]
@@ -2173,11 +4335,21 @@ def attach_lvm_cache(
                 f"Device {fast_dev} is not initialized as a PV in Volume Group {norm_vg!r}.",
             )
         disk_list = list(disks) if disks is not None else query_block_devices(pvs=pv_list)
-        verify_device_safe_for_destructive_op(fast_dev, allow_lvm_lv=False, disks=disk_list)
+        target_fast = verify_device_safe_for_destructive_op(fast_dev, allow_lvm_lv=False, disks=disk_list)
+        if target_fast["kind"] == "disk":
+            fast_child_parts = [
+                str(p.get("name") or "")
+                for p in (target_fast["info"].get("partitions") or [])
+                if p.get("name")
+            ]
         needs_pvcreate = True
         needs_vgextend = True
 
     if needs_pvcreate:
+        if wipe_signatures and (shutil.which("wipefs") or dry_run):
+            for cp in fast_child_parts:
+                commands.append(format_cmd(["wipefs", "-a", cp]))
+            commands.append(format_cmd(["wipefs", "-a", fast_dev]))
         commands.append(format_cmd(["pvcreate", "-y", fast_dev]))
     if needs_vgextend:
         commands.append(format_cmd(["vgextend", "-y", norm_vg, fast_dev]))
@@ -2239,14 +4411,88 @@ def attach_lvm_cache(
         )
 
     if needs_pvcreate:
+        if wipe_signatures and shutil.which("wipefs"):
+            for cp in fast_child_parts:
+                nc.run_capture(["wipefs", "-a", cp], timeout=30)
+            _run_checked(["wipefs", "-a", fast_dev], error_code="WIPEFS_FAILED")
         _run_checked(["pvcreate", "-y", fast_dev], error_code="PVCREATE_FAILED")
     if needs_vgextend:
         _run_checked(["vgextend", "-y", norm_vg, fast_dev], error_code="VGEXTEND_FAILED")
 
     _run_checked(create_cache_cmd, timeout=120, error_code="LVCREATE_FAILED")
+    deactivated_for_writecache = False
     try:
-        _run_checked(convert_cmd, timeout=180, error_code="LVCONVERT_CACHE_FAILED")
+        if norm_type == "writecache" and target_entry.get("is_active"):
+            _run_checked(["lvchange", "-an", f"{norm_vg}/{norm_target}"], timeout=60, error_code="LVCHANGE_FAILED")
+            deactivated_for_writecache = True
+        try:
+            _run_checked(convert_cmd, timeout=180, error_code="LVCONVERT_CACHE_FAILED")
+        except StorageError as primary_err:
+            if target_entry.get("role") != "thin-pool":
+                raise
+            # Compatibility fallback across lvm2 releases for thin-pool caching:
+            # 1) attach cachevol directly to `<vg>/<pool>_tdata`;
+            # 2) fall back to classic `--type cache-pool` -> `--cachepool` for older kernels/lvm2.
+            tdata_target = f"{norm_vg}/{norm_target}_tdata"
+            if norm_type == "cache":
+                fallback_tdata = [
+                    "lvconvert",
+                    "-y",
+                    "--type",
+                    "cache",
+                    "--cachevol",
+                    f"{norm_vg}/{eff_cache_lv}",
+                    "--cachemode",
+                    norm_mode,
+                    tdata_target,
+                ]
+            else:
+                fallback_tdata = [
+                    "lvconvert",
+                    "-y",
+                    "--type",
+                    "writecache",
+                    "--cachevol",
+                    f"{norm_vg}/{eff_cache_lv}",
+                    tdata_target,
+                ]
+            try:
+                _run_checked(fallback_tdata, timeout=180, error_code="LVCONVERT_CACHE_FAILED")
+            except StorageError:
+                if norm_type != "cache":
+                    raise primary_err
+                _run_checked(
+                    [
+                        "lvconvert",
+                        "-y",
+                        "--type",
+                        "cache-pool",
+                        "--cachemode",
+                        norm_mode,
+                        f"{norm_vg}/{eff_cache_lv}",
+                    ],
+                    timeout=180,
+                    error_code="LVCONVERT_CACHE_FAILED",
+                )
+                _run_checked(
+                    [
+                        "lvconvert",
+                        "-y",
+                        "--type",
+                        "cache",
+                        "--cachepool",
+                        f"{norm_vg}/{eff_cache_lv}",
+                        f"{norm_vg}/{norm_target}",
+                    ],
+                    timeout=180,
+                    error_code="LVCONVERT_CACHE_FAILED",
+                )
+        if deactivated_for_writecache:
+            _run_checked(["lvchange", "-ay", f"{norm_vg}/{norm_target}"], timeout=60, error_code="LVCHANGE_FAILED")
+            deactivated_for_writecache = False
     except BaseException:
+        if deactivated_for_writecache:
+            nc.run_capture(["lvchange", "-ay", f"{norm_vg}/{norm_target}"], timeout=60)
         nc.run_capture(["lvremove", "-y", f"{norm_vg}/{eff_cache_lv}"], timeout=30)
         raise
     nc.udev_settle()
@@ -2494,6 +4740,125 @@ def mount_host_filesystem(
         "commands": commands,
         "detail": f"Mounted {dev} ({eff_fs}) at {mp}"
         + (" and saved to /etc/fstab." if persist_fstab else "."),
+    }
+
+
+def _remove_fstab_entry(fstab_path: Path, mountpoint: str) -> bool:
+    if not fstab_path.is_file():
+        return False
+    norm_mp = os.path.normpath(mountpoint)
+    existing_lines = fstab_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    out_lines: list[str] = []
+    removed = False
+    for raw in existing_lines:
+        stripped = raw.strip()
+        if stripped and not stripped.startswith("#"):
+            cols = stripped.split()
+            if len(cols) >= 2 and os.path.normpath(cols[1].replace("\\040", " ")) == norm_mp:
+                removed = True
+                continue
+        out_lines.append(raw.rstrip("\r"))
+    if not removed:
+        return False
+
+    try:
+        mode = os.stat(fstab_path).st_mode & 0o777
+    except OSError:
+        mode = 0o644
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(fstab_path.parent),
+            prefix=f".{fstab_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fp:
+            tmp_path = Path(fp.name)
+            fp.write("\n".join(out_lines) + ("\n" if out_lines else ""))
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, fstab_path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+    return True
+
+
+def unmount_host_filesystem(
+    target_or_mount: str,
+    *,
+    remove_fstab: bool = False,
+    dry_run: bool = False,
+    fstab_path: Path = Path("/etc/fstab"),
+) -> dict[str, Any]:
+    """
+    Safely unmount a non-system host filesystem by mount point or device path,
+    optionally removing its `/etc/fstab` entry.
+    """
+    cleaned = (target_or_mount or "").strip()
+    if not cleaned:
+        raise StorageError("VALIDATION_ERROR", "Specify a mount point or block device to unmount.")
+
+    mounts = parse_proc_mounts()
+    matched: Mapping[str, str] | None = None
+    if cleaned.startswith("/dev/"):
+        target_ids = nc.canonical_dev_identities(cleaned)
+        matched = next(
+            (m for m in mounts if m.get("device", "").startswith("/dev/") and (nc.canonical_dev_identities(m["device"]) & target_ids)),
+            None,
+        )
+        eff_mp = str(matched["mountpoint"]) if matched else ""
+    else:
+        eff_mp = str(validate_mount_path(cleaned, "Mount point"))
+        matched = next(
+            (m for m in mounts if os.path.normpath(m.get("mountpoint") or "") == eff_mp),
+            None,
+        )
+
+    if eff_mp and (_is_protected_mount(eff_mp) or any(eff_mp.startswith(p) for p in ("/dev/", "/proc/", "/sys/", "/run/", "/tmp/", "/home/", "/root/", "/opt/"))):
+        raise StorageError("PROTECTED_DEVICE", f"Refusing to unmount protected system path {eff_mp!r}.")
+
+    in_fstab = bool(eff_mp and _is_mountpoint_in_fstab(Path(eff_mp), fstab_path=fstab_path))
+    if matched is None and not (remove_fstab and in_fstab):
+        raise StorageError("NOT_MOUNTED", f"{cleaned} is not currently mounted.")
+
+    commands: list[str] = []
+    if matched is not None:
+        commands.append(format_cmd(["umount", eff_mp]))
+    if remove_fstab and eff_mp:
+        commands.append(f"# Remove {eff_mp} entry from {fstab_path}")
+
+    if dry_run:
+        return {
+            "dry_run": True,
+            "mount_point": eff_mp,
+            "device": str(matched["device"]) if matched else None,
+            "remove_fstab": remove_fstab,
+            "commands": commands,
+            "detail": f"Dry-run preview to unmount {eff_mp or cleaned}"
+            + (" and remove from /etc/fstab" if remove_fstab else "")
+            + ".",
+        }
+
+    if matched is not None:
+        _require_tool("umount", "util-linux")
+        _run_checked(["umount", eff_mp], timeout=60, error_code="UMOUNT_FAILED")
+        nc.udev_settle()
+    if remove_fstab and eff_mp:
+        _remove_fstab_entry(fstab_path, eff_mp)
+
+    return {
+        "dry_run": False,
+        "mount_point": eff_mp,
+        "device": str(matched["device"]) if matched else None,
+        "remove_fstab": remove_fstab,
+        "commands": commands,
+        "detail": f"Unmounted {eff_mp or cleaned}"
+        + (" and removed /etc/fstab entry." if remove_fstab else "."),
     }
 
 

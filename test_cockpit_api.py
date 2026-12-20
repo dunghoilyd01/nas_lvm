@@ -2286,14 +2286,12 @@ class TestCockpitApi(unittest.TestCase):
         self.assertEqual(mock_clone_statuses.call_count, 1)
 
     def test_storage_clone_lifecycle_and_iqn_api_commands(self) -> None:
-        # 1. Verify storage.html also passes strict CSP and manifest has storage entry
+        # 1. Verify separate 'storage' sidebar entry & files are removed
         manifest = json.loads((COCKPIT_DIR / "manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["menu"]["storage"]["path"], "storage.html")
-        storage_html = (COCKPIT_DIR / "storage.html").read_text(encoding="utf-8")
-        csp = _StrictCspHtmlChecker()
-        csp.feed(storage_html)
-        csp.close()
-        self.assertEqual(csp.violations, [])
+        self.assertNotIn("storage", manifest["menu"])
+        self.assertIn("lvm", manifest["menu"]["index"]["keywords"][0]["matches"])
+        self.assertFalse((COCKPIT_DIR / "storage.html").exists())
+        self.assertFalse((COCKPIT_DIR / "storage_entry.js").exists())
 
         # 2. save-storage-paths writes .env atomically
         dotenv_path = self.tmp_path / ".env"
@@ -2463,6 +2461,250 @@ class TestCockpitApi(unittest.TestCase):
             rm_payload["clones"],
             ["lv_game_pc1", "lv_game_pc2", "lv_game_pc3"],
         )
+
+    def test_vg_pv_lv_removal_and_raid_setup_api_commands(self) -> None:
+        # 1. storage-vg-remove unexports iSCSI, deletes VG, removes stale master_lio_backup.json, outputs pure JSON
+        backup_file = self.tmp_path / "master_lio_backup.json"
+        backup_file.write_text('{"targets":[]}', encoding="utf-8")
+
+        fake_lvs = [
+            {"vg_name": "vg_raid0", "lv_name": "thinpool_game", "role": "thin-pool"},
+            {"vg_name": "vg_raid0", "lv_name": "lv_game_master", "role": "thin"},
+        ]
+        with (
+            patch.dict(os.environ, {"NAS_MASTER_LIO_BACKUP": str(backup_file)}, clear=False),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(api, "query_systemd_units", return_value={u: api._default_unit_dict(u) for u in api.ALL_STATUS_UNITS}),
+            patch.object(api.sm, "query_lvs", return_value=fake_lvs),
+            patch.object(
+                cs,
+                "deprovision_clone_target",
+                return_value={"removed_targets": ["iqn.2026-01.lan.nas:master"], "removed_backstores": ["block/master"]},
+            ) as mock_deprov,
+            patch.object(
+                api.sm,
+                "remove_volume_group",
+                return_value={"dry_run": False, "vg": "vg_raid0", "removed_lvs": ["lv_game_master", "thinpool_game"], "wiped_pvs": ["/dev/sdb", "/dev/sdc"], "commands": ["vgremove -y vg_raid0"], "detail": "Deleted Volume Group vg_raid0."},
+            ) as mock_vg_rm,
+        ):
+            rc_vg, vg_payload = self._run_cli(
+                ["storage-vg-remove", "--vg", "vg_raid0", "--force-remove-lvs", "--unexport-iscsi"]
+            )
+        self.assertEqual(rc_vg, 0)
+        self.assertTrue(vg_payload["ok"])
+        self.assertEqual(mock_deprov.call_count, 1)
+        mock_vg_rm.assert_called()
+        self.assertFalse(backup_file.exists())
+
+        # 2. storage-pv-remove dry-run & storage-lv-remove --force-configured --unexport-iscsi dry-run
+        with patch.object(
+            api.sm,
+            "manage_physical_volume",
+            return_value={"dry_run": True, "device": "/dev/sdd", "vg": "vg_raid0", "wipe_signatures": True, "commands": ["vgreduce vg_raid0 /dev/sdd", "pvremove -y /dev/sdd"], "detail": "Preview"},
+        ):
+            rc_pv, pv_payload = self._run_cli(["storage-pv-remove", "--device", "/dev/sdd", "--dry-run"])
+        self.assertEqual(rc_pv, 0)
+        self.assertTrue(pv_payload["ok"])
+
+        with patch.object(
+            api.sm,
+            "remove_lvm_volume",
+            return_value={"dry_run": True, "vg": "vg_raid0", "lv": "lv_game_master", "detached_cache": False, "commands": ["lvremove -y vg_raid0/lv_game_master"], "detail": "Preview"},
+        ) as mock_lv_rm:
+            rc_lv, lv_payload = self._run_cli(
+                ["storage-lv-remove", "--vg", "vg_raid0", "--lv", "lv_game_master", "--force-configured", "--unexport-iscsi", "--dry-run"]
+            )
+        self.assertEqual(rc_lv, 0)
+        self.assertTrue(lv_payload["ok"])
+        self.assertTrue(mock_lv_rm.call_args.kwargs["allow_configured"])
+        self.assertIn("Unexport", lv_payload["commands"][0])
+
+        # 3. storage-raid-setup updates .env when --update-env-paths is set
+        dotenv_path = self.tmp_path / ".env"
+        dotenv_path.write_text("NAS_RUN_AS_USER=nasuser\n", encoding="utf-8")
+        with (
+            patch.dict(os.environ, {"NAS_ENV_FILE": str(dotenv_path)}, clear=False),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(api, "query_systemd_units", return_value={u: api._default_unit_dict(u) for u in api.ALL_STATUS_UNITS}),
+            patch.object(
+                api.sm,
+                "setup_raid_lvm_stack",
+                return_value={
+                    "dry_run": False,
+                    "vg": "vg_raid5",
+                    "use_existing_vg": False,
+                    "layout": "thinpool_master",
+                    "raid_type": "raid5",
+                    "pool_name": "thinpool_new",
+                    "lv_name": "lv_master_new",
+                    "dev_path": "/dev/vg_raid5/lv_master_new",
+                    "filesystem": "gpt-ntfs",
+                    "commands": ["vgcreate -y vg_raid5 /dev/sdb /dev/sdc /dev/sdd"],
+                    "detail": "Provisioned RAID5 LVM",
+                },
+            ),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                os.environ["NAS_ALLOW_NONROOT_TEST"] = "1"
+                rc_rw = api.main(
+                    [
+                        "storage-raid-setup",
+                        "--vg",
+                        "vg_raid5",
+                        "--devices",
+                        "/dev/sdb,/dev/sdc,/dev/sdd",
+                        "--raid-type",
+                        "raid5",
+                        "--pool-name",
+                        "thinpool_new",
+                        "--lv-name",
+                        "lv_master_new",
+                        "--update-env-paths",
+                    ]
+                )
+            rw_payload = json.loads(buf.getvalue())
+        self.assertEqual(rc_rw, 0)
+        self.assertTrue(rw_payload["ok"])
+        self.assertTrue(rw_payload["env_updated"])
+        saved_env = nc.parse_env_file(dotenv_path)
+        self.assertEqual(saved_env["NAS_VG"], "vg_raid5")
+        self.assertEqual(saved_env["NAS_THINPOOL_LV"], "thinpool_new")
+        with (
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(api, "query_systemd_units", return_value={u: api._default_unit_dict(u) for u in api.ALL_STATUS_UNITS}),
+            patch.object(api.sm, "collect_storage_inventory", return_value={"disks": [], "pvs": [], "vgs": [], "lvs": [], "host_mounts": [], "paths": {}, "tools": {}, "supported_raid_types": []}),
+            patch.object(cs, "get_clone_serving_statuses", return_value={}),
+            patch.object(cs, "get_master_iscsi_status", return_value={"exposed": False, "targets": [], "saved_targets": []}),
+        ):
+            rc_st, st_payload = self._run_cli(["storage-status"])
+        self.assertEqual(rc_st, 0)
+        self.assertEqual(st_payload["master_defaults"]["master_lv"], "lv_game_master")
+        self.assertEqual(
+            st_payload["clone_defaults"]["unprovisioned_clones"],
+            ["lv_game_pc1", "lv_game_pc2", "lv_game_pc3"],
+        )
+
+        # 4. Fresh-NAS VM absence states are quiescent, while RUNNING and UNKNOWN remain blocked
+        with patch.object(nc.shutil, "which", return_value=None):
+            self.assertEqual(nc.get_incus_vm_state("tiny10", "nasuser"), "NOT_INSTALLED")
+            self.assertTrue(nc.is_vm_quiescent_state("NOT_INSTALLED"))
+        with (
+            patch.object(nc.shutil, "which", return_value="/usr/bin/incus"),
+            patch.object(nc, "run_capture", return_value=_cp(0, "")),
+        ):
+            self.assertEqual(nc.get_incus_vm_state("tiny10", "nasuser"), "NOT_FOUND")
+            self.assertTrue(nc.is_vm_quiescent_state("NOT_FOUND"))
+        with (
+            patch.object(nc.shutil, "which", return_value="/usr/bin/incus"),
+            patch.object(nc, "run_capture", return_value=_cp(1, "", "socket missing")),
+        ):
+            self.assertEqual(nc.get_incus_vm_state("tiny10", "nasuser"), "UNKNOWN")
+            self.assertFalse(nc.is_vm_quiescent_state("UNKNOWN"))
+        self.assertEqual(nc.get_incus_vm_state("", "nasuser"), "NOT_CONFIGURED")
+        self.assertTrue(nc.is_vm_quiescent_state("NOT_CONFIGURED"))
+        self.assertFalse(nc.is_vm_quiescent_state("RUNNING"))
+
+        # 5. cmd_save_watcher creates missing .env; cmd_add_clone provisions already-configured MISSING clone without duplicating NAS_CLONES
+        with tempfile.TemporaryDirectory() as fresh_td:
+            fresh_dir = Path(fresh_td)
+            fresh_env = fresh_dir / ".env"
+            fresh_watch = fresh_dir / "nas-clone-watcher.conf"
+            fresh_watch.write_text("WATCH_CLONES=lv_game_pc1,lv_game_pc2\n", encoding="utf-8")
+            fresh_env_vars = {
+                "NAS_ENV_FILE": str(fresh_env),
+                "NAS_WATCHER_CONFIG": str(fresh_watch),
+                "NAS_SCHEDULE_CONFIG": str(self.sched_cfg),
+                "NAS_SYSTEMD_DIR": str(self.systemd_dir),
+                "NAS_LOCK_FILE": str(self.lock_file),
+                "NAS_LOG_DIR": str(self.log_dir),
+                "NAS_MOUNT_DIR": str(self.paths.mount_dir),
+                "NAS_CLONE_STATE_DIR": str(self.paths.clone_state_dir),
+                "NAS_MAINTENANCE_STATE_DIR": str(self.paths.maintenance_state_dir),
+                "NAS_RUN_AS_USER": "nasuser",
+                "NAS_ALLOW_NONROOT_TEST": "1",
+            }
+            with (
+                patch.dict(os.environ, fresh_env_vars, clear=False),
+                patch.object(api, "query_systemd_units", return_value={u: api._default_unit_dict(u) for u in api.ALL_STATUS_UNITS}),
+                patch.object(api, "_run_helper_command", return_value="Saved config"),
+                patch.object(nc, "check_thinpool_headroom"),
+                patch.object(nc, "get_incus_vm_state", return_value="NOT_INSTALLED"),
+                patch.object(
+                    nc,
+                    "get_lv_info",
+                    side_effect=lambda vg, lv: nc.LvInfo("vg_raid0", "lv_game_master", "Vwi-a-tz--", "", "thinpool_game") if lv == "lv_game_master" else None,
+                ),
+                patch.object(nc, "is_mountpoint", return_value=False),
+                patch.object(nc, "find_mounted_children", return_value=[]),
+                patch.object(cs, "unexpose_master_lio", return_value={"changed": False, "exposed": False}),
+                patch.object(api.rc_mod, "recreate_thin_snapshot") as mock_fresh_snap,
+                patch.object(
+                    cs,
+                    "provision_lio_clone_target",
+                    return_value={"backend": "lio", "backstore": "block/game_pc1", "target_iqn": "iqn.2026-01.lan.nas:game-pc1", "target": "iqn.2026-01.lan.nas:game-pc1/tpg1"},
+                ),
+            ):
+                b1 = io.StringIO()
+                with redirect_stdout(b1):
+                    rc_ws = api.main(["save-watcher", "--action", "save", "--clones", "lv_game_pc1,lv_game_pc2"])
+                ws_payload = json.loads(b1.getvalue())
+                self.assertEqual(rc_ws, 0)
+                self.assertTrue(ws_payload["ok"])
+                self.assertTrue(fresh_env.is_file())
+                self.assertEqual(nc.parse_env_file(fresh_env)["NAS_CLONES"], "lv_game_pc1,lv_game_pc2")
+
+                b2 = io.StringIO()
+                with redirect_stdout(b2):
+                    rc_prov_pc1 = api.main(["add-clone", "--clone", "lv_game_pc1", "--iqn", "iqn.2026-01.lan.nas:game-pc1"])
+                pc1_payload = json.loads(b2.getvalue())
+                self.assertEqual(rc_prov_pc1, 0)
+                self.assertTrue(pc1_payload["ok"])
+                mock_fresh_snap.assert_called_once()
+                self.assertEqual(pc1_payload["clones"], ["lv_game_pc1", "lv_game_pc2"])
+                self.assertEqual(nc.parse_env_file(fresh_env)["NAS_CLONES"], "lv_game_pc1,lv_game_pc2")
+
+        # 6. Dispatch tests for new storage/iSCSI CLI subcommands
+        with (
+            patch.object(api, "query_systemd_units", return_value={u: api._default_unit_dict(u) for u in api.ALL_STATUS_UNITS}),
+            patch.object(nc, "get_incus_vm_state", return_value="NOT_FOUND"),
+            patch.object(nc, "get_lv_info", return_value=nc.LvInfo("vg_raid0", "lv_game_master", "Vwi-a-tz--", "", "thinpool_game")),
+            patch.object(api.sm, "apply_disk_partition_plan", return_value={"dry_run": True, "commands": ["sfdisk /dev/sdb"]}) as mock_dp,
+            patch.object(api.sm, "add_disk_partition", return_value={"dry_run": True, "partition": "/dev/nvme0n1p4", "commands": ["sfdisk --append /dev/nvme0n1"]}) as mock_pa,
+            patch.object(api.sm, "delete_disk_partition", return_value={"dry_run": True, "commands": ["sfdisk --delete /dev/nvme0n1 3"]}) as mock_pd,
+            patch.object(api.sm, "unmount_host_filesystem", return_value={"dry_run": True, "commands": ["umount /mnt/steam-staging"]}) as mock_um,
+            patch.object(api.sm, "setup_steam_staging_volume", return_value={"dry_run": True, "commands": ["mkfs.ext4 /dev/vg_raid0/lv_steam_staging"]}) as mock_stg,
+            patch.object(cs, "provision_master_lio_target", return_value={"target_iqn": "iqn.2026-01.lan.nas:lv-game-master", "backstore_name": "game_master", "exposed": False, "detail": "Provisioned master"}) as mock_pm,
+        ):
+            rc1, p1 = self._run_cli(["storage-disk-plan", "--device", "/dev/sdb", "--plan-json", '[{"role":"lvm","size":"remaining"}]', "--dry-run"])
+            self.assertEqual(rc1, 0)
+            self.assertTrue(p1["ok"])
+            mock_dp.assert_called_once()
+
+            rc2, p2 = self._run_cli(["storage-part-add", "--device", "/dev/nvme0n1", "--role", "lvm", "--size", "80G", "--dry-run"])
+            self.assertEqual(rc2, 0)
+            self.assertTrue(p2["ok"])
+            mock_pa.assert_called_once()
+
+            rc3, p3 = self._run_cli(["storage-part-delete", "--device", "/dev/nvme0n1p3", "--dry-run"])
+            self.assertEqual(rc3, 0)
+            self.assertTrue(p3["ok"])
+            mock_pd.assert_called_once()
+
+            rc4, p4 = self._run_cli(["storage-unmount", "--target", "/mnt/steam-staging", "--remove-fstab", "--dry-run"])
+            self.assertEqual(rc4, 0)
+            self.assertTrue(p4["ok"])
+            mock_um.assert_called_once()
+
+            rc5, p5 = self._run_cli(["storage-setup-staging", "--source-kind", "vg_lv", "--vg", "vg_raid0", "--size", "100G", "--dry-run"])
+            self.assertEqual(rc5, 0)
+            self.assertTrue(p5["ok"])
+            mock_stg.assert_called_once()
+
+            rc6, p6 = self._run_cli(["provision-master-iscsi", "--iqn", "iqn.2026-01.lan.nas:lv-game-master"])
+            self.assertEqual(rc6, 0)
+            self.assertTrue(p6["ok"])
+            mock_pm.assert_called_once()
 
 
 if __name__ == "__main__":
