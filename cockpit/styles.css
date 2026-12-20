@@ -1145,6 +1145,42 @@ select:focus-visible {
   max-width: 340px;
 }
 
+.col-select {
+  width: 34px;
+  text-align: center;
+  padding-left: 10px;
+  padding-right: 6px;
+}
+
+.batch-action-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 8px 16px;
+  border-bottom: 1px solid var(--border-color);
+  background-color: var(--bg-subtle);
+}
+
+.batch-action-summary {
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.batch-summary-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-subtle);
+  font-size: 0.85rem;
+  margin-bottom: 12px;
+}
+
 .modal-fieldset {
   margin-top: 12px;
 }

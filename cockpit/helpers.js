@@ -713,6 +713,31 @@
         return cleaned;
     }
 
+    function parseHoyoBizList(raw, options) {
+        const opts = options || {};
+        const parts = String(raw || "")
+            .split(",")
+            .map((p) => p.trim())
+            .filter(Boolean);
+        if (!parts.length) {
+            throw new Error("Enter at least one HoYoPlay game ID (e.g. nap_global, hkrpg_global).");
+        }
+        if (opts.single && parts.length !== 1) {
+            throw new Error("Expected a single HoYoPlay game ID.");
+        }
+        const deduped = [];
+        const seen = new Set();
+        for (const part of parts) {
+            const valid = validateHoyoBiz(part);
+            const key = valid.toLowerCase();
+            if (!seen.has(key)) {
+                seen.add(key);
+                deduped.push(valid);
+            }
+        }
+        return deduped;
+    }
+
     function buildSteamDlcInstallAppIds(parentAppid, selectedDlcIds, parentInstalled) {
         const [parent] = parseSteamAppIds(parentAppid, { single: true });
         const rawList = Array.isArray(selectedDlcIds) ? selectedDlcIds : [];
@@ -1121,6 +1146,29 @@
         };
     }
 
+    function _extractBatchTargets(jobModel, prefix) {
+        const raw = String((jobModel && jobModel.targetId) || "");
+        const targetPrefix = prefix.toLowerCase();
+        const out = [];
+        let activePrefix = "";
+        for (const part of raw.split(",")) {
+            const trimmed = part.trim();
+            if (!trimmed) {
+                continue;
+            }
+            const colonIdx = trimmed.indexOf(":");
+            let val = trimmed;
+            if (colonIdx > 0) {
+                activePrefix = trimmed.slice(0, colonIdx).trim().toLowerCase();
+                val = trimmed.slice(colonIdx + 1).trim();
+            }
+            if (activePrefix === targetPrefix && val) {
+                out.push(val);
+            }
+        }
+        return out;
+    }
+
     function isSteamAppTargetedByJob(appid, jobModel) {
         if (!jobModel || !jobModel.active) {
             return false;
@@ -1131,6 +1179,9 @@
         }
         if (jobModel.targetType === "steam" && Array.isArray(jobModel.targetIds)) {
             return jobModel.targetIds.includes(idStr);
+        }
+        if (jobModel.targetType === "batch") {
+            return _extractBatchTargets(jobModel, "steam").includes(idStr);
         }
         return false;
     }
@@ -1146,16 +1197,27 @@
     }
 
     function isHoyoGameTargetedByJob(game, jobModel) {
-        if (!jobModel || !jobModel.active || jobModel.targetType !== "hoyo") {
+        if (!jobModel || !jobModel.active || !game) {
             return false;
         }
-        const target = String(jobModel.targetId || "").trim().toLowerCase();
-        if (!target || !game) {
+        let targets = [];
+        if (jobModel.targetType === "hoyo") {
+            targets = String(jobModel.targetId || "")
+                .split(",")
+                .map((v) => v.trim().toLowerCase())
+                .filter(Boolean);
+        } else if (jobModel.targetType === "batch") {
+            targets = _extractBatchTargets(jobModel, "hoyo").map((v) => v.toLowerCase());
+        } else {
             return false;
         }
+        if (!targets.length) {
+            return false;
+        }
+        const targetSet = new Set(targets);
         return [game.biz, game.short_id, game.game_id]
             .filter(Boolean)
-            .some((v) => String(v).trim().toLowerCase() === target);
+            .some((v) => targetSet.has(String(v).trim().toLowerCase()));
     }
 
     function classifyHoyoRowState(game, jobModel) {
@@ -1865,6 +1927,7 @@
         buildSteamBranchSelectModel,
         CUSTOM_STEAM_BRANCH_VALUE,
         validateHoyoBiz,
+        parseHoyoBizList,
         buildSteamDlcInstallAppIds,
         validateSteamBrowseOptions,
         buildSteamModifyAppIds,

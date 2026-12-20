@@ -1270,6 +1270,35 @@ print(f"Mock downloaded {{mode}} {{game_id}} {{pkg}} -> {{ver}}")
             with self.assertRaises(OSError):
                 lock.__enter__()
 
+    def test_batch_install_and_uninstall_games(self) -> None:
+        cat = make_catalog()
+        mock_backend = SophonDownloaderBackend([str(self.fake_sd)])
+        with (
+            patch.object(HoyoApiClient, "fetch_catalog", return_value=cat),
+            patch.object(hoyo_nas_updater, "resolve_backend", return_value=mock_backend),
+            patch.object(HoyoNasEngine, "_resolve_manifest_packages", return_value=(["game"], ["ja-jp", "en-us"])),
+        ):
+            rc_inst = hoyo_nas_updater.main(
+                [str(self.root), "--install", "hk4e_global,nap_global,HK4E_GLOBAL", "--audio", "ja-jp"]
+            )
+            self.assertEqual(rc_inst, EXIT_OK)
+            self.assertTrue((self.root / "Genshin Impact game").is_dir())
+            self.assertTrue((self.root / "ZenlessZoneZero Game").is_dir())
+
+            # Partial failure (unknown game ID) still uninstalls valid installed games and returns EXIT_ERROR
+            rc_rm_partial = hoyo_nas_updater.main(
+                [str(self.root), "--uninstall", "hk4e_global,nonexistent_global", "--yes"]
+            )
+            self.assertEqual(rc_rm_partial, EXIT_ERROR)
+            self.assertFalse((self.root / "Genshin Impact game").exists())
+            self.assertTrue((self.root / "ZenlessZoneZero Game").is_dir())
+
+            rc_rm_ok = hoyo_nas_updater.main(
+                [str(self.root), "--uninstall", "nap_global", "--yes"]
+            )
+            self.assertEqual(rc_rm_ok, EXIT_OK)
+            self.assertFalse((self.root / "ZenlessZoneZero Game").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

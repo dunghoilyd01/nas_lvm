@@ -2634,6 +2634,39 @@ class TestSteamLibraryUpdater(unittest.TestCase):
         assert info is not None
         self.assertEqual(info.buildid, "424242")
 
+    def test_cli_batch_uninstall_removes_multiple_and_continues_on_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lib = Path(td)
+            sa = lib / "steamapps"
+            common = sa / "common"
+            (common / "GameA").mkdir(parents=True)
+            (common / "GameB").mkdir(parents=True)
+            (sa / "appmanifest_570.acf").write_text(
+                '"AppState"\n{\n\t"appid"\t"570"\n\t"name"\t"Dota 2"\n\t"installdir"\t"GameA"\n}\n',
+                encoding="utf-8",
+            )
+            (sa / "appmanifest_730.acf").write_text(
+                '"AppState"\n{\n\t"appid"\t"730"\n\t"name"\t"CS2"\n\t"installdir"\t"GameB"\n}\n',
+                encoding="utf-8",
+            )
+            lock_p = lib / "steam.lock"
+            rc_ok = usl.main([str(lib), "--uninstall", "570,730,570", "--lock-file", str(lock_p)])
+            self.assertEqual(rc_ok, usl.EXIT_OK_UPDATED)
+            self.assertFalse((sa / "appmanifest_570.acf").exists())
+            self.assertFalse((sa / "appmanifest_730.acf").exists())
+            self.assertFalse((common / "GameA").exists())
+            self.assertFalse((common / "GameB").exists())
+
+            # Partial error (228980 refused) still removes valid 440 and exits EXIT_ERROR
+            (common / "GameC").mkdir(parents=True)
+            (sa / "appmanifest_440.acf").write_text(
+                '"AppState"\n{\n\t"appid"\t"440"\n\t"name"\t"TF2"\n\t"installdir"\t"GameC"\n}\n',
+                encoding="utf-8",
+            )
+            rc_partial = usl.main([str(lib), "--uninstall", "228980,440", "--lock-file", str(lock_p)])
+            self.assertEqual(rc_partial, usl.EXIT_ERROR)
+            self.assertFalse((sa / "appmanifest_440.acf").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -641,3 +641,37 @@ test("estimateRaidUsableBytes supports mdraid vs lvm backends and suggestNextMdN
         "md1"
     );
 });
+
+test("parseHoyoBizList and batch job targeting handle comma-separated and mixed batch jobs", () => {
+    assert.deepEqual(
+        H.parseHoyoBizList("nap_global, hkrpg_global, NAP_GLOBAL"),
+        ["nap_global", "hkrpg_global"]
+    );
+    assert.throws(() => H.parseHoyoBizList(""));
+    assert.throws(() => H.parseHoyoBizList("bad id!"));
+
+    const hoyoBatchJob = {
+        active: true,
+        targetType: "hoyo",
+        targetId: "nap_global,hkrpg_global",
+        targetIds: [],
+        cancelling: false,
+    };
+    assert.equal(H.isHoyoGameTargetedByJob({ biz: "nap_global" }, hoyoBatchJob), true);
+    assert.equal(H.isHoyoGameTargetedByJob({ biz: "hkrpg_global" }, hoyoBatchJob), true);
+    assert.equal(H.isHoyoGameTargetedByJob({ biz: "hk4e_global" }, hoyoBatchJob), false);
+
+    const mixedBatchJob = {
+        active: true,
+        targetType: "batch",
+        targetId: "steam:570,730,hoyo:nap_global,hkrpg_global",
+        targetIds: [],
+        cancelling: false,
+    };
+    assert.equal(H.isSteamAppTargetedByJob("570", mixedBatchJob), true);
+    assert.equal(H.isSteamAppTargetedByJob("730", mixedBatchJob), true);
+    assert.equal(H.isSteamAppTargetedByJob("440", mixedBatchJob), false);
+    assert.equal(H.isHoyoGameTargetedByJob({ biz: "nap_global" }, mixedBatchJob), true);
+    assert.equal(H.isHoyoGameTargetedByJob({ biz: "hkrpg_global" }, mixedBatchJob), true);
+    assert.equal(H.isHoyoGameTargetedByJob({ biz: "hk4e_global" }, mixedBatchJob), false);
+});

@@ -968,5 +968,107 @@ class TestSteamLanguageSelection(unittest.TestCase):
             prompt.assert_not_called()
 
 
+class TestBatchManageGames(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self._tmp.name)
+        self.logger = nc.RunLogger(self.tmp_path / "logs")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_combined_batch_runs_uninstalls_then_installs_in_one_mount(self) -> None:
+        mnt = self.tmp_path / "mnt"
+        mnt.mkdir()
+        cfg = uag.OrchestratorConfig(mount_dir=mnt, log_dir=self.tmp_path / "logs")
+        healthy_pool = nc.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 40.0, 20.0)
+        events: list[str] = []
+
+        class FakeMount:
+            def __init__(self, _c, _l):
+                pass
+
+            def __enter__(self):
+                events.append("mount")
+                return mnt
+
+            def __exit__(self, *_a):
+                events.append("unmount")
+
+        class FakeIscsi:
+            has_detached = False
+
+            def __init__(self, _c, _l):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return None
+
+            def mark_lio_save_needed(self):
+                return None
+
+        args = mg.build_arg_parser().parse_args(
+            [
+                "--uninstall-steam", "570,730,570",
+                "--uninstall-hoyo", "nap_global,hkrpg_global,NAP_GLOBAL",
+                "--install-steam", "440,570",
+                "--install-hoyo", "hk4e_global,nap_global",
+                "--audio", "ja-jp,en-us",
+                "--refresh-clones",
+            ]
+        )
+
+        with (
+            patch.object(mg.os, "geteuid", return_value=0),
+            patch.object(nc, "get_lv_info", return_value=healthy_pool),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(cs, "MasterIscsiQuiesce", FakeIscsi),
+            patch.object(uag, "MasterVolumeMount", FakeMount),
+            patch.object(cs, "verify_master_quiescent"),
+            patch.object(mg, "run_steam_uninstall_cli", side_effect=lambda _c, _d, ids: (events.append(f"uninst_steam:{ids}"), 0)[1]),
+            patch.object(mg, "run_hoyo_uninstall_cli", side_effect=lambda _c, _d, ids, **_kw: (events.append(f"uninst_hoyo:{ids}"), 0)[1]),
+            patch.object(mg, "run_steam_install_cli", side_effect=lambda _c, _d, ids, **_kw: (events.append(f"inst_steam:{ids}"), 0)[1]),
+            patch.object(mg, "run_hoyo_install_cli", side_effect=lambda _c, _d, ids, **_kw: (events.append(f"inst_hoyo:{ids}"), 0)[1]),
+            patch.object(rc_mod, "refresh_all_clones", side_effect=lambda _c, _l: (events.append("refresh_clones"), [nc.StepResult("lv_game_pc1", "OK", "ok")])[1]),
+        ):
+            rc = mg.run_manager(cfg, args, self.logger)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            events,
+            [
+                "mount",
+                "uninst_steam:570,730",
+                "uninst_hoyo:nap_global,hkrpg_global",
+                "inst_steam:440,570",
+                "inst_hoyo:hk4e_global,nap_global",
+                "unmount",
+                "refresh_clones",
+            ],
+        )
+
+    def test_batch_validation_rejects_redist_and_interactive_mix(self) -> None:
+        cfg = uag.OrchestratorConfig(mount_dir=self.tmp_path / "mnt", log_dir=self.tmp_path / "logs")
+        healthy_pool = nc.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 40.0, 20.0)
+        bad_redist = mg.build_arg_parser().parse_args(["--uninstall-steam", "570,228980"])
+        with (
+            patch.object(mg.os, "geteuid", return_value=0),
+            patch.object(nc, "get_lv_info", return_value=healthy_pool),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+        ):
+            self.assertEqual(mg.run_manager(cfg, bad_redist, self.logger), 1)
+
+        bad_mix = mg.build_arg_parser().parse_args(["--steam", "--install-hoyo", "nap_global"])
+        with (
+            patch.object(mg.os, "geteuid", return_value=0),
+            patch.object(nc, "get_lv_info", return_value=healthy_pool),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+        ):
+            self.assertEqual(mg.run_manager(cfg, bad_mix, self.logger), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

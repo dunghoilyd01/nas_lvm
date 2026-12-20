@@ -4035,8 +4035,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         dest="uninstall_appid",
         metavar="APPID",
         help=(
-            "Safely uninstall an installed Steam AppID from this SteamLibrary "
-            "(deletes appmanifest_<appid>.acf, unshared common/<installdir>, and staging data)."
+            "Safely uninstall one or more comma-separated installed Steam AppIDs from this "
+            "SteamLibrary (deletes appmanifest_<appid>.acf, unshared common/<installdir>, and staging data)."
         ),
     )
     parser.add_argument(
@@ -4197,15 +4197,25 @@ def main(argv: list[str] | None = None) -> int:
         if args.appids:
             parser.error("Cannot combine --install with --appids.")
 
-    uninstall_appid: str | None = None
+    uninstall_appids: list[str] | None = None
     if args.uninstall_appid is not None:
-        uninstall_appid = args.uninstall_appid.strip()
-        if not uninstall_appid.isdigit():
-            parser.error(f"--uninstall AppID must be numeric, got: {args.uninstall_appid!r}")
+        raw_parts = [p.strip() for p in args.uninstall_appid.split(",") if p.strip()]
+        bad_uninst = [p for p in raw_parts if not p.isdigit() or int(p) <= 0]
+        if not raw_parts:
+            parser.error("--uninstall requires at least one numeric AppID.")
+        if bad_uninst:
+            parser.error(f"--uninstall AppID(s) must be numeric, got: {', '.join(bad_uninst)}")
         if install_ids is not None:
             parser.error("Cannot combine --uninstall with --install.")
         if args.appids:
             parser.error("Cannot combine --uninstall with --appids.")
+        deduped_uninst: list[str] = []
+        seen_uninst: set[str] = set()
+        for aid in raw_parts:
+            if aid not in seen_uninst:
+                seen_uninst.add(aid)
+                deduped_uninst.append(aid)
+        uninstall_appids = deduped_uninst
 
     beta_password = (
         args.beta_password
@@ -4241,26 +4251,39 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"[INFO] Scanning SteamLibrary manifests in: {steamapps_dir}")
 
-        if uninstall_appid is not None:
-            summary = uninstall_app(
-                steamapps_dir,
-                uninstall_appid,
-                staging_root=(
-                    Path(args.download_staging).expanduser()
-                    if args.download_staging
-                    else None
-                ),
+        if uninstall_appids is not None:
+            staging_root = (
+                Path(args.download_staging).expanduser()
+                if args.download_staging
+                else None
             )
-            print(
-                f"[INFO] Uninstalled Steam game '{summary['name']}' (AppID {summary['appid']})."
-            )
-            if summary["shared_installdir"]:
+            uninst_errors = 0
+            total_uninst = len(uninstall_appids)
+            for idx, target_aid in enumerate(uninstall_appids, start=1):
+                if total_uninst > 1:
+                    print(f"[PROGRESS] steam {idx}/{total_uninst} appid={target_aid}")
+                try:
+                    summary = uninstall_app(
+                        steamapps_dir,
+                        target_aid,
+                        staging_root=staging_root,
+                    )
+                except Exception as exc:
+                    uninst_errors += 1
+                    print(f"[ERROR] Failed to uninstall AppID {target_aid}: {exc}", file=sys.stderr)
+                    continue
                 print(
-                    f"[INFO] Kept shared game directory '{summary['installdir']}' "
-                    "(referenced by another installed Steam app)."
+                    f"[INFO] Uninstalled Steam game '{summary['name']}' (AppID {summary['appid']})."
                 )
-            elif summary["removed_game_dir"]:
-                print(f"[INFO] Removed game directory '{summary['installdir']}'.")
+                if summary["shared_installdir"]:
+                    print(
+                        f"[INFO] Kept shared game directory '{summary['installdir']}' "
+                        "(referenced by another installed Steam app)."
+                    )
+                elif summary["removed_game_dir"]:
+                    print(f"[INFO] Removed game directory '{summary['installdir']}'.")
+            if uninst_errors:
+                return EXIT_ERROR
             return EXIT_OK_UPDATED
 
         exclude_ids = parse_id_csv(args.exclude_appids)

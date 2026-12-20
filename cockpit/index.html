@@ -565,10 +565,22 @@
               </div>
               <span id="steam-count-badge" class="pill pill-neutral">0 games</span>
             </div>
+            <div id="steam-installed-batch-bar" class="batch-action-bar" hidden>
+              <span id="steam-installed-batch-count" class="batch-action-summary">0 selected</span>
+              <div class="btn-row">
+                <button id="btn-steam-installed-batch-validate" type="button" class="btn btn-sm btn-secondary">Validate Selected...</button>
+                <button id="btn-steam-installed-batch-uninstall" type="button" class="btn btn-sm btn-danger">Uninstall Selected...</button>
+                <button id="btn-steam-installed-batch-combined" type="button" class="btn btn-sm btn-primary" hidden>Run Combined Batch...</button>
+                <button id="btn-steam-installed-batch-clear" type="button" class="btn btn-sm btn-ghost">Clear</button>
+              </div>
+            </div>
             <div class="table-wrap">
               <table class="data-table">
                 <thead>
                   <tr>
+                    <th class="col-select">
+                      <input id="steam-installed-select-all" type="checkbox" aria-label="Select all installed Steam games">
+                    </th>
                     <th>AppID</th>
                     <th>Game &amp; Folder</th>
                     <th>Branch &amp; Build</th>
@@ -578,7 +590,7 @@
                 </thead>
                 <tbody id="steam-installed-tbody">
                   <tr>
-                    <td colspan="5" class="empty-cell">Click "Scan Steam" to inspect SteamLibrary.</td>
+                    <td colspan="6" class="empty-cell">Click "Scan Steam" to inspect SteamLibrary.</td>
                   </tr>
                 </tbody>
               </table>
@@ -594,13 +606,13 @@
             </div>
             <div class="card-body">
               <div class="form-row">
-                <label for="steam-install-appid" class="form-label">AppID(s) to Install (comma-separated for DLCs)</label>
+                <label for="steam-install-appid" class="form-label">AppID(s) to Install (comma-separated for batch games or DLCs)</label>
                 <div class="inline-input-row">
                   <input
                     id="steam-install-appid"
                     type="text"
                     class="form-control"
-                    placeholder="e.g. 730 or 570,476580"
+                    placeholder="e.g. 730,570 or 570,476580"
                   >
                   <button id="btn-steam-load-branches" type="button" class="btn btn-secondary">
                     Load Branches
@@ -716,10 +728,22 @@
             </button>
           </div>
 
+          <div id="steam-browse-batch-bar" class="batch-action-bar" hidden>
+            <span id="steam-browse-batch-count" class="batch-action-summary">0 selected</span>
+            <div class="btn-row">
+              <button id="btn-steam-browse-batch-install" type="button" class="btn btn-sm btn-primary">Install Selected...</button>
+              <button id="btn-steam-browse-batch-combined" type="button" class="btn btn-sm btn-secondary" hidden>Run Combined Batch...</button>
+              <button id="btn-steam-browse-batch-clear" type="button" class="btn btn-sm btn-ghost">Clear</button>
+            </div>
+          </div>
+
           <div class="table-wrap">
             <table class="data-table">
               <thead>
                 <tr>
+                  <th class="col-select">
+                    <input id="steam-browse-select-all" type="checkbox" aria-label="Select all visible Steam Store games">
+                  </th>
                   <th>Game &amp; AppID</th>
                   <th>Price</th>
                   <th>Reviews</th>
@@ -729,7 +753,7 @@
               </thead>
               <tbody id="steam-browse-tbody">
                 <tr>
-                  <td colspan="5" class="empty-cell">Click "Browse / Search" to load Steam Store Free-to-Play games.</td>
+                  <td colspan="6" class="empty-cell">Click "Browse / Search" to load Steam Store Free-to-Play games.</td>
                 </tr>
               </tbody>
             </table>
@@ -864,10 +888,23 @@
             </div>
           </div>
 
+          <div id="hoyo-batch-bar" class="batch-action-bar" hidden>
+            <span id="hoyo-batch-count" class="batch-action-summary">0 selected</span>
+            <div class="btn-row">
+              <button id="btn-hoyo-batch-install" type="button" class="btn btn-sm btn-primary">Install / Add Voices...</button>
+              <button id="btn-hoyo-batch-uninstall" type="button" class="btn btn-sm btn-danger">Uninstall Selected...</button>
+              <button id="btn-hoyo-batch-combined" type="button" class="btn btn-sm btn-secondary" hidden>Run Combined Batch...</button>
+              <button id="btn-hoyo-batch-clear" type="button" class="btn btn-sm btn-ghost">Clear</button>
+            </div>
+          </div>
+
           <div class="table-wrap">
             <table class="data-table">
               <thead>
                 <tr>
+                  <th class="col-select">
+                    <input id="hoyo-select-all" type="checkbox" aria-label="Select all HoYoPlay games">
+                  </th>
                   <th>Game &amp; Biz</th>
                   <th>Status</th>
                   <th>Version (Local / Live)</th>
@@ -877,22 +914,22 @@
               </thead>
               <tbody id="hoyo-games-tbody">
                 <tr>
-                  <td colspan="5" class="empty-cell">Click "Load Catalog" or "Scan Installed" to view HoYoPlay titles.</td>
+                  <td colspan="6" class="empty-cell">Click "Load Catalog" or "Scan Installed" to view HoYoPlay titles.</td>
                 </tr>
               </tbody>
             </table>
           </div>
 
           <div class="direct-install-bar">
-            <label for="hoyo-direct-biz" class="form-label">Direct Install by Biz / Short ID:</label>
+            <label for="hoyo-direct-biz" class="form-label">Direct Install by Biz / Short ID(s):</label>
             <input
               id="hoyo-direct-biz"
               type="text"
               class="form-control form-control-sm"
-              placeholder="e.g. nap_global, hk4e_global, hkrpg_global"
+              placeholder="e.g. nap_global, hkrpg_global, hk4e_global"
             >
             <button id="btn-hoyo-direct-install" type="button" class="btn btn-sm btn-secondary">
-              Install HoYo Game...
+              Install HoYo Game(s)...
             </button>
           </div>
         </article>
@@ -3086,6 +3123,51 @@
     </div>
   </div>
 
+  <!-- Combined Batch Games Modal (Steam + HoYoPlay in one mount session) -->
+  <div id="batch-games-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="batch-games-title" hidden>
+    <div class="modal-dialog modal-dialog-wide">
+      <div class="modal-header">
+        <h3 id="batch-games-title">Run Combined Batch (Steam + HoYoPlay)</h3>
+      </div>
+      <div class="modal-body">
+        <p class="helper-text">
+          All selected operations run inside one mount/unmount session (uninstalls run first to free space, then installs).
+        </p>
+        <div id="batch-games-summary" class="batch-summary-box"></div>
+        <div id="batch-games-steam-opts" class="modal-fieldset" hidden>
+          <div class="cards-grid cards-grid-2">
+            <div class="form-row">
+              <label for="batch-games-steam-branch" class="form-label">Steam Branch</label>
+              <input id="batch-games-steam-branch" type="text" class="form-control" value="public">
+            </div>
+            <div class="form-row">
+              <label for="batch-games-steam-lang" class="form-label">Steam Language (optional)</label>
+              <input id="batch-games-steam-lang" type="text" class="form-control" placeholder="e.g. english, japanese">
+            </div>
+          </div>
+          <label class="check-label">
+            <input id="batch-games-steam-validate" type="checkbox">
+            <span>Verify Steam files (<code>--validate</code>)</span>
+          </label>
+        </div>
+        <fieldset id="batch-games-hoyo-voices" class="modal-fieldset" hidden>
+          <legend class="form-label">HoYoPlay Voice Packs (for voice-pack titles)</legend>
+          <div class="voice-packs-grid">
+            <label class="check-label"><input id="batch-hoyo-voice-ja-jp" type="checkbox" value="ja-jp" checked><span>Japanese (<code>ja-jp</code>)</span></label>
+            <label class="check-label"><input id="batch-hoyo-voice-en-us" type="checkbox" value="en-us"><span>English (<code>en-us</code>)</span></label>
+            <label class="check-label"><input id="batch-hoyo-voice-zh-cn" type="checkbox" value="zh-cn"><span>Chinese (<code>zh-cn</code>)</span></label>
+            <label class="check-label"><input id="batch-hoyo-voice-ko-kr" type="checkbox" value="ko-kr"><span>Korean (<code>ko-kr</code>)</span></label>
+          </div>
+        </fieldset>
+        <p id="batch-games-msg" class="validation-msg"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-batch-games-cancel" type="button" class="btn btn-ghost">Cancel</button>
+        <button id="btn-batch-games-ok" type="button" class="btn btn-primary">Start Combined Batch</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Notifications -->
   <div id="provision-master-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="provision-master-title" hidden>
     <div class="modal-dialog modal-dialog-wide">
@@ -3687,6 +3769,51 @@
       <div class="modal-footer">
         <button id="btn-storage-sm-cancel" type="button" class="btn btn-ghost">Cancel</button>
         <button id="btn-storage-sm-ok" type="button" class="btn btn-warning">Enter Setup Mode</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Combined Batch Games Modal (Steam + HoYoPlay in one mount session) -->
+  <div id="batch-games-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="batch-games-title" hidden>
+    <div class="modal-dialog modal-dialog-wide">
+      <div class="modal-header">
+        <h3 id="batch-games-title">Run Combined Batch (Steam + HoYoPlay)</h3>
+      </div>
+      <div class="modal-body">
+        <p class="helper-text">
+          All selected operations run inside one mount/unmount session (uninstalls run first to free space, then installs).
+        </p>
+        <div id="batch-games-summary" class="batch-summary-box"></div>
+        <div id="batch-games-steam-opts" class="modal-fieldset" hidden>
+          <div class="cards-grid cards-grid-2">
+            <div class="form-row">
+              <label for="batch-games-steam-branch" class="form-label">Steam Branch</label>
+              <input id="batch-games-steam-branch" type="text" class="form-control" value="public">
+            </div>
+            <div class="form-row">
+              <label for="batch-games-steam-lang" class="form-label">Steam Language (optional)</label>
+              <input id="batch-games-steam-lang" type="text" class="form-control" placeholder="e.g. english, japanese">
+            </div>
+          </div>
+          <label class="check-label">
+            <input id="batch-games-steam-validate" type="checkbox">
+            <span>Verify Steam files (<code>--validate</code>)</span>
+          </label>
+        </div>
+        <fieldset id="batch-games-hoyo-voices" class="modal-fieldset" hidden>
+          <legend class="form-label">HoYoPlay Voice Packs (for voice-pack titles)</legend>
+          <div class="voice-packs-grid">
+            <label class="check-label"><input id="batch-hoyo-voice-ja-jp" type="checkbox" value="ja-jp" checked><span>Japanese (<code>ja-jp</code>)</span></label>
+            <label class="check-label"><input id="batch-hoyo-voice-en-us" type="checkbox" value="en-us"><span>English (<code>en-us</code>)</span></label>
+            <label class="check-label"><input id="batch-hoyo-voice-zh-cn" type="checkbox" value="zh-cn"><span>Chinese (<code>zh-cn</code>)</span></label>
+            <label class="check-label"><input id="batch-hoyo-voice-ko-kr" type="checkbox" value="ko-kr"><span>Korean (<code>ko-kr</code>)</span></label>
+          </div>
+        </fieldset>
+        <p id="batch-games-msg" class="validation-msg"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-batch-games-cancel" type="button" class="btn btn-ghost">Cancel</button>
+        <button id="btn-batch-games-ok" type="button" class="btn btn-primary">Start Combined Batch</button>
       </div>
     </div>
   </div>

@@ -191,11 +191,32 @@ def prompt_yes_no(label: str, default: bool = False) -> bool:
 
 
 def _normalize_numeric_appid_list(raw: str) -> str | None:
-    """Return normalized comma-separated numeric AppIDs if valid, else None."""
+    """Return deduplicated comma-separated numeric AppIDs if valid, else None."""
     parts = [p.strip() for p in raw.split(",") if p.strip()]
-    if not parts or not all(p.isdigit() for p in parts):
+    if not parts or not all(p.isdigit() and int(p) > 0 for p in parts):
         return None
-    return ",".join(parts)
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for p in parts:
+        if p not in seen:
+            seen.add(p)
+            deduped.append(p)
+    return ",".join(deduped)
+
+
+def _normalize_hoyo_target_list(raw: str) -> str | None:
+    """Return deduplicated comma-separated HoYo biz/game IDs if valid, else None."""
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if not parts:
+        return None
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for p in parts:
+        key = p.lower()
+        if key not in seen:
+            seen.add(key)
+            deduped.append(p)
+    return ",".join(deduped)
 
 
 def resolve_steam_appid_interactive() -> str | None:
@@ -1177,29 +1198,29 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Jump straight to the HoYoPlay management menu after mounting",
     )
     mode_group.add_argument(
-        "--install-steam",
-        metavar="APPID",
-        help="Non-interactively install Steam game or DLC AppID(s) into SteamLibrary, then safely unmount",
-    )
-    mode_group.add_argument(
-        "--uninstall-steam",
-        metavar="APPID",
-        help="Non-interactively uninstall a Steam AppID from SteamLibrary, then safely unmount",
-    )
-    mode_group.add_argument(
         "--list-steam-branches",
         metavar="APPID",
         help="List available branches and build IDs for a Steam AppID (read-only, no mount needed)",
     )
-    mode_group.add_argument(
+    parser.add_argument(
+        "--install-steam",
+        metavar="APPID",
+        help="Non-interactively install Steam game or DLC AppID(s) (comma-separated) into SteamLibrary",
+    )
+    parser.add_argument(
+        "--uninstall-steam",
+        metavar="APPID",
+        help="Non-interactively uninstall Steam AppID(s) (comma-separated) from SteamLibrary",
+    )
+    parser.add_argument(
         "--install-hoyo",
         metavar="BIZ_OR_ID",
-        help="Non-interactively install HoYo game (e.g. nap_global), then safely unmount",
+        help="Non-interactively install HoYo game(s) (comma-separated, e.g. nap_global,hkrpg_global)",
     )
-    mode_group.add_argument(
+    parser.add_argument(
         "--uninstall-hoyo",
         metavar="BIZ_OR_ID",
-        help="Non-interactively uninstall a HoYo game (e.g. nap_global), then safely unmount",
+        help="Non-interactively uninstall HoYo game(s) (comma-separated, e.g. nap_global,hkrpg_global)",
     )
 
     parser.set_defaults(branch_explicit=False)
@@ -1305,7 +1326,21 @@ def run_manager(
     uninstall_steam_arg = getattr(args, "uninstall_steam", None)
     uninstall_hoyo_arg = getattr(args, "uninstall_hoyo", None)
     hoyo_regions = getattr(args, "hoyo_regions", None)
-    is_uninstall = bool(uninstall_steam_arg or uninstall_hoyo_arg)
+    has_non_interactive = bool(
+        args.install_steam or uninstall_steam_arg or args.install_hoyo or uninstall_hoyo_arg
+    )
+    if has_non_interactive and (
+        getattr(args, "steam", False)
+        or getattr(args, "hoyo", False)
+        or getattr(args, "list_steam_branches", None)
+    ):
+        logger.log(
+            "[ERROR] Cannot combine interactive/read-only mode flags with batch install/uninstall flags."
+        )
+        return 1
+    is_uninstall_only = bool(uninstall_steam_arg or uninstall_hoyo_arg) and not bool(
+        args.install_steam or args.install_hoyo
+    )
 
     try:
         import maintenance_mount as mm
@@ -1323,8 +1358,8 @@ def run_manager(
         try:
             nc.check_thinpool_headroom(cfg, logger)
         except nc.SafetyAbortError as exc:
-            if is_uninstall:
-                logger.log(f"[WARN] {exc} Proceeding because an uninstall was requested.")
+            if is_uninstall_only:
+                logger.log(f"[WARN] {exc} Proceeding because only uninstall(s) were requested.")
             else:
                 raise
         vm_state = nc.get_incus_vm_state(cfg.vm_name, cfg.run_as_user)
@@ -1349,28 +1384,34 @@ def run_manager(
 
     normalized_uninstall_steam: str | None = None
     if uninstall_steam_arg:
-        raw_uninst = str(uninstall_steam_arg).strip()
-        if not raw_uninst.isdigit():
+        normalized_uninstall_steam = _normalize_numeric_appid_list(str(uninstall_steam_arg))
+        if normalized_uninstall_steam is None:
             logger.log(
-                f"[ERROR] --uninstall-steam AppID must be a single numeric AppID, got '{uninstall_steam_arg}'."
+                f"[ERROR] --uninstall-steam AppID(s) must be numeric, got '{uninstall_steam_arg}'."
             )
             return 1
-        if raw_uninst in usl.SHARED_REDIST_APPIDS:
+        blocked_redist = [
+            aid for aid in normalized_uninstall_steam.split(",") if aid in usl.SHARED_REDIST_APPIDS
+        ]
+        if blocked_redist:
             logger.log(
-                f"[ERROR] Refusing to uninstall Steamworks Common Redistributables (AppID {raw_uninst})."
+                f"[ERROR] Refusing to uninstall Steamworks Common Redistributables (AppID {','.join(blocked_redist)})."
             )
             return 1
-        normalized_uninstall_steam = raw_uninst
 
-    normalized_install_hoyo = str(args.install_hoyo).strip() if args.install_hoyo else None
-    if args.install_hoyo and not normalized_install_hoyo:
-        logger.log("[ERROR] --install-hoyo game ID must not be empty.")
-        return 1
+    normalized_install_hoyo: str | None = None
+    if args.install_hoyo:
+        normalized_install_hoyo = _normalize_hoyo_target_list(str(args.install_hoyo))
+        if normalized_install_hoyo is None:
+            logger.log("[ERROR] --install-hoyo game ID(s) must not be empty.")
+            return 1
 
-    normalized_uninstall_hoyo = str(uninstall_hoyo_arg).strip() if uninstall_hoyo_arg else None
-    if uninstall_hoyo_arg and not normalized_uninstall_hoyo:
-        logger.log("[ERROR] --uninstall-hoyo game ID must not be empty.")
-        return 1
+    normalized_uninstall_hoyo: str | None = None
+    if uninstall_hoyo_arg:
+        normalized_uninstall_hoyo = _normalize_hoyo_target_list(str(uninstall_hoyo_arg))
+        if normalized_uninstall_hoyo is None:
+            logger.log("[ERROR] --uninstall-hoyo game ID(s) must not be empty.")
+            return 1
 
     prev_sigterm = signal.getsignal(signal.SIGTERM)
     has_sighup = hasattr(signal, "SIGHUP")
@@ -1388,14 +1429,22 @@ def run_manager(
     prev_stream_logger = _ACTIVE_STREAM_LOGGER
     _ACTIVE_STREAM_LOGGER = logger
 
+    selected_ops: list[tuple[str, str, str]] = []
+    if normalized_uninstall_steam:
+        selected_ops.append(("uninstall-steam", "steam", normalized_uninstall_steam))
+    if normalized_uninstall_hoyo:
+        selected_ops.append(("uninstall-hoyo", "hoyo", normalized_uninstall_hoyo))
     if normalized_install_steam:
-        prog_action, prog_type, prog_id = "install-steam", "steam", normalized_install_steam
-    elif normalized_uninstall_steam:
-        prog_action, prog_type, prog_id = "uninstall-steam", "steam", normalized_uninstall_steam
-    elif normalized_install_hoyo:
-        prog_action, prog_type, prog_id = "install-hoyo", "hoyo", normalized_install_hoyo
-    elif normalized_uninstall_hoyo:
-        prog_action, prog_type, prog_id = "uninstall-hoyo", "hoyo", normalized_uninstall_hoyo
+        selected_ops.append(("install-steam", "steam", normalized_install_steam))
+    if normalized_install_hoyo:
+        selected_ops.append(("install-hoyo", "hoyo", normalized_install_hoyo))
+
+    if len(selected_ops) == 1:
+        prog_action, prog_type, prog_id = selected_ops[0]
+    elif len(selected_ops) > 1:
+        prog_action = "batch-manage"
+        prog_type = "batch"
+        prog_id = ",".join(f"{t}:{v}" for _, t, v in selected_ops)
     else:
         prog_action, prog_type, prog_id = "manage-interactive", "", ""
 
@@ -1428,49 +1477,52 @@ def run_manager(
         with cs.MasterIscsiQuiesce(cfg, logger) as master_iscsi:
             try:
                 with uag.MasterVolumeMount(cfg, logger) as mnt:
-                    if normalized_install_steam:
-                        steam_dir = uag.resolve_case_insensitive_subdir(mnt, cfg.steam_subdir)
-                        install_kwargs: dict[str, Any] = {
-                            "branch": explicit_install_branch,
-                            "validate": args.validate,
-                            "beta_password": beta_password,
-                        }
-                        if steam_language:
-                            install_kwargs["language"] = steam_language
-                        rc = run_steam_install_cli(
-                            cfg,
-                            steam_dir,
-                            normalized_install_steam,
-                            **install_kwargs,
-                        )
-                        changed = rc == 0
-                    elif normalized_uninstall_steam:
-                        steam_dir = uag.resolve_case_insensitive_subdir(mnt, cfg.steam_subdir)
-                        rc = run_steam_uninstall_cli(
-                            cfg,
-                            steam_dir,
-                            normalized_uninstall_steam,
-                        )
-                        changed = rc == 0
-                    elif normalized_install_hoyo:
-                        hoyo_dir = uag.resolve_case_insensitive_subdir(mnt, cfg.hoyo_subdir)
-                        rc = run_hoyo_install_cli(
-                            cfg,
-                            hoyo_dir,
-                            normalized_install_hoyo,
-                            audio_langs=args.audio,
-                            regions=hoyo_regions,
-                        )
-                        changed = rc == 0
-                    elif normalized_uninstall_hoyo:
-                        hoyo_dir = uag.resolve_case_insensitive_subdir(mnt, cfg.hoyo_subdir)
-                        rc = run_hoyo_uninstall_cli(
-                            cfg,
-                            hoyo_dir,
-                            normalized_uninstall_hoyo,
-                            regions=hoyo_regions,
-                        )
-                        changed = rc == 0
+                    if selected_ops:
+                        phase_results: list[tuple[str, int]] = []
+                        total_phases = len(selected_ops)
+                        for p_idx, (op_name, _op_type, op_ids) in enumerate(selected_ops, start=1):
+                            if total_phases > 1:
+                                logger.log(
+                                    f"=== [Batch {p_idx}/{total_phases}] {op_name}: {op_ids} ==="
+                                )
+                            if op_name == "uninstall-steam":
+                                steam_dir = uag.resolve_case_insensitive_subdir(mnt, cfg.steam_subdir)
+                                phase_rc = run_steam_uninstall_cli(cfg, steam_dir, op_ids)
+                            elif op_name == "uninstall-hoyo":
+                                hoyo_dir = uag.resolve_case_insensitive_subdir(mnt, cfg.hoyo_subdir)
+                                phase_rc = run_hoyo_uninstall_cli(
+                                    cfg, hoyo_dir, op_ids, regions=hoyo_regions
+                                )
+                            elif op_name == "install-steam":
+                                steam_dir = uag.resolve_case_insensitive_subdir(mnt, cfg.steam_subdir)
+                                install_kwargs: dict[str, Any] = {
+                                    "branch": explicit_install_branch,
+                                    "validate": args.validate,
+                                    "beta_password": beta_password,
+                                }
+                                if steam_language:
+                                    install_kwargs["language"] = steam_language
+                                phase_rc = run_steam_install_cli(
+                                    cfg, steam_dir, op_ids, **install_kwargs
+                                )
+                            else:  # install-hoyo
+                                hoyo_dir = uag.resolve_case_insensitive_subdir(mnt, cfg.hoyo_subdir)
+                                phase_rc = run_hoyo_install_cli(
+                                    cfg,
+                                    hoyo_dir,
+                                    op_ids,
+                                    audio_langs=args.audio,
+                                    regions=hoyo_regions,
+                                )
+                            phase_results.append((op_name, phase_rc))
+                            if phase_rc == 0:
+                                changed = True
+                            elif rc == 0:
+                                rc = phase_rc
+                        if total_phases > 1:
+                            for op_name, phase_rc in phase_results:
+                                status_lbl = "OK" if phase_rc == 0 else f"FAILED (exit {phase_rc})"
+                                logger.log(f"  Batch | {op_name:<16} | {status_lbl}")
                     else:
                         initial_area = "steam" if args.steam else ("hoyo" if args.hoyo else None)
                         changed = interactive_main_menu(cfg, mnt, logger, initial_area=initial_area)

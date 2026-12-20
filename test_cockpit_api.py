@@ -2968,6 +2968,64 @@ class TestCockpitApi(unittest.TestCase):
         ):
             self.assertIn(["systemctl", "enable", "--now", u], exit_cmds)
 
+    def test_batch_game_install_uninstall_endpoints(self) -> None:
+        recorded: list[list[str]] = []
+
+        def fake_run(cmd: list[str], env=None, timeout=None):
+            recorded.append(list(cmd))
+            if cmd[:2] == ["systemctl", "show"]:
+                return _cp(0, stdout="LoadState=not-found\nActiveState=inactive\nSubState=dead\nMainPID=0\n")
+            if cmd[:2] == ["systemctl", "reset-failed"]:
+                return _cp(0)
+            if cmd[0] == "systemd-run":
+                return _cp(0)
+            return _cp(0)
+
+        with (
+            patch.object(api.shutil, "which", return_value="/usr/bin/systemd-run"),
+            patch.object(nc, "run_capture", side_effect=fake_run),
+            patch.object(nc, "is_lock_busy", return_value=False),
+        ):
+            rc_us, p_us = self._run_cli(["uninstall-steam", "--appid", "570,730,570", "--no-refresh-clones"])
+            rc_ih, p_ih = self._run_cli(["install-hoyo", "--biz", "nap_global,hkrpg_global,NAP_GLOBAL", "--audio", "ja-jp,en-us", "--no-refresh-clones"])
+            rc_uh, p_uh = self._run_cli(["uninstall-hoyo", "--biz", "nap_global,hkrpg_global", "--refresh-clones"])
+            rc_bg, p_bg = self._run_cli([
+                "batch-games",
+                "--uninstall-steam", "570",
+                "--uninstall-hoyo", "nap_global",
+                "--install-steam", "730,440",
+                "--install-hoyo", "hkrpg_global",
+                "--audio", "ja-jp",
+                "--validate",
+                "--refresh-clones",
+            ])
+
+        self.assertEqual((rc_us, rc_ih, rc_uh, rc_bg), (0, 0, 0, 0))
+        self.assertEqual(p_us["appids"], ["570", "730"])
+        self.assertEqual(p_ih["biz_list"], ["nap_global", "hkrpg_global"])
+        self.assertEqual(p_uh["biz_list"], ["nap_global", "hkrpg_global"])
+        self.assertEqual(p_bg["action"], "batch-manage")
+
+        run_cmds = [c for c in recorded if c[0] == "systemd-run"]
+        self.assertEqual(len(run_cmds), 4)
+        self.assertIn("--uninstall-steam", run_cmds[0])
+        self.assertIn("570,730", run_cmds[0])
+        self.assertIn("--install-hoyo", run_cmds[1])
+        self.assertIn("nap_global,hkrpg_global", run_cmds[1])
+        self.assertIn("--uninstall-hoyo", run_cmds[2])
+        self.assertIn("nap_global,hkrpg_global", run_cmds[2])
+        for tok in ("--uninstall-steam", "570", "--uninstall-hoyo", "nap_global", "--install-steam", "730,440", "--install-hoyo", "hkrpg_global", "--validate", "--refresh-clones"):
+            self.assertIn(tok, run_cmds[3])
+
+        # Reject 228980 inside batch uninstall and reject empty batch-games
+        rc_bad1, p_bad1 = self._run_cli(["--cockpit", "uninstall-steam", "--appid", "570,228980"])
+        self.assertEqual(rc_bad1, 0)
+        self.assertEqual(p_bad1["code"], "VALIDATION_ERROR")
+
+        rc_bad2, p_bad2 = self._run_cli(["--cockpit", "batch-games"])
+        self.assertEqual(rc_bad2, 0)
+        self.assertEqual(p_bad2["code"], "VALIDATION_ERROR")
+
 
 if __name__ == "__main__":
     unittest.main()

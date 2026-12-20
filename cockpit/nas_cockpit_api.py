@@ -314,7 +314,9 @@ def validate_float_setting(
     return val
 
 
-def validate_steam_appids(raw: str, *, single: bool = False) -> tuple[str, ...]:
+def validate_steam_appids(
+    raw: str, *, single: bool = False, forbid_shared_redist: bool = False
+) -> tuple[str, ...]:
     if not isinstance(raw, str):
         raise ApiError("VALIDATION_ERROR", "Steam AppID must be a string.", exit_code=2)
     parts = [p.strip() for p in raw.split(",") if p.strip()]
@@ -335,7 +337,7 @@ def validate_steam_appids(raw: str, *, single: bool = False) -> tuple[str, ...]:
                 f"Invalid Steam AppID {part!r}: must be a positive integer.",
                 exit_code=2,
             )
-        if single and part in usl.SHARED_REDIST_APPIDS:
+        if (single or forbid_shared_redist) and part in usl.SHARED_REDIST_APPIDS:
             raise ApiError(
                 "VALIDATION_ERROR",
                 f"Refusing to uninstall Steamworks Common Redistributables (AppID {part}).",
@@ -390,6 +392,33 @@ def validate_hoyo_biz(raw: str) -> str:
             exit_code=2,
         )
     return cleaned
+
+
+def validate_hoyo_biz_list(raw: str, *, single: bool = False) -> tuple[str, ...]:
+    if not isinstance(raw, str):
+        raise ApiError("VALIDATION_ERROR", "HoYoPlay game ID must be a string.", exit_code=2)
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if not parts:
+        raise ApiError(
+            "VALIDATION_ERROR",
+            "At least one HoYoPlay game ID is required (e.g. nap_global, hkrpg_global).",
+            exit_code=2,
+        )
+    if single and len(parts) != 1:
+        raise ApiError(
+            "VALIDATION_ERROR",
+            f"Expected a single HoYoPlay game ID, got: {raw!r}.",
+            exit_code=2,
+        )
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for part in parts:
+        cleaned = validate_hoyo_biz(part)
+        key = cleaned.lower()
+        if key not in seen:
+            seen.add(key)
+            deduped.append(cleaned)
+    return tuple(deduped)
 
 
 def validate_hoyo_regions(raw: str) -> tuple[str, ...]:
@@ -2838,40 +2867,43 @@ def cmd_install_steam(paths: ApiPaths, args: argparse.Namespace) -> dict[str, An
 
 
 def cmd_uninstall_steam(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
-    (appid,) = validate_steam_appids(args.appid, single=True)
+    appids = validate_steam_appids(args.appid, single=False, forbid_shared_redist=True)
+    appids_csv = ",".join(appids)
     game_name = str(getattr(args, "name", "") or "").strip()
     refresh_flag = "--refresh-clones" if args.refresh_clones is True else "--no-refresh-clones"
-    extra = ["--uninstall-steam", appid, refresh_flag]
+    extra = ["--uninstall-steam", appids_csv, refresh_flag]
 
     return _launch_manage_games(
         paths,
         extra,
-        f"NAS Game Manager (Uninstall Steam AppID {appid})",
+        f"NAS Game Manager (Uninstall Steam AppID {appids_csv})",
         {
             "action": "uninstall-steam",
-            "appid": appid,
+            "appid": appids_csv,
+            "appids": list(appids),
             "refresh_clones": bool(args.refresh_clones is True),
         },
-        action_label="uninstall a Steam game",
+        action_label="uninstall Steam game(s)",
         progress_seed={
             "action": "uninstall-steam",
             "target_type": "steam",
-            "target_id": appid,
-            "target_name": game_name or f"Steam App {appid}",
-            "message": f"Removing {game_name or f'AppID {appid}'}...",
+            "target_id": appids_csv,
+            "target_name": game_name or (f"Steam App {appids_csv}" if len(appids) == 1 else f"{len(appids)} Steam games"),
+            "message": f"Removing {game_name or f'AppID {appids_csv}'}...",
         },
     )
 
 
 def cmd_install_hoyo(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
-    biz = validate_hoyo_biz(args.biz)
+    biz_list = validate_hoyo_biz_list(args.biz, single=False)
+    biz_csv = ",".join(biz_list)
     audio_langs = validate_hoyo_audio(args.audio)
     regions = validate_hoyo_regions(args.regions)
     game_name = str(getattr(args, "name", "") or "").strip()
     refresh_flag = "--refresh-clones" if args.refresh_clones is True else "--no-refresh-clones"
     extra = [
         "--install-hoyo",
-        biz,
+        biz_csv,
         "--audio",
         ",".join(audio_langs),
         "--hoyo-regions",
@@ -2882,10 +2914,11 @@ def cmd_install_hoyo(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any
     return _launch_manage_games(
         paths,
         extra,
-        f"NAS Game Manager (Install HoYo {biz})",
+        f"NAS Game Manager (Install HoYo {biz_csv})",
         {
             "action": "install-hoyo",
-            "biz": biz,
+            "biz": biz_csv,
+            "biz_list": list(biz_list),
             "audio": list(audio_langs),
             "regions": list(regions),
             "refresh_clones": bool(args.refresh_clones is True),
@@ -2894,21 +2927,22 @@ def cmd_install_hoyo(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any
         progress_seed={
             "action": "install-hoyo",
             "target_type": "hoyo",
-            "target_id": biz,
-            "target_name": game_name or biz,
-            "message": f"Installing {game_name or biz}...",
+            "target_id": biz_csv,
+            "target_name": game_name or (biz_csv if len(biz_list) == 1 else f"{len(biz_list)} HoYoPlay games"),
+            "message": f"Installing {game_name or biz_csv}...",
         },
     )
 
 
 def cmd_uninstall_hoyo(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
-    biz = validate_hoyo_biz(args.biz)
+    biz_list = validate_hoyo_biz_list(args.biz, single=False)
+    biz_csv = ",".join(biz_list)
     regions = validate_hoyo_regions(args.regions)
     game_name = str(getattr(args, "name", "") or "").strip()
     refresh_flag = "--refresh-clones" if args.refresh_clones is True else "--no-refresh-clones"
     extra = [
         "--uninstall-hoyo",
-        biz,
+        biz_csv,
         "--hoyo-regions",
         ",".join(regions),
         refresh_flag,
@@ -2917,20 +2951,108 @@ def cmd_uninstall_hoyo(paths: ApiPaths, args: argparse.Namespace) -> dict[str, A
     return _launch_manage_games(
         paths,
         extra,
-        f"NAS Game Manager (Uninstall HoYo {biz})",
+        f"NAS Game Manager (Uninstall HoYo {biz_csv})",
         {
             "action": "uninstall-hoyo",
-            "biz": biz,
+            "biz": biz_csv,
+            "biz_list": list(biz_list),
             "regions": list(regions),
             "refresh_clones": bool(args.refresh_clones is True),
         },
-        action_label="uninstall a HoYoPlay game",
+        action_label="uninstall HoYoPlay game(s)",
         progress_seed={
             "action": "uninstall-hoyo",
             "target_type": "hoyo",
-            "target_id": biz,
-            "target_name": game_name or biz,
-            "message": f"Removing {game_name or biz}...",
+            "target_id": biz_csv,
+            "target_name": game_name or (biz_csv if len(biz_list) == 1 else f"{len(biz_list)} HoYoPlay games"),
+            "message": f"Removing {game_name or biz_csv}...",
+        },
+    )
+
+
+def cmd_batch_games(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    raw_is = str(getattr(args, "install_steam", "") or "").strip()
+    raw_us = str(getattr(args, "uninstall_steam", "") or "").strip()
+    raw_ih = str(getattr(args, "install_hoyo", "") or "").strip()
+    raw_uh = str(getattr(args, "uninstall_hoyo", "") or "").strip()
+
+    install_steam = validate_steam_appids(raw_is, single=False) if raw_is else ()
+    uninstall_steam = (
+        validate_steam_appids(raw_us, single=False, forbid_shared_redist=True) if raw_us else ()
+    )
+    install_hoyo = validate_hoyo_biz_list(raw_ih, single=False) if raw_ih else ()
+    uninstall_hoyo = validate_hoyo_biz_list(raw_uh, single=False) if raw_uh else ()
+
+    if not (install_steam or uninstall_steam or install_hoyo or uninstall_hoyo):
+        raise ApiError(
+            "VALIDATION_ERROR",
+            "Specify at least one batch operation (--install-steam, --uninstall-steam, --install-hoyo, or --uninstall-hoyo).",
+            exit_code=2,
+        )
+
+    branch = validate_steam_branch(getattr(args, "branch", "public") or "public")
+    language = validate_steam_language(getattr(args, "language", "") or "")
+    audio_langs = validate_hoyo_audio(getattr(args, "audio", "ja-jp") or "ja-jp")
+    regions = validate_hoyo_regions(getattr(args, "regions", "OSREL") or "OSREL")
+    raw_beta_password = getattr(args, "beta_password", "") or ""
+    if not raw_beta_password and getattr(args, "beta_password_stdin", False):
+        raw_beta_password = sys.stdin.read(4096).rstrip("\r\n")
+    beta_password = validate_steam_beta_password(raw_beta_password)
+    label = str(getattr(args, "name", "") or "").strip()
+    refresh_flag = "--refresh-clones" if args.refresh_clones is True else "--no-refresh-clones"
+
+    extra: list[str] = [refresh_flag]
+    target_parts: list[str] = []
+    if uninstall_steam:
+        csv_us = ",".join(uninstall_steam)
+        extra.extend(["--uninstall-steam", csv_us])
+        target_parts.append(f"steam:{csv_us}")
+    if uninstall_hoyo:
+        csv_uh = ",".join(uninstall_hoyo)
+        extra.extend(["--uninstall-hoyo", csv_uh])
+        target_parts.append(f"hoyo:{csv_uh}")
+    if install_steam:
+        csv_is = ",".join(install_steam)
+        extra.extend(["--install-steam", csv_is, "--branch", branch])
+        if args.validate:
+            extra.append("--validate")
+        if language:
+            extra.extend(["--language", language])
+        target_parts.append(f"steam:{csv_is}")
+    if install_hoyo:
+        csv_ih = ",".join(install_hoyo)
+        extra.extend(["--install-hoyo", csv_ih, "--audio", ",".join(audio_langs)])
+        target_parts.append(f"hoyo:{csv_ih}")
+    if install_hoyo or uninstall_hoyo:
+        extra.extend(["--hoyo-regions", ",".join(regions)])
+
+    total_count = len(install_steam) + len(uninstall_steam) + len(install_hoyo) + len(uninstall_hoyo)
+    display_name = label or f"Batch ({total_count} game{'s' if total_count == 1 else ''})"
+    return _launch_manage_games(
+        paths,
+        extra,
+        f"NAS Game Manager (Batch: {total_count} games)",
+        {
+            "action": "batch-manage",
+            "install_steam": list(install_steam),
+            "uninstall_steam": list(uninstall_steam),
+            "install_hoyo": list(install_hoyo),
+            "uninstall_hoyo": list(uninstall_hoyo),
+            "branch": branch,
+            "language": language,
+            "validate": bool(args.validate),
+            "audio": list(audio_langs),
+            "regions": list(regions),
+            "refresh_clones": bool(args.refresh_clones is True),
+        },
+        action_label="run batch game install/uninstall",
+        beta_password=beta_password,
+        progress_seed={
+            "action": "batch-manage",
+            "target_type": "batch",
+            "target_id": ",".join(target_parts),
+            "target_name": display_name,
+            "message": f"Starting {display_name}...",
         },
     )
 
@@ -5733,23 +5855,38 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_inst_steam.add_argument("--validate", action="store_true", help="Verify existing files during install")
     _add_refresh_toggle(p_inst_steam)
 
-    p_uninst_steam = subparsers.add_parser("uninstall-steam", help="Uninstall a Steam AppID asynchronously")
-    p_uninst_steam.add_argument("--appid", required=True, help="Single Steam AppID to uninstall")
+    p_uninst_steam = subparsers.add_parser("uninstall-steam", help="Uninstall Steam AppID(s) asynchronously")
+    p_uninst_steam.add_argument("--appid", required=True, help="Steam AppID or comma-separated AppIDs to uninstall")
     p_uninst_steam.add_argument("--name", default="", help="Optional display name for progress banner")
     _add_refresh_toggle(p_uninst_steam)
 
-    p_inst_hoyo = subparsers.add_parser("install-hoyo", help="Install a HoYoPlay game or voice packs asynchronously")
-    p_inst_hoyo.add_argument("--biz", required=True, help="HoYoPlay biz/short ID (e.g. nap_global)")
+    p_inst_hoyo = subparsers.add_parser("install-hoyo", help="Install HoYoPlay game(s) or voice packs asynchronously")
+    p_inst_hoyo.add_argument("--biz", required=True, help="HoYoPlay biz/short ID or comma-separated list")
     p_inst_hoyo.add_argument("--audio", default="ja-jp", help="Comma-separated voice packs (default: ja-jp)")
     p_inst_hoyo.add_argument("--regions", default="OSREL", help="Comma-separated HoYo regions (default: OSREL)")
     p_inst_hoyo.add_argument("--name", default="", help="Optional display name for progress banner")
     _add_refresh_toggle(p_inst_hoyo)
 
-    p_uninst_hoyo = subparsers.add_parser("uninstall-hoyo", help="Uninstall a HoYoPlay game asynchronously")
-    p_uninst_hoyo.add_argument("--biz", required=True, help="HoYoPlay biz/short ID (e.g. nap_global)")
+    p_uninst_hoyo = subparsers.add_parser("uninstall-hoyo", help="Uninstall HoYoPlay game(s) asynchronously")
+    p_uninst_hoyo.add_argument("--biz", required=True, help="HoYoPlay biz/short ID or comma-separated list")
     p_uninst_hoyo.add_argument("--regions", default="OSREL", help="Comma-separated HoYo regions (default: OSREL)")
     p_uninst_hoyo.add_argument("--name", default="", help="Optional display name for progress banner")
     _add_refresh_toggle(p_uninst_hoyo)
+
+    p_batch = subparsers.add_parser("batch-games", help="Run batch Steam and/or HoYoPlay install/uninstall in one mount session")
+    p_batch.add_argument("--install-steam", default="", help="Comma-separated Steam AppIDs to install")
+    p_batch.add_argument("--uninstall-steam", default="", help="Comma-separated Steam AppIDs to uninstall")
+    p_batch.add_argument("--install-hoyo", default="", help="Comma-separated HoYoPlay IDs to install")
+    p_batch.add_argument("--uninstall-hoyo", default="", help="Comma-separated HoYoPlay IDs to uninstall")
+    p_batch.add_argument("--branch", default="public", help="Steam branch for installs (default: public)")
+    p_batch.add_argument("--language", default="", help="Optional Steam depot language")
+    p_batch.add_argument("--beta-password", default="", help="Optional Steam beta password")
+    p_batch.add_argument("--beta-password-stdin", action="store_true", help="Read beta password from stdin")
+    p_batch.add_argument("--validate", action="store_true", help="Verify Steam files during install")
+    p_batch.add_argument("--audio", default="ja-jp", help="Comma-separated HoYo voice packs (default: ja-jp)")
+    p_batch.add_argument("--regions", default="OSREL", help="Comma-separated HoYo regions (default: OSREL)")
+    p_batch.add_argument("--name", default="", help="Optional display label for progress banner")
+    _add_refresh_toggle(p_batch)
 
     p_cancel = subparsers.add_parser(
         "cancel-job",
@@ -6241,6 +6378,8 @@ def dispatch(args: argparse.Namespace, paths: ApiPaths) -> dict[str, Any]:
         return cmd_install_hoyo(paths, args)
     if cmd == "uninstall-hoyo":
         return cmd_uninstall_hoyo(paths, args)
+    if cmd == "batch-games":
+        return cmd_batch_games(paths, args)
     if cmd == "cancel-job":
         return cmd_cancel_job(paths, args)
     if cmd == "set-master-expose":

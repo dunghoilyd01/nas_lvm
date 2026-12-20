@@ -272,72 +272,137 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         with FileLock(games_root):
-            # Headless --install (fresh game install OR adding selected voice packs to installed game)
+            # Headless --install (single or comma-separated batch install / voice-pack merge)
             if args.install:
-                target_key = args.install.strip().lower()
-                plans = engine.build_status_plans()
-                match_plan = next(
-                    (
-                        p
-                        for p in plans
-                        if target_key
-                        in (p.catalog.biz.lower(), p.catalog.short_id.lower(), p.catalog.game_id.lower())
-                    ),
-                    None,
-                )
-                if not match_plan:
-                    print(f"Error: Game '{args.install}' not found in {regions} catalog.", file=sys.stderr)
+                raw_targets = [t.strip() for t in str(args.install).split(",") if t.strip()]
+                targets: list[str] = []
+                seen_targets: set[str] = set()
+                for t in raw_targets:
+                    key = t.lower()
+                    if key not in seen_targets:
+                        seen_targets.add(key)
+                        targets.append(t)
+                if not targets:
+                    print("Error: --install requires at least one HoYoPlay game ID.", file=sys.stderr)
                     return EXIT_ERROR
+                plans = engine.build_status_plans()
                 langs = normalize_audio_langs(args.audio.split(",")) or [DEFAULT_AUDIO_LANG]
                 backend = resolve_backend(args.backend, args.sophon_bin, args.threads)
-                engine.install_or_add_voice_packs(
-                    match_plan, langs, backend, log_stdout, merge_existing=True
-                )
-                return EXIT_OK
-
-            # Headless --uninstall
-            if args.uninstall:
-                target_key = args.uninstall.strip().lower()
-                plans = engine.build_status_plans()
-                match_plan = next(
-                    (
-                        p
-                        for p in plans
-                        if p.installed is not None
-                        and target_key
-                        in (p.catalog.biz.lower(), p.catalog.short_id.lower(), p.catalog.game_id.lower())
-                    ),
-                    None,
-                )
-                if not match_plan or match_plan.installed is None:
-                    # Also allow cleaning up incomplete/cancelled installs matching biz/game_id.
-                    incomplete_match = next(
+                errors = 0
+                total_targets = len(targets)
+                for idx, raw_target in enumerate(targets, start=1):
+                    target_key = raw_target.lower()
+                    match_plan = next(
                         (
-                            (d, meta)
-                            for d, meta in find_incomplete_game_dirs(games_root)
+                            p
+                            for p in plans
                             if target_key
-                            in (
-                                str(meta.get("biz") or "").lower(),
-                                str(meta.get("game_id") or "").lower(),
-                                d.name.lower(),
-                            )
+                            in (p.catalog.biz.lower(), p.catalog.short_id.lower(), p.catalog.game_id.lower())
                         ),
                         None,
                     )
-                    if incomplete_match is None:
+                    if not match_plan:
+                        errors += 1
                         print(
-                            f"Error: Installed game '{args.uninstall}' not found in {games_root}.",
+                            f"Error: Game '{raw_target}' not found in {regions} catalog.",
                             file=sys.stderr,
                         )
-                        return EXIT_ERROR
-                    inc_dir, inc_meta = incomplete_match
-                    inc_name = str(inc_meta.get("name") or inc_dir.name)
-                    inc_biz = str(inc_meta.get("biz") or args.uninstall)
+                        continue
+                    if total_targets > 1:
+                        log_stdout(
+                            f"[PROGRESS] hoyo {idx}/{total_targets} biz={match_plan.catalog.biz} name={match_plan.catalog.name}"
+                        )
+                    try:
+                        engine.install_or_add_voice_packs(
+                            match_plan, langs, backend, log_stdout, merge_existing=True
+                        )
+                    except Exception as exc:
+                        errors += 1
+                        log_stdout(
+                            f"ERROR installing {match_plan.catalog.name} ({match_plan.catalog.biz}): {exc}"
+                        )
+                return EXIT_ERROR if errors else EXIT_OK
+
+            # Headless --uninstall (single or comma-separated batch uninstall)
+            if args.uninstall:
+                raw_targets = [t.strip() for t in str(args.uninstall).split(",") if t.strip()]
+                targets = []
+                seen_targets = set()
+                for t in raw_targets:
+                    key = t.lower()
+                    if key not in seen_targets:
+                        seen_targets.add(key)
+                        targets.append(t)
+                if not targets:
+                    print("Error: --uninstall requires at least one HoYoPlay game ID.", file=sys.stderr)
+                    return EXIT_ERROR
+                plans = engine.build_status_plans()
+                errors = 0
+                total_targets = len(targets)
+                for idx, raw_target in enumerate(targets, start=1):
+                    target_key = raw_target.lower()
+                    match_plan = next(
+                        (
+                            p
+                            for p in plans
+                            if p.installed is not None
+                            and target_key
+                            in (p.catalog.biz.lower(), p.catalog.short_id.lower(), p.catalog.game_id.lower())
+                        ),
+                        None,
+                    )
+                    if not match_plan or match_plan.installed is None:
+                        # Also allow cleaning up incomplete/cancelled installs matching biz/game_id.
+                        incomplete_match = next(
+                            (
+                                (d, meta)
+                                for d, meta in find_incomplete_game_dirs(games_root)
+                                if target_key
+                                in (
+                                    str(meta.get("biz") or "").lower(),
+                                    str(meta.get("game_id") or "").lower(),
+                                    d.name.lower(),
+                                )
+                            ),
+                            None,
+                        )
+                        if incomplete_match is None:
+                            errors += 1
+                            print(
+                                f"Error: Installed game '{raw_target}' not found in {games_root}.",
+                                file=sys.stderr,
+                            )
+                            continue
+                        inc_dir, inc_meta = incomplete_match
+                        inc_name = str(inc_meta.get("name") or inc_dir.name)
+                        inc_biz = str(inc_meta.get("biz") or raw_target)
+                        if not args.yes:
+                            try:
+                                ans = input(
+                                    f"Delete incomplete '{inc_name}' at {inc_dir}? [y/N]: "
+                                ).strip().lower()
+                            except EOFError:
+                                print(
+                                    "Aborted (non-interactive stdin; pass --yes to confirm).",
+                                    file=sys.stderr,
+                                )
+                                return EXIT_ERROR
+                            if ans != "y":
+                                print(f"Skipped '{inc_name}'.")
+                                continue
+                        if total_targets > 1:
+                            log_stdout(f"[PROGRESS] hoyo {idx}/{total_targets} biz={inc_biz} name={inc_name}")
+                        try:
+                            engine.uninstall_incomplete_dir(inc_dir, inc_name, log_stdout)
+                            clear_predownload_state(games_root, inc_biz)
+                        except Exception as exc:
+                            errors += 1
+                            log_stdout(f"ERROR removing incomplete '{inc_name}': {exc}")
+                        continue
+                    inst = match_plan.installed
                     if not args.yes:
                         try:
-                            ans = input(
-                                f"Delete incomplete '{inc_name}' at {inc_dir}? [y/N]: "
-                            ).strip().lower()
+                            ans = input(f"Delete '{inst.name}' at {inst.install_path}? [y/N]: ").strip().lower()
                         except EOFError:
                             print(
                                 "Aborted (non-interactive stdin; pass --yes to confirm).",
@@ -345,26 +410,16 @@ def main(argv: list[str] | None = None) -> int:
                             )
                             return EXIT_ERROR
                         if ans != "y":
-                            print("Aborted.")
-                            return EXIT_OK
-                    engine.uninstall_incomplete_dir(inc_dir, inc_name, log_stdout)
-                    clear_predownload_state(games_root, inc_biz)
-                    return EXIT_OK
-                inst = match_plan.installed
-                if not args.yes:
+                            print(f"Skipped '{inst.name}'.")
+                            continue
+                    if total_targets > 1:
+                        log_stdout(f"[PROGRESS] hoyo {idx}/{total_targets} biz={inst.biz} name={inst.name}")
                     try:
-                        ans = input(f"Delete '{inst.name}' at {inst.install_path}? [y/N]: ").strip().lower()
-                    except EOFError:
-                        print(
-                            "Aborted (non-interactive stdin; pass --yes to confirm).",
-                            file=sys.stderr,
-                        )
-                        return EXIT_ERROR
-                    if ans != "y":
-                        print("Aborted.")
-                        return EXIT_OK
-                engine.uninstall_game(inst, log_stdout)
-                return EXIT_OK
+                        engine.uninstall_game(inst, log_stdout)
+                    except Exception as exc:
+                        errors += 1
+                        log_stdout(f"ERROR uninstalling {inst.name} ({inst.biz}): {exc}")
+                return EXIT_ERROR if errors else EXIT_OK
 
             # Default: Check & Auto-Sync all installed games in games_dir
             plans = engine.build_status_plans(only_biz=only_biz)
