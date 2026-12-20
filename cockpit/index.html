@@ -67,6 +67,26 @@
         <div id="banner-active-job-detail" class="job-progress-detail"></div>
         <div id="banner-active-job-io" class="job-progress-detail job-progress-io" hidden></div>
       </div>
+      <div id="banner-install-queue" class="alert install-queue-card" hidden>
+        <div class="alert-row install-queue-header">
+          <div class="install-queue-title-wrap">
+            <strong>Install Queue</strong>
+            <span id="install-queue-summary" class="pill pill-info">0 pending</span>
+          </div>
+          <div class="btn-row">
+            <button id="btn-install-queue-start" type="button" class="btn btn-sm btn-primary" hidden>
+              Start Queue
+            </button>
+            <button id="btn-install-queue-clear-finished" type="button" class="btn btn-sm btn-ghost" hidden>
+              Clear Finished
+            </button>
+            <button id="btn-install-queue-clear-pending" type="button" class="btn btn-sm btn-ghost" hidden>
+              Clear Pending
+            </button>
+          </div>
+        </div>
+        <ul id="install-queue-list" class="install-queue-list"></ul>
+      </div>
     </section>
 
     <nav class="tabs-bar" role="tablist" aria-label="NAS Game Updater Sections">

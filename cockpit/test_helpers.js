@@ -675,3 +675,54 @@ test("parseHoyoBizList and batch job targeting handle comma-separated and mixed 
     assert.equal(H.isHoyoGameTargetedByJob({ biz: "hkrpg_global" }, mixedBatchJob), true);
     assert.equal(H.isHoyoGameTargetedByJob({ biz: "hk4e_global" }, mixedBatchJob), false);
 });
+
+test("buildInstallQueueModel, queued row classification, and mapGameActionToQueueArgs", () => {
+    const queue = H.buildInstallQueueModel({
+        worker_state: "running",
+        worker_active: true,
+        worker_unit: "nas-game-manager-manual.service",
+        items: [
+            { id: "q1", kind: "install-steam", target_type: "steam", target_id: "570", target_name: "Dota 2", status: "running" },
+            { id: "q2", kind: "install-steam", target_type: "steam", target_id: "730,440", target_name: "2 Steam games", status: "pending" },
+            { id: "q3", kind: "batch-manage", target_type: "batch", target_id: "steam:550,hoyo:nap_global", target_name: "Batch", status: "pending" },
+            { id: "q4", kind: "install-hoyo", target_type: "hoyo", target_id: "hkrpg_global", target_name: "HSR", status: "completed" },
+        ],
+    });
+    assert.equal(queue.workerActive, true);
+    assert.equal(queue.runningCount, 1);
+    assert.equal(queue.pendingCount, 2);
+    assert.equal(queue.completedCount, 1);
+    assert.equal(queue.pendingItems[0].position, 1);
+    assert.equal(queue.pendingItems[1].position, 2);
+
+    const activeJob = {
+        active: true,
+        cancelling: false,
+        targetType: "steam",
+        targetId: "570",
+        targetIds: ["570"],
+    };
+    assert.equal(H.classifySteamRowState({ appid: "570" }, activeJob, queue), "installing");
+    assert.equal(H.classifySteamRowState({ appid: "730" }, activeJob, queue), "queued");
+    assert.equal(H.classifySteamRowState({ appid: "550" }, activeJob, queue), "queued");
+    assert.equal(H.classifySteamRowState({ appid: "1234", clean_state: true }, activeJob, queue), "installed");
+    assert.equal(H.findQueueItemForSteam("730", queue).id, "q2");
+
+    assert.equal(H.classifyHoyoRowState({ biz: "nap_global", installed: false }, activeJob, queue), "queued");
+    assert.equal(H.findQueueItemForHoyo({ biz: "nap_global" }, queue).id, "q3");
+    assert.equal(H.classifyHoyoRowState({ biz: "hk4e_global", installed: false }, activeJob, queue), "available");
+
+    assert.deepEqual(
+        H.mapGameActionToQueueArgs(["install-steam", "--appid", "570", "--branch", "public"]),
+        ["queue-add", "--kind", "install-steam", "--appid", "570", "--branch", "public"]
+    );
+    assert.deepEqual(
+        H.mapGameActionToQueueArgs(["batch-games", "--install-hoyo", "nap_global"]),
+        ["queue-add", "--kind", "batch-manage", "--install-hoyo", "nap_global"]
+    );
+    assert.deepEqual(
+        H.mapGameActionToQueueArgs(["queue-add", "--kind", "install-steam", "--appid", "570"]),
+        ["queue-add", "--kind", "install-steam", "--appid", "570"]
+    );
+    assert.throws(() => H.mapGameActionToQueueArgs(["force-update"]));
+});

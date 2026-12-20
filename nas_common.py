@@ -23,6 +23,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -52,6 +53,9 @@ DEFAULT_VM_NAME = "tiny10"
 DEFAULT_RUN_AS = ""
 DEFAULT_LOCK_FILE = "/run/lock/nas-game-updater.lock"
 DEFAULT_PROGRESS_FILE = "/run/lock/nas-game-updater.progress.json"
+DEFAULT_INSTALL_QUEUE_FILE = "/run/lock/nas-game-updater.queue.json"
+MAX_QUEUE_HISTORY_ITEMS = 20
+_QUEUE_ITEM_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 DEFAULT_MAX_POOL_DATA_PCT = 95.0
 DEFAULT_MAX_POOL_META_PCT = 95.0
 DEFAULT_LOG_RETENTION = 30
@@ -360,6 +364,232 @@ def read_progress_file(path: Path) -> dict[str, Any] | None:
         return None
 
 
+def install_queue_file_for_lock(lock_file: Path | str | None = None) -> Path:
+    """Return the persistent install queue JSON path paired with `lock_file`."""
+    if lock_file is not None:
+        lock_path = Path(lock_file).expanduser()
+        if str(lock_path) != DEFAULT_LOCK_FILE:
+            return lock_path.parent / f"{lock_path.name}.queue.json"
+    env_override = os.environ.get("NAS_INSTALL_QUEUE_FILE", "").strip()
+    if env_override:
+        return Path(env_override).expanduser()
+    return Path(DEFAULT_INSTALL_QUEUE_FILE)
+
+
+def install_queue_lock_for_path(queue_path: Path) -> Path:
+    """Return the short-lived sidecar lock path guarding mutations to `queue_path`."""
+    return queue_path.parent / f"{queue_path.name}.lock"
+
+
+def install_queue_secrets_dir_for_path(queue_path: Path) -> Path:
+    """Return the 0700 directory holding per-item secret files for `queue_path`."""
+    return queue_path.parent / f"{queue_path.name}.secrets"
+
+
+def new_queue_item_id(prefix: str = "q") -> str:
+    """Generate a safe unique identifier for a queued game operation."""
+    safe_prefix = re.sub(r"[^A-Za-z0-9_-]", "", prefix or "q")[:8] or "q"
+    return f"{safe_prefix}-{int(time.time() * 1000)}-{secrets.token_hex(4)}"
+
+
+def _validate_queue_item_id(item_id: str) -> str:
+    cleaned = str(item_id or "").strip()
+    if not _QUEUE_ITEM_ID_RE.match(cleaned) or cleaned in (".", ".."):
+        raise ValueError(f"Invalid queue item id: {item_id!r}")
+    return cleaned
+
+
+def empty_install_queue() -> dict[str, Any]:
+    """Return a fresh normalized empty install queue payload."""
+    return {
+        "version": 1,
+        "worker_state": "idle",
+        "worker_active": False,
+        "worker_unit": "",
+        "worker_pid": None,
+        "worker_starting_at": None,
+        "worker_exiting_at": None,
+        "worker_launch_token": "",
+        "updated_at": time.time(),
+        "items": [],
+    }
+
+
+def normalize_install_queue(raw: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Normalize a decoded install queue JSON dict."""
+    base = empty_install_queue()
+    if not isinstance(raw, Mapping):
+        return base
+    state = str(raw.get("worker_state") or "idle").strip().lower()
+    if state not in ("idle", "starting", "running"):
+        state = "idle"
+    raw_items = raw.get("items")
+    items: list[dict[str, Any]] = []
+    if isinstance(raw_items, list):
+        for entry in raw_items:
+            if isinstance(entry, Mapping) and str(entry.get("id") or "").strip():
+                items.append(dict(entry))
+    pid = raw.get("worker_pid")
+    base.update(
+        {
+            "version": 1,
+            "worker_state": state,
+            "worker_active": bool(raw.get("worker_active")) and state == "running",
+            "worker_unit": str(raw.get("worker_unit") or ""),
+            "worker_pid": int(pid) if isinstance(pid, int) and pid > 0 else None,
+            "worker_starting_at": (
+                float(raw["worker_starting_at"])
+                if isinstance(raw.get("worker_starting_at"), (int, float))
+                else None
+            ),
+            "worker_exiting_at": (
+                float(raw["worker_exiting_at"])
+                if isinstance(raw.get("worker_exiting_at"), (int, float))
+                else None
+            ),
+            "worker_launch_token": str(raw.get("worker_launch_token") or ""),
+            "updated_at": (
+                float(raw["updated_at"])
+                if isinstance(raw.get("updated_at"), (int, float))
+                else time.time()
+            ),
+            "items": items,
+        }
+    )
+    return base
+
+
+def _prune_install_queue_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep all pending/running items and the newest terminal items."""
+    terminal_statuses = {"completed", "failed", "cancelled"}
+    terminal_indices = [
+        idx for idx, item in enumerate(items) if str(item.get("status") or "") in terminal_statuses
+    ]
+    excess = len(terminal_indices) - MAX_QUEUE_HISTORY_ITEMS
+    if excess <= 0:
+        return items
+    drop_set = set(terminal_indices[:excess])
+    return [item for idx, item in enumerate(items) if idx not in drop_set]
+
+
+def read_install_queue(path: Path) -> dict[str, Any]:
+    """Safely read and normalize the install queue JSON file."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return empty_install_queue()
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return normalize_install_queue(data if isinstance(data, Mapping) else None)
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        return empty_install_queue()
+
+
+def write_install_queue(path: Path, payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Atomically write install queue JSON with world-readable (0644) permissions."""
+    normalized = normalize_install_queue(payload)
+    normalized["items"] = _prune_install_queue_items(normalized["items"])
+    normalized["updated_at"] = time.time()
+    write_progress_file(path, normalized)
+    return normalized
+
+
+def update_install_queue(
+    path: Path,
+    mutator: Callable[[dict[str, Any]], Any],
+    *,
+    timeout: float = 5.0,
+) -> tuple[dict[str, Any], Any]:
+    """Atomically read-modify-write the install queue under its sidecar flock."""
+    lock = ExclusiveLock(install_queue_lock_for_path(path))
+    if not lock.acquire(timeout=timeout, poll_interval=0.05):
+        raise RuntimeError(f"Could not acquire install queue lock for {path} within {timeout:.1f}s.")
+    try:
+        data = read_install_queue(path)
+        result = mutator(data)
+        saved = write_install_queue(path, data)
+        return saved, result
+    finally:
+        lock.release()
+
+
+def write_queue_item_secret(queue_path: Path, item_id: str, secret_value: str) -> Path:
+    """Store a queued item's secret (e.g. Steam beta password) in a 0700 dir as a 0600 file."""
+    safe_id = _validate_queue_item_id(item_id)
+    secrets_dir = install_queue_secrets_dir_for_path(queue_path)
+    secrets_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(secrets_dir, 0o700)
+    except OSError:
+        pass
+    target_path = secrets_dir / safe_id
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{safe_id}.", dir=str(secrets_dir))
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, 0o600)
+        payload = secret_value.encode("utf-8")
+        view = memoryview(payload)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("short write creating queue secret file")
+            view = view[written:]
+        os.close(fd)
+        fd = -1
+        os.replace(tmp_path, target_path)
+        return target_path
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def consume_queue_item_secret(queue_path: Path, item_id: str) -> str | None:
+    """Read a queued item's secret file without following symlinks and unlink it immediately."""
+    try:
+        safe_id = _validate_queue_item_id(item_id)
+    except ValueError:
+        return None
+    target_path = install_queue_secrets_dir_for_path(queue_path) / safe_id
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(target_path, flags)
+        try:
+            chunks: list[bytes] = []
+            remaining = 4096
+            while remaining > 0:
+                buf = os.read(fd, remaining)
+                if not buf:
+                    break
+                chunks.append(buf)
+                remaining -= len(buf)
+        finally:
+            os.close(fd)
+        return b"".join(chunks).decode("utf-8", errors="replace").rstrip("\r\n")
+    except OSError:
+        return None
+    finally:
+        try:
+            target_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def delete_queue_item_secret(queue_path: Path, item_id: str) -> None:
+    """Delete a queued item's secret file if present."""
+    try:
+        safe_id = _validate_queue_item_id(item_id)
+    except ValueError:
+        return
+    target_path = install_queue_secrets_dir_for_path(queue_path) / safe_id
+    try:
+        target_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 # Network interfaces that mirror another interface (bridges, bonds, VLANs,
 # containers, VPNs) are skipped so host-wide throughput is not double-counted.
 _VIRTUAL_NET_IFACE_PREFIXES = (
@@ -618,6 +848,39 @@ class ProgressTracker:
         with self._lock:
             if message:
                 self.data["message"] = message
+            self.flush(force=True)
+            self._ensure_monitor_locked()
+
+    def reset_target(
+        self,
+        *,
+        action: str,
+        target_type: str,
+        target_id: str,
+        target_name: str = "",
+        stage: str = "starting",
+        message: str = "Starting...",
+        queue_item_id: str = "",
+    ) -> None:
+        """Switch the active progress target cleanly (e.g. between queued games)."""
+        with self._lock:
+            self._pkg_pct = None
+            self.data["action"] = action
+            self.data["target_type"] = target_type
+            self.data["target_id"] = target_id
+            self.data["target_name"] = target_name
+            self.data["state"] = "running"
+            self.data["phase"] = target_type or "preparing"
+            self.data["stage"] = stage
+            self.data["message"] = message
+            self.data["percent"] = None
+            self.data["bytes_done"] = None
+            self.data["bytes_total"] = None
+            self.data["items_done"] = None
+            self.data["items_total"] = None
+            self.data["queue_item_id"] = queue_item_id
+            self.data["cancellable"] = True
+            self.data["error"] = None
             self.flush(force=True)
             self._ensure_monitor_locked()
 

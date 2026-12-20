@@ -3026,6 +3026,176 @@ class TestCockpitApi(unittest.TestCase):
         self.assertEqual(rc_bad2, 0)
         self.assertEqual(p_bad2["code"], "VALIDATION_ERROR")
 
+    def test_install_queue_endpoints_nonblocking_dedup_secrets_and_status(self) -> None:
+        recorded: list[list[str]] = []
+        active_state_map: dict[str, str] = {}
+
+        def fake_run(cmd: list[str], env=None, timeout=None):
+            recorded.append(list(cmd))
+            if cmd[:2] == ["systemctl", "show"]:
+                lines = []
+                for unit in cmd[2:]:
+                    if unit.startswith("--"):
+                        continue
+                    act = active_state_map.get(unit, "inactive")
+                    lines.append(
+                        f"Id={unit}\nLoadState=loaded\nActiveState={act}\nSubState={'running' if act != 'inactive' else 'dead'}\nMainPID={'4242' if act != 'inactive' else '0'}\n"
+                    )
+                return _cp(0, stdout="\n".join(lines))
+            return _cp(0, stdout="")
+
+        with (
+            patch.object(api.shutil, "which", return_value="/usr/bin/systemd-run"),
+            patch.object(nc, "run_capture", side_effect=fake_run),
+            patch.object(nc, "is_lock_busy", return_value=False),
+        ):
+            # 1) First game queued while idle -> starts immediately with --process-queue
+            rc1, p1 = self._run_cli(
+                [
+                    "queue-add",
+                    "--kind",
+                    "install-steam",
+                    "--appid",
+                    "570",
+                    "--branch",
+                    "beta",
+                    "--name",
+                    "Dota 2",
+                    "--refresh-clones",
+                ]
+            )
+            self.assertEqual(rc1, 0)
+            self.assertTrue(p1["ok"])
+            self.assertTrue(p1["queued"])
+            self.assertTrue(p1["started"])
+            self.assertFalse(p1["deduplicated"])
+            self.assertEqual(p1["unit"], "nas-game-manager-manual.service")
+            self.assertTrue(p1["queue"]["worker_active"])
+            self.assertEqual(p1["queue"]["pending_count"], 1)
+
+            # 2) While manager queue worker is active, queueing a second game must NOT block or re-launch systemd-run
+            active_state_map["nas-game-manager-manual.service"] = "active"
+            rc2, p2 = self._run_cli(
+                [
+                    "queue-add",
+                    "--kind",
+                    "install-hoyo",
+                    "--biz",
+                    "nap_global",
+                    "--audio",
+                    "ja-jp,en-us",
+                    "--name",
+                    "Zenless Zone Zero",
+                    "--refresh-clones",
+                ]
+            )
+            self.assertEqual(rc2, 0)
+            self.assertTrue(p2["ok"])
+            self.assertTrue(p2["queued"])
+            self.assertFalse(p2["started"])
+            self.assertIsNone(p2["waiting_for_unit"])
+            self.assertEqual(p2["item"]["position"], 2)
+            self.assertEqual(p2["queue"]["pending_count"], 2)
+
+            # 3) Exact duplicate pending item deduplicates cleanly
+            rc_dup, p_dup = self._run_cli(
+                [
+                    "queue-add",
+                    "--kind",
+                    "install-hoyo",
+                    "--biz",
+                    "nap_global",
+                    "--audio",
+                    "ja-jp,en-us",
+                    "--name",
+                    "Zenless Zone Zero",
+                    "--refresh-clones",
+                ]
+            )
+            self.assertEqual(rc_dup, 0)
+            self.assertTrue(p_dup["deduplicated"])
+            self.assertEqual(p_dup["queue"]["pending_count"], 2)
+
+            # 4) Beta password via stdin is stored in a 0600 secret file and never written to queue JSON or argv
+            with patch.object(api.sys, "stdin", io.StringIO("my-secret-beta-pw\n")):
+                rc_pw, p_pw = self._run_cli(
+                    [
+                        "queue-add",
+                        "--kind",
+                        "install-steam",
+                        "--appid",
+                        "730",
+                        "--branch",
+                        "privbeta",
+                        "--beta-password-stdin",
+                        "--name",
+                        "CS2",
+                    ]
+                )
+            self.assertEqual(rc_pw, 0)
+            pw_item_id = p_pw["item"]["id"]
+            self.assertTrue(p_pw["item"]["params"]["has_beta_password"])
+            q_path = nc.install_queue_file_for_lock(self.paths.lock_file)
+            self.assertNotIn("my-secret-beta-pw", q_path.read_text(encoding="utf-8"))
+            secret_path = nc.install_queue_secrets_dir_for_path(q_path) / pw_item_id
+            self.assertTrue(secret_path.is_file())
+            self.assertEqual(secret_path.stat().st_mode & 0o777, 0o600)
+
+            # 5) queue-remove deletes pending item and its secret file
+            rc_rm, p_rm = self._run_cli(["queue-remove", "--id", pw_item_id])
+            self.assertEqual(rc_rm, 0)
+            self.assertFalse(secret_path.exists())
+            self.assertEqual(p_rm["queue"]["pending_count"], 2)
+
+            # Only the first game launched systemd-run
+            run_cmds = [c for c in recorded if c[0] == "systemd-run"]
+            self.assertEqual(len(run_cmds), 1)
+            self.assertIn("--process-queue", run_cmds[0])
+            self.assertFalse(any("my-secret-beta-pw" in tok for tok in run_cmds[0]))
+
+            # 6) status includes install_queue
+            with (
+                patch.object(nc, "get_lv_info", return_value=None),
+                patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+                patch.object(nc, "is_mountpoint", return_value=False),
+                patch.object(nc, "find_mounted_children", return_value=[]),
+                patch.object(cs, "verify_master_quiescent"),
+                patch.object(cs, "get_clone_serving_statuses", return_value={}),
+            ):
+                rc_st, st_payload = self._run_cli(["status"])
+            self.assertEqual(rc_st, 0)
+            self.assertTrue(st_payload["install_queue"]["worker_active"])
+            self.assertEqual(st_payload["install_queue"]["pending_count"], 2)
+
+            # 7) When a non-queue updater holds the lock, queue-add still succeeds with waiting_for_unit
+            active_state_map.clear()
+            active_state_map["nas-game-updater-steam.service"] = "active"
+            def _reset_idle(data: dict) -> None:
+                data["worker_state"] = "idle"
+                data["worker_active"] = False
+                data["worker_starting_at"] = None
+            nc.update_install_queue(q_path, _reset_idle)
+            rc_wait, p_wait = self._run_cli(
+                ["queue-add", "--kind", "install-steam", "--appid", "440", "--name", "TF2"]
+            )
+            self.assertEqual(rc_wait, 0)
+            self.assertTrue(p_wait["queued"])
+            self.assertFalse(p_wait["started"])
+            self.assertEqual(p_wait["waiting_for_unit"], "nas-game-updater-steam.service")
+
+            # 8) queue-start launches pending queue once updater goes idle
+            active_state_map.clear()
+            rc_start, p_start = self._run_cli(["queue-start"])
+            self.assertEqual(rc_start, 0)
+            self.assertTrue(p_start["started"])
+            self.assertEqual(len([c for c in recorded if c[0] == "systemd-run"]), 2)
+
+            # 9) queue-clear removes pending items cleanly
+            rc_clr, p_clr = self._run_cli(["queue-clear", "--scope", "pending"])
+            self.assertEqual(rc_clr, 0)
+            self.assertEqual(p_clr["removed_count"], 3)
+            self.assertEqual(p_clr["queue"]["pending_count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

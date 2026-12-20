@@ -116,6 +116,8 @@
         prevManagerRunning: false,
         prevUpdaterRunning: false,
         cancelInFlight: false,
+        queueAutoStartBlocked: false,
+        queueAutoStarting: false,
         cloneChangesReports: Object.create(null),
         cloneChangesFetching: Object.create(null),
         cloneChangesSelected: Object.create(null),
@@ -161,6 +163,9 @@
             "btn-cancel-active-job", "btn-jump-logs",
             "banner-active-job-progress", "banner-active-job-pct", "banner-active-job-detail",
             "banner-active-job-io",
+            "banner-install-queue", "install-queue-summary", "btn-install-queue-start",
+            "btn-install-queue-clear-finished", "btn-install-queue-clear-pending",
+            "install-queue-list",
             "tab-clones", "tab-steam", "tab-hoyo", "tab-vm", "tab-updates", "tab-settings",
             "panel-clones", "panel-steam", "panel-hoyo", "panel-vm", "panel-updates", "panel-settings",
             "tab-clone-changes", "panel-clone-changes", "clone-changes-sections",
@@ -637,7 +642,12 @@
         if (document.hidden) {
             return;
         }
-        const delayMs = isJobRunning() ? 1500 : 10000;
+        const queueActive = Boolean(
+            state.status &&
+                state.status.install_queue &&
+                state.status.install_queue.worker_active
+        );
+        const delayMs = (isJobRunning() || queueActive) ? 1500 : 10000;
         state.pollTimer = window.setTimeout(() => {
             refreshStatus({ quiet: true });
         }, delayMs);
@@ -729,6 +739,7 @@
             return;
         }
         state.cancelInFlight = true;
+        state.queueAutoStartBlocked = true;
         if (state.status) {
             renderAll();
         }
@@ -764,11 +775,14 @@
                         ["active", "activating", "deactivating"].includes(mgrUnit.active_state)
                 );
                 const lastProg = data.last_job_progress || null;
-                if (state.prevManagerRunning && !mgrRunning) {
+                const prevMgrRunning = state.prevManagerRunning;
+                const prevUpdRunning = state.prevUpdaterRunning;
+                if (prevMgrRunning && !mgrRunning) {
                     state.gamesStale = true;
                     state.steamDlcCache = Object.create(null);
                     state.cancelInFlight = false;
                     if (lastProg && lastProg.state === "cancelled") {
+                        state.queueAutoStartBlocked = true;
                         showToast(
                             lastProg.message || "Operation cancelled cleanly and drive unmounted.",
                             "warn"
@@ -808,7 +822,7 @@
                     (updVm && activeStates.includes(updVm.active_state)) ||
                     (updLegacy && activeStates.includes(updLegacy.active_state))
                 );
-                if (state.prevUpdaterRunning && !updRunning) {
+                if (prevUpdRunning && !updRunning) {
                     state.gamesStale = true;
                     state.steamDlcCache = Object.create(null);
                     state.cancelInFlight = false;
@@ -863,6 +877,20 @@
                     data.master.quiescent
                 ) {
                     scanGames({ quiet: true });
+                }
+                const nextQueue = H.buildInstallQueueModel(data.install_queue);
+                if (
+                    ((prevMgrRunning && !mgrRunning) || (prevUpdRunning && !updRunning)) &&
+                    nextQueue.pendingCount > 0 &&
+                    !nextQueue.workerActive &&
+                    !isJobRunning() &&
+                    hasAdminAccess() &&
+                    !state.cancelInFlight &&
+                    !state.queueAutoStartBlocked &&
+                    !state.queueAutoStarting &&
+                    !(lastProg && lastProg.state === "cancelled")
+                ) {
+                    startInstallQueue({ quiet: true, auto: true });
                 }
             } catch (err) {
                 if (!opts.quiet) {
@@ -967,6 +995,219 @@
             dom["banner-active-job"].hidden = false;
         } else {
             dom["banner-active-job"].hidden = true;
+        }
+        renderInstallQueuePanel(st, canEdit);
+    }
+
+    function formatQueueKindLabel(kind) {
+        const map = {
+            "install-steam": "Steam Install",
+            "uninstall-steam": "Steam Remove",
+            "install-hoyo": "HoYo Install",
+            "uninstall-hoyo": "HoYo Remove",
+            "batch-manage": "Combined Batch",
+        };
+        return map[String(kind || "")] || String(kind || "Job");
+    }
+
+    function createDequeueButton(item, canEdit, labelText) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn btn-sm btn-ghost";
+        btn.textContent = labelText || "Dequeue";
+        btn.title = `Remove ${item.target_name || item.target_id || item.id} from install queue`;
+        btn.disabled = !canEdit || state.busyAction;
+        btn.addEventListener("click", () => {
+            removeQueueItem(item);
+        });
+        return btn;
+    }
+
+    function renderInstallQueuePanel(st, canEdit) {
+        const panel = dom["banner-install-queue"];
+        if (!panel) {
+            return;
+        }
+        const queueModel = H.buildInstallQueueModel(st.install_queue);
+        if (!queueModel.hasItems) {
+            panel.hidden = true;
+            return;
+        }
+        panel.hidden = false;
+
+        const summaryParts = [];
+        if (queueModel.runningCount > 0) {
+            summaryParts.push(`${queueModel.runningCount} running`);
+        }
+        if (queueModel.pendingCount > 0) {
+            summaryParts.push(`${queueModel.pendingCount} pending`);
+        }
+        if (queueModel.completedCount > 0) {
+            summaryParts.push(`${queueModel.completedCount} done`);
+        }
+        if (queueModel.failedCount > 0) {
+            summaryParts.push(`${queueModel.failedCount} failed`);
+        }
+        if (queueModel.cancelledCount > 0) {
+            summaryParts.push(`${queueModel.cancelledCount} cancelled`);
+        }
+        const summaryVariant = queueModel.failedCount > 0
+            ? "warn"
+            : (queueModel.runningCount > 0 || queueModel.pendingCount > 0 ? "info" : "ok");
+        setPill(
+            dom["install-queue-summary"],
+            summaryParts.join(" · ") || "Idle",
+            summaryVariant
+        );
+
+        const jobBusy = isJobRunning();
+        const startBtn = dom["btn-install-queue-start"];
+        startBtn.hidden = !(queueModel.pendingCount > 0 && !queueModel.workerActive);
+        startBtn.textContent = queueModel.cancelledCount > 0 || queueModel.failedCount > 0
+            ? `Resume Queue (${queueModel.pendingCount})`
+            : `Start Queue (${queueModel.pendingCount})`;
+        startBtn.disabled = !canEdit || state.busyAction || jobBusy;
+
+        const clearFinBtn = dom["btn-install-queue-clear-finished"];
+        clearFinBtn.hidden = queueModel.finishedCount === 0;
+        clearFinBtn.disabled = !canEdit || state.busyAction;
+
+        const clearPendBtn = dom["btn-install-queue-clear-pending"];
+        clearPendBtn.hidden = queueModel.pendingCount === 0;
+        clearPendBtn.disabled = !canEdit || state.busyAction;
+
+        const ordered = [];
+        if (queueModel.runningItem) {
+            ordered.push(queueModel.runningItem);
+        }
+        for (const p of queueModel.pendingItems) {
+            ordered.push(p);
+        }
+        const recentFinished = queueModel.finishedItems.slice(-8).reverse();
+        for (const f of recentFinished) {
+            ordered.push(f);
+        }
+
+        const jobModel = H.buildJobProgressModel(st.active_job, st.job_progress);
+        const rows = ordered.map((item) => {
+            const li = document.createElement("li");
+            const itemState = item.status;
+            li.className = `install-queue-item is-${itemState}`;
+
+            const main = document.createElement("div");
+            main.className = "install-queue-item-main";
+            let badgeText = itemState;
+            let badgeVariant = "neutral";
+            if (itemState === "running") {
+                badgeText = "Running";
+                badgeVariant = "info";
+            } else if (itemState === "pending") {
+                badgeText = `Queued #${item.position || "?"}`;
+                badgeVariant = "info";
+            } else if (itemState === "completed") {
+                badgeText = "Completed";
+                badgeVariant = "ok";
+            } else if (itemState === "failed") {
+                badgeText = "Failed";
+                badgeVariant = "danger";
+            } else if (itemState === "cancelled") {
+                badgeText = "Cancelled";
+                badgeVariant = "warn";
+            }
+            main.appendChild(createPill(badgeText, badgeVariant));
+
+            const title = document.createElement("strong");
+            title.textContent = item.target_name || item.target_id || item.id;
+            main.appendChild(title);
+
+            const meta = document.createElement("span");
+            meta.className = "install-queue-item-meta";
+            const metaParts = [formatQueueKindLabel(item.kind)];
+            if (item.target_id) {
+                metaParts.push(item.target_id);
+            }
+            if (item.error && (itemState === "failed" || itemState === "cancelled")) {
+                metaParts.push(item.error);
+            }
+            meta.textContent = metaParts.join(" · ");
+            main.appendChild(meta);
+            li.appendChild(main);
+
+            const actions = document.createElement("div");
+            actions.className = "btn-row";
+            if (itemState === "running" && jobModel.active) {
+                actions.appendChild(createCancelJobButton(jobModel, canEdit));
+            } else if (itemState === "pending") {
+                actions.appendChild(createDequeueButton(item, canEdit, "Dequeue"));
+            } else if (itemState !== "running") {
+                actions.appendChild(createDequeueButton(item, canEdit, "Dismiss"));
+            }
+            li.appendChild(actions);
+            return li;
+        });
+        dom["install-queue-list"].replaceChildren(...rows);
+    }
+
+    async function removeQueueItem(item) {
+        if (!item || !item.id) {
+            return;
+        }
+        return runMutatingAction(
+            "Remove Queue Item",
+            ["queue-remove", "--id", item.id],
+            (payload) => {
+                showToast(payload.message || "Removed item from install queue.", "ok");
+            }
+        );
+    }
+
+    async function clearInstallQueue(scope) {
+        return runMutatingAction(
+            "Clear Queue",
+            ["queue-clear", "--scope", scope],
+            (payload) => {
+                showToast(payload.message || "Cleared install queue.", "ok");
+            }
+        );
+    }
+
+    async function startInstallQueue(options) {
+        const opts = options || {};
+        state.queueAutoStartBlocked = false;
+        if (opts.auto) {
+            state.queueAutoStarting = true;
+        }
+        try {
+            if (opts.auto) {
+                const payload = await runApi(["queue-start"], { requireAdmin: true });
+                if (payload.started) {
+                    state.gamesStale = true;
+                    state.prevManagerRunning = true;
+                    showToast(payload.message || "Started queued game installation.", "ok");
+                }
+                await refreshStatus({ quiet: true });
+                return payload;
+            }
+            return await runMutatingAction(
+                "Start Queue",
+                ["queue-start"],
+                (payload) => {
+                    if (payload.started) {
+                        state.gamesStale = true;
+                        state.prevManagerRunning = true;
+                    }
+                    showToast(payload.message || "Install queue updated.", payload.started ? "ok" : "info");
+                }
+            );
+        } catch (err) {
+            if (!opts.quiet) {
+                showToast(`Failed to start queue: ${H.formatCockpitError(err)}`, "error");
+            }
+            return null;
+        } finally {
+            if (opts.auto) {
+                state.queueAutoStarting = false;
+            }
         }
     }
 
@@ -2259,7 +2500,8 @@
         });
 
         dom["btn-steam-browse"].disabled = state.steamBrowsing;
-        dom["btn-steam-install"].disabled = mutatingDisabled;
+        const queueDisabled = !canEdit || state.busyAction || state.gamesScanning;
+        dom["btn-steam-install"].disabled = queueDisabled;
 
         if (dom["steam-staging-badge"]) {
             const stPath = (st.system && st.system.steam_download_staging) || "";
@@ -2296,7 +2538,8 @@
         });
 
         dom["btn-hoyo-reload-catalog"].disabled = state.hoyoLoadingCatalog || state.gamesScanning;
-        dom["btn-hoyo-direct-install"].disabled = mutatingDisabled;
+        const queueDisabled = !canEdit || state.busyAction || state.gamesScanning;
+        dom["btn-hoyo-direct-install"].disabled = queueDisabled;
 
         renderIntervalScheduleCard(st, "hoyo");
         renderHoyoGamesTable(canEdit, busy);
@@ -2783,31 +3026,53 @@
         const apps = state.steamGames || [];
         const st = state.status || {};
         const jobModel = H.buildJobProgressModel(st.active_job, st.job_progress);
+        const queueModel = H.buildInstallQueueModel(st.install_queue);
         const existingIds = new Set(apps.map((a) => String(a.appid)));
         const syntheticPending = [];
+        const syntheticSeen = new Set();
+        const pushSyntheticSteam = (aid, displayName) => {
+            if (!aid || existingIds.has(aid) || syntheticSeen.has(aid)) {
+                return;
+            }
+            syntheticSeen.add(aid);
+            syntheticPending.push({
+                appid: aid,
+                name: displayName || `App ${aid}`,
+                installdir: "",
+                local_buildid: "-",
+                state_flags: "0",
+                clean_state: false,
+                incomplete: true,
+                incomplete_reason: "",
+                branch: "public",
+                size_on_disk: 0,
+                dlcs: [],
+                _syntheticPending: true,
+            });
+        };
         if (
             jobModel.active &&
             jobModel.targetType === "steam" &&
             jobModel.action === "install-steam"
         ) {
             for (const aid of jobModel.targetIds) {
-                if (!existingIds.has(aid)) {
-                    syntheticPending.push({
-                        appid: aid,
-                        name: (jobModel.targetIds.length === 1 && jobModel.targetName)
-                            ? jobModel.targetName
-                            : `App ${aid}`,
-                        installdir: "",
-                        local_buildid: "-",
-                        state_flags: "0",
-                        clean_state: false,
-                        incomplete: true,
-                        incomplete_reason: "",
-                        branch: "public",
-                        size_on_disk: 0,
-                        dlcs: [],
-                        _syntheticPending: true,
-                    });
+                pushSyntheticSteam(
+                    aid,
+                    jobModel.targetIds.length === 1 ? jobModel.targetName : ""
+                );
+            }
+        }
+        for (const qItem of queueModel.pendingItems) {
+            if (qItem.target_type === "steam" && qItem.kind === "install-steam") {
+                const qIds = String(qItem.target_id || "")
+                    .split(",")
+                    .map((s) => s.trim())
+                    .filter(Boolean);
+                for (const aid of qIds) {
+                    pushSyntheticSteam(
+                        aid,
+                        qIds.length === 1 ? qItem.target_name : ""
+                    );
                 }
             }
         }
@@ -2846,15 +3111,20 @@
             return;
         }
 
-        const mutatingDisabled = !canEdit || busy || state.gamesScanning;
+        const queueDisabled = !canEdit || state.busyAction || state.gamesScanning;
         const selectableIds = [];
         const rows = displayApps.map((app) => {
             const tr = document.createElement("tr");
-            const rowState = H.classifySteamRowState(app, jobModel);
+            const rowState = H.classifySteamRowState(app, jobModel, queueModel);
+            const queuedItem = rowState === "queued"
+                ? H.findQueueItemForSteam(app.appid, queueModel)
+                : null;
             if (rowState === "installing") {
                 tr.className = "row-installing";
             } else if (rowState === "cancelling") {
                 tr.className = "row-cancelling";
+            } else if (rowState === "queued") {
+                tr.className = "row-queued";
             } else if (rowState === "incomplete") {
                 tr.className = "row-incomplete";
             }
@@ -2864,7 +3134,8 @@
                 !app._syntheticPending &&
                 appIdStr !== "228980" &&
                 rowState !== "installing" &&
-                rowState !== "cancelling"
+                rowState !== "cancelling" &&
+                rowState !== "queued"
             );
             if (canSelect) {
                 selectableIds.push(appIdStr);
@@ -2874,7 +3145,7 @@
             const selCb = document.createElement("input");
             selCb.type = "checkbox";
             selCb.checked = canSelect && state.steamInstalledSelected.has(appIdStr);
-            selCb.disabled = !canSelect || mutatingDisabled;
+            selCb.disabled = !canSelect || queueDisabled;
             selCb.setAttribute("aria-label", `Select Steam game ${app.name || appIdStr}`);
             selCb.addEventListener("change", () => {
                 if (selCb.checked) {
@@ -2911,6 +3182,13 @@
                     )
                 );
                 tdName.appendChild(buildInlineJobProgressEl(jobModel));
+            } else if (rowState === "queued") {
+                tdName.appendChild(
+                    createPill(
+                        queuedItem && queuedItem.position ? `Queued #${queuedItem.position}` : "Queued",
+                        "info"
+                    )
+                );
             } else if (rowState === "incomplete") {
                 tdName.appendChild(
                     createPill(
@@ -2956,6 +3234,8 @@
 
             if (rowState === "installing" || rowState === "cancelling") {
                 group.appendChild(createCancelJobButton(jobModel, canEdit));
+            } else if (rowState === "queued" && queuedItem) {
+                group.appendChild(createDequeueButton(queuedItem, canEdit, "Dequeue"));
             }
 
             if (!app._syntheticPending) {
@@ -2978,7 +3258,7 @@
                 btnModify.type = "button";
                 btnModify.className = "btn btn-sm btn-secondary";
                 btnModify.textContent = "Modify";
-                btnModify.disabled = mutatingDisabled;
+                btnModify.disabled = queueDisabled;
                 btnModify.title = `Modify branch, language, DLCs, or validate ${app.name} (${app.appid})`;
                 btnModify.addEventListener("click", () => {
                     openSteamModifyModal(app);
@@ -2990,7 +3270,7 @@
                     ? "btn btn-sm btn-primary"
                     : "btn btn-sm btn-secondary";
                 btnValidate.textContent = rowState === "incomplete" ? "Resume / Repair" : "Validate";
-                btnValidate.disabled = mutatingDisabled;
+                btnValidate.disabled = queueDisabled;
                 btnValidate.title = `Verify or repair files for ${app.name} (${app.appid})`;
                 btnValidate.addEventListener("click", () => {
                     confirmInstallSteam(
@@ -3007,7 +3287,7 @@
                 btnRemove.type = "button";
                 btnRemove.className = "btn btn-sm btn-danger";
                 btnRemove.textContent = "Remove";
-                btnRemove.disabled = mutatingDisabled;
+                btnRemove.disabled = queueDisabled;
                 btnRemove.title = `Uninstall ${app.name} (${app.appid})`;
                 btnRemove.addEventListener("click", () => {
                     confirmUninstallSteam(app);
@@ -3174,7 +3454,7 @@
     function renderSteamBrowseTable(canEdit, busy) {
         const tbody = dom["steam-browse-tbody"];
         const items = state.steamBrowseItems || [];
-        const mutatingDisabled = !canEdit || busy || state.gamesScanning;
+        const queueDisabled = !canEdit || state.busyAction || state.gamesScanning;
 
         if (state.steamBrowsing) {
             dom["steam-browse-count-badge"].textContent = "Loading...";
@@ -3220,29 +3500,36 @@
         );
         const st = state.status || {};
         const jobModel = H.buildJobProgressModel(st.active_job, st.job_progress);
+        const queueModel = H.buildInstallQueueModel(st.install_queue);
         const rows = items.map((item) => {
             const appid = String(item.appid);
             const installedApp = installedById.get(appid) || null;
             const rowState = H.classifySteamRowState(
                 installedApp || { appid, incomplete: false, clean_state: true },
-                jobModel
+                jobModel,
+                queueModel
             );
+            const queuedItem = rowState === "queued"
+                ? H.findQueueItemForSteam(appid, queueModel)
+                : null;
             const tr = document.createElement("tr");
             if (rowState === "installing") {
                 tr.className = "row-installing";
             } else if (rowState === "cancelling") {
                 tr.className = "row-cancelling";
+            } else if (rowState === "queued") {
+                tr.className = "row-queued";
             } else if (rowState === "incomplete") {
                 tr.className = "row-incomplete";
             }
 
-            const canSelectBrowse = rowState !== "installing" && rowState !== "cancelling";
+            const canSelectBrowse = rowState !== "installing" && rowState !== "cancelling" && rowState !== "queued";
             const tdSel = document.createElement("td");
             tdSel.className = "col-select";
             const selCb = document.createElement("input");
             selCb.type = "checkbox";
-            selCb.checked = state.steamBrowseSelected.has(appid);
-            selCb.disabled = !canSelectBrowse || mutatingDisabled;
+            selCb.checked = canSelectBrowse && state.steamBrowseSelected.has(appid);
+            selCb.disabled = !canSelectBrowse || queueDisabled;
             selCb.setAttribute("aria-label", `Select ${item.name || `App ${appid}`} for batch install`);
             selCb.addEventListener("change", () => {
                 if (selCb.checked) {
@@ -3266,6 +3553,13 @@
                     createPill(
                         rowState === "cancelling" ? "Cancelling..." : "Installing...",
                         rowState === "cancelling" ? "warn" : "info"
+                    )
+                );
+            } else if (rowState === "queued") {
+                titleRow.appendChild(
+                    createPill(
+                        queuedItem && queuedItem.position ? `Queued #${queuedItem.position}` : "Queued",
+                        "info"
                     )
                 );
             } else if (rowState === "incomplete") {
@@ -3307,6 +3601,8 @@
 
             if (rowState === "installing" || rowState === "cancelling") {
                 group.appendChild(createCancelJobButton(jobModel, canEdit));
+            } else if (rowState === "queued" && queuedItem) {
+                group.appendChild(createDequeueButton(queuedItem, canEdit, "Dequeue"));
             } else {
                 const isIncomplete = rowState === "incomplete";
                 const btnInstall = document.createElement("button");
@@ -3317,7 +3613,7 @@
                 btnInstall.textContent = isIncomplete
                     ? "Resume / Repair"
                     : (installedApp ? "Validate" : "Install");
-                btnInstall.disabled = mutatingDisabled;
+                btnInstall.disabled = queueDisabled;
                 btnInstall.addEventListener("click", () => {
                     if (!installedApp) {
                         // Route new installs through the detail modal so branch,
@@ -3347,7 +3643,7 @@
             btnBranch.type = "button";
             btnBranch.className = "btn btn-sm btn-secondary";
             btnBranch.textContent = installedApp ? "Modify" : "Branch / Build";
-            btnBranch.disabled = mutatingDisabled;
+            btnBranch.disabled = queueDisabled;
             btnBranch.title = installedApp
                 ? `Modify branch, DLCs, or validate ${item.name} (${appid})`
                 : `Select branch/build or options to install ${item.name} (${appid})`;
@@ -3390,7 +3686,7 @@
                 dom["steam-install-appid"].focus();
             });
 
-            if (!(rowState === "installing" || rowState === "cancelling")) {
+            if (!(rowState === "installing" || rowState === "cancelling" || rowState === "queued")) {
                 group.appendChild(btnBranch);
                 group.appendChild(btnDlcs);
                 group.appendChild(btnUse);
@@ -3410,12 +3706,18 @@
         dom["btn-steam-browse-next"].disabled = state.steamBrowsing || !state.steamBrowseHasMore;
     }
 
-    function formatHoyoActionBadge(game, rowState, jobModel) {
+    function formatHoyoActionBadge(game, rowState, jobModel, queuedItem) {
         if (rowState === "cancelling") {
             return createPill("Cancelling...", "warn");
         }
         if (rowState === "installing") {
             return createPill(`${(jobModel && jobModel.stageLabel) || "Installing"}...`, "info");
+        }
+        if (rowState === "queued") {
+            return createPill(
+                queuedItem && queuedItem.position ? `Queued #${queuedItem.position}` : "Queued",
+                "info"
+            );
         }
         if (rowState === "incomplete") {
             return createPill("Incomplete", "warn");
@@ -3441,22 +3743,55 @@
         const rawGames = state.hoyoGames || [];
         const st = state.status || {};
         const jobModel = H.buildJobProgressModel(st.active_job, st.job_progress);
+        const queueModel = H.buildInstallQueueModel(st.install_queue);
         const synthetic = [];
+        const syntheticHoyoSeen = new Set();
+        const pushSyntheticHoyo = (bizId, displayName) => {
+            if (!bizId) {
+                return;
+            }
+            const probe = { biz: bizId, short_id: bizId.split("_")[0] };
+            const normKey = bizId.toLowerCase();
+            if (syntheticHoyoSeen.has(normKey)) {
+                return;
+            }
+            const existsInCatalog = rawGames.some((g) => (
+                String(g.biz || "").toLowerCase() === normKey ||
+                String(g.short_id || "").toLowerCase() === normKey ||
+                String(g.game_id || "").toLowerCase() === normKey
+            ));
+            if (existsInCatalog) {
+                return;
+            }
+            syntheticHoyoSeen.add(normKey);
+            synthetic.push({
+                biz: probe.biz,
+                name: displayName || probe.biz,
+                region: "OSREL",
+                installed: false,
+                incomplete: true,
+                local_version: "-",
+                live_version: "-",
+                audio_langs: [],
+                supports_voice_packs: !normKey.startsWith("bh3"),
+                _syntheticPending: true,
+            });
+        };
         if (jobModel.active && jobModel.targetType === "hoyo" && jobModel.targetId) {
             const existsInCatalog = rawGames.some((g) => H.isHoyoGameTargetedByJob(g, jobModel));
             if (!existsInCatalog) {
-                synthetic.push({
-                    biz: jobModel.targetId,
-                    name: jobModel.targetName || jobModel.targetId,
-                    region: "OSREL",
-                    installed: false,
-                    incomplete: true,
-                    local_version: "-",
-                    live_version: "-",
-                    audio_langs: [],
-                    supports_voice_packs: !jobModel.targetId.toLowerCase().startsWith("bh3"),
-                    _syntheticPending: true,
-                });
+                pushSyntheticHoyo(jobModel.targetId, jobModel.targetName || jobModel.targetId);
+            }
+        }
+        for (const qItem of queueModel.pendingItems) {
+            if (qItem.target_type === "hoyo" && qItem.target_id) {
+                const qIds = String(qItem.target_id || "")
+                    .split(",")
+                    .map((s) => s.trim())
+                    .filter(Boolean);
+                for (const bid of qIds) {
+                    pushSyntheticHoyo(bid, qIds.length === 1 ? qItem.target_name : bid);
+                }
             }
         }
         const games = [...synthetic, ...rawGames];
@@ -3482,14 +3817,19 @@
             return;
         }
 
-        const mutatingDisabled = !canEdit || busy || state.gamesScanning;
+        const queueDisabled = !canEdit || state.busyAction || state.gamesScanning;
         const rows = games.map((game) => {
             const tr = document.createElement("tr");
-            const rowState = H.classifyHoyoRowState(game, jobModel);
+            const rowState = H.classifyHoyoRowState(game, jobModel, queueModel);
+            const queuedItem = rowState === "queued"
+                ? H.findQueueItemForHoyo(game, queueModel)
+                : null;
             if (rowState === "installing") {
                 tr.className = "row-installing";
             } else if (rowState === "cancelling") {
                 tr.className = "row-cancelling";
+            } else if (rowState === "queued") {
+                tr.className = "row-queued";
             } else if (rowState === "incomplete") {
                 tr.className = "row-incomplete";
             }
@@ -3499,14 +3839,15 @@
                 !game._syntheticPending &&
                 Boolean(bizStr) &&
                 rowState !== "installing" &&
-                rowState !== "cancelling"
+                rowState !== "cancelling" &&
+                rowState !== "queued"
             );
             const tdSel = document.createElement("td");
             tdSel.className = "col-select";
             const selCb = document.createElement("input");
             selCb.type = "checkbox";
             selCb.checked = canSelectHoyo && state.hoyoSelected.has(bizStr);
-            selCb.disabled = !canSelectHoyo || mutatingDisabled;
+            selCb.disabled = !canSelectHoyo || queueDisabled;
             selCb.setAttribute("aria-label", `Select HoYoPlay game ${game.name || bizStr}`);
             selCb.addEventListener("change", () => {
                 if (selCb.checked) {
@@ -3546,7 +3887,7 @@
             tr.appendChild(tdName);
 
             const tdStatus = document.createElement("td");
-            tdStatus.appendChild(formatHoyoActionBadge(game, rowState, jobModel));
+            tdStatus.appendChild(formatHoyoActionBadge(game, rowState, jobModel, queuedItem));
             tr.appendChild(tdStatus);
 
             const tdVer = document.createElement("td");
@@ -3584,12 +3925,14 @@
 
             if (rowState === "installing" || rowState === "cancelling") {
                 group.appendChild(createCancelJobButton(jobModel, canEdit));
+            } else if (rowState === "queued" && queuedItem) {
+                group.appendChild(createDequeueButton(queuedItem, canEdit, "Dequeue"));
             } else if (rowState === "incomplete") {
                 const btnResume = document.createElement("button");
                 btnResume.type = "button";
                 btnResume.className = "btn btn-sm btn-primary";
                 btnResume.textContent = "Resume Install";
-                btnResume.disabled = mutatingDisabled;
+                btnResume.disabled = queueDisabled;
                 btnResume.addEventListener("click", () => {
                     openHoyoInstallModal({
                         biz: game.biz,
@@ -3603,7 +3946,7 @@
                 btnRemove.type = "button";
                 btnRemove.className = "btn btn-sm btn-danger";
                 btnRemove.textContent = "Remove";
-                btnRemove.disabled = mutatingDisabled;
+                btnRemove.disabled = queueDisabled;
                 btnRemove.addEventListener("click", () => {
                     confirmUninstallHoyo(game);
                 });
@@ -3615,7 +3958,7 @@
                     btnVoice.type = "button";
                     btnVoice.className = "btn btn-sm btn-secondary";
                     btnVoice.textContent = "Voice Packs";
-                    btnVoice.disabled = mutatingDisabled;
+                    btnVoice.disabled = queueDisabled;
                     btnVoice.addEventListener("click", () => {
                         openHoyoInstallModal({
                             biz: game.biz,
@@ -3632,7 +3975,7 @@
                 btnRemove.type = "button";
                 btnRemove.className = "btn btn-sm btn-danger";
                 btnRemove.textContent = "Remove";
-                btnRemove.disabled = mutatingDisabled;
+                btnRemove.disabled = queueDisabled;
                 btnRemove.addEventListener("click", () => {
                     confirmUninstallHoyo(game);
                 });
@@ -3642,7 +3985,7 @@
                 btnInst.type = "button";
                 btnInst.className = "btn btn-sm btn-primary";
                 btnInst.textContent = "Install";
-                btnInst.disabled = mutatingDisabled;
+                btnInst.disabled = queueDisabled;
                 btnInst.addEventListener("click", () => {
                     openHoyoInstallModal({
                         biz: game.biz,
@@ -4273,15 +4616,16 @@
         dom["btn-steam-dlc-select-all"].disabled = state.steamDlcLoading || selectableFreeCount === 0;
         dom["btn-steam-dlc-clear"].disabled = state.steamDlcLoading || selectedCount === 0;
 
+        const queueSuffix = isJobRunning() ? " (Queue)" : "";
         if (state.steamDlcParentInstalled) {
-            dom["btn-steam-dlc-install"].textContent = "Install Selected DLCs";
+            dom["btn-steam-dlc-install"].textContent = `Install Selected DLCs${queueSuffix}`;
             dom["btn-steam-dlc-install"].disabled =
-                !canEdit || busy || state.steamDlcLoading || selectedCount === 0;
+                !canEdit || state.busyAction || state.steamDlcLoading || selectedCount === 0;
         } else {
             dom["btn-steam-dlc-install"].textContent =
-                selectedCount > 0 ? "Install Game + Selected DLCs" : "Install Base Game Only";
+                (selectedCount > 0 ? "Install Game + Selected DLCs" : "Install Base Game Only") + queueSuffix;
             dom["btn-steam-dlc-install"].disabled =
-                !canEdit || busy || state.steamDlcLoading;
+                !canEdit || state.busyAction || state.steamDlcLoading;
         }
     }
 
@@ -4582,7 +4926,9 @@
         dom["steam-modify-language"].replaceChildren();
         dom["steam-modify-language-row"].hidden = true;
         dom["steam-modify-validate"].checked = isInstalled;
-        dom["btn-steam-modify-ok"].textContent = isInstalled ? "Apply Changes" : "Start Install";
+        dom["btn-steam-modify-ok"].textContent = isJobRunning()
+            ? (isInstalled ? "Queue Changes" : "Add to Queue")
+            : (isInstalled ? "Apply Changes" : "Start Install");
         dom["steam-modify-modal"].hidden = false;
         renderModifyModalBranches();
         dom["steam-modify-branch-select"].focus();
@@ -4762,16 +5108,29 @@
     }
 
     function runGameManagerAction(label, args, apiOptions) {
+        let queueArgs;
+        try {
+            queueArgs = H.mapGameActionToQueueArgs(args);
+        } catch (err) {
+            showToast(err.message, "error");
+            return Promise.resolve(null);
+        }
+        state.queueAutoStartBlocked = false;
         return runMutatingAction(
             label,
-            args,
+            queueArgs,
             (payload) => {
-                state.gamesStale = true;
-                state.steamDlcCache = Object.create(null);
-                state.prevManagerRunning = true;
+                if (payload.started) {
+                    state.gamesStale = true;
+                    state.steamDlcCache = Object.create(null);
+                    state.prevManagerRunning = true;
+                }
+                const variant = payload.deduplicated
+                    ? "warn"
+                    : (payload.waiting_for_unit ? "info" : "ok");
                 showToast(
-                    payload.message || `Started ${payload.unit || "game manager"} asynchronously.`,
-                    "ok"
+                    payload.message || `Added ${label} to install queue.`,
+                    variant
                 );
             },
             apiOptions
@@ -4824,10 +5183,14 @@
         const label = displayLabel ? `${displayLabel} (AppID ${appids.join(",")})` : `AppID ${appids.join(",")}`;
         const pwLine = betaPassword ? "\nBeta password: Provided" : "";
         const langLine = language ? `\nLanguage: ${language}` : "";
+        const runningNow = isJobRunning();
+        const queueLine = runningNow
+            ? "Another job is running — this game will be added to the queue and start automatically afterward."
+            : "This game will be added to the queue and start installing immediately.";
         openConfirmModal(
             validateFlag ? "Install / Validate Steam AppID" : "Install Steam AppID",
-            `Launch asynchronous SteamCMD job for ${label}?\n\nBranch: ${branch}${langLine}${pwLine}\nValidate files: ${validateFlag ? "Yes" : "No"}\nRefresh idle clones afterward: ${refreshAfter ? "Yes" : "No"}`,
-            validateFlag ? "Start Validate" : "Start Install",
+            `${queueLine}\n\nTarget: ${label}\nBranch: ${branch}${langLine}${pwLine}\nValidate files: ${validateFlag ? "Yes" : "No"}\nRefresh idle clones afterward: ${refreshAfter ? "Yes" : "No"}`,
+            runningNow ? "Add to Queue" : (validateFlag ? "Start Validate" : "Start Install"),
             () => {
                 if (dom["steam-install-beta-password"]) {
                     dom["steam-install-beta-password"].value = "";
@@ -4887,8 +5250,8 @@
         cb.indeterminate = hits > 0 && hits < visibleIds.length;
     }
 
-    function syncBatchActionBars(canEdit, busy) {
-        const mutDisabled = !canEdit || busy || state.gamesScanning;
+    function syncBatchActionBars(canEdit, _busy) {
+        const mutDisabled = !canEdit || state.busyAction || state.gamesScanning;
         const instCount = state.steamInstalledSelected.size;
         const browseCount = state.steamBrowseSelected.size;
         const hoyoCount = state.hoyoSelected.size;
@@ -5159,9 +5522,11 @@
         for (const cb of checkboxes) {
             cb.checked = existingSet.size > 0 ? existingSet.has(cb.value) : cb.value === "ja-jp";
         }
-        dom["btn-hoyo-modal-ok"].textContent = isBatch
-            ? `Start Batch (${bizList.length})`
-            : (opts.installed ? "Download Voice Packs" : "Start Install");
+        dom["btn-hoyo-modal-ok"].textContent = isJobRunning()
+            ? (isBatch ? `Queue Batch (${bizList.length})` : "Add to Queue")
+            : (isBatch
+                ? `Start Batch (${bizList.length})`
+                : (opts.installed ? "Download Voice Packs" : "Start Install"));
         dom["hoyo-install-modal"].hidden = false;
         dom["btn-hoyo-modal-ok"].focus();
     }
@@ -11606,6 +11971,21 @@
             dom["log-follow-toggle"].checked = true;
             loadSelectedLogSource();
         });
+        if (dom["btn-install-queue-start"]) {
+            dom["btn-install-queue-start"].addEventListener("click", () => {
+                startInstallQueue({ quiet: false, auto: false });
+            });
+        }
+        if (dom["btn-install-queue-clear-finished"]) {
+            dom["btn-install-queue-clear-finished"].addEventListener("click", () => {
+                clearInstallQueue("finished");
+            });
+        }
+        if (dom["btn-install-queue-clear-pending"]) {
+            dom["btn-install-queue-clear-pending"].addEventListener("click", () => {
+                clearInstallQueue("pending");
+            });
+        }
 
         // Tab 1 actions
         dom["btn-clones-force-refresh"].addEventListener("click", () => {

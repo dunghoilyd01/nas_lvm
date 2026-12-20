@@ -1069,6 +1069,226 @@ class TestBatchManageGames(unittest.TestCase):
         ):
             self.assertEqual(mg.run_manager(cfg, bad_mix, self.logger), 1)
 
+    def test_process_queue_drains_dynamic_items_continues_on_failure_and_refreshes_once(self) -> None:
+        lock_file = self.tmp_path / "nas.lock"
+        queue_file = nc.install_queue_file_for_lock(lock_file)
+        cfg = uag.OrchestratorConfig(
+            mount_dir=self.tmp_path / "mnt",
+            log_dir=self.tmp_path / "logs",
+            lock_file=lock_file,
+        )
+        events: list[str] = []
+        healthy_pool = nc.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 40.0, 20.0)
+
+        def _seed(data: dict) -> None:
+            data["items"].extend(
+                [
+                    {
+                        "id": "q-1",
+                        "kind": "install-steam",
+                        "target_type": "steam",
+                        "target_id": "570",
+                        "target_name": "Dota 2",
+                        "status": "pending",
+                        "refresh_clones": False,
+                        "params": {"appids": ["570"], "branch": "beta", "language": "", "validate": False},
+                    },
+                    {
+                        "id": "q-2",
+                        "kind": "install-steam",
+                        "target_type": "steam",
+                        "target_id": "999",
+                        "target_name": "Broken Game",
+                        "status": "pending",
+                        "refresh_clones": False,
+                        "params": {"appids": ["999"], "branch": "public", "language": "", "validate": False},
+                    },
+                ]
+            )
+
+        nc.write_queue_item_secret(queue_file, "q-1", "super-beta-pw")
+        nc.update_install_queue(queue_file, _seed)
+
+        class _FakeQuiesce:
+            has_detached = False
+
+            def __init__(self, _cfg, _logger):
+                pass
+
+            def __enter__(self):
+                events.append("quiesce")
+                return self
+
+            def __exit__(self, *args):
+                events.append("unquiesce")
+                return False
+
+            def mark_lio_save_needed(self):
+                pass
+
+        class _FakeMount:
+            def __init__(self, _cfg, _logger):
+                pass
+
+            def __enter__(self):
+                events.append("mount")
+                return cfg.mount_dir
+
+            def __exit__(self, *args):
+                events.append("unmount")
+                return False
+
+        def fake_steam_install(_cfg, _dir, appid, **kwargs):
+            events.append(f"steam:{appid}:pw={kwargs.get('beta_password', '')}")
+            if appid == "570":
+                # Simulate user queueing a HoYo game while Dota 2 is still installing!
+                def _append_hoyo(data: dict) -> None:
+                    data["items"].append(
+                        {
+                            "id": "q-3",
+                            "kind": "install-hoyo",
+                            "target_type": "hoyo",
+                            "target_id": "nap_global",
+                            "target_name": "Zenless Zone Zero",
+                            "status": "pending",
+                            "refresh_clones": True,
+                            "params": {"biz_list": ["nap_global"], "audio": ["ja-jp"], "regions": ["OSREL"]},
+                        }
+                    )
+
+                nc.update_install_queue(queue_file, _append_hoyo)
+                return 0
+            return 8  # Fail Broken Game; queue must continue to q-3!
+
+        def fake_hoyo_install(_cfg, _dir, biz, **_kwargs):
+            events.append(f"hoyo:{biz}")
+            return 0
+
+        def fake_refresh(_cfg, _logger, **_kwargs):
+            events.append("refresh_clones")
+            return []
+
+        args = mg.build_arg_parser().parse_args(
+            ["--process-queue", "--queue-file", str(queue_file)]
+        )
+        with (
+            patch.object(mg.os, "geteuid", return_value=0),
+            patch.object(nc, "get_lv_info", return_value=healthy_pool),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(mg.cs, "MasterIscsiQuiesce", _FakeQuiesce),
+            patch.object(mg.cs, "verify_master_quiescent"),
+            patch.object(mg.uag, "MasterVolumeMount", _FakeMount),
+            patch.object(mg, "run_steam_install_cli", side_effect=fake_steam_install),
+            patch.object(mg, "run_hoyo_install_cli", side_effect=fake_hoyo_install),
+            patch.object(mg.rc_mod, "refresh_all_clones", side_effect=fake_refresh),
+        ):
+            rc = mg.run_manager(cfg, args, self.logger)
+
+        self.assertEqual(rc, 1)  # Because q-2 failed
+        self.assertEqual(
+            events,
+            [
+                "quiesce",
+                "mount",
+                "steam:570:pw=super-beta-pw",
+                "steam:999:pw=",
+                "hoyo:nap_global",
+                "unmount",
+                "refresh_clones",
+                "unquiesce",
+            ],
+        )
+        final_q = nc.read_install_queue(queue_file)
+        self.assertEqual(final_q["worker_state"], "idle")
+        self.assertFalse(final_q["worker_active"])
+        by_id = {it["id"]: it for it in final_q["items"]}
+        self.assertEqual(by_id["q-1"]["status"], "completed")
+        self.assertEqual(by_id["q-2"]["status"], "failed")
+        self.assertEqual(by_id["q-2"]["exit_code"], 8)
+        self.assertEqual(by_id["q-3"]["status"], "completed")
+        self.assertIsNone(nc.consume_queue_item_secret(queue_file, "q-1"))
+
+    def test_process_queue_cancel_preserves_remaining_pending_items(self) -> None:
+        lock_file = self.tmp_path / "nas.lock"
+        queue_file = nc.install_queue_file_for_lock(lock_file)
+        cfg = uag.OrchestratorConfig(
+            mount_dir=self.tmp_path / "mnt",
+            log_dir=self.tmp_path / "logs",
+            lock_file=lock_file,
+        )
+        healthy_pool = nc.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 40.0, 20.0)
+
+        def _seed(data: dict) -> None:
+            data["items"].extend(
+                [
+                    {
+                        "id": "q-c1",
+                        "kind": "install-steam",
+                        "target_type": "steam",
+                        "target_id": "570",
+                        "target_name": "Dota 2",
+                        "status": "pending",
+                        "refresh_clones": True,
+                        "params": {"appids": ["570"], "branch": "public", "language": "", "validate": False},
+                    },
+                    {
+                        "id": "q-c2",
+                        "kind": "install-hoyo",
+                        "target_type": "hoyo",
+                        "target_id": "nap_global",
+                        "target_name": "ZZZ",
+                        "status": "pending",
+                        "refresh_clones": True,
+                        "params": {"biz_list": ["nap_global"], "audio": ["ja-jp"], "regions": ["OSREL"]},
+                    },
+                ]
+            )
+
+        nc.update_install_queue(queue_file, _seed)
+
+        class _FakeQuiesce:
+            has_detached = False
+
+            def __init__(self, _cfg, _logger):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class _FakeMount:
+            def __init__(self, _cfg, _logger):
+                pass
+
+            def __enter__(self):
+                return cfg.mount_dir
+
+            def __exit__(self, *args):
+                return False
+
+        args = mg.build_arg_parser().parse_args(
+            ["--process-queue", "--queue-file", str(queue_file)]
+        )
+        with (
+            patch.object(mg.os, "geteuid", return_value=0),
+            patch.object(nc, "get_lv_info", return_value=healthy_pool),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(mg.cs, "MasterIscsiQuiesce", _FakeQuiesce),
+            patch.object(mg.cs, "verify_master_quiescent"),
+            patch.object(mg.uag, "MasterVolumeMount", _FakeMount),
+            patch.object(mg, "run_steam_install_cli", side_effect=KeyboardInterrupt),
+        ):
+            rc = mg.run_manager(cfg, args, self.logger)
+
+        self.assertEqual(rc, 130)
+        final_q = nc.read_install_queue(queue_file)
+        self.assertEqual(final_q["worker_state"], "idle")
+        by_id = {it["id"]: it for it in final_q["items"]}
+        self.assertEqual(by_id["q-c1"]["status"], "cancelled")
+        self.assertEqual(by_id["q-c2"]["status"], "pending")
+
 
 if __name__ == "__main__":
     unittest.main()

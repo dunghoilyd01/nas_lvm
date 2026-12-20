@@ -500,6 +500,79 @@ veth123: 1 1 0 0 0 0 0 0 1 1 0 0 0 0 0 0
         self.assertEqual(env["STEAM_BETA_PASSWORD"], "s3cr3t")
         self.assertIn("FOO=bar", wrapped)
 
+    def test_install_queue_persistence_pruning_secrets_and_reset_target(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            lock_path = tmp_path / "nas.lock"
+            q_path = nc.install_queue_file_for_lock(lock_path)
+            self.assertEqual(q_path, tmp_path / "nas.lock.queue.json")
+
+            # Add 25 finished items + 1 pending + 1 running -> prune keeps only newest MAX_QUEUE_HISTORY_ITEMS terminal
+            def _seed(data: dict) -> None:
+                data["worker_state"] = "running"
+                data["worker_active"] = True
+                for i in range(25):
+                    data["items"].append(
+                        {
+                            "id": f"q-done-{i}",
+                            "kind": "install-steam",
+                            "target_type": "steam",
+                            "target_id": str(1000 + i),
+                            "status": "completed",
+                        }
+                    )
+                data["items"].append(
+                    {"id": "q-run", "kind": "install-steam", "target_type": "steam", "target_id": "570", "status": "running"}
+                )
+                data["items"].append(
+                    {"id": "q-pend", "kind": "install-hoyo", "target_type": "hoyo", "target_id": "nap_global", "status": "pending"}
+                )
+
+            updated, _ = nc.update_install_queue(q_path, _seed)
+            statuses = [it["id"] for it in updated["items"]]
+            self.assertIn("q-run", statuses)
+            self.assertIn("q-pend", statuses)
+            self.assertNotIn("q-done-0", statuses)
+            self.assertIn("q-done-24", statuses)
+            self.assertEqual(len(updated["items"]), nc.MAX_QUEUE_HISTORY_ITEMS + 2)
+
+            # Secret file permissions and one-shot consume
+            secret_file = nc.write_queue_item_secret(q_path, "q-pend", "beta-pw-123")
+            self.assertEqual(secret_file.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(secret_file.parent.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(nc.consume_queue_item_secret(q_path, "q-pend"), "beta-pw-123")
+            self.assertFalse(secret_file.exists())
+            self.assertIsNone(nc.consume_queue_item_secret(q_path, "q-pend"))
+
+            # delete_queue_item_secret removes unconsumed file safely
+            secret_file2 = nc.write_queue_item_secret(q_path, "q-del", "pw2")
+            self.assertTrue(secret_file2.exists())
+            nc.delete_queue_item_secret(q_path, "q-del")
+            self.assertFalse(secret_file2.exists())
+
+            # ProgressTracker.reset_target switches target cleanly
+            prog_path = nc.progress_file_for_lock(lock_path)
+            tracker = nc.ProgressTracker(
+                prog_path, action="process-queue", target_type="queue", target_id=""
+            )
+            tracker.start("Starting queue...")
+            tracker.reset_target(
+                action="install-steam",
+                target_type="steam",
+                target_id="570",
+                target_name="Dota 2",
+                message="Starting Dota 2...",
+                queue_item_id="q-run",
+            )
+            prog = nc.read_progress_file(prog_path)
+            assert prog is not None
+            self.assertEqual(prog["action"], "install-steam")
+            self.assertEqual(prog["target_id"], "570")
+            self.assertEqual(prog["target_name"], "Dota 2")
+            self.assertEqual(prog["queue_item_id"], "q-run")
+            self.assertIsNone(prog["percent"])
+            tracker.finish("completed", message="Done")
+
 
 if __name__ == "__main__":
     unittest.main()

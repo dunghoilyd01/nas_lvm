@@ -1143,11 +1143,12 @@
                 (!prog || prog.cancellable !== false)
             ),
             unit,
+            queueItemId: String((prog && prog.queue_item_id) || ""),
         };
     }
 
-    function _extractBatchTargets(jobModel, prefix) {
-        const raw = String((jobModel && jobModel.targetId) || "");
+    function _extractBatchTargets(targetIdRaw, prefix) {
+        const raw = String(targetIdRaw || "");
         const targetPrefix = prefix.toLowerCase();
         const out = [];
         let activePrefix = "";
@@ -1181,14 +1182,147 @@
             return jobModel.targetIds.includes(idStr);
         }
         if (jobModel.targetType === "batch") {
-            return _extractBatchTargets(jobModel, "steam").includes(idStr);
+            return _extractBatchTargets(jobModel.targetId, "steam").includes(idStr);
         }
         return false;
     }
 
-    function classifySteamRowState(app, jobModel) {
+    function buildInstallQueueModel(rawQueue) {
+        const q = rawQueue && typeof rawQueue === "object" ? rawQueue : {};
+        const items = Array.isArray(q.items) ? q.items : [];
+        const pendingItems = [];
+        const finishedItems = [];
+        let runningItem = null;
+        let pendingPos = 0;
+
+        const normalizedItems = items.map((entry) => {
+            const item = Object.assign({}, entry || {});
+            const status = String(item.status || "pending").toLowerCase();
+            item.status = status;
+            if (status === "pending") {
+                pendingPos += 1;
+                item.position = typeof item.position === "number" && item.position > 0
+                    ? item.position
+                    : pendingPos;
+                pendingItems.push(item);
+            } else {
+                item.position = null;
+                if (status === "running") {
+                    runningItem = item;
+                } else if (status === "completed" || status === "failed" || status === "cancelled") {
+                    finishedItems.push(item);
+                }
+            }
+            return item;
+        });
+
+        const pendingCount = pendingItems.length;
+        const finishedCount = finishedItems.length;
+        const runningCount = runningItem ? 1 : 0;
+        return {
+            workerState: String(q.worker_state || "idle"),
+            workerActive: Boolean(q.worker_active),
+            workerUnit: String(q.worker_unit || ""),
+            pendingCount,
+            runningCount,
+            finishedCount,
+            completedCount: finishedItems.filter((it) => it.status === "completed").length,
+            failedCount: finishedItems.filter((it) => it.status === "failed").length,
+            cancelledCount: finishedItems.filter((it) => it.status === "cancelled").length,
+            totalCount: normalizedItems.length,
+            hasItems: normalizedItems.length > 0,
+            items: normalizedItems,
+            pendingItems,
+            runningItem,
+            finishedItems,
+        };
+    }
+
+    function _itemTargetsSteamApp(item, appidStr) {
+        if (!item || !appidStr) {
+            return false;
+        }
+        const tType = String(item.target_type || "").toLowerCase();
+        const tId = String(item.target_id || "");
+        if (tType === "steam") {
+            return tId.split(",").map((s) => s.trim()).filter(Boolean).includes(appidStr);
+        }
+        if (tType === "batch") {
+            return _extractBatchTargets(tId, "steam").includes(appidStr);
+        }
+        return false;
+    }
+
+    function findQueueItemForSteam(appid, queueModel) {
+        if (!queueModel || !Array.isArray(queueModel.pendingItems)) {
+            return null;
+        }
+        const idStr = String(appid || "").trim();
+        if (!idStr) {
+            return null;
+        }
+        return queueModel.pendingItems.find((item) => _itemTargetsSteamApp(item, idStr)) || null;
+    }
+
+    function _itemTargetsHoyoGame(item, game) {
+        if (!item || !game) {
+            return false;
+        }
+        const tType = String(item.target_type || "").toLowerCase();
+        const tId = String(item.target_id || "");
+        let targets = [];
+        if (tType === "hoyo") {
+            targets = tId.split(",").map((v) => v.trim().toLowerCase()).filter(Boolean);
+        } else if (tType === "batch") {
+            targets = _extractBatchTargets(tId, "hoyo").map((v) => v.toLowerCase());
+        } else {
+            return false;
+        }
+        if (!targets.length) {
+            return false;
+        }
+        const targetSet = new Set(targets);
+        return [game.biz, game.short_id, game.game_id]
+            .filter(Boolean)
+            .some((v) => targetSet.has(String(v).trim().toLowerCase()));
+    }
+
+    function findQueueItemForHoyo(game, queueModel) {
+        if (!queueModel || !Array.isArray(queueModel.pendingItems) || !game) {
+            return null;
+        }
+        return queueModel.pendingItems.find((item) => _itemTargetsHoyoGame(item, game)) || null;
+    }
+
+    function mapGameActionToQueueArgs(args) {
+        if (!Array.isArray(args) || !args.length) {
+            throw new Error("Missing game manager action arguments.");
+        }
+        const action = String(args[0] || "").trim();
+        const kindMap = {
+            "install-steam": "install-steam",
+            "uninstall-steam": "uninstall-steam",
+            "install-hoyo": "install-hoyo",
+            "uninstall-hoyo": "uninstall-hoyo",
+            "batch-games": "batch-manage",
+            "batch-manage": "batch-manage",
+        };
+        if (action === "queue-add") {
+            return args.slice();
+        }
+        const kind = kindMap[action];
+        if (!kind) {
+            throw new Error(`Unsupported queued game action '${action}'.`);
+        }
+        return ["queue-add", "--kind", kind, ...args.slice(1)];
+    }
+
+    function classifySteamRowState(app, jobModel, queueModel) {
         if (app && isSteamAppTargetedByJob(app.appid, jobModel)) {
             return jobModel.cancelling ? "cancelling" : "installing";
+        }
+        if (app && findQueueItemForSteam(app.appid, queueModel)) {
+            return "queued";
         }
         if (app && (app.incomplete || app.clean_state === false)) {
             return "incomplete";
@@ -1207,7 +1341,7 @@
                 .map((v) => v.trim().toLowerCase())
                 .filter(Boolean);
         } else if (jobModel.targetType === "batch") {
-            targets = _extractBatchTargets(jobModel, "hoyo").map((v) => v.toLowerCase());
+            targets = _extractBatchTargets(jobModel.targetId, "hoyo").map((v) => v.toLowerCase());
         } else {
             return false;
         }
@@ -1220,9 +1354,12 @@
             .some((v) => targetSet.has(String(v).trim().toLowerCase()));
     }
 
-    function classifyHoyoRowState(game, jobModel) {
+    function classifyHoyoRowState(game, jobModel, queueModel) {
         if (isHoyoGameTargetedByJob(game, jobModel)) {
             return jobModel.cancelling ? "cancelling" : "installing";
+        }
+        if (findQueueItemForHoyo(game, queueModel)) {
+            return "queued";
         }
         if (game && (game.incomplete || game.action === "INCOMPLETE")) {
             return "incomplete";
@@ -1933,6 +2070,10 @@
         buildSteamModifyAppIds,
         filterSteamDlcs,
         buildJobProgressModel,
+        buildInstallQueueModel,
+        findQueueItemForSteam,
+        findQueueItemForHoyo,
+        mapGameActionToQueueArgs,
         isSteamAppTargetedByJob,
         classifySteamRowState,
         isHoyoGameTargetedByJob,

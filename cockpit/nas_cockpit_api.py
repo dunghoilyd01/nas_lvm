@@ -164,6 +164,9 @@ class ApiPaths:
     def resolved_progress_file(self) -> Path:
         return self.progress_file or nc.progress_file_for_lock(self.lock_file)
 
+    def resolved_queue_file(self) -> Path:
+        return nc.install_queue_file_for_lock(self.lock_file)
+
     @classmethod
     def from_env(cls) -> ApiPaths:
         lock_file = Path(nc.resolve_env_value("NAS_LOCK_FILE", nc.DEFAULT_LOCK_FILE))
@@ -1273,6 +1276,7 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
         "active_job": active_job,
         "job_progress": job_progress,
         "last_job_progress": last_job_progress,
+        "install_queue": _build_install_queue_status(paths, active_job),
         "thinpool": {
             "vg": paths.vg,
             "lv": paths.thinpool_lv,
@@ -3145,6 +3149,642 @@ def cmd_cancel_job(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
         "pid": pid,
         "method": "sigterm",
         "message": f"Sent SIGTERM to PID {pid}; cleaning up & unmounting safely...",
+    }
+
+
+def _build_install_queue_status(
+    paths: ApiPaths, active_job: dict[str, Any]
+) -> dict[str, Any]:
+    queue_path = paths.resolved_queue_file()
+    raw = nc.read_install_queue(queue_path)
+    worker_state = str(raw.get("worker_state") or "idle")
+    worker_active = bool(
+        active_job.get("running")
+        and active_job.get("unit") == MANAGER_MANUAL_UNIT
+        and active_job.get("active_state") in {"active", "activating"}
+        and worker_state in {"starting", "running"}
+    )
+    items: list[dict[str, Any]] = []
+    pending_count = 0
+    running_count = 0
+    completed_count = 0
+    failed_count = 0
+    cancelled_count = 0
+    for entry in raw.get("items") or []:
+        item = dict(entry)
+        st = str(item.get("status") or "pending")
+        if st == "pending":
+            pending_count += 1
+            item["position"] = pending_count
+        else:
+            item["position"] = None
+            if st == "running":
+                running_count += 1
+            elif st == "completed":
+                completed_count += 1
+            elif st == "failed":
+                failed_count += 1
+            elif st == "cancelled":
+                cancelled_count += 1
+        items.append(item)
+
+    effective_state = worker_state if worker_active else "idle"
+    return {
+        "queue_path": str(queue_path),
+        "worker_state": effective_state,
+        "worker_active": worker_active,
+        "worker_unit": MANAGER_MANUAL_UNIT if worker_active else "",
+        "pending_count": pending_count,
+        "running_count": running_count,
+        "completed_count": completed_count,
+        "failed_count": failed_count,
+        "cancelled_count": cancelled_count,
+        "total_count": len(items),
+        "items": items,
+    }
+
+
+def _build_queue_item_from_args(args: argparse.Namespace) -> tuple[dict[str, Any], str]:
+    kind = str(getattr(args, "kind", "") or "").strip().lower()
+    raw_beta_password = getattr(args, "beta_password", "") or ""
+    if not raw_beta_password and getattr(args, "beta_password_stdin", False):
+        raw_beta_password = sys.stdin.read(4096).rstrip("\r\n")
+    beta_password = validate_steam_beta_password(raw_beta_password)
+    game_name = str(getattr(args, "name", "") or "").strip()
+    refresh_clones = bool(args.refresh_clones is True)
+
+    if kind == "install-steam":
+        appids = validate_steam_appids(getattr(args, "appid", "") or "", single=False)
+        branch = validate_steam_branch(getattr(args, "branch", "public") or "public")
+        language = validate_steam_language(getattr(args, "language", "") or "")
+        appids_csv = ",".join(appids)
+        target_name = game_name or (
+            f"Steam App {appids_csv}" if len(appids) == 1 else f"{len(appids)} Steam games"
+        )
+        return (
+            {
+                "kind": "install-steam",
+                "target_type": "steam",
+                "target_id": appids_csv,
+                "target_name": target_name,
+                "refresh_clones": refresh_clones,
+                "params": {
+                    "appids": list(appids),
+                    "branch": branch,
+                    "language": language,
+                    "validate": bool(getattr(args, "validate", False)),
+                    "has_beta_password": bool(beta_password),
+                },
+            },
+            beta_password,
+        )
+
+    if kind == "uninstall-steam":
+        appids = validate_steam_appids(
+            getattr(args, "appid", "") or "", single=False, forbid_shared_redist=True
+        )
+        appids_csv = ",".join(appids)
+        target_name = game_name or (
+            f"Steam App {appids_csv}" if len(appids) == 1 else f"{len(appids)} Steam games"
+        )
+        return (
+            {
+                "kind": "uninstall-steam",
+                "target_type": "steam",
+                "target_id": appids_csv,
+                "target_name": target_name,
+                "refresh_clones": refresh_clones,
+                "params": {"appids": list(appids)},
+            },
+            "",
+        )
+
+    if kind == "install-hoyo":
+        biz_list = validate_hoyo_biz_list(getattr(args, "biz", "") or "", single=False)
+        biz_csv = ",".join(biz_list)
+        audio_langs = validate_hoyo_audio(getattr(args, "audio", "ja-jp") or "ja-jp")
+        regions = validate_hoyo_regions(getattr(args, "regions", "OSREL") or "OSREL")
+        target_name = game_name or (
+            biz_csv if len(biz_list) == 1 else f"{len(biz_list)} HoYoPlay games"
+        )
+        return (
+            {
+                "kind": "install-hoyo",
+                "target_type": "hoyo",
+                "target_id": biz_csv,
+                "target_name": target_name,
+                "refresh_clones": refresh_clones,
+                "params": {
+                    "biz_list": list(biz_list),
+                    "audio": list(audio_langs),
+                    "regions": list(regions),
+                },
+            },
+            "",
+        )
+
+    if kind == "uninstall-hoyo":
+        biz_list = validate_hoyo_biz_list(getattr(args, "biz", "") or "", single=False)
+        biz_csv = ",".join(biz_list)
+        regions = validate_hoyo_regions(getattr(args, "regions", "OSREL") or "OSREL")
+        target_name = game_name or (
+            biz_csv if len(biz_list) == 1 else f"{len(biz_list)} HoYoPlay games"
+        )
+        return (
+            {
+                "kind": "uninstall-hoyo",
+                "target_type": "hoyo",
+                "target_id": biz_csv,
+                "target_name": target_name,
+                "refresh_clones": refresh_clones,
+                "params": {
+                    "biz_list": list(biz_list),
+                    "regions": list(regions),
+                },
+            },
+            "",
+        )
+
+    if kind == "batch-manage":
+        raw_is = str(getattr(args, "install_steam", "") or "").strip()
+        raw_us = str(getattr(args, "uninstall_steam", "") or "").strip()
+        raw_ih = str(getattr(args, "install_hoyo", "") or "").strip()
+        raw_uh = str(getattr(args, "uninstall_hoyo", "") or "").strip()
+        install_steam = validate_steam_appids(raw_is, single=False) if raw_is else ()
+        uninstall_steam = (
+            validate_steam_appids(raw_us, single=False, forbid_shared_redist=True)
+            if raw_us
+            else ()
+        )
+        install_hoyo = validate_hoyo_biz_list(raw_ih, single=False) if raw_ih else ()
+        uninstall_hoyo = validate_hoyo_biz_list(raw_uh, single=False) if raw_uh else ()
+        if not (install_steam or uninstall_steam or install_hoyo or uninstall_hoyo):
+            raise ApiError(
+                "VALIDATION_ERROR",
+                "Specify at least one batch operation (--install-steam, --uninstall-steam, --install-hoyo, or --uninstall-hoyo).",
+                exit_code=2,
+            )
+        branch = validate_steam_branch(getattr(args, "branch", "public") or "public")
+        language = validate_steam_language(getattr(args, "language", "") or "")
+        audio_langs = validate_hoyo_audio(getattr(args, "audio", "ja-jp") or "ja-jp")
+        regions = validate_hoyo_regions(getattr(args, "regions", "OSREL") or "OSREL")
+        target_parts: list[str] = []
+        if uninstall_steam:
+            target_parts.append(f"steam:{','.join(uninstall_steam)}")
+        if uninstall_hoyo:
+            target_parts.append(f"hoyo:{','.join(uninstall_hoyo)}")
+        if install_steam:
+            target_parts.append(f"steam:{','.join(install_steam)}")
+        if install_hoyo:
+            target_parts.append(f"hoyo:{','.join(install_hoyo)}")
+        total_count = (
+            len(install_steam)
+            + len(uninstall_steam)
+            + len(install_hoyo)
+            + len(uninstall_hoyo)
+        )
+        target_name = game_name or f"Batch ({total_count} game{'s' if total_count == 1 else ''})"
+        return (
+            {
+                "kind": "batch-manage",
+                "target_type": "batch",
+                "target_id": ",".join(target_parts),
+                "target_name": target_name,
+                "refresh_clones": refresh_clones,
+                "params": {
+                    "install_steam": list(install_steam),
+                    "uninstall_steam": list(uninstall_steam),
+                    "install_hoyo": list(install_hoyo),
+                    "uninstall_hoyo": list(uninstall_hoyo),
+                    "branch": branch,
+                    "language": language,
+                    "validate": bool(getattr(args, "validate", False)),
+                    "audio": list(audio_langs),
+                    "regions": list(regions),
+                    "has_beta_password": bool(beta_password),
+                },
+            },
+            beta_password,
+        )
+
+    raise ApiError("VALIDATION_ERROR", f"Unsupported queue item kind: {kind!r}.", exit_code=2)
+
+
+def _reset_starting_worker_token(queue_path: Path, launch_token: str) -> None:
+    def _mut(data: dict[str, Any]) -> None:
+        if (
+            data.get("worker_state") == "starting"
+            and data.get("worker_launch_token") == launch_token
+        ):
+            data["worker_state"] = "idle"
+            data["worker_active"] = False
+            data["worker_unit"] = ""
+            data["worker_starting_at"] = None
+            data["worker_launch_token"] = ""
+
+    try:
+        nc.update_install_queue(queue_path, _mut)
+    except Exception:
+        pass
+
+
+def _launch_queue_worker_unit(
+    paths: ApiPaths,
+    seed_item: dict[str, Any],
+    launch_token: str,
+) -> None:
+    if not shutil.which("systemd-run"):
+        _reset_starting_worker_token(paths.resolved_queue_file(), launch_token)
+        raise ApiError(
+            "SYSTEMD_RUN_MISSING",
+            "'systemd-run' command is not available on this host.",
+        )
+
+    manager = paths.repo_dir / "manage_games.py"
+    if not manager.is_file():
+        _reset_starting_worker_token(paths.resolved_queue_file(), launch_token)
+        raise ApiError("SCRIPT_MISSING", f"Required script not found: {manager}")
+
+    queue_path = paths.resolved_queue_file()
+    nc.run_capture(["systemctl", "reset-failed", MANAGER_MANUAL_UNIT], timeout=10)
+    unit_base = MANAGER_MANUAL_UNIT[:-8]
+    clones = _configured_clones(paths)
+    cmd = [
+        "systemd-run",
+        f"--unit={unit_base}",
+        "--description=NAS Game Manager (Install Queue)",
+        "--service-type=oneshot",
+        "--no-block",
+        f"--working-directory={paths.repo_dir}",
+        "--setenv=PYTHONDONTWRITEBYTECODE=1",
+        "--setenv=PYTHONUNBUFFERED=1",
+        f"--setenv=PATH={nc.ENRICHED_PATH}",
+        "--property=TimeoutStartSec=infinity",
+        "--property=KillMode=mixed",
+        "--property=StandardOutput=journal",
+        "--property=StandardError=journal",
+        paths.python_bin,
+        str(manager),
+        "--run-as",
+        paths.run_as_user,
+        "--lock-file",
+        str(paths.lock_file),
+        "--queue-file",
+        str(queue_path),
+        "--vg",
+        paths.vg,
+        "--master-lv",
+        paths.master_lv,
+        "--thinpool",
+        paths.thinpool_lv,
+        "--clones",
+        ",".join(clones),
+        "--vm-name",
+        paths.vm_name,
+        "--mount-dir",
+        str(paths.mount_dir),
+        "--process-queue",
+    ]
+    try:
+        seed_name = str(seed_item.get("target_name") or seed_item.get("target_id") or "queue")
+        _seed_initial_progress(
+            paths,
+            unit=MANAGER_MANUAL_UNIT,
+            action=str(seed_item.get("kind") or "process-queue"),
+            target_type=str(seed_item.get("target_type") or "queue"),
+            target_id=str(seed_item.get("target_id") or ""),
+            target_name=seed_name,
+            message=f"Starting {seed_name}...",
+        )
+        _run_helper_command(cmd, env=nc.build_base_env({"PYTHONDONTWRITEBYTECODE": "1"}))
+    except BaseException:
+        _reset_starting_worker_token(queue_path, launch_token)
+        raise
+
+
+def _query_active_job(paths: ApiPaths) -> dict[str, Any]:
+    units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+    lock_busy = nc.is_lock_busy(paths.lock_file)
+    lock_pid = read_lock_pid(paths.lock_file) if lock_busy else None
+    return detect_active_job(units, lock_busy, lock_pid)
+
+
+def cmd_queue_add(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    require_privileged("queue game install/remove operations")
+    _maintenance_guard(paths, "queue game install/remove operations")
+
+    item_fields, beta_password = _build_queue_item_from_args(args)
+    queue_path = paths.resolved_queue_file()
+
+    active_job = _query_active_job(paths)
+    existing_queue = nc.read_install_queue(queue_path)
+    now_pre = time.time()
+    exiting_at = existing_queue.get("worker_exiting_at")
+    if (
+        active_job["running"]
+        and active_job.get("unit") == MANAGER_MANUAL_UNIT
+        and active_job.get("active_state") in {"active", "activating"}
+        and existing_queue.get("worker_state") == "idle"
+        and isinstance(exiting_at, (int, float))
+        and (now_pre - float(exiting_at)) < 15.0
+    ):
+        for _ in range(10):
+            time.sleep(0.25)
+            active_job = _query_active_job(paths)
+            if not active_job["running"]:
+                break
+
+    item_id = nc.new_queue_item_id("q")
+    if beta_password:
+        nc.write_queue_item_secret(queue_path, item_id, beta_password)
+
+    launch_token = ""
+    try:
+        def _mut(data: dict[str, Any]) -> dict[str, Any]:
+            now = time.time()
+            if not beta_password:
+                for existing in data["items"]:
+                    if (
+                        existing.get("status") in {"pending", "running"}
+                        and existing.get("kind") == item_fields["kind"]
+                        and existing.get("target_type") == item_fields["target_type"]
+                        and existing.get("target_id") == item_fields["target_id"]
+                        and existing.get("params") == item_fields["params"]
+                    ):
+                        return {
+                            "deduplicated": True,
+                            "item": dict(existing),
+                            "should_launch": False,
+                            "waiting_for_unit": None,
+                            "launch_token": "",
+                        }
+
+            new_item = {
+                "id": item_id,
+                "kind": item_fields["kind"],
+                "target_type": item_fields["target_type"],
+                "target_id": item_fields["target_id"],
+                "target_name": item_fields["target_name"],
+                "status": "pending",
+                "created_at": now,
+                "started_at": None,
+                "finished_at": None,
+                "exit_code": None,
+                "error": None,
+                "refresh_clones": item_fields["refresh_clones"],
+                "params": item_fields["params"],
+            }
+            data["items"].append(new_item)
+
+            recent_starting = (
+                data.get("worker_state") == "starting"
+                and isinstance(data.get("worker_starting_at"), (int, float))
+                and (now - float(data["worker_starting_at"])) < 5.0
+            )
+            mgr_queue_active = (
+                active_job["running"]
+                and active_job.get("unit") == MANAGER_MANUAL_UNIT
+                and active_job.get("active_state") in {"active", "activating"}
+                and data.get("worker_state") in {"starting", "running"}
+            )
+            if mgr_queue_active or recent_starting:
+                return {
+                    "deduplicated": False,
+                    "item": dict(new_item),
+                    "should_launch": False,
+                    "waiting_for_unit": None,
+                    "launch_token": "",
+                }
+            if active_job["running"]:
+                return {
+                    "deduplicated": False,
+                    "item": dict(new_item),
+                    "should_launch": False,
+                    "waiting_for_unit": active_job.get("unit") or "external-lock",
+                    "launch_token": "",
+                }
+
+            tok = nc.new_queue_item_id("tok")
+            data["worker_state"] = "starting"
+            data["worker_active"] = False
+            data["worker_unit"] = MANAGER_MANUAL_UNIT
+            data["worker_starting_at"] = now
+            data["worker_exiting_at"] = None
+            data["worker_launch_token"] = tok
+            return {
+                "deduplicated": False,
+                "item": dict(new_item),
+                "should_launch": True,
+                "waiting_for_unit": None,
+                "launch_token": tok,
+            }
+
+        _, outcome = nc.update_install_queue(queue_path, _mut)
+    except BaseException:
+        if beta_password:
+            nc.delete_queue_item_secret(queue_path, item_id)
+        raise
+
+    if outcome["deduplicated"] and beta_password:
+        nc.delete_queue_item_secret(queue_path, item_id)
+
+    started = False
+    launch_token = outcome["launch_token"]
+    if outcome["should_launch"]:
+        _launch_queue_worker_unit(paths, outcome["item"], launch_token)
+        started = True
+        active_job = {
+            "running": True,
+            "unit": MANAGER_MANUAL_UNIT,
+            "kind": "manage",
+            "active_state": "activating",
+            "sub_state": "start",
+        }
+
+    queue_status = _build_install_queue_status(paths, active_job)
+    item_out = next(
+        (it for it in queue_status["items"] if it.get("id") == outcome["item"]["id"]),
+        outcome["item"],
+    )
+    display_name = item_out.get("target_name") or item_out.get("target_id") or item_out.get("kind")
+    waiting_for_unit = outcome["waiting_for_unit"]
+
+    if outcome["deduplicated"]:
+        pos = item_out.get("position")
+        msg = (
+            f"{display_name} is already running."
+            if item_out.get("status") == "running"
+            else (
+                f"{display_name} is already queued (#{pos})."
+                if pos
+                else f"{display_name} is already in the queue."
+            )
+        )
+    elif started:
+        msg = f"Queued {display_name} and started installation."
+    elif waiting_for_unit:
+        msg = f"Queued {display_name}; waiting for {waiting_for_unit} to finish."
+    else:
+        pos = item_out.get("position")
+        msg = (
+            f"Added {display_name} to install queue (#{pos})."
+            if pos
+            else f"Added {display_name} to install queue."
+        )
+
+    return {
+        "ok": True,
+        "queued": True,
+        "deduplicated": bool(outcome["deduplicated"]),
+        "started": started,
+        "unit": MANAGER_MANUAL_UNIT if (started or queue_status["worker_active"]) else None,
+        "waiting_for_unit": waiting_for_unit,
+        "item": item_out,
+        "queue": queue_status,
+        "message": msg,
+    }
+
+
+def cmd_queue_remove(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    require_privileged("remove a queued game operation")
+    item_id = str(getattr(args, "id", "") or "").strip()
+    if not item_id:
+        raise ApiError("VALIDATION_ERROR", "Queue item --id is required.", exit_code=2)
+    queue_path = paths.resolved_queue_file()
+
+    def _mut(data: dict[str, Any]) -> dict[str, Any]:
+        for idx, entry in enumerate(data["items"]):
+            if entry.get("id") == item_id:
+                if entry.get("status") == "running":
+                    raise ApiError(
+                        "QUEUE_ITEM_RUNNING",
+                        "Cannot remove a currently running item; use Cancel Job instead.",
+                        exit_code=1,
+                    )
+                return dict(data["items"].pop(idx))
+        raise ApiError("NOT_FOUND", f"Queue item '{item_id}' was not found.", exit_code=1)
+
+    _, removed = nc.update_install_queue(queue_path, _mut)
+    nc.delete_queue_item_secret(queue_path, item_id)
+    active_job = _query_active_job(paths)
+    return {
+        "ok": True,
+        "removed": removed,
+        "queue": _build_install_queue_status(paths, active_job),
+        "message": f"Removed {removed.get('target_name') or item_id} from queue.",
+    }
+
+
+def cmd_queue_clear(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    require_privileged("clear game install queue items")
+    scope = str(getattr(args, "scope", "finished") or "finished").strip().lower()
+    if scope not in {"finished", "pending", "all"}:
+        raise ApiError("VALIDATION_ERROR", f"Unsupported queue clear scope: {scope!r}.", exit_code=2)
+    queue_path = paths.resolved_queue_file()
+    terminal = {"completed", "failed", "cancelled"}
+
+    def _mut(data: dict[str, Any]) -> list[str]:
+        kept: list[dict[str, Any]] = []
+        removed_ids: list[str] = []
+        for entry in data["items"]:
+            st = str(entry.get("status") or "")
+            should_remove = (
+                (scope == "finished" and st in terminal)
+                or (scope == "pending" and st == "pending")
+                or (scope == "all" and st != "running")
+            )
+            if should_remove:
+                removed_ids.append(str(entry.get("id") or ""))
+            else:
+                kept.append(entry)
+        data["items"] = kept
+        return removed_ids
+
+    _, removed_ids = nc.update_install_queue(queue_path, _mut)
+    for rid in removed_ids:
+        if rid:
+            nc.delete_queue_item_secret(queue_path, rid)
+    active_job = _query_active_job(paths)
+    return {
+        "ok": True,
+        "removed_count": len(removed_ids),
+        "scope": scope,
+        "queue": _build_install_queue_status(paths, active_job),
+        "message": f"Cleared {len(removed_ids)} queue item{'s' if len(removed_ids) == 1 else ''}.",
+    }
+
+
+def cmd_queue_start(paths: ApiPaths, _args: argparse.Namespace) -> dict[str, Any]:
+    require_privileged("start the game install queue")
+    _maintenance_guard(paths, "start the game install queue")
+    queue_path = paths.resolved_queue_file()
+    active_job = _query_active_job(paths)
+
+    def _mut(data: dict[str, Any]) -> dict[str, Any]:
+        now = time.time()
+        mgr_queue_active = (
+            active_job["running"]
+            and active_job.get("unit") == MANAGER_MANUAL_UNIT
+            and active_job.get("active_state") in {"active", "activating"}
+            and data.get("worker_state") in {"starting", "running"}
+        )
+        if mgr_queue_active:
+            return {"status": "already_running", "seed": None, "token": ""}
+        if active_job["running"]:
+            unit = active_job.get("unit")
+            msg = (
+                f"Another task is already running ({unit})."
+                if unit
+                else "Updater lock is currently busy."
+            )
+            raise ApiError("LOCK_BUSY", msg, "Wait for the current operation to finish.")
+        first_pending = next((it for it in data["items"] if it.get("status") == "pending"), None)
+        if first_pending is None:
+            return {"status": "empty", "seed": None, "token": ""}
+        tok = nc.new_queue_item_id("tok")
+        data["worker_state"] = "starting"
+        data["worker_active"] = False
+        data["worker_unit"] = MANAGER_MANUAL_UNIT
+        data["worker_starting_at"] = now
+        data["worker_exiting_at"] = None
+        data["worker_launch_token"] = tok
+        return {"status": "launch", "seed": dict(first_pending), "token": tok}
+
+    _, outcome = nc.update_install_queue(queue_path, _mut)
+    if outcome["status"] == "already_running":
+        return {
+            "ok": True,
+            "started": False,
+            "already_running": True,
+            "unit": MANAGER_MANUAL_UNIT,
+            "queue": _build_install_queue_status(paths, active_job),
+            "message": "Install queue worker is already running.",
+        }
+    if outcome["status"] == "empty":
+        return {
+            "ok": True,
+            "started": False,
+            "already_running": False,
+            "unit": None,
+            "queue": _build_install_queue_status(paths, active_job),
+            "message": "Install queue is empty.",
+        }
+
+    _launch_queue_worker_unit(paths, outcome["seed"], outcome["token"])
+    active_job = {
+        "running": True,
+        "unit": MANAGER_MANUAL_UNIT,
+        "kind": "manage",
+        "active_state": "activating",
+        "sub_state": "start",
+    }
+    return {
+        "ok": True,
+        "started": True,
+        "already_running": False,
+        "unit": MANAGER_MANUAL_UNIT,
+        "queue": _build_install_queue_status(paths, active_job),
+        "message": f"Started install queue ({outcome['seed'].get('target_name') or 'next item'}).",
     }
 
 
@@ -5888,6 +6528,45 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_batch.add_argument("--name", default="", help="Optional display label for progress banner")
     _add_refresh_toggle(p_batch)
 
+    p_qadd = subparsers.add_parser(
+        "queue-add",
+        help="Add a game install/uninstall/batch operation to the queue and start immediately if idle",
+    )
+    p_qadd.add_argument(
+        "--kind",
+        required=True,
+        choices=("install-steam", "uninstall-steam", "install-hoyo", "uninstall-hoyo", "batch-manage"),
+        help="Queued operation type",
+    )
+    p_qadd.add_argument("--appid", default="", help="Steam AppID or comma-separated AppIDs")
+    p_qadd.add_argument("--biz", default="", help="HoYoPlay biz/short ID or comma-separated list")
+    p_qadd.add_argument("--install-steam", default="", help="Comma-separated Steam AppIDs to install (batch-manage)")
+    p_qadd.add_argument("--uninstall-steam", default="", help="Comma-separated Steam AppIDs to uninstall (batch-manage)")
+    p_qadd.add_argument("--install-hoyo", default="", help="Comma-separated HoYoPlay IDs to install (batch-manage)")
+    p_qadd.add_argument("--uninstall-hoyo", default="", help="Comma-separated HoYoPlay IDs to uninstall (batch-manage)")
+    p_qadd.add_argument("--branch", default="public", help="Steam branch (default: public)")
+    p_qadd.add_argument("--language", default="", help="Optional Steam depot language")
+    p_qadd.add_argument("--beta-password", default="", help="Optional Steam beta password")
+    p_qadd.add_argument("--beta-password-stdin", action="store_true", help="Read beta password from stdin")
+    p_qadd.add_argument("--validate", action="store_true", help="Verify Steam files during install")
+    p_qadd.add_argument("--audio", default="ja-jp", help="Comma-separated HoYo voice packs (default: ja-jp)")
+    p_qadd.add_argument("--regions", default="OSREL", help="Comma-separated HoYo regions (default: OSREL)")
+    p_qadd.add_argument("--name", default="", help="Optional display label for progress banner and queue")
+    _add_refresh_toggle(p_qadd)
+
+    p_qrm = subparsers.add_parser("queue-remove", help="Remove a pending or finished item from the install queue")
+    p_qrm.add_argument("--id", required=True, help="Queue item ID")
+
+    p_qclr = subparsers.add_parser("queue-clear", help="Clear finished, pending, or all non-running queue items")
+    p_qclr.add_argument(
+        "--scope",
+        default="finished",
+        choices=("finished", "pending", "all"),
+        help="Which items to remove (default: finished)",
+    )
+
+    subparsers.add_parser("queue-start", help="Start draining pending items in the install queue if idle")
+
     p_cancel = subparsers.add_parser(
         "cancel-job",
         help="Safely cancel the currently running updater/manager unit and unmount",
@@ -6380,6 +7059,14 @@ def dispatch(args: argparse.Namespace, paths: ApiPaths) -> dict[str, Any]:
         return cmd_uninstall_hoyo(paths, args)
     if cmd == "batch-games":
         return cmd_batch_games(paths, args)
+    if cmd == "queue-add":
+        return cmd_queue_add(paths, args)
+    if cmd == "queue-remove":
+        return cmd_queue_remove(paths, args)
+    if cmd == "queue-clear":
+        return cmd_queue_clear(paths, args)
+    if cmd == "queue-start":
+        return cmd_queue_start(paths, args)
     if cmd == "cancel-job":
         return cmd_cancel_job(paths, args)
     if cmd == "set-master-expose":

@@ -24,6 +24,7 @@ import pwd
 import signal
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1202,6 +1203,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         metavar="APPID",
         help="List available branches and build IDs for a Steam AppID (read-only, no mount needed)",
     )
+    mode_group.add_argument(
+        "--process-queue",
+        action="store_true",
+        help="Drain queued game install/uninstall/batch jobs inside one safe mount session",
+    )
+    parser.add_argument(
+        "--queue-file",
+        default=None,
+        help="Optional path to the install queue JSON file (defaults to paired --lock-file queue)",
+    )
     parser.add_argument(
         "--install-steam",
         metavar="APPID",
@@ -1308,6 +1319,513 @@ def _consume_beta_password_file(raw_path: str | None) -> str | None:
             pass
 
 
+def _execute_selected_ops(
+    cfg: uag.OrchestratorConfig,
+    mnt: Path,
+    logger: nc.RunLogger,
+    selected_ops: list[tuple[str, str, str]],
+    *,
+    explicit_install_branch: str | None = None,
+    validate: bool = False,
+    beta_password: str = "",
+    steam_language: str | None = None,
+    audio_langs: str = "ja-jp",
+    hoyo_regions: str | None = None,
+) -> tuple[int, bool]:
+    """Execute one or more Steam/HoYo install or uninstall phases on mounted `mnt`."""
+    rc = 0
+    changed = False
+    phase_results: list[tuple[str, int]] = []
+    total_phases = len(selected_ops)
+    for p_idx, (op_name, _op_type, op_ids) in enumerate(selected_ops, start=1):
+        if total_phases > 1:
+            logger.log(f"=== [Batch {p_idx}/{total_phases}] {op_name}: {op_ids} ===")
+        if op_name == "uninstall-steam":
+            steam_dir = uag.resolve_case_insensitive_subdir(mnt, cfg.steam_subdir)
+            phase_rc = run_steam_uninstall_cli(cfg, steam_dir, op_ids)
+        elif op_name == "uninstall-hoyo":
+            hoyo_dir = uag.resolve_case_insensitive_subdir(mnt, cfg.hoyo_subdir)
+            phase_rc = run_hoyo_uninstall_cli(cfg, hoyo_dir, op_ids, regions=hoyo_regions)
+        elif op_name == "install-steam":
+            steam_dir = uag.resolve_case_insensitive_subdir(mnt, cfg.steam_subdir)
+            install_kwargs: dict[str, Any] = {
+                "branch": explicit_install_branch,
+                "validate": validate,
+                "beta_password": beta_password,
+            }
+            if steam_language:
+                install_kwargs["language"] = steam_language
+            phase_rc = run_steam_install_cli(cfg, steam_dir, op_ids, **install_kwargs)
+        else:  # install-hoyo
+            hoyo_dir = uag.resolve_case_insensitive_subdir(mnt, cfg.hoyo_subdir)
+            phase_rc = run_hoyo_install_cli(
+                cfg,
+                hoyo_dir,
+                op_ids,
+                audio_langs=audio_langs,
+                regions=hoyo_regions,
+            )
+        phase_results.append((op_name, phase_rc))
+        if phase_rc == 0:
+            changed = True
+        elif rc == 0:
+            rc = phase_rc
+    if total_phases > 1:
+        for op_name, phase_rc in phase_results:
+            status_lbl = "OK" if phase_rc == 0 else f"FAILED (exit {phase_rc})"
+            logger.log(f"  Batch | {op_name:<16} | {status_lbl}")
+    return rc, changed
+
+
+def _build_ops_for_queue_item(
+    item: dict[str, Any],
+) -> tuple[list[tuple[str, str, str]], dict[str, Any], str]:
+    """Validate and expand a queued job dict into `(selected_ops, opts, error)`."""
+    kind = str(item.get("kind") or "").strip().lower()
+    params = item.get("params") if isinstance(item.get("params"), dict) else {}
+    target_id = str(item.get("target_id") or "").strip()
+
+    def _join_list(val: Any) -> str:
+        if isinstance(val, list):
+            return ",".join(str(x).strip() for x in val if str(x).strip())
+        return str(val or "").strip()
+
+    selected_ops: list[tuple[str, str, str]] = []
+    if kind == "install-steam":
+        raw_ids = _join_list(params.get("appids")) or target_id
+        norm = _normalize_numeric_appid_list(raw_ids)
+        if not norm:
+            return [], {}, f"Invalid Steam AppID(s): {raw_ids!r}"
+        selected_ops.append(("install-steam", "steam", norm))
+    elif kind == "uninstall-steam":
+        raw_ids = _join_list(params.get("appids")) or target_id
+        norm = _normalize_numeric_appid_list(raw_ids)
+        if not norm:
+            return [], {}, f"Invalid Steam AppID(s): {raw_ids!r}"
+        blocked = [aid for aid in norm.split(",") if aid in usl.SHARED_REDIST_APPIDS]
+        if blocked:
+            return (
+                [],
+                {},
+                f"Refusing to uninstall Steamworks Common Redistributables (AppID {','.join(blocked)}).",
+            )
+        selected_ops.append(("uninstall-steam", "steam", norm))
+    elif kind == "install-hoyo":
+        raw_biz = _join_list(params.get("biz_list")) or target_id
+        norm = _normalize_hoyo_target_list(raw_biz)
+        if not norm:
+            return [], {}, f"Invalid HoYoPlay game ID(s): {raw_biz!r}"
+        selected_ops.append(("install-hoyo", "hoyo", norm))
+    elif kind == "uninstall-hoyo":
+        raw_biz = _join_list(params.get("biz_list")) or target_id
+        norm = _normalize_hoyo_target_list(raw_biz)
+        if not norm:
+            return [], {}, f"Invalid HoYoPlay game ID(s): {raw_biz!r}"
+        selected_ops.append(("uninstall-hoyo", "hoyo", norm))
+    elif kind == "batch-manage":
+        raw_us = _join_list(params.get("uninstall_steam"))
+        if raw_us:
+            norm_us = _normalize_numeric_appid_list(raw_us)
+            if not norm_us:
+                return [], {}, f"Invalid --uninstall-steam AppID(s): {raw_us!r}"
+            blocked = [aid for aid in norm_us.split(",") if aid in usl.SHARED_REDIST_APPIDS]
+            if blocked:
+                return (
+                    [],
+                    {},
+                    f"Refusing to uninstall Steamworks Common Redistributables (AppID {','.join(blocked)}).",
+                )
+            selected_ops.append(("uninstall-steam", "steam", norm_us))
+        raw_uh = _join_list(params.get("uninstall_hoyo"))
+        if raw_uh:
+            norm_uh = _normalize_hoyo_target_list(raw_uh)
+            if not norm_uh:
+                return [], {}, f"Invalid --uninstall-hoyo game ID(s): {raw_uh!r}"
+            selected_ops.append(("uninstall-hoyo", "hoyo", norm_uh))
+        raw_is = _join_list(params.get("install_steam"))
+        if raw_is:
+            norm_is = _normalize_numeric_appid_list(raw_is)
+            if not norm_is:
+                return [], {}, f"Invalid --install-steam AppID(s): {raw_is!r}"
+            selected_ops.append(("install-steam", "steam", norm_is))
+        raw_ih = _join_list(params.get("install_hoyo"))
+        if raw_ih:
+            norm_ih = _normalize_hoyo_target_list(raw_ih)
+            if not norm_ih:
+                return [], {}, f"Invalid --install-hoyo game ID(s): {raw_ih!r}"
+            selected_ops.append(("install-hoyo", "hoyo", norm_ih))
+        if not selected_ops:
+            return [], {}, "Batch queue item contains no operations."
+    else:
+        return [], {}, f"Unsupported queue item kind: {kind!r}"
+
+    raw_branch = str(params.get("branch") or "").strip()
+    explicit_branch: str | None = (
+        raw_branch if raw_branch and raw_branch != "public" else None
+    )
+    raw_lang = str(params.get("language") or "").strip()
+    raw_audio = params.get("audio")
+    audio_csv = _join_list(raw_audio) if isinstance(raw_audio, list) else (str(raw_audio or "").strip() or "ja-jp")
+    raw_regions = params.get("regions")
+    regions_csv = _join_list(raw_regions) if isinstance(raw_regions, list) else str(raw_regions or "").strip()
+
+    opts = {
+        "explicit_install_branch": explicit_branch,
+        "validate": bool(params.get("validate")),
+        "steam_language": raw_lang or None,
+        "audio_langs": audio_csv,
+        "hoyo_regions": regions_csv or None,
+    }
+    return selected_ops, opts, ""
+
+
+def _run_queue_worker(
+    cfg: uag.OrchestratorConfig,
+    args: argparse.Namespace,
+    logger: nc.RunLogger,
+    tracker: nc.ProgressTracker,
+    queue_path: Path,
+) -> int:
+    """Drain queued game install/uninstall/batch jobs inside minimal mount sessions."""
+    unit_name = uag.detect_systemd_unit()
+    current_item_id: str | None = None
+    total_processed = 0
+    succeeded = 0
+    failed = 0
+    last_item_name = ""
+    refresh_failed = False
+    finished_progress = False
+    cancelled = False
+    fatal_error: str | None = None
+
+    def _claim_worker() -> bool:
+        def _mut(data: dict[str, Any]) -> bool:
+            now = time.time()
+            for entry in data["items"]:
+                if entry.get("status") == "running":
+                    entry["status"] = "failed"
+                    entry["error"] = "Previous worker stopped unexpectedly before finishing."
+                    entry["finished_at"] = now
+            data["worker_state"] = "running"
+            data["worker_active"] = True
+            data["worker_unit"] = unit_name
+            data["worker_pid"] = os.getpid()
+            data["worker_starting_at"] = None
+            data["worker_exiting_at"] = None
+            data["worker_launch_token"] = ""
+            return any(entry.get("status") == "pending" for entry in data["items"])
+
+        _, has_pending = nc.update_install_queue(queue_path, _mut)
+        return bool(has_pending)
+
+    def _pop_next_pending() -> dict[str, Any] | None:
+        def _mut(data: dict[str, Any]) -> dict[str, Any] | None:
+            now = time.time()
+            for entry in data["items"]:
+                if entry.get("status") == "pending":
+                    entry["status"] = "running"
+                    entry["started_at"] = now
+                    entry["finished_at"] = None
+                    entry["exit_code"] = None
+                    entry["error"] = None
+                    return dict(entry)
+            return None
+
+        _, popped = nc.update_install_queue(queue_path, _mut)
+        return popped
+
+    def _mark_item(
+        item_id: str,
+        status: str,
+        *,
+        exit_code: int | None = None,
+        error: str | None = None,
+    ) -> None:
+        def _mut(data: dict[str, Any]) -> None:
+            now = time.time()
+            for entry in data["items"]:
+                if entry.get("id") == item_id:
+                    entry["status"] = status
+                    entry["exit_code"] = exit_code
+                    entry["error"] = error
+                    entry["finished_at"] = now
+                    break
+
+        nc.update_install_queue(queue_path, _mut)
+
+    def _release_if_empty() -> bool:
+        def _mut(data: dict[str, Any]) -> bool:
+            has_pending = any(entry.get("status") == "pending" for entry in data["items"])
+            if not has_pending:
+                data["worker_state"] = "idle"
+                data["worker_active"] = False
+                data["worker_unit"] = ""
+                data["worker_pid"] = None
+                data["worker_starting_at"] = None
+                data["worker_exiting_at"] = time.time()
+                data["worker_launch_token"] = ""
+            return has_pending
+
+        _, has_pending = nc.update_install_queue(queue_path, _mut)
+        return bool(has_pending)
+
+    def _force_release(reason: str | None = None, mark_cancelled: bool = False) -> None:
+        def _mut(data: dict[str, Any]) -> None:
+            now = time.time()
+            if current_item_id:
+                for entry in data["items"]:
+                    if entry.get("id") == current_item_id and entry.get("status") == "running":
+                        entry["status"] = "cancelled" if mark_cancelled else "failed"
+                        entry["error"] = reason or (
+                            "Cancelled by user" if mark_cancelled else "Worker stopped unexpectedly."
+                        )
+                        entry["finished_at"] = now
+                        break
+            data["worker_state"] = "idle"
+            data["worker_active"] = False
+            data["worker_unit"] = ""
+            data["worker_pid"] = None
+            data["worker_starting_at"] = None
+            data["worker_exiting_at"] = now
+            data["worker_launch_token"] = ""
+
+        try:
+            nc.update_install_queue(queue_path, _mut)
+        except Exception as exc:
+            logger.log(f"[WARN] Could not update install queue state on exit: {exc}")
+
+    try:
+        has_pending = _claim_worker()
+        if not has_pending:
+            logger.log("[QUEUE] Install queue is empty — nothing to run.")
+            _release_if_empty()
+            tracker.finish("completed", message="Install queue is empty")
+            finished_progress = True
+            return 0
+
+        import maintenance_mount as mm
+
+        while True:
+            if mm.is_managed(
+                mm.MASTER_TARGET,
+                cfg.vg,
+                getattr(cfg, "maintenance_state_dir", None),
+                master_lv=cfg.master_lv,
+            ):
+                raise nc.SafetyAbortError(
+                    f"Master volume {cfg.vg}/{cfg.master_lv} is maintenance-mounted on the host. "
+                    "Unmount the maintenance mount before running Game Manager."
+                )
+            vm_state = nc.get_incus_vm_state(cfg.vm_name, cfg.run_as_user)
+            logger.log(f"[PREFLIGHT] Incus VM '{cfg.vm_name}' state: {vm_state}")
+            if not nc.is_vm_quiescent_state(vm_state):
+                raise nc.SafetyAbortError(
+                    f"VM '{cfg.vm_name}' is '{vm_state}' (expected 'STOPPED' or not present). "
+                    "Stop tiny10 before mounting the game drive."
+                )
+
+            session_changed = False
+            session_refresh = False
+            with cs.MasterIscsiQuiesce(cfg, logger) as master_iscsi:
+                with uag.MasterVolumeMount(cfg, logger) as mnt:
+                    while True:
+                        item = _pop_next_pending()
+                        if item is None:
+                            break
+                        current_item_id = str(item["id"])
+                        item_kind = str(item.get("kind") or "")
+                        target_type = str(item.get("target_type") or "")
+                        target_id = str(item.get("target_id") or "")
+                        target_name = str(item.get("target_name") or target_id or item_kind)
+                        last_item_name = target_name
+                        total_processed += 1
+
+                        selected_ops, opts, val_err = _build_ops_for_queue_item(item)
+                        if val_err:
+                            nc.delete_queue_item_secret(queue_path, current_item_id)
+                            logger.log(f"[ERROR] Queue item {current_item_id} invalid: {val_err}")
+                            _mark_item(current_item_id, "failed", exit_code=2, error=val_err)
+                            failed += 1
+                            current_item_id = None
+                            continue
+
+                        is_uninstall_only = all(
+                            op_name in ("uninstall-steam", "uninstall-hoyo")
+                            for op_name, _, _ in selected_ops
+                        )
+                        try:
+                            nc.check_thinpool_headroom(cfg, logger)
+                        except nc.SafetyAbortError as exc:
+                            if is_uninstall_only:
+                                logger.log(
+                                    f"[WARN] {exc} Proceeding because queued item '{target_name}' is uninstall-only."
+                                )
+                            else:
+                                nc.delete_queue_item_secret(queue_path, current_item_id)
+                                logger.log(f"[ABORT] Queue item '{target_name}': {exc}")
+                                _mark_item(current_item_id, "failed", exit_code=1, error=str(exc))
+                                failed += 1
+                                current_item_id = None
+                                continue
+
+                        item_beta_pw = nc.consume_queue_item_secret(queue_path, current_item_id) or ""
+                        tracker.reset_target(
+                            action=item_kind,
+                            target_type=target_type,
+                            target_id=target_id,
+                            target_name=target_name,
+                            stage="starting",
+                            message=f"Starting {target_name}...",
+                            queue_item_id=current_item_id,
+                        )
+                        logger.log(
+                            f"=== [Queue] Starting {item_kind}: {target_name} ({current_item_id}) ==="
+                        )
+                        item_rc, item_changed = _execute_selected_ops(
+                            cfg,
+                            mnt,
+                            logger,
+                            selected_ops,
+                            explicit_install_branch=opts["explicit_install_branch"],
+                            validate=opts["validate"],
+                            beta_password=item_beta_pw,
+                            steam_language=opts["steam_language"],
+                            audio_langs=opts["audio_langs"],
+                            hoyo_regions=opts["hoyo_regions"],
+                        )
+                        if item_changed:
+                            session_changed = True
+                        if item_rc == 0:
+                            succeeded += 1
+                            _mark_item(current_item_id, "completed", exit_code=0, error=None)
+                            if item.get("refresh_clones") is True and not args.no_refresh_clones:
+                                session_refresh = True
+                            logger.log(f"=== [Queue] Completed: {target_name} ===")
+                        else:
+                            failed += 1
+                            _mark_item(
+                                current_item_id,
+                                "failed",
+                                exit_code=item_rc,
+                                error=f"Exited with code {item_rc}",
+                            )
+                            logger.log(
+                                f"=== [Queue] Failed: {target_name} (exit {item_rc}) ==="
+                            )
+                        current_item_id = None
+
+                try:
+                    cs.verify_master_quiescent(cfg)
+                    logger.log(f"[SAFE] Verified {cfg.master_dev_path} is unmounted and closed.")
+                except nc.SafetyAbortError as exc:
+                    raise RuntimeError(f"Master volume did not quiesce cleanly: {exc}") from exc
+
+                if session_refresh and session_changed:
+                    if master_iscsi.has_detached:
+                        results = rc_mod.refresh_all_clones(cfg, logger, defer_lio_save=True)
+                    else:
+                        results = rc_mod.refresh_all_clones(cfg, logger)
+                    for r in results:
+                        logger.log(f"  Clone | {r.name:<14} | {r.status:<8} | {r.detail}")
+                    if any(r.status == "OK" for r in results):
+                        master_iscsi.mark_lio_save_needed()
+                    if any(r.status == "FAILED" for r in results):
+                        refresh_failed = True
+
+            if _release_if_empty():
+                logger.log(
+                    "[QUEUE] New game(s) arrived while unmounting/refreshing — continuing queue..."
+                )
+                continue
+            break
+
+        if total_processed == 0:
+            summary_msg = "Install queue is empty"
+            rc = 0
+        elif total_processed == 1:
+            if failed == 0 and not refresh_failed:
+                summary_msg = f"{last_item_name} completed"
+                rc = 0
+            elif failed == 0 and refresh_failed:
+                summary_msg = f"{last_item_name} completed, but clone refresh failed"
+                rc = 1
+            else:
+                summary_msg = f"{last_item_name} failed"
+                rc = 1
+        elif failed == 0 and not refresh_failed:
+            summary_msg = f"Queue completed ({succeeded} succeeded)"
+            rc = 0
+        elif failed == 0 and refresh_failed:
+            summary_msg = f"Queue completed ({succeeded} succeeded), clone refresh failed"
+            rc = 1
+        else:
+            summary_msg = f"Queue finished ({succeeded} succeeded, {failed} failed)"
+            rc = 1
+
+        tracker.finish(
+            "completed" if rc == 0 else "failed",
+            message=summary_msg,
+            error=None if rc == 0 else summary_msg,
+        )
+        finished_progress = True
+        return rc
+    except KeyboardInterrupt:
+        cancelled = True
+        logger.log("\n[WARN] Interrupted — drive safely unmounted; remaining queued games kept.")
+        if current_item_id:
+            nc.delete_queue_item_secret(queue_path, current_item_id)
+        _force_release("Cancelled by user", mark_cancelled=True)
+        current_item_id = None
+        tracker.finish("cancelled", message="Cancelled by user; pending queue items preserved")
+        finished_progress = True
+        return 130
+    except SystemExit:
+        cancelled = True
+        if current_item_id:
+            nc.delete_queue_item_secret(queue_path, current_item_id)
+        _force_release("Cancelled by user", mark_cancelled=True)
+        current_item_id = None
+        if not finished_progress:
+            tracker.finish("cancelled", message="Cancelled by user; pending queue items preserved")
+            finished_progress = True
+        raise
+    except nc.SafetyAbortError as exc:
+        fatal_error = str(exc)
+        logger.log(f"[ABORT] {exc}")
+        if current_item_id:
+            nc.delete_queue_item_secret(queue_path, current_item_id)
+        _force_release(fatal_error, mark_cancelled=False)
+        current_item_id = None
+        if not finished_progress:
+            tracker.finish("failed", error=fatal_error)
+            finished_progress = True
+        return 1
+    except RuntimeError as exc:
+        fatal_error = str(exc)
+        logger.log(f"[ERROR] {exc}")
+        if current_item_id:
+            nc.delete_queue_item_secret(queue_path, current_item_id)
+        _force_release(fatal_error, mark_cancelled=False)
+        current_item_id = None
+        if not finished_progress:
+            tracker.finish("failed", error=fatal_error)
+            finished_progress = True
+        return 1
+    except Exception as exc:
+        fatal_error = str(exc)
+        if current_item_id:
+            nc.delete_queue_item_secret(queue_path, current_item_id)
+        _force_release(fatal_error, mark_cancelled=False)
+        current_item_id = None
+        if not finished_progress:
+            tracker.finish("failed", error=fatal_error)
+            finished_progress = True
+        raise
+    finally:
+        if not cancelled and not fatal_error:
+            _force_release(None, mark_cancelled=False)
+
+
 def run_manager(
     cfg: uag.OrchestratorConfig,
     args: argparse.Namespace,
@@ -1326,9 +1844,20 @@ def run_manager(
     uninstall_steam_arg = getattr(args, "uninstall_steam", None)
     uninstall_hoyo_arg = getattr(args, "uninstall_hoyo", None)
     hoyo_regions = getattr(args, "hoyo_regions", None)
+    process_queue = bool(getattr(args, "process_queue", False))
     has_non_interactive = bool(
         args.install_steam or uninstall_steam_arg or args.install_hoyo or uninstall_hoyo_arg
     )
+    if process_queue and (
+        has_non_interactive
+        or getattr(args, "steam", False)
+        or getattr(args, "hoyo", False)
+        or getattr(args, "list_steam_branches", None)
+    ):
+        logger.log(
+            "[ERROR] Cannot combine --process-queue with interactive, read-only, or direct batch flags."
+        )
+        return 1
     if has_non_interactive and (
         getattr(args, "steam", False)
         or getattr(args, "hoyo", False)
@@ -1338,6 +1867,45 @@ def run_manager(
             "[ERROR] Cannot combine interactive/read-only mode flags with batch install/uninstall flags."
         )
         return 1
+
+    if process_queue:
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        has_sighup = hasattr(signal, "SIGHUP")
+        prev_sighup = signal.getsignal(signal.SIGHUP) if has_sighup else None
+        install_sighup = has_sighup and prev_sighup != signal.SIG_IGN
+
+        def _handle_term_signal(signum, frame):  # pragma: no cover - signal path
+            raise SystemExit(128 + signum)
+
+        signal.signal(signal.SIGTERM, _handle_term_signal)
+        if install_sighup:
+            signal.signal(signal.SIGHUP, _handle_term_signal)
+
+        global _ACTIVE_STREAM_LOGGER
+        prev_stream_logger = _ACTIVE_STREAM_LOGGER
+        _ACTIVE_STREAM_LOGGER = logger
+        queue_path = (
+            Path(args.queue_file).expanduser()
+            if getattr(args, "queue_file", None)
+            else nc.install_queue_file_for_lock(cfg.lock_file)
+        )
+        tracker = nc.ProgressTracker(
+            nc.progress_file_for_lock(cfg.lock_file),
+            action="process-queue",
+            target_type="queue",
+            target_id="",
+            unit=uag.detect_systemd_unit(),
+        )
+        logger.set_progress_tracker(tracker)
+        tracker.start("Starting install queue...")
+        try:
+            return _run_queue_worker(cfg, args, logger, tracker, queue_path)
+        finally:
+            logger.set_progress_tracker(None)
+            _ACTIVE_STREAM_LOGGER = prev_stream_logger
+            signal.signal(signal.SIGTERM, prev_sigterm)
+            if install_sighup and prev_sighup is not None:
+                signal.signal(signal.SIGHUP, prev_sighup)
     is_uninstall_only = bool(uninstall_steam_arg or uninstall_hoyo_arg) and not bool(
         args.install_steam or args.install_hoyo
     )
@@ -1425,7 +1993,6 @@ def run_manager(
     if install_sighup:
         signal.signal(signal.SIGHUP, _handle_term_signal)
 
-    global _ACTIVE_STREAM_LOGGER
     prev_stream_logger = _ACTIVE_STREAM_LOGGER
     _ACTIVE_STREAM_LOGGER = logger
 
@@ -1478,51 +2045,18 @@ def run_manager(
             try:
                 with uag.MasterVolumeMount(cfg, logger) as mnt:
                     if selected_ops:
-                        phase_results: list[tuple[str, int]] = []
-                        total_phases = len(selected_ops)
-                        for p_idx, (op_name, _op_type, op_ids) in enumerate(selected_ops, start=1):
-                            if total_phases > 1:
-                                logger.log(
-                                    f"=== [Batch {p_idx}/{total_phases}] {op_name}: {op_ids} ==="
-                                )
-                            if op_name == "uninstall-steam":
-                                steam_dir = uag.resolve_case_insensitive_subdir(mnt, cfg.steam_subdir)
-                                phase_rc = run_steam_uninstall_cli(cfg, steam_dir, op_ids)
-                            elif op_name == "uninstall-hoyo":
-                                hoyo_dir = uag.resolve_case_insensitive_subdir(mnt, cfg.hoyo_subdir)
-                                phase_rc = run_hoyo_uninstall_cli(
-                                    cfg, hoyo_dir, op_ids, regions=hoyo_regions
-                                )
-                            elif op_name == "install-steam":
-                                steam_dir = uag.resolve_case_insensitive_subdir(mnt, cfg.steam_subdir)
-                                install_kwargs: dict[str, Any] = {
-                                    "branch": explicit_install_branch,
-                                    "validate": args.validate,
-                                    "beta_password": beta_password,
-                                }
-                                if steam_language:
-                                    install_kwargs["language"] = steam_language
-                                phase_rc = run_steam_install_cli(
-                                    cfg, steam_dir, op_ids, **install_kwargs
-                                )
-                            else:  # install-hoyo
-                                hoyo_dir = uag.resolve_case_insensitive_subdir(mnt, cfg.hoyo_subdir)
-                                phase_rc = run_hoyo_install_cli(
-                                    cfg,
-                                    hoyo_dir,
-                                    op_ids,
-                                    audio_langs=args.audio,
-                                    regions=hoyo_regions,
-                                )
-                            phase_results.append((op_name, phase_rc))
-                            if phase_rc == 0:
-                                changed = True
-                            elif rc == 0:
-                                rc = phase_rc
-                        if total_phases > 1:
-                            for op_name, phase_rc in phase_results:
-                                status_lbl = "OK" if phase_rc == 0 else f"FAILED (exit {phase_rc})"
-                                logger.log(f"  Batch | {op_name:<16} | {status_lbl}")
+                        rc, changed = _execute_selected_ops(
+                            cfg,
+                            mnt,
+                            logger,
+                            selected_ops,
+                            explicit_install_branch=explicit_install_branch,
+                            validate=args.validate,
+                            beta_password=beta_password,
+                            steam_language=steam_language,
+                            audio_langs=args.audio,
+                            hoyo_regions=hoyo_regions,
+                        )
                     else:
                         initial_area = "steam" if args.steam else ("hoyo" if args.hoyo else None)
                         changed = interactive_main_menu(cfg, mnt, logger, initial_area=initial_area)
