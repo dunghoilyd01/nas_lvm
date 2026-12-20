@@ -349,6 +349,10 @@ class SophonBackend(ABC):
         """Apply/extract previously predownloaded cache_dir onto game_dir during maintenance."""
 
 
+def _sophon_region(region: str) -> str:
+    return "china" if str(region).strip().upper() == "CNREL" else "global"
+
+
 class SophonToolsBackend(SophonBackend):
     """Backend for dawn-winery/sophon-tools Rust CLI (with customizable command templates)."""
 
@@ -364,27 +368,28 @@ class SophonToolsBackend(SophonBackend):
     ) -> None:
         self.binary_path = binary_path
         self.threads = threads
-        # Templates allow adapting to any upstream CLI flag changes via env vars without code edits
+        # Templates match sophon-cli 0.2.x flags and allow overriding via env vars without code edits
         self.download_template = (
             download_template
             or os.environ.get("SOPHON_TOOLS_DOWNLOAD_CMD")
-            or "{bin} download --region {region} --game {biz} --package {package} "
-            "--branch {branch} --package-id {package_id} --password {password} "
-            "--version {to_ver} --output {output_dir} --temp {cache_dir}{threads_arg}"
+            or "{bin} download --region {sophon_region} --launcher-id {launcher_id} "
+            "--component {package} --version {to_ver}{threads_arg} {game_id} {output_dir}"
         )
         self.update_template = (
             update_template
             or os.environ.get("SOPHON_TOOLS_UPDATE_CMD")
-            or "{bin} update --region {region} --game {biz} --package {package} "
-            "--branch {branch} --package-id {package_id} --password {password} "
-            "--from {from_ver} --to {to_ver} --output {output_dir} --temp {cache_dir}{threads_arg}"
+            or "{bin} update --region {sophon_region} --launcher-id {launcher_id} "
+            "--component {package} --from-version {from_ver} --to-version {to_ver} "
+            "--chunks-dir {cache_dir}{threads_arg} {game_id} {output_dir}"
         )
         self.predownload_template = (
             predownload_template
             or os.environ.get("SOPHON_TOOLS_PREDOWNLOAD_CMD")
-            or "{bin} predownload --region {region} --game {biz} --package {package} "
-            "--branch {branch} --package-id {package_id} --password {password} "
-            "--from {from_ver} --to {to_ver} --temp {cache_dir}{threads_arg}"
+            or "{bin} update --region {sophon_region} --launcher-id {launcher_id} "
+            "--component {package} --from-version {from_ver} --to-version {to_ver} "
+            "--chunks-dir {cache_dir} --verify-before-updating none "
+            "--patch-assets false --delete-unused-assets false --delete-applied-chunks false"
+            "{threads_arg} {game_id} {output_dir}"
         )
 
     def _format_cmd(self, template: str, **kwargs: str) -> list[str]:
@@ -411,6 +416,8 @@ class SophonToolsBackend(SophonBackend):
             cmd = self._format_cmd(
                 self.download_template,
                 region=entry.region,
+                sophon_region=_sophon_region(entry.region),
+                launcher_id=REGIONS[entry.region].launcher_id,
                 biz=entry.biz,
                 game_id=entry.game_id,
                 short_id=entry.short_id,
@@ -454,6 +461,8 @@ class SophonToolsBackend(SophonBackend):
             cmd = self._format_cmd(
                 self.update_template,
                 region=entry.region,
+                sophon_region=_sophon_region(entry.region),
+                launcher_id=REGIONS[entry.region].launcher_id,
                 biz=entry.biz,
                 game_id=entry.game_id,
                 short_id=entry.short_id,
@@ -486,6 +495,8 @@ class SophonToolsBackend(SophonBackend):
             cmd = self._format_cmd(
                 self.predownload_template,
                 region=entry.region,
+                sophon_region=_sophon_region(entry.region),
+                launcher_id=REGIONS[entry.region].launcher_id,
                 biz=entry.biz,
                 game_id=entry.game_id,
                 short_id=entry.short_id,

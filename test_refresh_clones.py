@@ -432,6 +432,25 @@ class TestRefreshClones(unittest.TestCase):
         self.assertIn("Clone maintenance mount active", results[0].detail)
         self.assertEqual(seen, ["lv_game_pc2"])
 
+    def test_refresh_all_clones_handles_none_maintenance_state_dir(self) -> None:
+        from types import SimpleNamespace
+
+        cfg = SimpleNamespace(
+            vg="vg_raid0",
+            master_lv="lv_game_master",
+            clones=("lv_game_pc1",),
+            clone_state_dir=self.tmp_path / "state",
+            maintenance_state_dir=None,
+        )
+        with (
+            patch.object(rc_mod.mm, "default_state_dir", return_value=self.tmp_path / "maint"),
+            patch.object(rc_mod.mm, "is_managed", return_value=False),
+            patch.object(cs, "verify_master_quiescent"),
+            patch.object(rc_mod, "refresh_single_clone", return_value=nc.StepResult("lv_game_pc1", "OK", "")),
+        ):
+            results = rc_mod.refresh_all_clones(cfg, self.logger)
+        self.assertEqual([r.status for r in results], ["OK"])
+
     def test_cli_parses_force_discard_and_disconnect_flags(self) -> None:
         parser = rc_mod.build_arg_parser()
         args = parser.parse_args(

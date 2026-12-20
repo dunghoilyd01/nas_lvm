@@ -192,6 +192,26 @@ class TestManageGames(unittest.TestCase):
         self.assertIn("--audio", captured_cmds[0])
         self.assertIn("en-us,ja-jp", captured_cmds[0])
 
+        # Failed install must NOT trigger clone refresh even with --refresh-clones
+        events.clear()
+        with (
+            patch.object(mg.os, "geteuid", return_value=0),
+            patch.object(nc, "get_lv_info", return_value=healthy_pool),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(uag, "MasterVolumeMount", FakeMount),
+            patch.object(cs, "verify_master_quiescent", side_effect=lambda _c: events.append("quiescent")),
+            patch.object(
+                rc_mod,
+                "refresh_all_clones",
+                side_effect=lambda _c, _l: (events.append("refresh_clones"), [])[1],
+            ),
+            patch.object(mg, "run_user_interactive", return_value=2),
+        ):
+            rc_fail = mg.run_manager(cfg, args, self.logger)
+
+        self.assertEqual(rc_fail, 2)
+        self.assertEqual(events, ["mount", "unmount", "quiescent"])
+
     def test_fetch_hoyo_catalog_summary_passes_region_list_not_char_sequence(self) -> None:
         from hoyo_nas.api import HoyoApiClient
 

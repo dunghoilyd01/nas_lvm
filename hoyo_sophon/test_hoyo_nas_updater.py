@@ -454,12 +454,15 @@ print(f"Mock downloaded {{mode}} {{game_id}} {{pkg}} -> {{ver}}")
             self.assertFalse(zzz_dir.exists())
 
     def test_sophon_tools_backend_template_formatting(self) -> None:
+        from hoyo_nas.api import REGIONS
+
         backend = SophonToolsBackend("/usr/local/bin/sophon-tools", threads=8)
         entry = make_catalog()[0]
         assert entry.main_branch is not None
-        cmd = backend._format_cmd(
-            backend.update_template,
+        common = dict(
             region=entry.region,
+            sophon_region="china" if entry.region == "CNREL" else "global",
+            launcher_id=REGIONS[entry.region].launcher_id,
             biz=entry.biz,
             game_id=entry.game_id,
             short_id=entry.short_id,
@@ -472,10 +475,35 @@ print(f"Mock downloaded {{mode}} {{game_id}} {{pkg}} -> {{ver}}")
             output_dir="/mnt/nas/Genshin Impact game",
             cache_dir="/mnt/nas/.sophon_cache/hk4e_global/5.5.0",
         )
-        self.assertEqual(cmd[0], "/usr/local/bin/sophon-tools")
-        self.assertIn("/mnt/nas/Genshin Impact game", cmd)
-        self.assertIn("--threads", cmd)
-        self.assertIn("8", cmd)
+
+        dl_cmd = backend._format_cmd(backend.download_template, **common)
+        self.assertEqual(dl_cmd[:2], ["/usr/local/bin/sophon-tools", "download"])
+        self.assertIn("--region", dl_cmd)
+        self.assertIn("global", dl_cmd)
+        self.assertIn("--launcher-id", dl_cmd)
+        self.assertIn("--component", dl_cmd)
+        self.assertIn("--version", dl_cmd)
+        self.assertNotIn("--game", dl_cmd)
+        self.assertNotIn("--output", dl_cmd)
+        self.assertEqual(dl_cmd[-2:], [entry.game_id, "/mnt/nas/Genshin Impact game"])
+
+        upd_cmd = backend._format_cmd(backend.update_template, **common)
+        self.assertEqual(upd_cmd[:2], ["/usr/local/bin/sophon-tools", "update"])
+        self.assertIn("--from-version", upd_cmd)
+        self.assertIn("--to-version", upd_cmd)
+        self.assertIn("--chunks-dir", upd_cmd)
+        self.assertIn("--threads", upd_cmd)
+        self.assertIn("8", upd_cmd)
+        self.assertNotIn("--temp", upd_cmd)
+        self.assertEqual(upd_cmd[-2:], [entry.game_id, "/mnt/nas/Genshin Impact game"])
+
+        pre_cmd = backend._format_cmd(backend.predownload_template, **common)
+        self.assertEqual(pre_cmd[:2], ["/usr/local/bin/sophon-tools", "update"])
+        self.assertIn("--patch-assets", pre_cmd)
+        self.assertIn("false", pre_cmd)
+        self.assertIn("--delete-unused-assets", pre_cmd)
+        self.assertIn("--delete-applied-chunks", pre_cmd)
+        self.assertIn("--chunks-dir", pre_cmd)
 
     def test_api_response_parsing(self) -> None:
         client = HoyoApiClient()

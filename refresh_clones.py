@@ -210,6 +210,11 @@ def _clone_state_dir(cfg: Any) -> Path:
     return Path(explicit) if explicit is not None else mcc.state_dir()
 
 
+def _maintenance_state_dir(cfg: Any) -> Path:
+    explicit = getattr(cfg, "maintenance_state_dir", None)
+    return Path(explicit) if explicit is not None else mm.default_state_dir()
+
+
 def refresh_all_clones(
     cfg: Any,
     logger: nc.RunLogger,
@@ -220,9 +225,7 @@ def refresh_all_clones(
     """Verify master is quiescent and independently refresh all idle clones in `cfg.clones`."""
     logger.log(f"=== [Clone Refresh] Refreshing LVM thin clones: {', '.join(cfg.clones)} ===")
     state_base = _clone_state_dir(cfg)
-    maintenance_state = Path(
-        getattr(cfg, "maintenance_state_dir", mm.default_state_dir())
-    )
+    maintenance_state = _maintenance_state_dir(cfg)
     if mm.is_managed(mm.MASTER_TARGET, cfg.vg, maintenance_state):
         detail = "Master maintenance mount active; unmount it before refreshing clones"
         logger.log(f"[CLONE] SKIP all clones: {detail}.")

@@ -1489,10 +1489,10 @@ def run_manager(
 
             # Optionally refresh idle PC clones now that lv_game_master is closed
             should_refresh = False
-            if args.refresh_clones:
-                should_refresh = True
-            elif args.no_refresh_clones or rc not in (0,):
+            if args.no_refresh_clones or rc not in (0,):
                 should_refresh = False
+            elif args.refresh_clones:
+                should_refresh = True
             elif changed and sys.stdin.isatty() and sys.stdout.isatty():
                 try:
                     should_refresh = prompt_yes_no(
