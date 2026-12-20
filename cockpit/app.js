@@ -1520,151 +1520,6 @@
         tbody.replaceChildren(...rows);
     }
 
-    function renderStorageMdArraysTable(inv, canEdit, busy) {
-        const tbody = dom["storage-md-tbody"];
-        const mds = Array.isArray(inv && inv.md_arrays) ? inv.md_arrays : [];
-        if (!mds.length) {
-            const tr = document.createElement("tr");
-            const td = document.createElement("td");
-            td.colSpan = 7;
-            td.className = "empty-cell";
-            td.textContent = "No software MD RAID arrays detected. Click \"+ Create RAID Array...\" to create one.";
-            tr.appendChild(td);
-            tbody.replaceChildren(tr);
-            return;
-        }
-
-        const rows = mds.map((md) => {
-            const tr = document.createElement("tr");
-
-            const tdName = document.createElement("td");
-            const code = document.createElement("code");
-            code.textContent = md.name;
-            tdName.appendChild(code);
-            if (md.has_nested_members) {
-                tdName.appendChild(createPill("Nested RAID", "info", "pill-ml"));
-            }
-            if (md.is_nested_member && md.parent_md_array) {
-                tdName.appendChild(createPill(`In ${md.parent_md_array}`, "info", "pill-ml"));
-            }
-            if (md.metadata) {
-                const sub = document.createElement("div");
-                sub.className = "helper-text";
-                sub.textContent = `super ${md.metadata}${md.array_name && md.array_name !== md.kname ? ` · ${md.array_name}` : ""}`;
-                tdName.appendChild(sub);
-            }
-            tr.appendChild(tdName);
-
-            const tdLvl = document.createElement("td");
-            const lvl = String(md.raid_level || "md").toUpperCase();
-            tdLvl.appendChild(createPill(lvl, md.raid_level === "raid0" ? "warn" : "ok"));
-            if (md.chunk_kb) {
-                const cSub = document.createElement("div");
-                cSub.className = "helper-text";
-                cSub.textContent = `${md.chunk_kb} KiB chunks`;
-                tdLvl.appendChild(cSub);
-            }
-            tr.appendChild(tdLvl);
-
-            const tdCap = document.createElement("td");
-            tdCap.textContent = md.size_bytes > 0 ? H.formatStorageSize(md.size_bytes) : "-";
-            tr.appendChild(tdCap);
-
-            const tdMem = document.createElement("td");
-            const pills = document.createElement("div");
-            pills.className = "md-member-pills";
-            for (const m of md.members || []) {
-                const variant = m.is_faulty ? "danger" : (m.is_spare ? "warn" : "neutral");
-                const suffix = m.is_faulty ? " (F)" : (m.is_spare ? " (S)" : "");
-                pills.appendChild(createPill(`${m.device}${suffix}`, variant));
-            }
-            tdMem.appendChild(pills);
-            tr.appendChild(tdMem);
-
-            const tdHealth = document.createElement("td");
-            const stText = String(md.state || "active");
-            const bad = /degraded|inactive|fail/.test(stText);
-            tdHealth.appendChild(createPill(stText, bad ? "warn" : "ok"));
-            if (md.sync_action && md.sync_percent !== null && md.sync_percent !== undefined) {
-                const sSub = document.createElement("div");
-                sSub.className = "helper-text";
-                sSub.textContent = `${md.sync_action}: ${md.sync_percent}%`;
-                tdHealth.appendChild(sSub);
-            }
-            tr.appendChild(tdHealth);
-
-            const tdUpper = document.createElement("td");
-            if (md.protected) {
-                tdUpper.appendChild(createPill("OS Protected", "warn"));
-            } else if (md.is_nested_member) {
-                tdUpper.appendChild(createPill(`Member of ${md.parent_md_array}`, "info"));
-            } else if (md.vg_name) {
-                tdUpper.appendChild(createPill(`VG: ${md.vg_name}`, "ok"));
-            } else if (Array.isArray(md.mounts) && md.mounts.length) {
-                tdUpper.appendChild(createPill(`Mounted: ${md.mounts[0]}`, "info"));
-            } else if (md.is_pv) {
-                tdUpper.appendChild(createPill("LVM PV (free)", "info"));
-            } else {
-                tdUpper.appendChild(createPill("Idle / Ready", "ok"));
-            }
-            if (Array.isArray(md.reasons) && md.reasons.length) {
-                const uSub = document.createElement("div");
-                uSub.className = "helper-text";
-                uSub.textContent = md.reasons.join("; ");
-                tdUpper.appendChild(uSub);
-            }
-            tr.appendChild(tdUpper);
-
-            const tdAct = document.createElement("td");
-            tdAct.className = "col-actions";
-            const wrap = document.createElement("div");
-            wrap.className = "col-actions-wrap";
-            const mgBtn = document.createElement("button");
-            mgBtn.type = "button";
-            mgBtn.className = "btn btn-sm btn-secondary";
-            mgBtn.textContent = "Manage...";
-            mgBtn.disabled = !canEdit || busy;
-            mgBtn.addEventListener("click", () => {
-                openStorageMdManageModal(md);
-            });
-            wrap.appendChild(mgBtn);
-
-            if (md.can_use_as_raid_member) {
-                const nestBtn = document.createElement("button");
-                nestBtn.type = "button";
-                nestBtn.className = "btn btn-sm btn-ghost";
-                nestBtn.textContent = "Nested RAID";
-                nestBtn.disabled = !canEdit || busy;
-                nestBtn.title = `Use ${md.name} as a member of a nested RAID array or LVM RAID`;
-                nestBtn.addEventListener("click", () => {
-                    openStorageCreateRaidModal("mdraid", [md.name]);
-                });
-                wrap.appendChild(nestBtn);
-            }
-
-            const delBtn = document.createElement("button");
-            delBtn.type = "button";
-            delBtn.className = "btn btn-sm btn-danger";
-            delBtn.textContent = "Delete...";
-            delBtn.disabled = !canEdit || busy || !md.can_delete;
-            delBtn.title = md.can_delete
-                ? `Stop and delete ${md.name}`
-                : (md.is_nested_member
-                    ? `Delete outer array ${md.parent_md_array} first`
-                    : "OS/system array cannot be deleted");
-            delBtn.addEventListener("click", () => {
-                openStorageMdDeleteModal(md);
-            });
-            wrap.appendChild(delBtn);
-
-            tdAct.appendChild(wrap);
-            tr.appendChild(tdAct);
-            return tr;
-        });
-
-        tbody.replaceChildren(...rows);
-    }
-
     // -----------------------------------------------------------------------
     // Clone Changes (scan / review / cherry-pick merge)
     // -----------------------------------------------------------------------
@@ -2685,151 +2540,6 @@
         tbody.replaceChildren(...rows);
     }
 
-    function renderStorageMdArraysTable(inv, canEdit, busy) {
-        const tbody = dom["storage-md-tbody"];
-        const mds = Array.isArray(inv && inv.md_arrays) ? inv.md_arrays : [];
-        if (!mds.length) {
-            const tr = document.createElement("tr");
-            const td = document.createElement("td");
-            td.colSpan = 7;
-            td.className = "empty-cell";
-            td.textContent = "No software MD RAID arrays detected. Click \"+ Create RAID Array...\" to create one.";
-            tr.appendChild(td);
-            tbody.replaceChildren(tr);
-            return;
-        }
-
-        const rows = mds.map((md) => {
-            const tr = document.createElement("tr");
-
-            const tdName = document.createElement("td");
-            const code = document.createElement("code");
-            code.textContent = md.name;
-            tdName.appendChild(code);
-            if (md.has_nested_members) {
-                tdName.appendChild(createPill("Nested RAID", "info", "pill-ml"));
-            }
-            if (md.is_nested_member && md.parent_md_array) {
-                tdName.appendChild(createPill(`In ${md.parent_md_array}`, "info", "pill-ml"));
-            }
-            if (md.metadata) {
-                const sub = document.createElement("div");
-                sub.className = "helper-text";
-                sub.textContent = `super ${md.metadata}${md.array_name && md.array_name !== md.kname ? ` · ${md.array_name}` : ""}`;
-                tdName.appendChild(sub);
-            }
-            tr.appendChild(tdName);
-
-            const tdLvl = document.createElement("td");
-            const lvl = String(md.raid_level || "md").toUpperCase();
-            tdLvl.appendChild(createPill(lvl, md.raid_level === "raid0" ? "warn" : "ok"));
-            if (md.chunk_kb) {
-                const cSub = document.createElement("div");
-                cSub.className = "helper-text";
-                cSub.textContent = `${md.chunk_kb} KiB chunks`;
-                tdLvl.appendChild(cSub);
-            }
-            tr.appendChild(tdLvl);
-
-            const tdCap = document.createElement("td");
-            tdCap.textContent = md.size_bytes > 0 ? H.formatStorageSize(md.size_bytes) : "-";
-            tr.appendChild(tdCap);
-
-            const tdMem = document.createElement("td");
-            const pills = document.createElement("div");
-            pills.className = "md-member-pills";
-            for (const m of md.members || []) {
-                const variant = m.is_faulty ? "danger" : (m.is_spare ? "warn" : "neutral");
-                const suffix = m.is_faulty ? " (F)" : (m.is_spare ? " (S)" : "");
-                pills.appendChild(createPill(`${m.device}${suffix}`, variant));
-            }
-            tdMem.appendChild(pills);
-            tr.appendChild(tdMem);
-
-            const tdHealth = document.createElement("td");
-            const stText = String(md.state || "active");
-            const bad = /degraded|inactive|fail/.test(stText);
-            tdHealth.appendChild(createPill(stText, bad ? "warn" : "ok"));
-            if (md.sync_action && md.sync_percent !== null && md.sync_percent !== undefined) {
-                const sSub = document.createElement("div");
-                sSub.className = "helper-text";
-                sSub.textContent = `${md.sync_action}: ${md.sync_percent}%`;
-                tdHealth.appendChild(sSub);
-            }
-            tr.appendChild(tdHealth);
-
-            const tdUpper = document.createElement("td");
-            if (md.protected) {
-                tdUpper.appendChild(createPill("OS Protected", "warn"));
-            } else if (md.is_nested_member) {
-                tdUpper.appendChild(createPill(`Member of ${md.parent_md_array}`, "info"));
-            } else if (md.vg_name) {
-                tdUpper.appendChild(createPill(`VG: ${md.vg_name}`, "ok"));
-            } else if (Array.isArray(md.mounts) && md.mounts.length) {
-                tdUpper.appendChild(createPill(`Mounted: ${md.mounts[0]}`, "info"));
-            } else if (md.is_pv) {
-                tdUpper.appendChild(createPill("LVM PV (free)", "info"));
-            } else {
-                tdUpper.appendChild(createPill("Idle / Ready", "ok"));
-            }
-            if (Array.isArray(md.reasons) && md.reasons.length) {
-                const uSub = document.createElement("div");
-                uSub.className = "helper-text";
-                uSub.textContent = md.reasons.join("; ");
-                tdUpper.appendChild(uSub);
-            }
-            tr.appendChild(tdUpper);
-
-            const tdAct = document.createElement("td");
-            tdAct.className = "col-actions";
-            const wrap = document.createElement("div");
-            wrap.className = "col-actions-wrap";
-            const mgBtn = document.createElement("button");
-            mgBtn.type = "button";
-            mgBtn.className = "btn btn-sm btn-secondary";
-            mgBtn.textContent = "Manage...";
-            mgBtn.disabled = !canEdit || busy;
-            mgBtn.addEventListener("click", () => {
-                openStorageMdManageModal(md);
-            });
-            wrap.appendChild(mgBtn);
-
-            if (md.can_use_as_raid_member) {
-                const nestBtn = document.createElement("button");
-                nestBtn.type = "button";
-                nestBtn.className = "btn btn-sm btn-ghost";
-                nestBtn.textContent = "Nested RAID";
-                nestBtn.disabled = !canEdit || busy;
-                nestBtn.title = `Use ${md.name} as a member of a nested RAID array or LVM RAID`;
-                nestBtn.addEventListener("click", () => {
-                    openStorageCreateRaidModal("mdraid", [md.name]);
-                });
-                wrap.appendChild(nestBtn);
-            }
-
-            const delBtn = document.createElement("button");
-            delBtn.type = "button";
-            delBtn.className = "btn btn-sm btn-danger";
-            delBtn.textContent = "Delete...";
-            delBtn.disabled = !canEdit || busy || !md.can_delete;
-            delBtn.title = md.can_delete
-                ? `Stop and delete ${md.name}`
-                : (md.is_nested_member
-                    ? `Delete outer array ${md.parent_md_array} first`
-                    : "OS/system array cannot be deleted");
-            delBtn.addEventListener("click", () => {
-                openStorageMdDeleteModal(md);
-            });
-            wrap.appendChild(delBtn);
-
-            tdAct.appendChild(wrap);
-            tr.appendChild(tdAct);
-            return tr;
-        });
-
-        tbody.replaceChildren(...rows);
-    }
-
     function renderTabVm(st) {
         if (!st) {
             return;
@@ -3299,151 +3009,6 @@
                 group.appendChild(btnRemove);
             }
             tdAct.appendChild(group);
-            tr.appendChild(tdAct);
-            return tr;
-        });
-
-        tbody.replaceChildren(...rows);
-    }
-
-    function renderStorageMdArraysTable(inv, canEdit, busy) {
-        const tbody = dom["storage-md-tbody"];
-        const mds = Array.isArray(inv && inv.md_arrays) ? inv.md_arrays : [];
-        if (!mds.length) {
-            const tr = document.createElement("tr");
-            const td = document.createElement("td");
-            td.colSpan = 7;
-            td.className = "empty-cell";
-            td.textContent = "No software MD RAID arrays detected. Click \"+ Create RAID Array...\" to create one.";
-            tr.appendChild(td);
-            tbody.replaceChildren(tr);
-            return;
-        }
-
-        const rows = mds.map((md) => {
-            const tr = document.createElement("tr");
-
-            const tdName = document.createElement("td");
-            const code = document.createElement("code");
-            code.textContent = md.name;
-            tdName.appendChild(code);
-            if (md.has_nested_members) {
-                tdName.appendChild(createPill("Nested RAID", "info", "pill-ml"));
-            }
-            if (md.is_nested_member && md.parent_md_array) {
-                tdName.appendChild(createPill(`In ${md.parent_md_array}`, "info", "pill-ml"));
-            }
-            if (md.metadata) {
-                const sub = document.createElement("div");
-                sub.className = "helper-text";
-                sub.textContent = `super ${md.metadata}${md.array_name && md.array_name !== md.kname ? ` · ${md.array_name}` : ""}`;
-                tdName.appendChild(sub);
-            }
-            tr.appendChild(tdName);
-
-            const tdLvl = document.createElement("td");
-            const lvl = String(md.raid_level || "md").toUpperCase();
-            tdLvl.appendChild(createPill(lvl, md.raid_level === "raid0" ? "warn" : "ok"));
-            if (md.chunk_kb) {
-                const cSub = document.createElement("div");
-                cSub.className = "helper-text";
-                cSub.textContent = `${md.chunk_kb} KiB chunks`;
-                tdLvl.appendChild(cSub);
-            }
-            tr.appendChild(tdLvl);
-
-            const tdCap = document.createElement("td");
-            tdCap.textContent = md.size_bytes > 0 ? H.formatStorageSize(md.size_bytes) : "-";
-            tr.appendChild(tdCap);
-
-            const tdMem = document.createElement("td");
-            const pills = document.createElement("div");
-            pills.className = "md-member-pills";
-            for (const m of md.members || []) {
-                const variant = m.is_faulty ? "danger" : (m.is_spare ? "warn" : "neutral");
-                const suffix = m.is_faulty ? " (F)" : (m.is_spare ? " (S)" : "");
-                pills.appendChild(createPill(`${m.device}${suffix}`, variant));
-            }
-            tdMem.appendChild(pills);
-            tr.appendChild(tdMem);
-
-            const tdHealth = document.createElement("td");
-            const stText = String(md.state || "active");
-            const bad = /degraded|inactive|fail/.test(stText);
-            tdHealth.appendChild(createPill(stText, bad ? "warn" : "ok"));
-            if (md.sync_action && md.sync_percent !== null && md.sync_percent !== undefined) {
-                const sSub = document.createElement("div");
-                sSub.className = "helper-text";
-                sSub.textContent = `${md.sync_action}: ${md.sync_percent}%`;
-                tdHealth.appendChild(sSub);
-            }
-            tr.appendChild(tdHealth);
-
-            const tdUpper = document.createElement("td");
-            if (md.protected) {
-                tdUpper.appendChild(createPill("OS Protected", "warn"));
-            } else if (md.is_nested_member) {
-                tdUpper.appendChild(createPill(`Member of ${md.parent_md_array}`, "info"));
-            } else if (md.vg_name) {
-                tdUpper.appendChild(createPill(`VG: ${md.vg_name}`, "ok"));
-            } else if (Array.isArray(md.mounts) && md.mounts.length) {
-                tdUpper.appendChild(createPill(`Mounted: ${md.mounts[0]}`, "info"));
-            } else if (md.is_pv) {
-                tdUpper.appendChild(createPill("LVM PV (free)", "info"));
-            } else {
-                tdUpper.appendChild(createPill("Idle / Ready", "ok"));
-            }
-            if (Array.isArray(md.reasons) && md.reasons.length) {
-                const uSub = document.createElement("div");
-                uSub.className = "helper-text";
-                uSub.textContent = md.reasons.join("; ");
-                tdUpper.appendChild(uSub);
-            }
-            tr.appendChild(tdUpper);
-
-            const tdAct = document.createElement("td");
-            tdAct.className = "col-actions";
-            const wrap = document.createElement("div");
-            wrap.className = "col-actions-wrap";
-            const mgBtn = document.createElement("button");
-            mgBtn.type = "button";
-            mgBtn.className = "btn btn-sm btn-secondary";
-            mgBtn.textContent = "Manage...";
-            mgBtn.disabled = !canEdit || busy;
-            mgBtn.addEventListener("click", () => {
-                openStorageMdManageModal(md);
-            });
-            wrap.appendChild(mgBtn);
-
-            if (md.can_use_as_raid_member) {
-                const nestBtn = document.createElement("button");
-                nestBtn.type = "button";
-                nestBtn.className = "btn btn-sm btn-ghost";
-                nestBtn.textContent = "Nested RAID";
-                nestBtn.disabled = !canEdit || busy;
-                nestBtn.title = `Use ${md.name} as a member of a nested RAID array or LVM RAID`;
-                nestBtn.addEventListener("click", () => {
-                    openStorageCreateRaidModal("mdraid", [md.name]);
-                });
-                wrap.appendChild(nestBtn);
-            }
-
-            const delBtn = document.createElement("button");
-            delBtn.type = "button";
-            delBtn.className = "btn btn-sm btn-danger";
-            delBtn.textContent = "Delete...";
-            delBtn.disabled = !canEdit || busy || !md.can_delete;
-            delBtn.title = md.can_delete
-                ? `Stop and delete ${md.name}`
-                : (md.is_nested_member
-                    ? `Delete outer array ${md.parent_md_array} first`
-                    : "OS/system array cannot be deleted");
-            delBtn.addEventListener("click", () => {
-                openStorageMdDeleteModal(md);
-            });
-            wrap.appendChild(delBtn);
-
-            tdAct.appendChild(wrap);
             tr.appendChild(tdAct);
             return tr;
         });
@@ -3999,151 +3564,6 @@
             }
 
             tdAct.appendChild(group);
-            tr.appendChild(tdAct);
-            return tr;
-        });
-
-        tbody.replaceChildren(...rows);
-    }
-
-    function renderStorageMdArraysTable(inv, canEdit, busy) {
-        const tbody = dom["storage-md-tbody"];
-        const mds = Array.isArray(inv && inv.md_arrays) ? inv.md_arrays : [];
-        if (!mds.length) {
-            const tr = document.createElement("tr");
-            const td = document.createElement("td");
-            td.colSpan = 7;
-            td.className = "empty-cell";
-            td.textContent = "No software MD RAID arrays detected. Click \"+ Create RAID Array...\" to create one.";
-            tr.appendChild(td);
-            tbody.replaceChildren(tr);
-            return;
-        }
-
-        const rows = mds.map((md) => {
-            const tr = document.createElement("tr");
-
-            const tdName = document.createElement("td");
-            const code = document.createElement("code");
-            code.textContent = md.name;
-            tdName.appendChild(code);
-            if (md.has_nested_members) {
-                tdName.appendChild(createPill("Nested RAID", "info", "pill-ml"));
-            }
-            if (md.is_nested_member && md.parent_md_array) {
-                tdName.appendChild(createPill(`In ${md.parent_md_array}`, "info", "pill-ml"));
-            }
-            if (md.metadata) {
-                const sub = document.createElement("div");
-                sub.className = "helper-text";
-                sub.textContent = `super ${md.metadata}${md.array_name && md.array_name !== md.kname ? ` · ${md.array_name}` : ""}`;
-                tdName.appendChild(sub);
-            }
-            tr.appendChild(tdName);
-
-            const tdLvl = document.createElement("td");
-            const lvl = String(md.raid_level || "md").toUpperCase();
-            tdLvl.appendChild(createPill(lvl, md.raid_level === "raid0" ? "warn" : "ok"));
-            if (md.chunk_kb) {
-                const cSub = document.createElement("div");
-                cSub.className = "helper-text";
-                cSub.textContent = `${md.chunk_kb} KiB chunks`;
-                tdLvl.appendChild(cSub);
-            }
-            tr.appendChild(tdLvl);
-
-            const tdCap = document.createElement("td");
-            tdCap.textContent = md.size_bytes > 0 ? H.formatStorageSize(md.size_bytes) : "-";
-            tr.appendChild(tdCap);
-
-            const tdMem = document.createElement("td");
-            const pills = document.createElement("div");
-            pills.className = "md-member-pills";
-            for (const m of md.members || []) {
-                const variant = m.is_faulty ? "danger" : (m.is_spare ? "warn" : "neutral");
-                const suffix = m.is_faulty ? " (F)" : (m.is_spare ? " (S)" : "");
-                pills.appendChild(createPill(`${m.device}${suffix}`, variant));
-            }
-            tdMem.appendChild(pills);
-            tr.appendChild(tdMem);
-
-            const tdHealth = document.createElement("td");
-            const stText = String(md.state || "active");
-            const bad = /degraded|inactive|fail/.test(stText);
-            tdHealth.appendChild(createPill(stText, bad ? "warn" : "ok"));
-            if (md.sync_action && md.sync_percent !== null && md.sync_percent !== undefined) {
-                const sSub = document.createElement("div");
-                sSub.className = "helper-text";
-                sSub.textContent = `${md.sync_action}: ${md.sync_percent}%`;
-                tdHealth.appendChild(sSub);
-            }
-            tr.appendChild(tdHealth);
-
-            const tdUpper = document.createElement("td");
-            if (md.protected) {
-                tdUpper.appendChild(createPill("OS Protected", "warn"));
-            } else if (md.is_nested_member) {
-                tdUpper.appendChild(createPill(`Member of ${md.parent_md_array}`, "info"));
-            } else if (md.vg_name) {
-                tdUpper.appendChild(createPill(`VG: ${md.vg_name}`, "ok"));
-            } else if (Array.isArray(md.mounts) && md.mounts.length) {
-                tdUpper.appendChild(createPill(`Mounted: ${md.mounts[0]}`, "info"));
-            } else if (md.is_pv) {
-                tdUpper.appendChild(createPill("LVM PV (free)", "info"));
-            } else {
-                tdUpper.appendChild(createPill("Idle / Ready", "ok"));
-            }
-            if (Array.isArray(md.reasons) && md.reasons.length) {
-                const uSub = document.createElement("div");
-                uSub.className = "helper-text";
-                uSub.textContent = md.reasons.join("; ");
-                tdUpper.appendChild(uSub);
-            }
-            tr.appendChild(tdUpper);
-
-            const tdAct = document.createElement("td");
-            tdAct.className = "col-actions";
-            const wrap = document.createElement("div");
-            wrap.className = "col-actions-wrap";
-            const mgBtn = document.createElement("button");
-            mgBtn.type = "button";
-            mgBtn.className = "btn btn-sm btn-secondary";
-            mgBtn.textContent = "Manage...";
-            mgBtn.disabled = !canEdit || busy;
-            mgBtn.addEventListener("click", () => {
-                openStorageMdManageModal(md);
-            });
-            wrap.appendChild(mgBtn);
-
-            if (md.can_use_as_raid_member) {
-                const nestBtn = document.createElement("button");
-                nestBtn.type = "button";
-                nestBtn.className = "btn btn-sm btn-ghost";
-                nestBtn.textContent = "Nested RAID";
-                nestBtn.disabled = !canEdit || busy;
-                nestBtn.title = `Use ${md.name} as a member of a nested RAID array or LVM RAID`;
-                nestBtn.addEventListener("click", () => {
-                    openStorageCreateRaidModal("mdraid", [md.name]);
-                });
-                wrap.appendChild(nestBtn);
-            }
-
-            const delBtn = document.createElement("button");
-            delBtn.type = "button";
-            delBtn.className = "btn btn-sm btn-danger";
-            delBtn.textContent = "Delete...";
-            delBtn.disabled = !canEdit || busy || !md.can_delete;
-            delBtn.title = md.can_delete
-                ? `Stop and delete ${md.name}`
-                : (md.is_nested_member
-                    ? `Delete outer array ${md.parent_md_array} first`
-                    : "OS/system array cannot be deleted");
-            delBtn.addEventListener("click", () => {
-                openStorageMdDeleteModal(md);
-            });
-            wrap.appendChild(delBtn);
-
-            tdAct.appendChild(wrap);
             tr.appendChild(tdAct);
             return tr;
         });
@@ -7192,30 +6612,31 @@
 
     function renderTabStorage(st) {
         const canEdit = hasAdminAccess();
-        const busy = state.busyAction || isJobRunning();
+        const actionBusy = state.busyAction;
+        const gameJobBusy = state.busyAction || isJobRunning();
         const inv = state.storageData;
 
         dom["storage-paths-dirty-badge"].hidden = !state.storagePathsDirty;
-        dom["btn-storage-paths-save"].disabled = !canEdit || busy;
-        dom["btn-storage-paths-reset"].disabled = !state.storagePathsDirty || busy;
-        dom["btn-storage-mount-open"].disabled = !canEdit || busy;
+        dom["btn-storage-paths-save"].disabled = !canEdit || gameJobBusy;
+        dom["btn-storage-paths-reset"].disabled = !state.storagePathsDirty || actionBusy;
+        dom["btn-storage-mount-open"].disabled = !canEdit || actionBusy;
         if (dom["btn-storage-setup-staging"]) {
-            dom["btn-storage-setup-staging"].disabled = !canEdit || busy;
+            dom["btn-storage-setup-staging"].disabled = !canEdit || gameJobBusy;
         }
         if (dom["btn-storage-open-part-plan"]) {
-            dom["btn-storage-open-part-plan"].disabled = !canEdit || busy;
+            dom["btn-storage-open-part-plan"].disabled = !canEdit || actionBusy;
         }
-        dom["btn-storage-open-create-raid"].disabled = !canEdit || busy;
-        dom["btn-storage-md-create-open"].disabled = !canEdit || busy;
-        dom["btn-storage-setup-mode-enter"].disabled = !canEdit || busy;
-        dom["btn-storage-setup-mode-exit"].disabled = !canEdit || busy;
-        dom["btn-storage-open-format"].disabled = !canEdit || busy;
-        dom["btn-storage-open-raid-wizard"].disabled = !canEdit || busy;
-        dom["btn-storage-open-vg"].disabled = !canEdit || busy;
-        dom["btn-storage-open-lv"].disabled = !canEdit || busy;
-        dom["btn-storage-open-cache"].disabled = !canEdit || busy;
+        dom["btn-storage-open-create-raid"].disabled = !canEdit || actionBusy;
+        dom["btn-storage-md-create-open"].disabled = !canEdit || actionBusy;
+        dom["btn-storage-setup-mode-enter"].disabled = !canEdit || gameJobBusy;
+        dom["btn-storage-setup-mode-exit"].disabled = !canEdit || gameJobBusy;
+        dom["btn-storage-open-format"].disabled = !canEdit || actionBusy;
+        dom["btn-storage-open-raid-wizard"].disabled = !canEdit || actionBusy;
+        dom["btn-storage-open-vg"].disabled = !canEdit || actionBusy;
+        dom["btn-storage-open-lv"].disabled = !canEdit || actionBusy;
+        dom["btn-storage-open-cache"].disabled = !canEdit || actionBusy;
 
-        renderStorageSetupModeBanner(st, inv, canEdit, busy);
+        renderStorageSetupModeBanner(st, inv, canEdit, gameJobBusy);
 
         if (!inv) {
             if (!state.storageLoading && st && state.activeTab === "storage") {
@@ -7224,7 +6645,7 @@
             return;
         }
 
-        renderStorageChecklist(st, inv, canEdit, busy);
+        renderStorageChecklist(st, inv, canEdit, actionBusy, gameJobBusy);
 
         // Populate datalists for VG / Thin Pool / LV inputs
         const vgs = Array.isArray(inv.vgs) ? inv.vgs : [];
@@ -7268,19 +6689,19 @@
             "Disabled (Steam downloads directly inside NTFS SteamLibrary)"
         );
 
-        renderStorageDisksTable(inv, canEdit, busy);
-        renderStorageMdArraysTable(inv, canEdit, busy);
-        renderStorageVgsAndLvs(inv, canEdit, busy);
-        renderStorageCacheTable(inv, canEdit, busy);
-        renderStorageHostMountsTable(inv, canEdit, busy);
+        renderStorageDisksTable(inv, canEdit, actionBusy, gameJobBusy);
+        renderStorageMdArraysTable(inv, canEdit, actionBusy, gameJobBusy);
+        renderStorageVgsAndLvs(inv, canEdit, actionBusy, gameJobBusy);
+        renderStorageCacheTable(inv, canEdit, actionBusy, gameJobBusy);
+        renderStorageHostMountsTable(inv, canEdit, actionBusy, gameJobBusy);
     }
 
-    function renderStorageSetupModeBanner(st, inv, canEdit, busy) {
+    function renderStorageSetupModeBanner(st, inv, canEdit, gameJobBusy) {
         const smInfo = (inv && inv.setup_mode) || (st && st.setup_mode) || {};
         const active = Boolean(smInfo.active);
         dom["storage-setup-mode-banner"].hidden = !active;
         dom["btn-storage-setup-mode-enter"].textContent = active ? "Re-run Setup Mode..." : "Setup Mode...";
-        dom["btn-storage-setup-mode-exit"].disabled = !canEdit || busy || !active;
+        dom["btn-storage-setup-mode-exit"].disabled = !canEdit || gameJobBusy || !active;
         if (active) {
             const parts = [];
             if (Array.isArray(smInfo.stopped_timers) && smInfo.stopped_timers.length) {
@@ -7364,7 +6785,7 @@
         }
     }
 
-    function renderStorageChecklist(st, inv, canEdit, busy) {
+    function renderStorageChecklist(st, inv, canEdit, actionBusy, gameJobBusy) {
         const toolsWarn = dom["storage-tools-warning"];
         const gridEl = dom["storage-setup-checklist"];
         if (!gridEl) {
@@ -7416,7 +6837,7 @@
                 done: hasBlankOrReadyDisk,
                 status: hasBlankOrReadyDisk ? `${disks.length} disk(s) detected` : "No drives found",
                 actionLabel: "Partition Disk...",
-                actionDisabled: !canEdit || busy,
+                actionDisabled: !canEdit || actionBusy,
                 onClick: () => openStoragePartPlanModal(""),
             },
             {
@@ -7424,7 +6845,7 @@
                 done: hasMasterLv,
                 status: hasMasterLv ? `${vgName}/${masterName} ready` : (hasVg ? `VG ready, create ${masterName}` : "Create VG + RAID + Master"),
                 actionLabel: "RAID & Space Planner...",
-                actionDisabled: !canEdit || busy,
+                actionDisabled: !canEdit || actionBusy,
                 onClick: openStorageRaidWizardModal,
             },
             {
@@ -7433,7 +6854,7 @@
                 optional: true,
                 status: cachedPool ? "Accelerated" : "Not attached (optional)",
                 actionLabel: "Attach Cache...",
-                actionDisabled: !canEdit || busy || !lvs.length,
+                actionDisabled: !canEdit || actionBusy || !lvs.length,
                 onClick: () => openStorageCacheModal(vgName, poolName, ""),
             },
             {
@@ -7441,7 +6862,7 @@
                 done: stagingReady,
                 status: stagingReady ? pathsInfo.steam_download_staging : "Not configured",
                 actionLabel: "Setup Staging...",
-                actionDisabled: !canEdit || busy,
+                actionDisabled: !canEdit || gameJobBusy,
                 onClick: () => openStorageStagingModal({}),
             },
             {
@@ -7449,7 +6870,7 @@
                 done: masterIscsiReady,
                 status: masterIscsiReady ? "Target backed up / exposed" : "No LIO backup yet",
                 actionLabel: "Setup Master iSCSI...",
-                actionDisabled: !canEdit || busy || !hasMasterLv,
+                actionDisabled: !canEdit || gameJobBusy || !hasMasterLv,
                 onClick: openProvisionMasterModal,
             },
             {
@@ -7490,7 +6911,7 @@
         );
     }
 
-    function renderStorageHostMountsTable(inv, canEdit, busy) {
+    function renderStorageHostMountsTable(inv, canEdit, actionBusy, gameJobBusy) {
         const tbody = dom["storage-host-mounts-tbody"];
         if (!tbody) {
             return;
@@ -7556,7 +6977,7 @@
                     stgBtn.type = "button";
                     stgBtn.className = "btn btn-sm btn-secondary";
                     stgBtn.textContent = "Use as Staging";
-                    stgBtn.disabled = !canEdit || busy;
+                    stgBtn.disabled = !canEdit || gameJobBusy;
                     stgBtn.addEventListener("click", () => {
                         openStorageStagingModal({
                             sourceKind: "existing_mount",
@@ -7565,11 +6986,15 @@
                     });
                     wrap.appendChild(stgBtn);
                 }
+                const mntLocked = H.isStorageMountLockedByGameJob(m, inv.paths);
                 const umntBtn = document.createElement("button");
                 umntBtn.type = "button";
                 umntBtn.className = "btn btn-sm btn-ghost";
                 umntBtn.textContent = "Unmount";
-                umntBtn.disabled = !canEdit || busy;
+                umntBtn.disabled = !canEdit || (mntLocked ? gameJobBusy : actionBusy);
+                if (mntLocked && gameJobBusy && !actionBusy) {
+                    umntBtn.title = "Locked while an active game install/update job uses this mount path";
+                }
                 umntBtn.addEventListener("click", () => {
                     confirmUnmountHostFilesystem(m);
                 });
@@ -7608,7 +7033,7 @@
         );
     }
 
-    function renderStorageDisksTable(inv, canEdit, busy) {
+    function renderStorageDisksTable(inv, canEdit, actionBusy, gameJobBusy) {
         const tbody = dom["storage-disks-tbody"];
         const disks = Array.isArray(inv.disks) ? inv.disks : [];
         if (!disks.length) {
@@ -7743,7 +7168,7 @@
                 addPartBtn.type = "button";
                 addPartBtn.className = "btn btn-sm btn-primary";
                 addPartBtn.textContent = "Add Partition";
-                addPartBtn.disabled = !canEdit || busy;
+                addPartBtn.disabled = !canEdit || actionBusy;
                 addPartBtn.title = `Create a new partition inside ${H.formatStorageSize(disk.largest_free_bytes)} unallocated space on ${disk.name}`;
                 addPartBtn.addEventListener("click", () => {
                     openStoragePartAddModal(disk.name);
@@ -7755,7 +7180,7 @@
                 planBtn.type = "button";
                 planBtn.className = "btn btn-sm btn-secondary";
                 planBtn.textContent = "Partition Plan...";
-                planBtn.disabled = !canEdit || busy;
+                planBtn.disabled = !canEdit || actionBusy;
                 planBtn.addEventListener("click", () => {
                     openStoragePartPlanModal(disk.name);
                 });
@@ -7765,7 +7190,7 @@
             fmtBtn.type = "button";
             fmtBtn.className = "btn btn-sm btn-ghost";
             fmtBtn.textContent = "Quick Format...";
-            fmtBtn.disabled = !canEdit || busy || !disk.can_partition;
+            fmtBtn.disabled = !canEdit || actionBusy || !disk.can_partition;
             fmtBtn.title = disk.can_partition
                 ? `Create single partition table and format ${disk.name}`
                 : (disk.reasons || []).join("; ") || "Whole disk has active/OS partitions";
@@ -7774,12 +7199,15 @@
             });
             dWrap.appendChild(fmtBtn);
             if (disk.can_delete_ptable) {
+                const diskLocked = H.isStorageDiskLockedByGameJob(disk, inv.paths);
                 const delPtBtn = document.createElement("button");
                 delPtBtn.type = "button";
                 delPtBtn.className = "btn btn-sm btn-danger";
                 delPtBtn.textContent = "Delete Partition Table...";
-                delPtBtn.disabled = !canEdit || busy;
-                delPtBtn.title = `Wipe partition table and RAID/LVM signatures on ${disk.name}`;
+                delPtBtn.disabled = !canEdit || (diskLocked ? gameJobBusy : actionBusy);
+                delPtBtn.title = (diskLocked && gameJobBusy && !actionBusy)
+                    ? `Locked while an active game install/update job uses ${disk.name}`
+                    : `Wipe partition table and RAID/LVM signatures on ${disk.name}`;
                 delPtBtn.addEventListener("click", () => {
                     openStorageDelPtableModal(disk);
                 });
@@ -7867,7 +7295,7 @@
                     cachePartBtn.type = "button";
                     cachePartBtn.className = "btn btn-sm btn-secondary";
                     cachePartBtn.textContent = "Use as Cache";
-                    cachePartBtn.disabled = !canEdit || busy || !(inv.lvs && inv.lvs.some((l) => !l.cached && (l.role === "thin-pool" || l.role === "thick")));
+                    cachePartBtn.disabled = !canEdit || actionBusy || !(inv.lvs && inv.lvs.some((l) => !l.cached && (l.role === "thin-pool" || l.role === "thick")));
                     cachePartBtn.addEventListener("click", () => {
                         openStorageCacheModal("", "", part.name);
                     });
@@ -7878,7 +7306,7 @@
                     stgPartBtn.type = "button";
                     stgPartBtn.className = "btn btn-sm btn-ghost";
                     stgPartBtn.textContent = "Use as Staging";
-                    stgPartBtn.disabled = !canEdit || busy || part.protected || (part.mounts && part.mounts.length > 0);
+                    stgPartBtn.disabled = !canEdit || gameJobBusy || part.protected || (part.mounts && part.mounts.length > 0);
                     stgPartBtn.addEventListener("click", () => {
                         openStorageStagingModal({
                             sourceKind: "partition",
@@ -7893,7 +7321,7 @@
                     mntBtn.type = "button";
                     mntBtn.className = "btn btn-sm btn-secondary";
                     mntBtn.textContent = "Mount";
-                    mntBtn.disabled = !canEdit || busy;
+                    mntBtn.disabled = !canEdit || actionBusy;
                     mntBtn.addEventListener("click", () => {
                         openStorageMountModal(part.name);
                     });
@@ -7903,7 +7331,7 @@
                 pFmt.type = "button";
                 pFmt.className = "btn btn-sm btn-ghost";
                 pFmt.textContent = "Format";
-                pFmt.disabled = !canEdit || busy || !part.can_format;
+                pFmt.disabled = !canEdit || actionBusy || !part.can_format;
                 pFmt.title = part.can_format
                     ? `Format partition ${part.name}`
                     : (part.reasons || []).join("; ") || "Partition is in use or protected";
@@ -7917,7 +7345,7 @@
                     delPartBtn.type = "button";
                     delPartBtn.className = "btn btn-sm btn-danger";
                     delPartBtn.textContent = "Delete";
-                    delPartBtn.disabled = !canEdit || busy;
+                    delPartBtn.disabled = !canEdit || actionBusy;
                     delPartBtn.addEventListener("click", () => {
                         confirmDeleteDiskPartition(part);
                     });
@@ -7932,7 +7360,7 @@
         tbody.replaceChildren(...rows);
     }
 
-    function renderStorageMdArraysTable(inv, canEdit, busy) {
+    function renderStorageMdArraysTable(inv, canEdit, actionBusy, gameJobBusy) {
         const tbody = dom["storage-md-tbody"];
         const mds = Array.isArray(inv && inv.md_arrays) ? inv.md_arrays : [];
         if (!mds.length) {
@@ -8027,6 +7455,9 @@
             }
             tr.appendChild(tdUpper);
 
+            const mdLocked = H.isStorageMdLockedByGameJob(md, inv.paths);
+            const mdBusy = mdLocked ? gameJobBusy : actionBusy;
+
             const tdAct = document.createElement("td");
             tdAct.className = "col-actions";
             const wrap = document.createElement("div");
@@ -8035,7 +7466,10 @@
             mgBtn.type = "button";
             mgBtn.className = "btn btn-sm btn-secondary";
             mgBtn.textContent = "Manage...";
-            mgBtn.disabled = !canEdit || busy;
+            mgBtn.disabled = !canEdit || mdBusy;
+            if (mdLocked && gameJobBusy && !actionBusy) {
+                mgBtn.title = `Locked while an active game install/update job uses ${md.name}`;
+            }
             mgBtn.addEventListener("click", () => {
                 openStorageMdManageModal(md);
             });
@@ -8046,7 +7480,7 @@
                 nestBtn.type = "button";
                 nestBtn.className = "btn btn-sm btn-ghost";
                 nestBtn.textContent = "Nested RAID";
-                nestBtn.disabled = !canEdit || busy;
+                nestBtn.disabled = !canEdit || actionBusy;
                 nestBtn.title = `Use ${md.name} as a member of a nested RAID array or LVM RAID`;
                 nestBtn.addEventListener("click", () => {
                     openStorageCreateRaidModal("mdraid", [md.name]);
@@ -8058,12 +7492,14 @@
             delBtn.type = "button";
             delBtn.className = "btn btn-sm btn-danger";
             delBtn.textContent = "Delete...";
-            delBtn.disabled = !canEdit || busy || !md.can_delete;
-            delBtn.title = md.can_delete
-                ? `Stop and delete ${md.name}`
-                : (md.is_nested_member
-                    ? `Delete outer array ${md.parent_md_array} first`
-                    : "OS/system array cannot be deleted");
+            delBtn.disabled = !canEdit || mdBusy || !md.can_delete;
+            delBtn.title = (mdLocked && gameJobBusy && !actionBusy)
+                ? `Locked while an active game install/update job uses ${md.name}`
+                : md.can_delete
+                    ? `Stop and delete ${md.name}`
+                    : (md.is_nested_member
+                        ? `Delete outer array ${md.parent_md_array} first`
+                        : "OS/system array cannot be deleted");
             delBtn.addEventListener("click", () => {
                 openStorageMdDeleteModal(md);
             });
@@ -8077,7 +7513,7 @@
         tbody.replaceChildren(...rows);
     }
 
-    function renderStorageVgsAndLvs(inv, canEdit, busy) {
+    function renderStorageVgsAndLvs(inv, canEdit, actionBusy, gameJobBusy) {
         const vgsTbody = dom["storage-vgs-tbody"];
         const pvsTbody = dom["storage-pvs-tbody"];
         const lvsTbody = dom["storage-lvs-tbody"];
@@ -8131,14 +7567,17 @@
 
                 const tdAct = document.createElement("td");
                 tdAct.className = "col-actions";
+                const vgLocked = Boolean(cfgPaths.vg && vg.vg_name === cfgPaths.vg);
                 const delVgBtn = document.createElement("button");
                 delVgBtn.type = "button";
                 delVgBtn.className = "btn btn-sm btn-danger";
                 delVgBtn.textContent = "Delete VG...";
-                delVgBtn.disabled = !canEdit || busy || Boolean(vg.protected);
+                delVgBtn.disabled = !canEdit || (vgLocked ? gameJobBusy : actionBusy) || Boolean(vg.protected);
                 delVgBtn.title = vg.protected
                     ? `OS/system Volume Group (${(vg.system_mounts || []).join(", ")})`
-                    : `Tear down and delete VG ${vg.vg_name}`;
+                    : (vgLocked && gameJobBusy && !actionBusy)
+                        ? `Locked while an active game install/update job uses VG ${vg.vg_name}`
+                        : `Tear down and delete VG ${vg.vg_name}`;
                 delVgBtn.addEventListener("click", () => {
                     openStorageVgDeleteModal(vg);
                 });
@@ -8201,7 +7640,7 @@
                 rmPvBtn.type = "button";
                 rmPvBtn.className = "btn btn-sm btn-danger";
                 rmPvBtn.textContent = "Remove / Wipe PV";
-                rmPvBtn.disabled = !canEdit || busy || !pv.can_remove;
+                rmPvBtn.disabled = !canEdit || actionBusy || !pv.can_remove;
                 rmPvBtn.title = pv.remove_reason || `Remove PV label and wipe signatures on ${pv.pv_name}`;
                 rmPvBtn.addEventListener("click", () => {
                     confirmRemovePv(pv);
@@ -8297,6 +7736,11 @@
                 )
             );
 
+            const isProtectedConfigured =
+                lv.vg_name === cfgPaths.vg && protectedSet.has(lv.lv_name);
+            const lvLocked = H.isStorageLvLockedByGameJob(lv, cfgPaths, inv.host_mounts);
+            const lvBusy = lvLocked ? gameJobBusy : actionBusy;
+
             const tdAct = document.createElement("td");
             tdAct.className = "col-actions";
             const wrap = document.createElement("div");
@@ -8307,10 +7751,12 @@
                 fmtBtn.type = "button";
                 fmtBtn.className = "btn btn-sm btn-ghost";
                 fmtBtn.textContent = "Format";
-                fmtBtn.disabled = !canEdit || busy || lv.is_open;
+                fmtBtn.disabled = !canEdit || lvBusy || lv.is_open;
                 fmtBtn.title = lv.is_open
                     ? "Close/unmount volume before formatting"
-                    : `Partition / format ${lv.dev_path}`;
+                    : (lvLocked && gameJobBusy && !actionBusy)
+                        ? `Locked while an active game install/update job uses ${lv.vg_name}/${lv.lv_name}`
+                        : `Partition / format ${lv.dev_path}`;
                 fmtBtn.addEventListener("click", () => {
                     openStorageFormatModal(
                         lv.dev_path,
@@ -8319,12 +7765,12 @@
                 });
                 wrap.appendChild(fmtBtn);
 
-                if (lv.role === "thick") {
+                if (lv.role === "thick" || (lv.role === "thin" && !isProtectedConfigured)) {
                     const mntBtn = document.createElement("button");
                     mntBtn.type = "button";
                     mntBtn.className = "btn btn-sm btn-secondary";
                     mntBtn.textContent = "Mount";
-                    mntBtn.disabled = !canEdit || busy;
+                    mntBtn.disabled = !canEdit || lvBusy;
                     mntBtn.addEventListener("click", () => {
                         openStorageMountModal(lv.dev_path);
                     });
@@ -8338,7 +7784,7 @@
                     uncacheBtn.type = "button";
                     uncacheBtn.className = "btn btn-sm btn-secondary";
                     uncacheBtn.textContent = "Detach Cache";
-                    uncacheBtn.disabled = !canEdit || busy;
+                    uncacheBtn.disabled = !canEdit || lvBusy;
                     uncacheBtn.addEventListener("click", () => {
                         confirmDetachCache(lv.vg_name, lv.lv_name);
                     });
@@ -8348,7 +7794,7 @@
                     cacheBtn.type = "button";
                     cacheBtn.className = "btn btn-sm btn-secondary";
                     cacheBtn.textContent = "Add Cache";
-                    cacheBtn.disabled = !canEdit || busy;
+                    cacheBtn.disabled = !canEdit || lvBusy;
                     cacheBtn.addEventListener("click", () => {
                         openStorageCacheModal(lv.vg_name, lv.lv_name);
                     });
@@ -8356,16 +7802,16 @@
                 }
             }
 
-            const isProtectedConfigured =
-                lv.vg_name === cfgPaths.vg && protectedSet.has(lv.lv_name);
             const delBtn = document.createElement("button");
             delBtn.type = "button";
             delBtn.className = "btn btn-sm btn-danger";
             delBtn.textContent = "Delete...";
-            delBtn.disabled = !canEdit || busy;
-            delBtn.title = isProtectedConfigured
-                ? `Delete configured NAS volume ${lv.vg_name}/${lv.lv_name} (requires typed confirmation)`
-                : `Delete ${lv.vg_name}/${lv.lv_name}`;
+            delBtn.disabled = !canEdit || lvBusy;
+            delBtn.title = (lvLocked && gameJobBusy && !actionBusy)
+                ? `Locked while an active game install/update job uses ${lv.vg_name}/${lv.lv_name}`
+                : isProtectedConfigured
+                    ? `Delete configured NAS volume ${lv.vg_name}/${lv.lv_name} (requires typed confirmation)`
+                    : `Delete ${lv.vg_name}/${lv.lv_name}`;
             delBtn.addEventListener("click", () => {
                 openStorageLvDeleteModal(lv, isProtectedConfigured);
             });
@@ -8378,7 +7824,7 @@
         lvsTbody.replaceChildren(...lvRows);
     }
 
-    function renderStorageCacheTable(inv, canEdit, busy) {
+    function renderStorageCacheTable(inv, canEdit, actionBusy, gameJobBusy) {
         const tbody = dom["storage-cache-tbody"];
         const cachedLvs = (Array.isArray(inv.lvs) ? inv.lvs : []).filter(
             (lv) => lv.cached && lv.cache
@@ -8437,13 +7883,17 @@
                     ? String(c.dirty_blocks)
                     : "-";
 
+            const lvLocked = H.isStorageLvLockedByGameJob(lv, inv.paths, inv.host_mounts);
             const tdAct = document.createElement("td");
             tdAct.className = "col-actions";
             const btn = document.createElement("button");
             btn.type = "button";
             btn.className = "btn btn-sm btn-secondary";
             btn.textContent = "Flush & Detach";
-            btn.disabled = !canEdit || busy;
+            btn.disabled = !canEdit || (lvLocked ? gameJobBusy : actionBusy);
+            if (lvLocked && gameJobBusy && !actionBusy) {
+                btn.title = `Locked while an active game install/update job uses ${lv.vg_name}/${lv.lv_name}`;
+            }
             btn.addEventListener("click", () => {
                 confirmDetachCache(lv.vg_name, lv.lv_name);
             });
@@ -8452,151 +7902,6 @@
             tr.append(tdVol, tdEngine, tdCacheLv, tdUsage, tdHits, tdDirty, tdAct);
             return tr;
         });
-        tbody.replaceChildren(...rows);
-    }
-
-    function renderStorageMdArraysTable(inv, canEdit, busy) {
-        const tbody = dom["storage-md-tbody"];
-        const mds = Array.isArray(inv && inv.md_arrays) ? inv.md_arrays : [];
-        if (!mds.length) {
-            const tr = document.createElement("tr");
-            const td = document.createElement("td");
-            td.colSpan = 7;
-            td.className = "empty-cell";
-            td.textContent = "No software MD RAID arrays detected. Click \"+ Create RAID Array...\" to create one.";
-            tr.appendChild(td);
-            tbody.replaceChildren(tr);
-            return;
-        }
-
-        const rows = mds.map((md) => {
-            const tr = document.createElement("tr");
-
-            const tdName = document.createElement("td");
-            const code = document.createElement("code");
-            code.textContent = md.name;
-            tdName.appendChild(code);
-            if (md.has_nested_members) {
-                tdName.appendChild(createPill("Nested RAID", "info", "pill-ml"));
-            }
-            if (md.is_nested_member && md.parent_md_array) {
-                tdName.appendChild(createPill(`In ${md.parent_md_array}`, "info", "pill-ml"));
-            }
-            if (md.metadata) {
-                const sub = document.createElement("div");
-                sub.className = "helper-text";
-                sub.textContent = `super ${md.metadata}${md.array_name && md.array_name !== md.kname ? ` · ${md.array_name}` : ""}`;
-                tdName.appendChild(sub);
-            }
-            tr.appendChild(tdName);
-
-            const tdLvl = document.createElement("td");
-            const lvl = String(md.raid_level || "md").toUpperCase();
-            tdLvl.appendChild(createPill(lvl, md.raid_level === "raid0" ? "warn" : "ok"));
-            if (md.chunk_kb) {
-                const cSub = document.createElement("div");
-                cSub.className = "helper-text";
-                cSub.textContent = `${md.chunk_kb} KiB chunks`;
-                tdLvl.appendChild(cSub);
-            }
-            tr.appendChild(tdLvl);
-
-            const tdCap = document.createElement("td");
-            tdCap.textContent = md.size_bytes > 0 ? H.formatStorageSize(md.size_bytes) : "-";
-            tr.appendChild(tdCap);
-
-            const tdMem = document.createElement("td");
-            const pills = document.createElement("div");
-            pills.className = "md-member-pills";
-            for (const m of md.members || []) {
-                const variant = m.is_faulty ? "danger" : (m.is_spare ? "warn" : "neutral");
-                const suffix = m.is_faulty ? " (F)" : (m.is_spare ? " (S)" : "");
-                pills.appendChild(createPill(`${m.device}${suffix}`, variant));
-            }
-            tdMem.appendChild(pills);
-            tr.appendChild(tdMem);
-
-            const tdHealth = document.createElement("td");
-            const stText = String(md.state || "active");
-            const bad = /degraded|inactive|fail/.test(stText);
-            tdHealth.appendChild(createPill(stText, bad ? "warn" : "ok"));
-            if (md.sync_action && md.sync_percent !== null && md.sync_percent !== undefined) {
-                const sSub = document.createElement("div");
-                sSub.className = "helper-text";
-                sSub.textContent = `${md.sync_action}: ${md.sync_percent}%`;
-                tdHealth.appendChild(sSub);
-            }
-            tr.appendChild(tdHealth);
-
-            const tdUpper = document.createElement("td");
-            if (md.protected) {
-                tdUpper.appendChild(createPill("OS Protected", "warn"));
-            } else if (md.is_nested_member) {
-                tdUpper.appendChild(createPill(`Member of ${md.parent_md_array}`, "info"));
-            } else if (md.vg_name) {
-                tdUpper.appendChild(createPill(`VG: ${md.vg_name}`, "ok"));
-            } else if (Array.isArray(md.mounts) && md.mounts.length) {
-                tdUpper.appendChild(createPill(`Mounted: ${md.mounts[0]}`, "info"));
-            } else if (md.is_pv) {
-                tdUpper.appendChild(createPill("LVM PV (free)", "info"));
-            } else {
-                tdUpper.appendChild(createPill("Idle / Ready", "ok"));
-            }
-            if (Array.isArray(md.reasons) && md.reasons.length) {
-                const uSub = document.createElement("div");
-                uSub.className = "helper-text";
-                uSub.textContent = md.reasons.join("; ");
-                tdUpper.appendChild(uSub);
-            }
-            tr.appendChild(tdUpper);
-
-            const tdAct = document.createElement("td");
-            tdAct.className = "col-actions";
-            const wrap = document.createElement("div");
-            wrap.className = "col-actions-wrap";
-            const mgBtn = document.createElement("button");
-            mgBtn.type = "button";
-            mgBtn.className = "btn btn-sm btn-secondary";
-            mgBtn.textContent = "Manage...";
-            mgBtn.disabled = !canEdit || busy;
-            mgBtn.addEventListener("click", () => {
-                openStorageMdManageModal(md);
-            });
-            wrap.appendChild(mgBtn);
-
-            if (md.can_use_as_raid_member) {
-                const nestBtn = document.createElement("button");
-                nestBtn.type = "button";
-                nestBtn.className = "btn btn-sm btn-ghost";
-                nestBtn.textContent = "Nested RAID";
-                nestBtn.disabled = !canEdit || busy;
-                nestBtn.title = `Use ${md.name} as a member of a nested RAID array or LVM RAID`;
-                nestBtn.addEventListener("click", () => {
-                    openStorageCreateRaidModal("mdraid", [md.name]);
-                });
-                wrap.appendChild(nestBtn);
-            }
-
-            const delBtn = document.createElement("button");
-            delBtn.type = "button";
-            delBtn.className = "btn btn-sm btn-danger";
-            delBtn.textContent = "Delete...";
-            delBtn.disabled = !canEdit || busy || !md.can_delete;
-            delBtn.title = md.can_delete
-                ? `Stop and delete ${md.name}`
-                : (md.is_nested_member
-                    ? `Delete outer array ${md.parent_md_array} first`
-                    : "OS/system array cannot be deleted");
-            delBtn.addEventListener("click", () => {
-                openStorageMdDeleteModal(md);
-            });
-            wrap.appendChild(delBtn);
-
-            tdAct.appendChild(wrap);
-            tr.appendChild(tdAct);
-            return tr;
-        });
-
         tbody.replaceChildren(...rows);
     }
 
@@ -9313,7 +8618,9 @@
         dom["storage-rw-fs"].value = "gpt-ntfs";
         dom["storage-rw-fs-label"].value = "Games";
         dom["storage-rw-init-dirs"].checked = true;
-        dom["storage-rw-update-env"].checked = true;
+        const jobRunning = isJobRunning();
+        dom["storage-rw-update-env"].checked = !jobRunning;
+        dom["storage-rw-update-env"].disabled = jobRunning;
         state.raidWizardExtras = [];
         dom["storage-rw-cache-enable"].checked = false;
         dom["storage-rw-cache-size"].value = "80%PVS";
@@ -9321,6 +8628,7 @@
         dom["storage-rw-cache-mode"].value = "writethrough";
         dom["storage-rw-cache-wipe"].checked = false;
         dom["storage-rw-staging-enable"].checked = false;
+        dom["storage-rw-staging-enable"].disabled = jobRunning;
         dom["storage-rw-staging-source"].value = "vg_lv";
         dom["storage-rw-staging-lv"].value = "lv_steam_staging";
         dom["storage-rw-staging-size"].value = "120G";
@@ -9884,11 +9192,20 @@
             loadStorageStatus({ quiet: false });
             return;
         }
-        const targets = (inv.lvs || []).filter(
+        const allTargets = (inv.lvs || []).filter(
             (l) => (l.role === "thin-pool" || l.role === "thick") && !l.cached
         );
+        const jobRunning = isJobRunning();
+        const targets = jobRunning
+            ? allTargets.filter((l) => !H.isStorageLvLockedByGameJob(l, inv.paths, inv.host_mounts))
+            : allTargets;
         if (!targets.length) {
-            showToast("No uncached Thin Pools or Thick/RAID LVs available.", "warn");
+            showToast(
+                jobRunning && allTargets.length
+                    ? "Only configured game volumes are uncached; wait for the active game job to finish before attaching cache to them."
+                    : "No uncached Thin Pools or Thick/RAID LVs available.",
+                "warn"
+            );
             return;
         }
         dom["storage-cache-target"].replaceChildren(
@@ -10079,12 +9396,22 @@
             loadStorageStatus({ quiet: false });
             return;
         }
+        const cfgPaths = inv.paths || {};
+        const protectedSet = new Set(
+            [
+                cfgPaths.master_lv,
+                cfgPaths.thinpool_lv,
+                ...(Array.isArray(cfgPaths.clones) ? cfgPaths.clones : []),
+            ].filter(Boolean)
+        );
         const candidates = [];
         for (const lv of inv.lvs || []) {
-            if (lv.role === "thick") {
+            const isProtectedConfigured =
+                lv.vg_name === cfgPaths.vg && protectedSet.has(lv.lv_name);
+            if (lv.role === "thick" || (lv.role === "thin" && !isProtectedConfigured)) {
                 candidates.push({
                     value: lv.dev_path,
-                    label: `${lv.dev_path} — LVM ${H.formatBytes(lv.lv_size_bytes)}`,
+                    label: `${lv.dev_path} — LVM ${lv.role} (${H.formatBytes(lv.lv_size_bytes)})`,
                 });
             }
         }
@@ -10113,10 +9440,15 @@
         if (preselectDev && candidates.some((c) => c.value === preselectDev)) {
             dom["storage-mnt-device"].value = preselectDev;
         }
+        const jobRunning = isJobRunning();
         const curStaging = (inv.paths && inv.paths.steam_download_staging) || "/mnt/steam-staging";
-        dom["storage-mnt-point"].value = curStaging;
+        dom["storage-mnt-point"].value = jobRunning ? "/mnt/data" : curStaging;
         dom["storage-mnt-fstab"].checked = true;
-        dom["storage-mnt-set-staging"].checked = true;
+        dom["storage-mnt-set-staging"].checked = !jobRunning;
+        dom["storage-mnt-set-staging"].disabled = jobRunning;
+        dom["storage-mnt-set-staging"].title = jobRunning
+            ? "Cannot change STEAM_DOWNLOAD_STAGING while a game install/update job is running"
+            : "";
         setValidationMessage(dom["storage-mnt-msg"], "");
         dom["storage-mount-modal"].hidden = false;
     }
@@ -10742,8 +10074,10 @@
         dom["storage-cr-lv-size"].value = "2T";
         dom["storage-cr-fs"].value = "gpt-ntfs";
         dom["storage-cr-fs-label"].value = "Games";
+        const jobRunning = isJobRunning();
         dom["storage-cr-init-dirs"].checked = true;
-        dom["storage-cr-update-env"].checked = true;
+        dom["storage-cr-update-env"].checked = !jobRunning;
+        dom["storage-cr-update-env"].disabled = jobRunning;
         dom["storage-cr-preview"].hidden = true;
         setValidationMessage(dom["storage-cr-msg"], "");
 

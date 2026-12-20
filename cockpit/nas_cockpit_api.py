@@ -10,7 +10,8 @@ game updates, and log inspection to the existing `nas_updater` scripts.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
@@ -166,6 +167,9 @@ class ApiPaths:
 
     def resolved_queue_file(self) -> Path:
         return nc.install_queue_file_for_lock(self.lock_file)
+
+    def resolved_storage_lock_file(self) -> Path:
+        return nc.storage_lock_file_for_lock(self.lock_file)
 
     @classmethod
     def from_env(cls) -> ApiPaths:
@@ -4287,6 +4291,186 @@ def _acquire_exclusive_lock_or_raise(paths: ApiPaths) -> nc.ExclusiveLock:
     return lock
 
 
+def _acquire_storage_lock_or_raise(paths: ApiPaths) -> nc.ExclusiveLock:
+    storage_lock_path = paths.resolved_storage_lock_file()
+    lock = nc.ExclusiveLock(storage_lock_path)
+    try:
+        acquired = lock.acquire()
+    except RuntimeError as exc:
+        raise ApiError("LOCK_ERROR", str(exc)) from exc
+    if not acquired:
+        lock_pid = read_lock_pid(storage_lock_path)
+        detail = f"Held by PID {lock_pid}." if lock_pid else "Wait for the current storage operation to finish."
+        raise ApiError(
+            "STORAGE_LOCK_BUSY",
+            f"Another storage operation is already in progress ({storage_lock_path}).",
+            detail,
+        )
+    return lock
+
+
+def _configured_game_lvs(paths: ApiPaths) -> set[str]:
+    return {x for x in (paths.master_lv, paths.thinpool_lv, *_configured_clones(paths)) if x}
+
+
+def _resolved_staging_path(paths: ApiPaths) -> str:
+    raw = nc.resolve_env_value("STEAM_DOWNLOAD_STAGING", "", env_file=paths.env_file).strip()
+    return os.path.normpath(raw) if raw else ""
+
+
+def _paths_overlap_or_ancestor(path_a: str, path_b: str) -> bool:
+    clean_a = (path_a or "").strip()
+    clean_b = (path_b or "").strip()
+    if not clean_a or not clean_b:
+        return False
+    a = os.path.normpath(clean_a)
+    b = os.path.normpath(clean_b)
+    if a == b:
+        return True
+    if a != "/" and b.startswith(a + "/"):
+        return True
+    if b != "/" and a.startswith(b + "/"):
+        return True
+    return False
+
+
+def _game_managed_mount_devices(paths: ApiPaths) -> set[str]:
+    try:
+        mounts = sm.parse_proc_mounts()
+    except OSError:
+        return set()
+    master_mp = str(paths.mount_dir)
+    staging_mp = _resolved_staging_path(paths)
+    ids: set[str] = set()
+    for m in mounts:
+        mp = str(m.get("mountpoint") or "").strip()
+        dev = str(m.get("device") or "").strip()
+        if not mp or not dev.startswith("/dev/"):
+            continue
+        if _paths_overlap_or_ancestor(mp, master_mp) or (
+            staging_mp and _paths_overlap_or_ancestor(mp, staging_mp)
+        ):
+            ids.update(nc.canonical_dev_identities(dev))
+    return ids
+
+
+def _configured_game_lv_identities(paths: ApiPaths) -> set[str]:
+    ids: set[str] = set()
+    if not paths.vg:
+        return ids
+    for lv in _configured_game_lvs(paths):
+        ids.update(nc.clone_dev_identities(paths.vg, lv))
+    return ids
+
+
+def _device_touches_game_resources(paths: ApiPaths, device: str) -> bool:
+    cleaned = (device or "").strip()
+    if not cleaned:
+        return False
+    dev_ids = nc.canonical_dev_identities(cleaned)
+    protected_ids = _configured_game_lv_identities(paths) | _game_managed_mount_devices(paths)
+    return bool(dev_ids & protected_ids)
+
+
+def _is_game_managed_mount_target(paths: ApiPaths, target_or_dev: str) -> bool:
+    cleaned = (target_or_dev or "").strip()
+    if not cleaned:
+        return False
+    if cleaned.startswith("/dev/"):
+        return _device_touches_game_resources(paths, cleaned)
+    if _paths_overlap_or_ancestor(cleaned, str(paths.mount_dir)):
+        return True
+    staging = _resolved_staging_path(paths)
+    if staging and _paths_overlap_or_ancestor(cleaned, staging):
+        return True
+    norm_target = os.path.normpath(cleaned)
+    try:
+        mounts = sm.parse_proc_mounts()
+    except OSError:
+        mounts = []
+    for m in mounts:
+        mp = str(m.get("mountpoint") or "").strip()
+        dev = str(m.get("device") or "").strip()
+        if mp and os.path.normpath(mp) == norm_target and dev:
+            if _device_touches_game_resources(paths, dev):
+                return True
+    return False
+
+
+def _vg_touches_game_resources(paths: ApiPaths, vg_name: str) -> bool:
+    vg_clean = (vg_name or "").strip()
+    if not vg_clean:
+        return False
+    if vg_clean == paths.vg:
+        return True
+    mount_devs = _game_managed_mount_devices(paths)
+    if not mount_devs:
+        return False
+    try:
+        lvs = sm.query_lvs()
+    except (sm.StorageError, OSError):
+        return False
+    for lv in lvs:
+        if str(lv.get("vg_name") or "").strip() == vg_clean:
+            lv_name = str(lv.get("lv_name") or "").strip()
+            if lv_name and (nc.clone_dev_identities(vg_clean, lv_name) & mount_devs):
+                return True
+    return False
+
+
+def _md_touches_game_resources(paths: ApiPaths, md_device: str, upper_vg: str = "") -> bool:
+    if upper_vg and _vg_touches_game_resources(paths, upper_vg):
+        return True
+    if _device_touches_game_resources(paths, md_device):
+        return True
+    cleaned = (md_device or "").strip()
+    if not cleaned:
+        return False
+    md_ids = nc.canonical_dev_identities(cleaned)
+    try:
+        pvs = sm.query_pvs()
+    except (sm.StorageError, OSError):
+        return False
+    for pv in pvs:
+        pv_name = str(pv.get("pv_name") or "").strip()
+        if not pv_name or not (nc.canonical_dev_identities(pv_name) & md_ids):
+            continue
+        pv_vg = str(pv.get("vg_name") or "").strip()
+        if pv_vg and _vg_touches_game_resources(paths, pv_vg):
+            return True
+    return False
+
+
+@contextmanager
+def _storage_mutation_locks(
+    paths: ApiPaths,
+    *,
+    require_updater_lock: bool,
+    units: dict[str, dict[str, Any]] | None = None,
+) -> Iterator[None]:
+    if not require_updater_lock:
+        storage_lock = _acquire_storage_lock_or_raise(paths)
+        try:
+            yield
+        finally:
+            storage_lock.release()
+        return
+
+    eff_units = units if units is not None else query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+    _check_busy_or_raise(paths, eff_units)
+    updater_lock = _acquire_exclusive_lock_or_raise(paths)
+    try:
+        storage_lock = _acquire_storage_lock_or_raise(paths)
+    except BaseException:
+        updater_lock.release()
+        raise
+    try:
+        yield
+    finally:
+        storage_lock.release()
+        updater_lock.release()
+
+
 def _sync_configured_clones_list(
     paths: ApiPaths,
     clones_tuple: tuple[str, ...],
@@ -4403,25 +4587,23 @@ def cmd_save_storage_paths(paths: ApiPaths, args: argparse.Namespace) -> dict[st
     _check_busy_or_raise(paths, units)
     _maintenance_guard(paths, "modify configured storage paths or mount points")
 
-    lock = _acquire_exclusive_lock_or_raise(paths)
-    try:
-        res = sm.save_storage_paths_config(
-            paths.env_file,
-            vg=args.vg,
-            master_lv=args.master_lv,
-            thinpool_lv=args.thinpool_lv,
-            mount_dir=args.mount_dir,
-            steam_download_staging=args.steam_download_staging,
-            maintenance_mount_root=args.maintenance_mount_root,
-            hoyo_subdir=args.hoyo_subdir,
-            steam_subdir=args.steam_subdir,
-            vm_name=args.vm_name,
-            owner_user=paths.run_as_user,
-        )
-    except sm.StorageError as exc:
-        raise _wrap_storage_error(exc) from exc
-    finally:
-        lock.release()
+    with _storage_mutation_locks(paths, require_updater_lock=True, units=units):
+        try:
+            res = sm.save_storage_paths_config(
+                paths.env_file,
+                vg=args.vg,
+                master_lv=args.master_lv,
+                thinpool_lv=args.thinpool_lv,
+                mount_dir=args.mount_dir,
+                steam_download_staging=args.steam_download_staging,
+                maintenance_mount_root=args.maintenance_mount_root,
+                hoyo_subdir=args.hoyo_subdir,
+                steam_subdir=args.steam_subdir,
+                vm_name=args.vm_name,
+                owner_user=paths.run_as_user,
+            )
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
 
     # Restart active disconnect watcher if core LVM/VM identifiers changed
     watcher_restarted = False
@@ -4447,10 +4629,22 @@ def cmd_storage_partition_format(paths: ApiPaths, args: argparse.Namespace) -> d
     if not dry_run:
         require_privileged("partition or format a storage device")
 
-    lock: nc.ExclusiveLock | None = None
-    if not dry_run:
-        units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
-        _check_busy_or_raise(paths, units)
+    if dry_run:
+        try:
+            res = sm.partition_and_format_device(
+                args.device,
+                scheme=args.scheme,
+                label=args.label,
+                init_game_dirs=bool(args.init_game_dirs),
+                run_as_user=paths.run_as_user,
+                dry_run=True,
+            )
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
+        return {"ok": True, **res}
+
+    touches_game = _device_touches_game_resources(paths, args.device)
+    with _storage_mutation_locks(paths, require_updater_lock=touches_game):
         dev_ids = nc.canonical_dev_identities(args.device)
         master_ids = nc.clone_dev_identities(paths.vg, paths.master_lv)
         if dev_ids & master_ids:
@@ -4461,22 +4655,17 @@ def cmd_storage_partition_format(paths: ApiPaths, args: argparse.Namespace) -> d
                     "VM_RUNNING",
                     f"Stop VM '{paths.vm_name}' (currently {vm_state}) before formatting {paths.vg}/{paths.master_lv}.",
                 )
-        lock = _acquire_exclusive_lock_or_raise(paths)
-
-    try:
-        res = sm.partition_and_format_device(
-            args.device,
-            scheme=args.scheme,
-            label=args.label,
-            init_game_dirs=bool(args.init_game_dirs),
-            run_as_user=paths.run_as_user,
-            dry_run=dry_run,
-        )
-    except sm.StorageError as exc:
-        raise _wrap_storage_error(exc) from exc
-    finally:
-        if lock is not None:
-            lock.release()
+        try:
+            res = sm.partition_and_format_device(
+                args.device,
+                scheme=args.scheme,
+                label=args.label,
+                init_game_dirs=bool(args.init_game_dirs),
+                run_as_user=paths.run_as_user,
+                dry_run=False,
+            )
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
 
     return {"ok": True, **res}
 
@@ -4487,24 +4676,31 @@ def cmd_storage_vg(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
         require_privileged(f"{args.action} an LVM Volume Group")
     devices = [d.strip() for d in (args.devices or "").split(",") if d.strip()]
 
-    lock: nc.ExclusiveLock | None = None
-    if not dry_run and args.vg.strip() == paths.vg:
-        units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
-        _check_busy_or_raise(paths, units)
-        lock = _acquire_exclusive_lock_or_raise(paths)
-    try:
-        res = sm.manage_volume_group(
-            args.vg,
-            devices,
-            action=args.action,
-            wipe_signatures=bool(args.wipe_signatures),
-            dry_run=dry_run,
-        )
-    except sm.StorageError as exc:
-        raise _wrap_storage_error(exc) from exc
-    finally:
-        if lock is not None:
-            lock.release()
+    if dry_run:
+        try:
+            res = sm.manage_volume_group(
+                args.vg,
+                devices,
+                action=args.action,
+                wipe_signatures=bool(args.wipe_signatures),
+                dry_run=True,
+            )
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
+        return {"ok": True, **res}
+
+    touches_game = any(_device_touches_game_resources(paths, d) for d in devices)
+    with _storage_mutation_locks(paths, require_updater_lock=touches_game):
+        try:
+            res = sm.manage_volume_group(
+                args.vg,
+                devices,
+                action=args.action,
+                wipe_signatures=bool(args.wipe_signatures),
+                dry_run=False,
+            )
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
 
     return {"ok": True, **res}
 
@@ -4515,35 +4711,57 @@ def cmd_storage_lv_create(paths: ApiPaths, args: argparse.Namespace) -> dict[str
         require_privileged("create an LVM Logical Volume")
     pv_devices = [p.strip() for p in (args.pvs or "").split(",") if p.strip()]
 
-    lock: nc.ExclusiveLock | None = None
-    if not dry_run and args.vg.strip() == paths.vg:
-        units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
-        _check_busy_or_raise(paths, units)
-        lock = _acquire_exclusive_lock_or_raise(paths)
-    try:
-        res = sm.create_lvm_volume(
-            args.vg,
-            args.lv,
-            kind=args.kind,
-            size=args.size,
-            raid_type=args.raid_type,
-            thinpool_lv=args.thinpool,
-            meta_size=args.meta_size,
-            stripes=args.stripes,
-            stripe_size_kb=args.stripe_size_kb,
-            mirrors=getattr(args, "mirrors", None),
-            pv_devices=pv_devices,
-            filesystem=args.filesystem,
-            fs_label=args.fs_label,
-            init_game_dirs=bool(args.init_game_dirs),
-            run_as_user=paths.run_as_user,
-            dry_run=dry_run,
-        )
-    except sm.StorageError as exc:
-        raise _wrap_storage_error(exc) from exc
-    finally:
-        if lock is not None:
-            lock.release()
+    if dry_run:
+        try:
+            res = sm.create_lvm_volume(
+                args.vg,
+                args.lv,
+                kind=args.kind,
+                size=args.size,
+                raid_type=args.raid_type,
+                thinpool_lv=args.thinpool,
+                meta_size=args.meta_size,
+                stripes=args.stripes,
+                stripe_size_kb=args.stripe_size_kb,
+                mirrors=getattr(args, "mirrors", None),
+                pv_devices=pv_devices,
+                filesystem=args.filesystem,
+                fs_label=args.fs_label,
+                init_game_dirs=bool(args.init_game_dirs),
+                run_as_user=paths.run_as_user,
+                dry_run=True,
+            )
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
+        return {"ok": True, **res}
+
+    vg_name = args.vg.strip()
+    lv_name = args.lv.strip()
+    touches_game = (
+        vg_name == paths.vg and lv_name in _configured_game_lvs(paths)
+    ) or any(_device_touches_game_resources(paths, d) for d in pv_devices)
+    with _storage_mutation_locks(paths, require_updater_lock=touches_game):
+        try:
+            res = sm.create_lvm_volume(
+                args.vg,
+                args.lv,
+                kind=args.kind,
+                size=args.size,
+                raid_type=args.raid_type,
+                thinpool_lv=args.thinpool,
+                meta_size=args.meta_size,
+                stripes=args.stripes,
+                stripe_size_kb=args.stripe_size_kb,
+                mirrors=getattr(args, "mirrors", None),
+                pv_devices=pv_devices,
+                filesystem=args.filesystem,
+                fs_label=args.fs_label,
+                init_game_dirs=bool(args.init_game_dirs),
+                run_as_user=paths.run_as_user,
+                dry_run=False,
+            )
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
 
     return {"ok": True, **res}
 
@@ -4562,11 +4780,31 @@ def cmd_storage_lv_remove(paths: ApiPaths, args: argparse.Namespace) -> dict[str
     if vg_name == paths.vg:
         protected = (paths.master_lv, paths.thinpool_lv, *_configured_clones(paths))
 
-    lock: nc.ExclusiveLock | None = None
     deprov_info: dict[str, Any] = {"removed_backstores": [], "removed_targets": []}
-    if not dry_run:
-        units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
-        _check_busy_or_raise(paths, units)
+    if dry_run:
+        try:
+            res = sm.remove_lvm_volume(
+                vg_name,
+                lv_name,
+                protected_lvs=protected,
+                allow_configured=force_configured,
+                assume_unexported_for_dry_run=unexport_iscsi,
+                dry_run=True,
+            )
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
+        if unexport_iscsi:
+            res["commands"] = [
+                f"# Unexport any LIO/tgt iSCSI targets for {vg_name}/{lv_name}",
+                *res["commands"],
+            ]
+        return {"ok": True, **deprov_info, **res}
+
+    touches_game = (
+        vg_name == paths.vg and lv_name in _configured_game_lvs(paths)
+    ) or _is_game_managed_mount_target(paths, f"/dev/{vg_name}/{lv_name}")
+    logger: _NullLogger | None = None
+    with _storage_mutation_locks(paths, require_updater_lock=touches_game):
         if vg_name == paths.vg and (
             lv_name == paths.master_lv
             or mm.is_managed(lv_name, vg_name, paths.maintenance_state_dir)
@@ -4579,50 +4817,40 @@ def cmd_storage_lv_remove(paths: ApiPaths, args: argparse.Namespace) -> dict[str
                     "VM_RUNNING",
                     f"Stop VM '{paths.vm_name}' (currently {vm_state}) before deleting {vg_name}/{lv_name}.",
                 )
-        lock = _acquire_exclusive_lock_or_raise(paths)
 
-    logger: _NullLogger | None = None
-    try:
-        if not dry_run and unexport_iscsi:
-            if not force_configured and lv_name in set(protected):
-                raise sm.StorageError(
-                    "PROTECTED_LV",
-                    f"Refusing to unexport/delete active configured volume {vg_name}/{lv_name}.",
-                    "Confirm deletion of configured NAS volumes to proceed.",
+        try:
+            if unexport_iscsi:
+                if not force_configured and lv_name in set(protected):
+                    raise sm.StorageError(
+                        "PROTECTED_LV",
+                        f"Refusing to unexport/delete active configured volume {vg_name}/{lv_name}.",
+                        "Confirm deletion of configured NAS volumes to proceed.",
+                    )
+                logger = _NullLogger(paths.log_dir)
+                deprov_info = cs.deprovision_clone_target(
+                    vg_name,
+                    lv_name,
+                    logger,
+                    disconnect_clients=disconnect_clients,
                 )
-            logger = _NullLogger(paths.log_dir)
-            deprov_info = cs.deprovision_clone_target(
+
+            res = sm.remove_lvm_volume(
                 vg_name,
                 lv_name,
-                logger,
-                disconnect_clients=disconnect_clients,
+                protected_lvs=protected,
+                allow_configured=force_configured,
+                assume_unexported_for_dry_run=unexport_iscsi,
+                dry_run=False,
             )
-
-        res = sm.remove_lvm_volume(
-            vg_name,
-            lv_name,
-            protected_lvs=protected,
-            allow_configured=force_configured,
-            assume_unexported_for_dry_run=unexport_iscsi,
-            dry_run=dry_run,
-        )
-        if not dry_run and vg_name == paths.vg and lv_name == paths.master_lv:
-            paths.master_lio_backup.unlink(missing_ok=True)
-    except sm.StorageError as exc:
-        raise _wrap_storage_error(exc) from exc
-    except nc.SafetyAbortError as exc:
-        raise ApiError("SAFETY_ABORT", str(exc)) from exc
-    finally:
-        if logger is not None:
-            logger.close()
-        if lock is not None:
-            lock.release()
-
-    if dry_run and unexport_iscsi:
-        res["commands"] = [
-            f"# Unexport any LIO/tgt iSCSI targets for {vg_name}/{lv_name}",
-            *res["commands"],
-        ]
+            if vg_name == paths.vg and lv_name == paths.master_lv:
+                paths.master_lio_backup.unlink(missing_ok=True)
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
+        except nc.SafetyAbortError as exc:
+            raise ApiError("SAFETY_ABORT", str(exc)) from exc
+        finally:
+            if logger is not None:
+                logger.close()
 
     return {"ok": True, **deprov_info, **res}
 
@@ -4643,14 +4871,35 @@ def cmd_storage_vg_remove(paths: ApiPaths, args: argparse.Namespace) -> dict[str
     if not dry_run:
         require_privileged(f"delete Volume Group {vg_name}")
 
-    lock: nc.ExclusiveLock | None = None
     deprov_targets: list[str] = []
     deprov_backstores: list[str] = []
-    logger: _NullLogger | None = None
+    if dry_run:
+        try:
+            res = sm.remove_volume_group(
+                vg_name,
+                force_remove_lvs=force_remove_lvs,
+                unmount_non_system=unmount_non_system,
+                wipe_pvs=wipe_pvs,
+                assume_unexported_for_dry_run=unexport_iscsi,
+                dry_run=True,
+            )
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
+        if unexport_iscsi:
+            res["commands"] = [
+                f"# Unexport any LIO/tgt iSCSI targets for LVs in VG {vg_name}",
+                *res["commands"],
+            ]
+        return {
+            "ok": True,
+            "removed_targets": deprov_targets,
+            "removed_backstores": deprov_backstores,
+            **res,
+        }
 
-    if not dry_run:
-        units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
-        _check_busy_or_raise(paths, units)
+    touches_game = _vg_touches_game_resources(paths, vg_name)
+    logger: _NullLogger | None = None
+    with _storage_mutation_locks(paths, require_updater_lock=touches_game):
         if vg_name == paths.vg:
             _maintenance_guard(paths, f"delete Volume Group {vg_name}")
             vm_state = nc.get_incus_vm_state(paths.vm_name, paths.run_as_user)
@@ -4659,60 +4908,51 @@ def cmd_storage_vg_remove(paths: ApiPaths, args: argparse.Namespace) -> dict[str
                     "VM_RUNNING",
                     f"Stop VM '{paths.vm_name}' (currently {vm_state}) before deleting VG '{vg_name}'.",
                 )
-        lock = _acquire_exclusive_lock_or_raise(paths)
 
-    try:
-        if not dry_run and unexport_iscsi:
-            # Verify VG is non-OS and inspect pre-conditions before unexporting targets
-            sm.remove_volume_group(
+        try:
+            if unexport_iscsi:
+                # Verify VG is non-OS and inspect pre-conditions before unexporting targets
+                sm.remove_volume_group(
+                    vg_name,
+                    force_remove_lvs=force_remove_lvs,
+                    unmount_non_system=unmount_non_system,
+                    wipe_pvs=wipe_pvs,
+                    assume_unexported_for_dry_run=True,
+                    dry_run=True,
+                )
+                logger = _NullLogger(paths.log_dir)
+                vg_lvs = [
+                    item
+                    for item in sm.query_lvs()
+                    if item.get("vg_name") == vg_name and item.get("role") != "thin-pool"
+                ]
+                for lv in vg_lvs:
+                    dep = cs.deprovision_clone_target(
+                        vg_name,
+                        lv["lv_name"],
+                        logger,
+                        disconnect_clients=disconnect_clients,
+                    )
+                    deprov_targets.extend(dep.get("removed_targets") or [])
+                    deprov_backstores.extend(dep.get("removed_backstores") or [])
+
+            res = sm.remove_volume_group(
                 vg_name,
                 force_remove_lvs=force_remove_lvs,
                 unmount_non_system=unmount_non_system,
                 wipe_pvs=wipe_pvs,
-                assume_unexported_for_dry_run=True,
-                dry_run=True,
+                assume_unexported_for_dry_run=unexport_iscsi,
+                dry_run=False,
             )
-            logger = _NullLogger(paths.log_dir)
-            vg_lvs = [
-                item
-                for item in sm.query_lvs()
-                if item.get("vg_name") == vg_name and item.get("role") != "thin-pool"
-            ]
-            for lv in vg_lvs:
-                dep = cs.deprovision_clone_target(
-                    vg_name,
-                    lv["lv_name"],
-                    logger,
-                    disconnect_clients=disconnect_clients,
-                )
-                deprov_targets.extend(dep.get("removed_targets") or [])
-                deprov_backstores.extend(dep.get("removed_backstores") or [])
-
-        res = sm.remove_volume_group(
-            vg_name,
-            force_remove_lvs=force_remove_lvs,
-            unmount_non_system=unmount_non_system,
-            wipe_pvs=wipe_pvs,
-            assume_unexported_for_dry_run=unexport_iscsi,
-            dry_run=dry_run,
-        )
-        if not dry_run and vg_name == paths.vg:
-            paths.master_lio_backup.unlink(missing_ok=True)
-    except sm.StorageError as exc:
-        raise _wrap_storage_error(exc) from exc
-    except nc.SafetyAbortError as exc:
-        raise ApiError("SAFETY_ABORT", str(exc)) from exc
-    finally:
-        if logger is not None:
-            logger.close()
-        if lock is not None:
-            lock.release()
-
-    if dry_run and unexport_iscsi:
-        res["commands"] = [
-            f"# Unexport any LIO/tgt iSCSI targets for LVs in VG {vg_name}",
-            *res["commands"],
-        ]
+            if vg_name == paths.vg:
+                paths.master_lio_backup.unlink(missing_ok=True)
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
+        except nc.SafetyAbortError as exc:
+            raise ApiError("SAFETY_ABORT", str(exc)) from exc
+        finally:
+            if logger is not None:
+                logger.close()
 
     return {
         "ok": True,
@@ -4727,23 +4967,27 @@ def cmd_storage_pv_remove(paths: ApiPaths, args: argparse.Namespace) -> dict[str
     if not dry_run:
         require_privileged(f"remove Physical Volume {args.device}")
 
-    lock: nc.ExclusiveLock | None = None
-    if not dry_run:
-        units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
-        _check_busy_or_raise(paths, units)
-        lock = _acquire_exclusive_lock_or_raise(paths)
+    if dry_run:
+        try:
+            res = sm.manage_physical_volume(
+                args.device,
+                wipe_signatures=not bool(args.keep_signatures),
+                dry_run=True,
+            )
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
+        return {"ok": True, **res}
 
-    try:
-        res = sm.manage_physical_volume(
-            args.device,
-            wipe_signatures=not bool(args.keep_signatures),
-            dry_run=dry_run,
-        )
-    except sm.StorageError as exc:
-        raise _wrap_storage_error(exc) from exc
-    finally:
-        if lock is not None:
-            lock.release()
+    touches_game = _device_touches_game_resources(paths, args.device)
+    with _storage_mutation_locks(paths, require_updater_lock=touches_game):
+        try:
+            res = sm.manage_physical_volume(
+                args.device,
+                wipe_signatures=not bool(args.keep_signatures),
+                dry_run=False,
+            )
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
 
     return {"ok": True, **res}
 
@@ -4766,63 +5010,102 @@ def cmd_storage_raid_setup(paths: ApiPaths, args: argparse.Namespace) -> dict[st
             raise ApiError("VALIDATION_ERROR", "--plan-json must be a JSON object.", exit_code=2)
         plan_payload = dict(parsed_plan)
 
-    lock: nc.ExclusiveLock | None = None
-    if not dry_run:
-        units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
-        _check_busy_or_raise(paths, units)
-        if args.vg.strip() == paths.vg:
-            _maintenance_guard(paths, f"provision RAID LVM on VG {paths.vg}")
-        lock = _acquire_exclusive_lock_or_raise(paths)
-
-    env_updated = False
-    try:
-        res = sm.setup_raid_lvm_stack(
-            args.vg,
-            use_existing_vg=bool(args.use_existing_vg),
-            devices=devices,
-            wipe_signatures=bool(args.wipe_signatures),
-            raid_type=args.raid_type,
-            stripe_size_kb=args.stripe_size_kb,
-            mirrors=getattr(args, "mirrors", None),
-            layout=args.layout,
-            pool_name=args.pool_name,
-            pool_size=args.pool_size,
-            meta_size=args.meta_size,
-            lv_name=args.lv_name,
-            lv_size=args.lv_size,
-            filesystem=args.filesystem,
-            fs_label=args.fs_label,
-            init_game_dirs=bool(args.init_game_dirs),
-            run_as_user=paths.run_as_user,
-            cache_config=plan_payload.get("cache_config"),
-            extra_volumes=plan_payload.get("extra_volumes") or (),
-            staging_config=plan_payload.get("staging_config"),
-            save_env_paths=False,
-            env_file=paths.env_file,
-            dry_run=dry_run,
-        )
-        if update_env and not dry_run and paths.env_file is not None:
-            sm.save_storage_paths_config(
-                paths.env_file,
-                vg=res["vg"],
-                thinpool_lv=res["pool_name"] if res["layout"] == "thinpool_master" else None,
-                master_lv=res["lv_name"],
-                owner_user=paths.run_as_user,
+    if dry_run:
+        try:
+            res = sm.setup_raid_lvm_stack(
+                args.vg,
+                use_existing_vg=bool(args.use_existing_vg),
+                devices=devices,
+                wipe_signatures=bool(args.wipe_signatures),
+                raid_type=args.raid_type,
+                stripe_size_kb=args.stripe_size_kb,
+                mirrors=getattr(args, "mirrors", None),
+                layout=args.layout,
+                pool_name=args.pool_name,
+                pool_size=args.pool_size,
+                meta_size=args.meta_size,
+                lv_name=args.lv_name,
+                lv_size=args.lv_size,
+                filesystem=args.filesystem,
+                fs_label=args.fs_label,
+                init_game_dirs=bool(args.init_game_dirs),
+                run_as_user=paths.run_as_user,
+                cache_config=plan_payload.get("cache_config"),
+                extra_volumes=plan_payload.get("extra_volumes") or (),
+                staging_config=plan_payload.get("staging_config"),
+                save_env_paths=False,
+                env_file=paths.env_file,
+                dry_run=True,
             )
-            env_updated = True
-    except sm.StorageError as exc:
-        raise _wrap_storage_error(exc) from exc
-    finally:
-        if lock is not None:
-            lock.release()
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
+        if update_env:
+            env_keys = (
+                f"NAS_VG={res['vg']}, NAS_THINPOOL_LV={res['pool_name']}, NAS_MASTER_LV={res['lv_name']}"
+                if res["layout"] == "thinpool_master"
+                else f"NAS_VG={res['vg']}, NAS_MASTER_LV={res['lv_name']}"
+            )
+            res["commands"] = [*res["commands"], f"# Save .env paths: {env_keys}"]
+        return {"ok": True, "env_updated": False, **res}
 
-    if dry_run and update_env:
-        env_keys = (
-            f"NAS_VG={res['vg']}, NAS_THINPOOL_LV={res['pool_name']}, NAS_MASTER_LV={res['lv_name']}"
-            if res["layout"] == "thinpool_master"
-            else f"NAS_VG={res['vg']}, NAS_MASTER_LV={res['lv_name']}"
+    vg_name = args.vg.strip()
+    layout = (args.layout or "").strip().lower()
+    lv_name = (args.lv_name or "").strip()
+    pool_name = (args.pool_name or "").strip()
+    configured_lvs = _configured_game_lvs(paths)
+    touches_game = (
+        update_env
+        or bool(plan_payload.get("staging_config"))
+        or (
+            vg_name == paths.vg
+            and (
+                lv_name in configured_lvs
+                or (layout == "thinpool_master" and pool_name in configured_lvs)
+            )
         )
-        res["commands"] = [*res["commands"], f"# Save .env paths: {env_keys}"]
+        or any(_device_touches_game_resources(paths, d) for d in devices)
+    )
+    env_updated = False
+    with _storage_mutation_locks(paths, require_updater_lock=touches_game):
+        if touches_game and vg_name == paths.vg:
+            _maintenance_guard(paths, f"provision RAID LVM on VG {paths.vg}")
+        try:
+            res = sm.setup_raid_lvm_stack(
+                args.vg,
+                use_existing_vg=bool(args.use_existing_vg),
+                devices=devices,
+                wipe_signatures=bool(args.wipe_signatures),
+                raid_type=args.raid_type,
+                stripe_size_kb=args.stripe_size_kb,
+                mirrors=getattr(args, "mirrors", None),
+                layout=args.layout,
+                pool_name=args.pool_name,
+                pool_size=args.pool_size,
+                meta_size=args.meta_size,
+                lv_name=args.lv_name,
+                lv_size=args.lv_size,
+                filesystem=args.filesystem,
+                fs_label=args.fs_label,
+                init_game_dirs=bool(args.init_game_dirs),
+                run_as_user=paths.run_as_user,
+                cache_config=plan_payload.get("cache_config"),
+                extra_volumes=plan_payload.get("extra_volumes") or (),
+                staging_config=plan_payload.get("staging_config"),
+                save_env_paths=False,
+                env_file=paths.env_file,
+                dry_run=False,
+            )
+            if update_env and paths.env_file is not None:
+                sm.save_storage_paths_config(
+                    paths.env_file,
+                    vg=res["vg"],
+                    thinpool_lv=res["pool_name"] if res["layout"] == "thinpool_master" else None,
+                    master_lv=res["lv_name"],
+                    owner_user=paths.run_as_user,
+                )
+                env_updated = True
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
 
     return {"ok": True, "env_updated": env_updated, **res}
 
@@ -4832,29 +5115,47 @@ def cmd_storage_cache_attach(paths: ApiPaths, args: argparse.Namespace) -> dict[
     if not dry_run:
         require_privileged("attach an LVM SSD/NVMe cache")
 
-    lock: nc.ExclusiveLock | None = None
-    if not dry_run:
-        units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
-        _check_busy_or_raise(paths, units)
-        lock = _acquire_exclusive_lock_or_raise(paths)
-    try:
-        res = sm.attach_lvm_cache(
-            args.vg,
-            args.target_lv,
-            args.fast_device,
-            cache_size=args.cache_size,
-            cache_lv_name=args.cache_lv,
-            cache_type=args.cache_type,
-            cache_mode=args.cache_mode,
-            auto_extend_vg=not bool(args.no_auto_extend_vg),
-            wipe_signatures=bool(getattr(args, "wipe_signatures", False)),
-            dry_run=dry_run,
-        )
-    except sm.StorageError as exc:
-        raise _wrap_storage_error(exc) from exc
-    finally:
-        if lock is not None:
-            lock.release()
+    if dry_run:
+        try:
+            res = sm.attach_lvm_cache(
+                args.vg,
+                args.target_lv,
+                args.fast_device,
+                cache_size=args.cache_size,
+                cache_lv_name=args.cache_lv,
+                cache_type=args.cache_type,
+                cache_mode=args.cache_mode,
+                auto_extend_vg=not bool(args.no_auto_extend_vg),
+                wipe_signatures=bool(getattr(args, "wipe_signatures", False)),
+                dry_run=True,
+            )
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
+        return {"ok": True, **res}
+
+    vg_name = args.vg.strip()
+    target_lv = args.target_lv.strip()
+    touches_game = (
+        (vg_name == paths.vg and target_lv in _configured_game_lvs(paths))
+        or _is_game_managed_mount_target(paths, f"/dev/{vg_name}/{target_lv}")
+        or _device_touches_game_resources(paths, args.fast_device)
+    )
+    with _storage_mutation_locks(paths, require_updater_lock=touches_game):
+        try:
+            res = sm.attach_lvm_cache(
+                args.vg,
+                args.target_lv,
+                args.fast_device,
+                cache_size=args.cache_size,
+                cache_lv_name=args.cache_lv,
+                cache_type=args.cache_type,
+                cache_mode=args.cache_mode,
+                auto_extend_vg=not bool(args.no_auto_extend_vg),
+                wipe_signatures=bool(getattr(args, "wipe_signatures", False)),
+                dry_run=False,
+            )
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
 
     return {"ok": True, **res}
 
@@ -4864,22 +5165,31 @@ def cmd_storage_cache_detach(paths: ApiPaths, args: argparse.Namespace) -> dict[
     if not dry_run:
         require_privileged("flush and detach an LVM cache")
 
-    lock: nc.ExclusiveLock | None = None
-    if not dry_run:
-        units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
-        _check_busy_or_raise(paths, units)
-        lock = _acquire_exclusive_lock_or_raise(paths)
-    try:
-        res = sm.detach_lvm_cache(
-            args.vg,
-            args.target_lv,
-            dry_run=dry_run,
-        )
-    except sm.StorageError as exc:
-        raise _wrap_storage_error(exc) from exc
-    finally:
-        if lock is not None:
-            lock.release()
+    if dry_run:
+        try:
+            res = sm.detach_lvm_cache(
+                args.vg,
+                args.target_lv,
+                dry_run=True,
+            )
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
+        return {"ok": True, **res}
+
+    vg_name = args.vg.strip()
+    target_lv = args.target_lv.strip()
+    touches_game = (
+        vg_name == paths.vg and target_lv in _configured_game_lvs(paths)
+    ) or _is_game_managed_mount_target(paths, f"/dev/{vg_name}/{target_lv}")
+    with _storage_mutation_locks(paths, require_updater_lock=touches_game):
+        try:
+            res = sm.detach_lvm_cache(
+                args.vg,
+                args.target_lv,
+                dry_run=False,
+            )
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
 
     return {"ok": True, **res}
 
@@ -4889,25 +5199,49 @@ def cmd_storage_mount(paths: ApiPaths, args: argparse.Namespace) -> dict[str, An
     if not dry_run:
         require_privileged("mount a host filesystem")
 
-    try:
-        res = sm.mount_host_filesystem(
-            args.device,
-            args.mount_point,
-            fstype=args.fstype,
-            persist_fstab=bool(args.persist_fstab),
-            chown_user=paths.run_as_user,
-            dry_run=dry_run,
-        )
-        staging_saved = False
-        if bool(args.set_steam_staging) and not dry_run and paths.env_file is not None:
-            sm.save_storage_paths_config(
-                paths.env_file,
-                steam_download_staging=res["mount_point"],
-                owner_user=paths.run_as_user,
+    if dry_run:
+        try:
+            res = sm.mount_host_filesystem(
+                args.device,
+                args.mount_point,
+                fstype=args.fstype,
+                persist_fstab=bool(args.persist_fstab),
+                chown_user=paths.run_as_user,
+                dry_run=True,
             )
-            staging_saved = True
-    except sm.StorageError as exc:
-        raise _wrap_storage_error(exc) from exc
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
+        return {
+            "ok": True,
+            **res,
+            "steam_staging_updated": False,
+        }
+
+    touches_game = (
+        bool(args.set_steam_staging)
+        or _is_game_managed_mount_target(paths, args.mount_point)
+        or _device_touches_game_resources(paths, args.device)
+    )
+    with _storage_mutation_locks(paths, require_updater_lock=touches_game):
+        try:
+            res = sm.mount_host_filesystem(
+                args.device,
+                args.mount_point,
+                fstype=args.fstype,
+                persist_fstab=bool(args.persist_fstab),
+                chown_user=paths.run_as_user,
+                dry_run=False,
+            )
+            staging_saved = False
+            if bool(args.set_steam_staging) and paths.env_file is not None:
+                sm.save_storage_paths_config(
+                    paths.env_file,
+                    steam_download_staging=res["mount_point"],
+                    owner_user=paths.run_as_user,
+                )
+                staging_saved = True
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
 
     return {
         "ok": True,
@@ -4928,23 +5262,29 @@ def cmd_storage_disk_plan(paths: ApiPaths, args: argparse.Namespace) -> dict[str
     if not isinstance(parsed_plan, list):
         raise ApiError("VALIDATION_ERROR", "--plan-json must be a JSON array of partition specs.", exit_code=2)
 
-    lock: nc.ExclusiveLock | None = None
-    if not dry_run:
-        units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
-        _check_busy_or_raise(paths, units)
-        lock = _acquire_exclusive_lock_or_raise(paths)
-    try:
-        res = sm.apply_disk_partition_plan(
-            args.device,
-            table_type=args.table_type,
-            partitions=parsed_plan,
-            dry_run=dry_run,
-        )
-    except sm.StorageError as exc:
-        raise _wrap_storage_error(exc) from exc
-    finally:
-        if lock is not None:
-            lock.release()
+    if dry_run:
+        try:
+            res = sm.apply_disk_partition_plan(
+                args.device,
+                table_type=args.table_type,
+                partitions=parsed_plan,
+                dry_run=True,
+            )
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
+        return {"ok": True, **res}
+
+    touches_game = _device_touches_game_resources(paths, args.device)
+    with _storage_mutation_locks(paths, require_updater_lock=touches_game):
+        try:
+            res = sm.apply_disk_partition_plan(
+                args.device,
+                table_type=args.table_type,
+                partitions=parsed_plan,
+                dry_run=False,
+            )
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
     return {"ok": True, **res}
 
 
@@ -4953,25 +5293,32 @@ def cmd_storage_part_add(paths: ApiPaths, args: argparse.Namespace) -> dict[str,
     if not dry_run:
         require_privileged(f"create a partition in free space on {args.device}")
 
-    lock: nc.ExclusiveLock | None = None
-    if not dry_run:
-        units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
-        _check_busy_or_raise(paths, units)
-        lock = _acquire_exclusive_lock_or_raise(paths)
-    try:
-        res = sm.add_disk_partition(
-            args.device,
-            role=args.role,
-            size=args.size,
-            fs_label=args.fs_label,
-            part_label=args.part_label,
-            dry_run=dry_run,
-        )
-    except sm.StorageError as exc:
-        raise _wrap_storage_error(exc) from exc
-    finally:
-        if lock is not None:
-            lock.release()
+    if dry_run:
+        try:
+            res = sm.add_disk_partition(
+                args.device,
+                role=args.role,
+                size=args.size,
+                fs_label=args.fs_label,
+                part_label=args.part_label,
+                dry_run=True,
+            )
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
+        return {"ok": True, **res}
+
+    with _storage_mutation_locks(paths, require_updater_lock=False):
+        try:
+            res = sm.add_disk_partition(
+                args.device,
+                role=args.role,
+                size=args.size,
+                fs_label=args.fs_label,
+                part_label=args.part_label,
+                dry_run=False,
+            )
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
     return {"ok": True, **res}
 
 
@@ -4980,22 +5327,27 @@ def cmd_storage_part_delete(paths: ApiPaths, args: argparse.Namespace) -> dict[s
     if not dry_run:
         require_privileged(f"delete unused partition {args.device}")
 
-    lock: nc.ExclusiveLock | None = None
-    if not dry_run:
-        units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
-        _check_busy_or_raise(paths, units)
-        lock = _acquire_exclusive_lock_or_raise(paths)
-    try:
-        res = sm.delete_disk_partition(
-            args.device,
-            wipe_signatures=not bool(args.keep_signatures),
-            dry_run=dry_run,
-        )
-    except sm.StorageError as exc:
-        raise _wrap_storage_error(exc) from exc
-    finally:
-        if lock is not None:
-            lock.release()
+    if dry_run:
+        try:
+            res = sm.delete_disk_partition(
+                args.device,
+                wipe_signatures=not bool(args.keep_signatures),
+                dry_run=True,
+            )
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
+        return {"ok": True, **res}
+
+    touches_game = _device_touches_game_resources(paths, args.device)
+    with _storage_mutation_locks(paths, require_updater_lock=touches_game):
+        try:
+            res = sm.delete_disk_partition(
+                args.device,
+                wipe_signatures=not bool(args.keep_signatures),
+                dry_run=False,
+            )
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
     return {"ok": True, **res}
 
 
@@ -5004,22 +5356,27 @@ def cmd_storage_unmount(paths: ApiPaths, args: argparse.Namespace) -> dict[str, 
     if not dry_run:
         require_privileged(f"unmount host filesystem {args.target}")
 
-    lock: nc.ExclusiveLock | None = None
-    if not dry_run:
-        units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
-        _check_busy_or_raise(paths, units)
-        lock = _acquire_exclusive_lock_or_raise(paths)
-    try:
-        res = sm.unmount_host_filesystem(
-            args.target,
-            remove_fstab=bool(args.remove_fstab),
-            dry_run=dry_run,
-        )
-    except sm.StorageError as exc:
-        raise _wrap_storage_error(exc) from exc
-    finally:
-        if lock is not None:
-            lock.release()
+    if dry_run:
+        try:
+            res = sm.unmount_host_filesystem(
+                args.target,
+                remove_fstab=bool(args.remove_fstab),
+                dry_run=True,
+            )
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
+        return {"ok": True, **res}
+
+    touches_game = _is_game_managed_mount_target(paths, args.target)
+    with _storage_mutation_locks(paths, require_updater_lock=touches_game):
+        try:
+            res = sm.unmount_host_filesystem(
+                args.target,
+                remove_fstab=bool(args.remove_fstab),
+                dry_run=False,
+            )
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
     return {"ok": True, **res}
 
 
@@ -5029,34 +5386,50 @@ def cmd_storage_setup_staging(paths: ApiPaths, args: argparse.Namespace) -> dict
         require_privileged("configure ext4 Steam download staging")
 
     pv_devices = [p.strip() for p in (args.pvs or "").split(",") if p.strip()]
-    lock: nc.ExclusiveLock | None = None
-    if not dry_run:
-        units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
-        _check_busy_or_raise(paths, units)
-        lock = _acquire_exclusive_lock_or_raise(paths)
-    try:
-        res = sm.setup_steam_staging_volume(
-            source_kind=args.source_kind,
-            vg_name=args.vg or paths.vg,
-            lv_name=args.lv,
-            lv_size=args.size,
-            raid_type=args.raid_type,
-            pv_devices=pv_devices,
-            device=args.device,
-            format_ext4=not bool(args.no_format),
-            fs_label=args.fs_label,
-            mount_point=args.mount_point,
-            existing_path=args.existing_path,
-            persist_fstab=bool(args.persist_fstab),
-            run_as_user=paths.run_as_user,
-            env_file=paths.env_file,
-            dry_run=dry_run,
-        )
-    except sm.StorageError as exc:
-        raise _wrap_storage_error(exc) from exc
-    finally:
-        if lock is not None:
-            lock.release()
+    if dry_run:
+        try:
+            res = sm.setup_steam_staging_volume(
+                source_kind=args.source_kind,
+                vg_name=args.vg or paths.vg,
+                lv_name=args.lv,
+                lv_size=args.size,
+                raid_type=args.raid_type,
+                pv_devices=pv_devices,
+                device=args.device,
+                format_ext4=not bool(args.no_format),
+                fs_label=args.fs_label,
+                mount_point=args.mount_point,
+                existing_path=args.existing_path,
+                persist_fstab=bool(args.persist_fstab),
+                run_as_user=paths.run_as_user,
+                env_file=paths.env_file,
+                dry_run=True,
+            )
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
+        return {"ok": True, **res}
+
+    with _storage_mutation_locks(paths, require_updater_lock=True):
+        try:
+            res = sm.setup_steam_staging_volume(
+                source_kind=args.source_kind,
+                vg_name=args.vg or paths.vg,
+                lv_name=args.lv,
+                lv_size=args.size,
+                raid_type=args.raid_type,
+                pv_devices=pv_devices,
+                device=args.device,
+                format_ext4=not bool(args.no_format),
+                fs_label=args.fs_label,
+                mount_point=args.mount_point,
+                existing_path=args.existing_path,
+                persist_fstab=bool(args.persist_fstab),
+                run_as_user=paths.run_as_user,
+                env_file=paths.env_file,
+                dry_run=False,
+            )
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
     return {"ok": True, **res}
 
 
@@ -5514,62 +5887,95 @@ def cmd_storage_md_create(paths: ApiPaths, args: argparse.Namespace) -> dict[str
     lvm_layout = (args.lvm_layout or "none").strip().lower()
     update_env = bool(args.update_env_paths) and lvm_layout in {"thinpool_master", "direct_lv"}
 
-    lock: nc.ExclusiveLock | None = None
-    if not dry_run:
-        units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
-        _check_busy_or_raise(paths, units)
-        if lvm_vg and lvm_vg == paths.vg:
-            _maintenance_guard(paths, f"create MD RAID + VG {paths.vg}")
-        lock = _acquire_exclusive_lock_or_raise(paths)
-
-    env_updated = False
-    try:
-        res = sm.create_md_array(
-            args.name,
-            devices,
-            raid_level=args.raid_level,
-            spare_devices=spares,
-            chunk_kb=args.chunk_kb,
-            metadata=args.metadata,
-            wipe_signatures=bool(args.wipe_signatures),
-            persist_mdadm_conf=not bool(args.no_persist_conf),
-            lvm_layout=lvm_layout,
-            lvm_vg_name=lvm_vg,
-            pool_name=args.pool_name,
-            pool_size=args.pool_size,
-            meta_size=args.meta_size,
-            lv_name=args.lv_name,
-            lv_size=args.lv_size,
-            filesystem=args.filesystem,
-            fs_label=args.fs_label,
-            init_game_dirs=bool(args.init_game_dirs),
-            run_as_user=paths.run_as_user,
-            save_env_paths=False,
-            env_file=paths.env_file,
-            dry_run=dry_run,
-        )
-        if update_env and not dry_run and paths.env_file is not None:
-            sm.save_storage_paths_config(
-                paths.env_file,
-                vg=lvm_vg,
-                thinpool_lv=args.pool_name if lvm_layout == "thinpool_master" else None,
-                master_lv=args.lv_name,
-                owner_user=paths.run_as_user,
+    if dry_run:
+        try:
+            res = sm.create_md_array(
+                args.name,
+                devices,
+                raid_level=args.raid_level,
+                spare_devices=spares,
+                chunk_kb=args.chunk_kb,
+                metadata=args.metadata,
+                wipe_signatures=bool(args.wipe_signatures),
+                persist_mdadm_conf=not bool(args.no_persist_conf),
+                lvm_layout=lvm_layout,
+                lvm_vg_name=lvm_vg,
+                pool_name=args.pool_name,
+                pool_size=args.pool_size,
+                meta_size=args.meta_size,
+                lv_name=args.lv_name,
+                lv_size=args.lv_size,
+                filesystem=args.filesystem,
+                fs_label=args.fs_label,
+                init_game_dirs=bool(args.init_game_dirs),
+                run_as_user=paths.run_as_user,
+                save_env_paths=False,
+                env_file=paths.env_file,
+                dry_run=True,
             )
-            env_updated = True
-    except sm.StorageError as exc:
-        raise _wrap_storage_error(exc) from exc
-    finally:
-        if lock is not None:
-            lock.release()
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
+        if update_env:
+            env_keys = (
+                f"NAS_VG={lvm_vg}, NAS_THINPOOL_LV={args.pool_name}, NAS_MASTER_LV={args.lv_name}"
+                if lvm_layout == "thinpool_master"
+                else f"NAS_VG={lvm_vg}, NAS_MASTER_LV={args.lv_name}"
+            )
+            res["commands"] = [*res["commands"], f"# Save .env paths: {env_keys}"]
+        return {"ok": True, "env_updated": False, **res}
 
-    if dry_run and update_env:
-        env_keys = (
-            f"NAS_VG={lvm_vg}, NAS_THINPOOL_LV={args.pool_name}, NAS_MASTER_LV={args.lv_name}"
-            if lvm_layout == "thinpool_master"
-            else f"NAS_VG={lvm_vg}, NAS_MASTER_LV={args.lv_name}"
+    configured_lvs = _configured_game_lvs(paths)
+    touches_game = (
+        update_env
+        or (
+            lvm_vg == paths.vg
+            and (
+                (args.lv_name or "").strip() in configured_lvs
+                or (lvm_layout == "thinpool_master" and (args.pool_name or "").strip() in configured_lvs)
+            )
         )
-        res["commands"] = [*res["commands"], f"# Save .env paths: {env_keys}"]
+        or any(_device_touches_game_resources(paths, d) for d in [*devices, *spares])
+    )
+    env_updated = False
+    with _storage_mutation_locks(paths, require_updater_lock=touches_game):
+        if touches_game and lvm_vg and lvm_vg == paths.vg:
+            _maintenance_guard(paths, f"create MD RAID + VG {paths.vg}")
+        try:
+            res = sm.create_md_array(
+                args.name,
+                devices,
+                raid_level=args.raid_level,
+                spare_devices=spares,
+                chunk_kb=args.chunk_kb,
+                metadata=args.metadata,
+                wipe_signatures=bool(args.wipe_signatures),
+                persist_mdadm_conf=not bool(args.no_persist_conf),
+                lvm_layout=lvm_layout,
+                lvm_vg_name=lvm_vg,
+                pool_name=args.pool_name,
+                pool_size=args.pool_size,
+                meta_size=args.meta_size,
+                lv_name=args.lv_name,
+                lv_size=args.lv_size,
+                filesystem=args.filesystem,
+                fs_label=args.fs_label,
+                init_game_dirs=bool(args.init_game_dirs),
+                run_as_user=paths.run_as_user,
+                save_env_paths=False,
+                env_file=paths.env_file,
+                dry_run=False,
+            )
+            if update_env and paths.env_file is not None:
+                sm.save_storage_paths_config(
+                    paths.env_file,
+                    vg=lvm_vg,
+                    thinpool_lv=args.pool_name if lvm_layout == "thinpool_master" else None,
+                    master_lv=args.lv_name,
+                    owner_user=paths.run_as_user,
+                )
+                env_updated = True
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
 
     return {"ok": True, "env_updated": env_updated, **res}
 
@@ -5579,26 +5985,35 @@ def cmd_storage_md_manage(paths: ApiPaths, args: argparse.Namespace) -> dict[str
     if not dry_run:
         require_privileged(f"manage MD RAID array {args.device}")
 
-    lock: nc.ExclusiveLock | None = None
-    if not dry_run:
-        units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
-        _check_busy_or_raise(paths, units)
-        lock = _acquire_exclusive_lock_or_raise(paths)
+    if dry_run:
+        try:
+            res = sm.manage_md_array(
+                args.device,
+                action=args.action,
+                member_device=args.member,
+                raid_devices=args.raid_devices,
+                wipe_signatures=bool(args.wipe_signatures),
+                dry_run=True,
+            )
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
+        return {"ok": True, **res}
 
-    try:
-        res = sm.manage_md_array(
-            args.device,
-            action=args.action,
-            member_device=args.member,
-            raid_devices=args.raid_devices,
-            wipe_signatures=bool(args.wipe_signatures),
-            dry_run=dry_run,
-        )
-    except sm.StorageError as exc:
-        raise _wrap_storage_error(exc) from exc
-    finally:
-        if lock is not None:
-            lock.release()
+    touches_game = _md_touches_game_resources(paths, args.device) or (
+        bool(args.member) and _device_touches_game_resources(paths, args.member)
+    )
+    with _storage_mutation_locks(paths, require_updater_lock=touches_game):
+        try:
+            res = sm.manage_md_array(
+                args.device,
+                action=args.action,
+                member_device=args.member,
+                raid_devices=args.raid_devices,
+                wipe_signatures=bool(args.wipe_signatures),
+                dry_run=False,
+            )
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
 
     return {"ok": True, **res}
 
@@ -5616,14 +6031,13 @@ def cmd_storage_md_delete(paths: ApiPaths, args: argparse.Namespace) -> dict[str
     if not dry_run:
         require_privileged(f"delete MD RAID array {args.device}")
 
-    lock: nc.ExclusiveLock | None = None
+    storage_lock: nc.ExclusiveLock | None = None
+    updater_lock: nc.ExclusiveLock | None = None
     deprov_targets: list[str] = []
     deprov_backstores: list[str] = []
 
     if not dry_run:
-        units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
-        _check_busy_or_raise(paths, units)
-        lock = _acquire_exclusive_lock_or_raise(paths)
+        storage_lock = _acquire_storage_lock_or_raise(paths)
 
     removed_vg = ""
     try:
@@ -5638,6 +6052,10 @@ def cmd_storage_md_delete(paths: ApiPaths, args: argparse.Namespace) -> dict[str
             dry_run=True,
         )
         upper_vg = str(pre_res.get("removed_vg") or "")
+        if not dry_run and _md_touches_game_resources(paths, args.device, upper_vg):
+            units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+            _check_busy_or_raise(paths, units)
+            updater_lock = _acquire_exclusive_lock_or_raise(paths)
         if not dry_run and upper_vg and upper_vg == paths.vg:
             _maintenance_guard(paths, f"delete MD array {args.device} holding VG {upper_vg}")
             vm_state = nc.get_incus_vm_state(paths.vm_name, paths.run_as_user)
@@ -5669,8 +6087,10 @@ def cmd_storage_md_delete(paths: ApiPaths, args: argparse.Namespace) -> dict[str
     except nc.SafetyAbortError as exc:
         raise ApiError("SAFETY_ABORT", str(exc)) from exc
     finally:
-        if lock is not None:
-            lock.release()
+        if updater_lock is not None:
+            updater_lock.release()
+        if storage_lock is not None:
+            storage_lock.release()
 
     if dry_run and unexport_iscsi:
         res["commands"] = [
@@ -5697,13 +6117,12 @@ def cmd_storage_delete_ptable(paths: ApiPaths, args: argparse.Namespace) -> dict
     if not dry_run:
         require_privileged(f"delete partition table on {args.device}")
 
-    lock: nc.ExclusiveLock | None = None
+    storage_lock: nc.ExclusiveLock | None = None
+    updater_lock: nc.ExclusiveLock | None = None
     deprov_targets: list[str] = []
     deprov_backstores: list[str] = []
     if not dry_run:
-        units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
-        _check_busy_or_raise(paths, units)
-        lock = _acquire_exclusive_lock_or_raise(paths)
+        storage_lock = _acquire_storage_lock_or_raise(paths)
 
     try:
         pre_res = sm.delete_disk_partition_table(
@@ -5715,6 +6134,13 @@ def cmd_storage_delete_ptable(paths: ApiPaths, args: argparse.Namespace) -> dict
             dry_run=True,
         )
         affected_vgs = list(pre_res.get("removed_vgs") or [])
+        if not dry_run and (
+            _device_touches_game_resources(paths, args.device)
+            or any(_vg_touches_game_resources(paths, vgn) for vgn in affected_vgs)
+        ):
+            units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+            _check_busy_or_raise(paths, units)
+            updater_lock = _acquire_exclusive_lock_or_raise(paths)
         if not dry_run and paths.vg in affected_vgs:
             _maintenance_guard(paths, f"delete partition table on {args.device} holding VG {paths.vg}")
             vm_state = nc.get_incus_vm_state(paths.vm_name, paths.run_as_user)
@@ -5744,8 +6170,10 @@ def cmd_storage_delete_ptable(paths: ApiPaths, args: argparse.Namespace) -> dict
     except nc.SafetyAbortError as exc:
         raise ApiError("SAFETY_ABORT", str(exc)) from exc
     finally:
-        if lock is not None:
-            lock.release()
+        if updater_lock is not None:
+            updater_lock.release()
+        if storage_lock is not None:
+            storage_lock.release()
 
     if dry_run and unexport_iscsi and pre_res.get("removed_vgs"):
         res["commands"] = [
@@ -5861,10 +6289,9 @@ def cmd_storage_setup_mode(paths: ApiPaths, args: argparse.Namespace) -> dict[st
                 "detail": f"Dry-run preview to exit Setup Mode and restore {len(units_to_restore)} schedule/watcher unit(s).",
             }
 
-        lock = _acquire_exclusive_lock_or_raise(paths)
         restored: list[str] = []
         warnings: list[str] = []
-        try:
+        with _storage_mutation_locks(paths, require_updater_lock=True, units=units):
             if restore_arrays:
                 if shutil.which("mdadm"):
                     r_md = nc.run_capture(["mdadm", "--assemble", "--scan"], timeout=60)
@@ -5892,8 +6319,6 @@ def cmd_storage_setup_mode(paths: ApiPaths, args: argparse.Namespace) -> dict[st
                     warnings.append(f"Could not restore {unit_name}: {detail}")
 
             paths.setup_mode_state_file.unlink(missing_ok=True)
-        finally:
-            lock.release()
 
         next_state = _read_setup_mode_state(paths)
         return {
@@ -6053,155 +6478,154 @@ def cmd_storage_setup_mode(paths: ApiPaths, args: argparse.Namespace) -> dict[st
             ),
         }
 
-    lock = _acquire_exclusive_lock_or_raise(paths)
-    logger = _NullLogger(paths.log_dir)
-    stopped_units_actual: list[str] = list(prev_state.get("stopped_timers") or []) if prev_state.get("active") else []
-    unmounted_paths: list[str] = list(prev_state.get("unmounted_paths") or []) if prev_state.get("active") else []
-    unexposed_targets: list[str] = list(prev_state.get("unexposed_targets") or []) if prev_state.get("active") else []
-    deactivated_vgs: list[str] = list(prev_state.get("deactivated_vgs") or []) if prev_state.get("active") else []
-    stopped_mds: list[str] = list(prev_state.get("stopped_md_arrays") or []) if prev_state.get("active") else []
+    with _storage_mutation_locks(paths, require_updater_lock=True, units=units):
+        logger = _NullLogger(paths.log_dir)
+        stopped_units_actual: list[str] = list(prev_state.get("stopped_timers") or []) if prev_state.get("active") else []
+        unmounted_paths: list[str] = list(prev_state.get("unmounted_paths") or []) if prev_state.get("active") else []
+        unexposed_targets: list[str] = list(prev_state.get("unexposed_targets") or []) if prev_state.get("active") else []
+        deactivated_vgs: list[str] = list(prev_state.get("deactivated_vgs") or []) if prev_state.get("active") else []
+        stopped_mds: list[str] = list(prev_state.get("stopped_md_arrays") or []) if prev_state.get("active") else []
 
-    try:
-        # A. Stop & disable timers + watcher first so nothing re-triggers mid-teardown
-        for u_name, is_enabled, _is_running in units_to_stop:
-            u_cmd = ["systemctl", "disable", "--now", u_name] if is_enabled else ["systemctl", "stop", u_name]
-            r_u = nc.run_capture(u_cmd, timeout=30)
-            if r_u.returncode == 0:
-                if u_name != WATCHER_SERVICE_UNIT and u_name not in stopped_units_actual:
-                    stopped_units_actual.append(u_name)
-            else:
-                warnings.append(f"Failed to stop {u_name}: {(r_u.stderr or r_u.stdout).strip()}")
+        try:
+            # A. Stop & disable timers + watcher first so nothing re-triggers mid-teardown
+            for u_name, is_enabled, _is_running in units_to_stop:
+                u_cmd = ["systemctl", "disable", "--now", u_name] if is_enabled else ["systemctl", "stop", u_name]
+                r_u = nc.run_capture(u_cmd, timeout=30)
+                if r_u.returncode == 0:
+                    if u_name != WATCHER_SERVICE_UNIT and u_name not in stopped_units_actual:
+                        stopped_units_actual.append(u_name)
+                else:
+                    warnings.append(f"Failed to stop {u_name}: {(r_u.stderr or r_u.stdout).strip()}")
 
-        # B. Stop Updater VM if requested and still running
-        if vm_needs_stop and stop_vm:
-            vm_cmd, vm_env = nc.build_user_command(["incus", "stop", paths.vm_name], run_as_user=paths.run_as_user)
-            r_vm = nc.run_capture(vm_cmd, env=vm_env, timeout=120)
-            if r_vm.returncode != 0:
-                vm_force_cmd, vm_env = nc.build_user_command(["incus", "stop", "--force", paths.vm_name], run_as_user=paths.run_as_user)
-                r_vm_f = nc.run_capture(vm_force_cmd, env=vm_env, timeout=60)
-                if r_vm_f.returncode != 0:
-                    raise ApiError(
-                        "VM_ERROR",
-                        f"Unable to stop VM '{paths.vm_name}': {(r_vm_f.stderr or r_vm_f.stdout).strip()}",
-                    )
+            # B. Stop Updater VM if requested and still running
+            if vm_needs_stop and stop_vm:
+                vm_cmd, vm_env = nc.build_user_command(["incus", "stop", paths.vm_name], run_as_user=paths.run_as_user)
+                r_vm = nc.run_capture(vm_cmd, env=vm_env, timeout=120)
+                if r_vm.returncode != 0:
+                    vm_force_cmd, vm_env = nc.build_user_command(["incus", "stop", "--force", paths.vm_name], run_as_user=paths.run_as_user)
+                    r_vm_f = nc.run_capture(vm_force_cmd, env=vm_env, timeout=60)
+                    if r_vm_f.returncode != 0:
+                        raise ApiError(
+                            "VM_ERROR",
+                            f"Unable to stop VM '{paths.vm_name}': {(r_vm_f.stderr or r_vm_f.stdout).strip()}",
+                        )
 
-        # C. Unmount managed maintenance mounts WITHOUT restoring iSCSI exports
-        #    (Invoke _teardown_state directly since we already hold paths.lock_file.)
-        for mt in maint_targets:
-            try:
-                st = mm._load_state(mt, maint_cfg)
-                if st is not None:
-                    mm._teardown_state(mt, maint_cfg, st, logger, restore_exports=False)
-                    mp_str = str(st.get("mount_dir") or mm.target_mount_dir(mt, maint_cfg))
-                    if mp_str not in unmounted_paths:
-                        unmounted_paths.append(mp_str)
-            except Exception as exc:
-                warnings.append(f"Maintenance unmount {mt} failed: {exc}")
+            # C. Unmount managed maintenance mounts WITHOUT restoring iSCSI exports
+            #    (Invoke _teardown_state directly since we already hold paths.lock_file.)
+            for mt in maint_targets:
+                try:
+                    st = mm._load_state(mt, maint_cfg)
+                    if st is not None:
+                        mm._teardown_state(mt, maint_cfg, st, logger, restore_exports=False)
+                        mp_str = str(st.get("mount_dir") or mm.target_mount_dir(mt, maint_cfg))
+                        if mp_str not in unmounted_paths:
+                            unmounted_paths.append(mp_str)
+                except Exception as exc:
+                    warnings.append(f"Maintenance unmount {mt} failed: {exc}")
 
-        # D. Unexpose master (saving LIO backup) and clone iSCSI targets
-        if master_needs_unexpose:
-            serving_cfg = cs.ServingConfig(
-                vg=paths.vg,
-                master_lv=paths.master_lv,
-                clones=clones,
-                mount_dir=paths.mount_dir,
-                vm_name=paths.vm_name,
-                run_as_user=paths.run_as_user,
-            )
-            try:
-                u_res = cs.unexpose_master_lio(
-                    serving_cfg, logger, backup_file=paths.master_lio_backup
+            # D. Unexpose master (saving LIO backup) and clone iSCSI targets
+            if master_needs_unexpose:
+                serving_cfg = cs.ServingConfig(
+                    vg=paths.vg,
+                    master_lv=paths.master_lv,
+                    clones=clones,
+                    mount_dir=paths.mount_dir,
+                    vm_name=paths.vm_name,
+                    run_as_user=paths.run_as_user,
                 )
-                if u_res.get("changed") and paths.master_lv not in unexposed_targets:
-                    unexposed_targets.append(paths.master_lv)
-            except Exception as exc:
-                warnings.append(f"Master LIO unexpose: {exc}")
-
-        for c in clones_to_unexpose:
-            try:
-                dep = cs.deprovision_clone_target(
-                    paths.vg, c, logger, disconnect_clients=disconnect_clients
-                )
-                if (dep.get("removed_targets") or dep.get("removed_backstores")) and c not in unexposed_targets:
-                    unexposed_targets.append(c)
-            except Exception as exc:
-                warnings.append(f"Clone {c} unexpose: {exc}")
-
-        # E. Unmount all non-system host mounts (deepest first), tracking busy failures cleanly
-        busy_mount_devs: set[str] = set()
-        for m_entry in non_sys_mounts:
-            mp = m_entry["mountpoint"]
-            r_um = nc.run_capture(["umount", mp], timeout=60)
-            if r_um.returncode == 0:
-                if mp not in unmounted_paths:
-                    unmounted_paths.append(mp)
-            else:
-                detail = (r_um.stderr or r_um.stdout or f"exit {r_um.returncode}").strip()
-                if m_entry["is_incus_pool"] == "true":
-                    warnings.append(
-                        f"Mount {mp} (Incus storage pool) is still busy ({detail}); stop Incus pool consumers if you plan to wipe its array."
+                try:
+                    u_res = cs.unexpose_master_lio(
+                        serving_cfg, logger, backup_file=paths.master_lio_backup
                     )
-                else:
-                    warnings.append(f"Could not unmount {mp}: {detail}")
-                busy_mount_devs.add(m_entry["device"])
+                    if u_res.get("changed") and paths.master_lv not in unexposed_targets:
+                        unexposed_targets.append(paths.master_lv)
+                except Exception as exc:
+                    warnings.append(f"Master LIO unexpose: {exc}")
 
-        # Detach any leftover kpartx DM mappings on master/clones
-        for lv_name in (paths.master_lv, *clones):
-            uag.detach_kpartx_maps(f"/dev/{paths.vg}/{lv_name}")
-        nc.udev_settle()
+            for c in clones_to_unexpose:
+                try:
+                    dep = cs.deprovision_clone_target(
+                        paths.vg, c, logger, disconnect_clients=disconnect_clients
+                    )
+                    if (dep.get("removed_targets") or dep.get("removed_backstores")) and c not in unexposed_targets:
+                        unexposed_targets.append(c)
+                except Exception as exc:
+                    warnings.append(f"Clone {c} unexpose: {exc}")
 
-        # F. Optionally deactivate idle non-OS VGs and stop idle non-OS MD arrays
-        if release_arrays:
-            vg_by_name = {v["vg_name"]: v for v in (inv_for_release.get("vgs") or [])}
-            lvs_all = list(inv_for_release.get("lvs") or [])
-            for vgn in vgs_to_deactivate:
-                vg_still_busy = False
-                for lv in lvs_all:
-                    if lv.get("vg_name") == vgn:
-                        lv_ids = nc.clone_dev_identities(vgn, lv["lv_name"])
-                        if any(nc.canonical_dev_identities(bd) & lv_ids for bd in busy_mount_devs):
-                            vg_still_busy = True
-                            break
-                if vg_still_busy:
-                    warnings.append(f"Skipped deactivating VG {vgn} because a mount on it remained busy.")
-                    continue
-                r_vg = nc.run_capture(["vgchange", "-an", vgn], timeout=60)
-                if r_vg.returncode == 0:
-                    if vgn not in deactivated_vgs:
-                        deactivated_vgs.append(vgn)
+            # E. Unmount all non-system host mounts (deepest first), tracking busy failures cleanly
+            busy_mount_devs: set[str] = set()
+            for m_entry in non_sys_mounts:
+                mp = m_entry["mountpoint"]
+                r_um = nc.run_capture(["umount", mp], timeout=60)
+                if r_um.returncode == 0:
+                    if mp not in unmounted_paths:
+                        unmounted_paths.append(mp)
                 else:
-                    warnings.append(f"vgchange -an {vgn}: {(r_vg.stderr or r_vg.stdout).strip()}")
+                    detail = (r_um.stderr or r_um.stdout or f"exit {r_um.returncode}").strip()
+                    if m_entry["is_incus_pool"] == "true":
+                        warnings.append(
+                            f"Mount {mp} (Incus storage pool) is still busy ({detail}); stop Incus pool consumers if you plan to wipe its array."
+                        )
+                    else:
+                        warnings.append(f"Could not unmount {mp}: {detail}")
+                    busy_mount_devs.add(m_entry["device"])
 
-            for mdn in md_arrays_to_stop:
-                r_md = nc.run_capture(["mdadm", "--stop", mdn], timeout=60)
-                if r_md.returncode == 0:
-                    if mdn not in stopped_mds:
-                        stopped_mds.append(mdn)
-                else:
-                    warnings.append(f"mdadm --stop {mdn}: {(r_md.stderr or r_md.stdout).strip()}")
+            # Detach any leftover kpartx DM mappings on master/clones
+            for lv_name in (paths.master_lv, *clones):
+                uag.detach_kpartx_maps(f"/dev/{paths.vg}/{lv_name}")
             nc.udev_settle()
 
-        watcher_stopped_flag = bool(
-            (saved_units.get(WATCHER_SERVICE_UNIT) or {}).get("was_running")
-            or (saved_units.get(WATCHER_SERVICE_UNIT) or {}).get("was_enabled")
-            or watcher_to_stop
-        )
-        new_state = {
-            "active": True,
-            "entered_at_iso": datetime.now().astimezone().isoformat(timespec="seconds"),
-            "saved_units": saved_units,
-            "stopped_timers": stopped_units_actual,
-            "stopped_watcher": watcher_stopped_flag,
-            "unmounted_paths": unmounted_paths,
-            "unexposed_targets": unexposed_targets,
-            "deactivated_vgs": deactivated_vgs,
-            "stopped_md_arrays": stopped_mds,
-            "warnings": warnings,
-        }
-        _write_setup_mode_state(paths, new_state)
-    finally:
-        logger.close()
-        lock.release()
+            # F. Optionally deactivate idle non-OS VGs and stop idle non-OS MD arrays
+            if release_arrays:
+                vg_by_name = {v["vg_name"]: v for v in (inv_for_release.get("vgs") or [])}
+                lvs_all = list(inv_for_release.get("lvs") or [])
+                for vgn in vgs_to_deactivate:
+                    vg_still_busy = False
+                    for lv in lvs_all:
+                        if lv.get("vg_name") == vgn:
+                            lv_ids = nc.clone_dev_identities(vgn, lv["lv_name"])
+                            if any(nc.canonical_dev_identities(bd) & lv_ids for bd in busy_mount_devs):
+                                vg_still_busy = True
+                                break
+                    if vg_still_busy:
+                        warnings.append(f"Skipped deactivating VG {vgn} because a mount on it remained busy.")
+                        continue
+                    r_vg = nc.run_capture(["vgchange", "-an", vgn], timeout=60)
+                    if r_vg.returncode == 0:
+                        if vgn not in deactivated_vgs:
+                            deactivated_vgs.append(vgn)
+                    else:
+                        warnings.append(f"vgchange -an {vgn}: {(r_vg.stderr or r_vg.stdout).strip()}")
+
+                for mdn in md_arrays_to_stop:
+                    r_md = nc.run_capture(["mdadm", "--stop", mdn], timeout=60)
+                    if r_md.returncode == 0:
+                        if mdn not in stopped_mds:
+                            stopped_mds.append(mdn)
+                    else:
+                        warnings.append(f"mdadm --stop {mdn}: {(r_md.stderr or r_md.stdout).strip()}")
+                nc.udev_settle()
+
+            watcher_stopped_flag = bool(
+                (saved_units.get(WATCHER_SERVICE_UNIT) or {}).get("was_running")
+                or (saved_units.get(WATCHER_SERVICE_UNIT) or {}).get("was_enabled")
+                or watcher_to_stop
+            )
+            new_state = {
+                "active": True,
+                "entered_at_iso": datetime.now().astimezone().isoformat(timespec="seconds"),
+                "saved_units": saved_units,
+                "stopped_timers": stopped_units_actual,
+                "stopped_watcher": watcher_stopped_flag,
+                "unmounted_paths": unmounted_paths,
+                "unexposed_targets": unexposed_targets,
+                "deactivated_vgs": deactivated_vgs,
+                "stopped_md_arrays": stopped_mds,
+                "warnings": warnings,
+            }
+            _write_setup_mode_state(paths, new_state)
+        finally:
+            logger.close()
 
     return {
         "ok": True,

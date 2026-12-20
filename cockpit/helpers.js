@@ -2030,6 +2030,124 @@
         };
     }
 
+    function normalizePosixPath(raw) {
+        const trimmed = String(raw || "").trim();
+        if (!trimmed) {
+            return "";
+        }
+        const collapsed = trimmed.replace(/\/+/g, "/");
+        if (collapsed.length > 1 && collapsed.endsWith("/")) {
+            return collapsed.slice(0, -1);
+        }
+        return collapsed;
+    }
+
+    function pathsOverlapOrParent(pathA, pathB) {
+        const a = normalizePosixPath(pathA);
+        const b = normalizePosixPath(pathB);
+        if (!a || !b) {
+            return false;
+        }
+        if (a === b) {
+            return true;
+        }
+        if (a !== "/" && b.startsWith(`${a}/`)) {
+            return true;
+        }
+        if (b !== "/" && a.startsWith(`${b}/`)) {
+            return true;
+        }
+        return false;
+    }
+
+    function isStorageMountLockedByGameJob(mnt, cfgPaths) {
+        if (!mnt || typeof mnt !== "object") {
+            return false;
+        }
+        const cfg = cfgPaths && typeof cfgPaths === "object" ? cfgPaths : {};
+        if (mnt.is_master_mount || mnt.is_staging) {
+            return true;
+        }
+        return Boolean(
+            pathsOverlapOrParent(mnt.mountpoint, cfg.mount_dir) ||
+                pathsOverlapOrParent(mnt.mountpoint, cfg.steam_download_staging)
+        );
+    }
+
+    function isStorageLvLockedByGameJob(lv, cfgPaths, hostMounts) {
+        if (!lv || typeof lv !== "object") {
+            return false;
+        }
+        const cfg = cfgPaths && typeof cfgPaths === "object" ? cfgPaths : {};
+        const protectedSet = new Set(
+            [
+                cfg.master_lv,
+                cfg.thinpool_lv,
+                ...(Array.isArray(cfg.clones) ? cfg.clones : []),
+            ].filter(Boolean)
+        );
+        if (lv.vg_name && cfg.vg && lv.vg_name === cfg.vg && protectedSet.has(lv.lv_name)) {
+            return true;
+        }
+        for (const m of Array.isArray(hostMounts) ? hostMounts : []) {
+            if (
+                m &&
+                m.vg_name === lv.vg_name &&
+                m.lv_name === lv.lv_name &&
+                isStorageMountLockedByGameJob(m, cfg)
+            ) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function _mountsOverlapGamePaths(mountsList, cfgPaths) {
+        const cfg = cfgPaths && typeof cfgPaths === "object" ? cfgPaths : {};
+        for (const mp of Array.isArray(mountsList) ? mountsList : []) {
+            if (
+                pathsOverlapOrParent(mp, cfg.mount_dir) ||
+                pathsOverlapOrParent(mp, cfg.steam_download_staging)
+            ) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function isStorageDiskLockedByGameJob(disk, cfgPaths) {
+        if (!disk || typeof disk !== "object") {
+            return false;
+        }
+        const cfg = cfgPaths && typeof cfgPaths === "object" ? cfgPaths : {};
+        if (
+            cfg.vg &&
+            (disk.vg_name === cfg.vg || (Array.isArray(disk.vgs) && disk.vgs.includes(cfg.vg)))
+        ) {
+            return true;
+        }
+        if (_mountsOverlapGamePaths(disk.mounts, cfg)) {
+            return true;
+        }
+        for (const part of Array.isArray(disk.partitions) ? disk.partitions : []) {
+            if (part && _mountsOverlapGamePaths(part.mounts, cfg)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function isStorageMdLockedByGameJob(md, cfgPaths) {
+        if (!md || typeof md !== "object") {
+            return false;
+        }
+        const cfg = cfgPaths && typeof cfgPaths === "object" ? cfgPaths : {};
+        if (cfg.vg && md.vg_name === cfg.vg) {
+            return true;
+        }
+        return _mountsOverlapGamePaths(md.mounts, cfg);
+    }
+
     return {
         WATCHER_SLIDER_MIN_SEC,
         WATCHER_SLIDER_MAX_SEC,
@@ -2094,5 +2212,11 @@
         parseSizeInputToBytes,
         computeDiskPartitionPreview,
         computeNasSpacePlan,
+        normalizePosixPath,
+        pathsOverlapOrParent,
+        isStorageMountLockedByGameJob,
+        isStorageLvLockedByGameJob,
+        isStorageDiskLockedByGameJob,
+        isStorageMdLockedByGameJob,
     };
 }));

@@ -3196,6 +3196,134 @@ class TestCockpitApi(unittest.TestCase):
             self.assertEqual(p_clr["removed_count"], 3)
             self.assertEqual(p_clr["queue"]["pending_count"], 0)
 
+    def test_storage_targeted_locking_allows_non_conflicting_ops_while_game_job_runs(self) -> None:
+        dotenv_path = self.tmp_path / ".env"
+        dotenv_path.write_text(
+            "NAS_VG=vg_raid0\n"
+            "NAS_MASTER_LV=lv_game_master\n"
+            "NAS_THINPOOL_LV=thinpool_game\n"
+            "NAS_CLONES=lv_game_pc1\n"
+            f"NAS_MOUNT_DIR={self.paths.mount_dir}\n"
+            "STEAM_DOWNLOAD_STAGING=/mnt/media/hdd/steam-staging\n",
+            encoding="utf-8",
+        )
+        custom_paths = api.ApiPaths(
+            repo_dir=self.paths.repo_dir,
+            schedule_config=self.sched_cfg,
+            watcher_config=self.watch_cfg,
+            systemd_dir=self.systemd_dir,
+            lock_file=self.lock_file,
+            log_dir=self.log_dir,
+            vg="vg_raid0",
+            master_lv="lv_game_master",
+            thinpool_lv="thinpool_game",
+            vm_name="tiny10",
+            mount_dir=self.paths.mount_dir,
+            run_as_user="nasuser",
+            python_bin=sys.executable,
+            clone_state_dir=self.paths.clone_state_dir,
+            maintenance_state_dir=self.paths.maintenance_state_dir,
+            master_lio_backup=self.tmp_path / "master_lio_backup.json",
+            vm_status_log=self.paths.vm_status_log,
+            env_file=dotenv_path,
+            setup_mode_state_file=self.tmp_path / "setup_mode_state.json",
+        )
+
+        def fake_clone_ids(vg: str, lv: str) -> set[str]:
+            return {f"/dev/{vg}/{lv}", f"/dev/mapper/{vg}-{lv}"}
+
+        def fake_canon_ids(dev: str) -> set[str]:
+            return {dev}
+
+        fake_mounts = [
+            {"device": "/dev/vg_raid0/media", "mountpoint": "/mnt/media", "fstype": "ext4"},
+            {"device": "/dev/vg_other/archive", "mountpoint": "/mnt/archive", "fstype": "ext4"},
+        ]
+
+        updater_lock = nc.ExclusiveLock(self.lock_file)
+        self.assertTrue(updater_lock.acquire())
+        try:
+            with (
+                patch.object(api.ApiPaths, "from_env", return_value=custom_paths),
+                patch.object(api, "query_systemd_units", return_value={u: api._default_unit_dict(u) for u in api.ALL_STATUS_UNITS}),
+                patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+                patch.object(nc, "clone_dev_identities", side_effect=fake_clone_ids),
+                patch.object(nc, "canonical_dev_identities", side_effect=fake_canon_ids),
+                patch.object(api.sm, "parse_proc_mounts", return_value=fake_mounts),
+                patch.object(api.sm, "query_lvs", return_value=[]),
+                patch.object(api.sm, "query_pvs", return_value=[]),
+                patch.object(api.sm, "create_lvm_volume", return_value={"dry_run": False, "vg": "vg_raid0", "lv": "media", "commands": ["lvcreate ..."]}) as mock_lv_create,
+                patch.object(api.sm, "manage_volume_group", return_value={"dry_run": False, "vg": "vg_raid0", "commands": ["vgextend ..."]}) as mock_vg,
+                patch.object(api.sm, "add_disk_partition", return_value={"dry_run": False, "device": "/dev/sda", "commands": ["sfdisk ..."]}) as mock_part_add,
+                patch.object(api.sm, "partition_and_format_device", return_value={"dry_run": False, "device": "/dev/vg_raid0/media", "commands": ["mkfs.ext4 ..."]}) as mock_fmt,
+                patch.object(api.sm, "mount_host_filesystem", return_value={"dry_run": False, "mount_point": "/mnt/data", "commands": ["mount ..."]}) as mock_mnt,
+                patch.object(api.sm, "unmount_host_filesystem", return_value={"dry_run": False, "mount_point": "/mnt/archive", "commands": ["umount ..."]}) as mock_umnt,
+                patch.object(api.sm, "remove_lvm_volume", return_value={"dry_run": False, "vg": "vg_raid0", "lv": "media_scratch", "commands": ["lvremove ..."]}) as mock_lv_rm,
+                patch.object(api.sm, "remove_volume_group", return_value={"dry_run": False, "vg": "vg_other", "commands": ["vgremove ..."]}) as mock_vg_rm,
+                patch.object(api.sm, "attach_lvm_cache", return_value={"dry_run": False, "vg": "vg_raid0", "target_lv": "media_scratch", "commands": ["lvconvert ..."]}) as mock_cache,
+                patch.object(api.sm, "setup_raid_lvm_stack", return_value={"dry_run": False, "vg": "vg_raid0", "layout": "direct_lv", "pool_name": "", "lv_name": "media", "commands": ["lvcreate ..."]}) as mock_raid,
+            ):
+                # 1. Allowed non-conflicting operations succeed while updater lock is held
+                for argv in (
+                    ["storage-lv-create", "--vg", "vg_raid0", "--lv", "media", "--kind", "thick", "--size", "200G"],
+                    ["storage-lv-create", "--vg", "vg_raid0", "--lv", "media_thin", "--kind", "thin", "--thinpool", "thinpool_game", "--size", "200G"],
+                    ["storage-vg", "--action", "extend", "--vg", "vg_raid0", "--devices", "/dev/sdz"],
+                    ["storage-part-add", "--device", "/dev/sda", "--role", "lvm", "--size", "20G"],
+                    ["storage-partition-format", "--device", "/dev/vg_raid0/media_scratch", "--scheme", "raw-ext4"],
+                    ["storage-mount", "--device", "/dev/vg_raid0/media_scratch", "--mount-point", "/mnt/data"],
+                    ["storage-unmount", "--target", "/mnt/archive"],
+                    ["storage-lv-remove", "--vg", "vg_raid0", "--lv", "media_scratch"],
+                    ["storage-vg-remove", "--vg", "vg_other", "--force-remove-lvs"],
+                    ["storage-cache-attach", "--vg", "vg_raid0", "--target-lv", "media_scratch", "--fast-device", "/dev/nvme0n1p2"],
+                    ["storage-raid-setup", "--vg", "vg_raid0", "--use-existing-vg", "--layout", "direct_lv", "--lv-name", "media", "--lv-size", "200G"],
+                ):
+                    rc, payload = self._run_cli(["--cockpit", *argv])
+                    self.assertEqual(rc, 0, msg=f"Failed for {argv}: {payload}")
+                    self.assertTrue(payload["ok"], msg=f"Expected ok=True for {argv}: {payload}")
+
+                self.assertEqual(mock_lv_create.call_count, 2)
+                mock_vg.assert_called_once()
+                mock_part_add.assert_called_once()
+                mock_fmt.assert_called_once()
+                mock_mnt.assert_called_once()
+                mock_umnt.assert_called_once()
+                mock_lv_rm.assert_called_once()
+                mock_vg_rm.assert_called_once()
+                mock_cache.assert_called_once()
+                mock_raid.assert_called_once()
+
+                # 2. Conflicting operations touching game/staging/config resources still return LOCK_BUSY
+                for argv in (
+                    ["storage-lv-create", "--vg", "vg_raid0", "--lv", "lv_game_master", "--kind", "thick", "--size", "200G"],
+                    ["storage-lv-remove", "--vg", "vg_raid0", "--lv", "lv_game_master"],
+                    ["storage-vg-remove", "--vg", "vg_raid0"],
+                    ["storage-partition-format", "--device", "/dev/vg_raid0/lv_game_master", "--scheme", "gpt-ntfs"],
+                    ["storage-mount", "--device", "/dev/vg_raid0/media_scratch", "--mount-point", "/mnt/data", "--set-steam-staging"],
+                    ["storage-unmount", "--target", "/mnt/media"],
+                    ["storage-cache-attach", "--vg", "vg_raid0", "--target-lv", "thinpool_game", "--fast-device", "/dev/nvme0n1p2"],
+                    ["storage-raid-setup", "--vg", "vg_other", "--devices", "/dev/sdx,/dev/sdy", "--update-env-paths"],
+                    ["save-storage-paths", "--vg", "vg_raid0"],
+                    ["storage-setup-staging", "--source-kind", "existing_mount", "--existing-path", "/mnt/data"],
+                    ["storage-setup-mode", "--action", "enter"],
+                ):
+                    rc_busy, p_busy = self._run_cli(["--cockpit", *argv])
+                    self.assertEqual(rc_busy, 0, msg=f"CLI error for {argv}: {p_busy}")
+                    self.assertEqual(p_busy.get("code"), "LOCK_BUSY", msg=f"Expected LOCK_BUSY for {argv}: {p_busy}")
+
+                # 3. Concurrent storage lock returns STORAGE_LOCK_BUSY even for non-game LV create
+                storage_lock = nc.ExclusiveLock(nc.storage_lock_file_for_lock(self.lock_file))
+                self.assertTrue(storage_lock.acquire())
+                try:
+                    rc_slk, p_slk = self._run_cli(
+                        ["--cockpit", "storage-lv-create", "--vg", "vg_raid0", "--lv", "media", "--kind", "thick", "--size", "200G"]
+                    )
+                finally:
+                    storage_lock.release()
+                self.assertEqual(rc_slk, 0)
+                self.assertEqual(p_slk.get("code"), "STORAGE_LOCK_BUSY")
+        finally:
+            updater_lock.release()
+
 
 if __name__ == "__main__":
     unittest.main()

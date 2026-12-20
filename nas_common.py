@@ -52,6 +52,7 @@ DEFAULT_STEAM_SUBDIR = "SteamLibrary"
 DEFAULT_VM_NAME = "tiny10"
 DEFAULT_RUN_AS = ""
 DEFAULT_LOCK_FILE = "/run/lock/nas-game-updater.lock"
+DEFAULT_STORAGE_LOCK_FILE = "/run/lock/nas-game-updater.storage.lock"
 DEFAULT_PROGRESS_FILE = "/run/lock/nas-game-updater.progress.json"
 DEFAULT_INSTALL_QUEUE_FILE = "/run/lock/nas-game-updater.queue.json"
 MAX_QUEUE_HISTORY_ITEMS = 20
@@ -374,6 +375,18 @@ def install_queue_file_for_lock(lock_file: Path | str | None = None) -> Path:
     if env_override:
         return Path(env_override).expanduser()
     return Path(DEFAULT_INSTALL_QUEUE_FILE)
+
+
+def storage_lock_file_for_lock(lock_file: Path | str | None = None) -> Path:
+    """Return the storage-mutation lock path paired with `lock_file`."""
+    if lock_file is not None:
+        lock_path = Path(lock_file).expanduser()
+        if str(lock_path) != DEFAULT_LOCK_FILE:
+            return lock_path.parent / f"{lock_path.name}.storage.lock"
+    env_override = os.environ.get("NAS_STORAGE_LOCK_FILE", "").strip()
+    if env_override:
+        return Path(env_override).expanduser()
+    return Path(DEFAULT_STORAGE_LOCK_FILE)
 
 
 def install_queue_lock_for_path(queue_path: Path) -> Path:

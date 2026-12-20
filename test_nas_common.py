@@ -611,6 +611,17 @@ veth123: 1 1 0 0 0 0 0 0 1 1 0 0 0 0 0 0
             self.assertIsNone(prog["percent"])
             tracker.finish("completed", message="Done")
 
+            # storage_lock_file_for_lock handles custom, env override, and default lock paths
+            self.assertEqual(nc.storage_lock_file_for_lock(lock_path), tmp_path / "nas.lock.storage.lock")
+            override_lock = tmp_path / "custom_storage.lock"
+            with patch.dict(os.environ, {"NAS_STORAGE_LOCK_FILE": str(override_lock)}, clear=False):
+                self.assertEqual(nc.storage_lock_file_for_lock(nc.DEFAULT_LOCK_FILE), override_lock)
+                self.assertEqual(nc.storage_lock_file_for_lock(None), override_lock)
+            with patch.dict(os.environ, {"NAS_STORAGE_LOCK_FILE": ""}, clear=False):
+                self.assertEqual(
+                    nc.storage_lock_file_for_lock(None), Path(nc.DEFAULT_STORAGE_LOCK_FILE)
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

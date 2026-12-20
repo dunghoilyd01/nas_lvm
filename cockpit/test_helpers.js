@@ -734,3 +734,61 @@ test("buildInstallQueueModel, queued row classification, and mapGameActionToQueu
     );
     assert.throws(() => H.mapGameActionToQueueArgs(["force-update"]));
 });
+
+test("storage targeted lock classification helpers identify game vs independent resources", () => {
+    const cfgPaths = {
+        vg: "vg_raid0",
+        master_lv: "lv_game_master",
+        thinpool_lv: "thinpool_game",
+        clones: ["lv_game_pc1", "lv_game_pc2"],
+        mount_dir: "/mnt/game_master",
+        steam_download_staging: "/mnt/media/hdd/steam-staging",
+    };
+
+    assert.equal(H.pathsOverlapOrParent("/mnt/media", "/mnt/media/hdd/steam-staging"), true);
+    assert.equal(H.pathsOverlapOrParent("/mnt/media/hdd/steam-staging", "/mnt/media"), true);
+    assert.equal(H.pathsOverlapOrParent("/mnt/media2", "/mnt/media/hdd/steam-staging"), false);
+    assert.equal(H.pathsOverlapOrParent("/", "/mnt/media/hdd/steam-staging"), false);
+
+    assert.equal(
+        H.isStorageMountLockedByGameJob({ mountpoint: "/mnt/media", is_master_mount: false, is_staging: false }, cfgPaths),
+        true
+    );
+    assert.equal(
+        H.isStorageMountLockedByGameJob({ mountpoint: "/mnt/archive", is_master_mount: false, is_staging: false }, cfgPaths),
+        false
+    );
+
+    const hostMounts = [
+        { mountpoint: "/mnt/media", vg_name: "vg_raid0", lv_name: "media_mounted" },
+        { mountpoint: "/mnt/archive", vg_name: "vg_raid0", lv_name: "archive" },
+    ];
+    assert.equal(H.isStorageLvLockedByGameJob({ vg_name: "vg_raid0", lv_name: "media" }, cfgPaths, hostMounts), false);
+    assert.equal(H.isStorageLvLockedByGameJob({ vg_name: "vg_raid0", lv_name: "archive" }, cfgPaths, hostMounts), false);
+    assert.equal(H.isStorageLvLockedByGameJob({ vg_name: "vg_raid0", lv_name: "lv_game_master" }, cfgPaths, hostMounts), true);
+    assert.equal(H.isStorageLvLockedByGameJob({ vg_name: "vg_raid0", lv_name: "thinpool_game" }, cfgPaths, hostMounts), true);
+    assert.equal(H.isStorageLvLockedByGameJob({ vg_name: "vg_raid0", lv_name: "lv_game_pc1" }, cfgPaths, hostMounts), true);
+    assert.equal(H.isStorageLvLockedByGameJob({ vg_name: "vg_raid0", lv_name: "media_mounted" }, cfgPaths, hostMounts), true);
+
+    assert.equal(
+        H.isStorageDiskLockedByGameJob({ vg_name: "vg_raid0", vgs: ["vg_raid0"], mounts: [], partitions: [] }, cfgPaths),
+        true
+    );
+    assert.equal(
+        H.isStorageDiskLockedByGameJob(
+            { vg_name: "", vgs: [], mounts: [], partitions: [{ mounts: ["/mnt/media"] }] },
+            cfgPaths
+        ),
+        true
+    );
+    assert.equal(
+        H.isStorageDiskLockedByGameJob(
+            { vg_name: "vg_extra", vgs: ["vg_extra"], mounts: ["/mnt/archive"], partitions: [] },
+            cfgPaths
+        ),
+        false
+    );
+
+    assert.equal(H.isStorageMdLockedByGameJob({ vg_name: "vg_raid0", mounts: [] }, cfgPaths), true);
+    assert.equal(H.isStorageMdLockedByGameJob({ vg_name: "vg_media", mounts: [] }, cfgPaths), false);
+});
