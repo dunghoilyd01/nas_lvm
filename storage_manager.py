@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 """
-Disk, Partition, LVM RAID, LVM Cache & Mount-Point Management (`storage_manager.py`)
-====================================================================================
+Disk, Partition, MD RAID, LVM RAID, LVM Cache & Mount-Point Management (`storage_manager.py`)
+=============================================================================================
 Backend storage primitives used by the Cockpit Disk Management UI (`nas_cockpit_api.py`):
 
-  - Block device, partition, filesystem, and LVM (PV / VG / LV / RAID / Cache)
-    discovery via `lsblk`, `pvs`, `vgs`, `lvs`, and `/proc/mounts`.
+  - Block device, partition, MD RAID (`mdadm`), filesystem, and LVM (PV / VG / LV /
+    RAID / Cache) discovery via `lsblk`, `/proc/mdstat`, `mdadm`, `pvs`, `vgs`, `lvs`,
+    and `/proc/mounts`.
   - Strict safety checks preventing destructive operations on the OS/root/boot/swap
     disks, mounted filesystems, active device-mapper holders, or open LVs.
-  - GPT / MBR partitioning and formatting (`ext4`, `ntfs` quick-format with
-    Microsoft Basic Data GUID, including inside LVM thin LVs via `kpartx`).
+  - GPT / MBR partitioning, partition table deletion (including detaching RAID
+    members), and formatting (`ext4`, `ntfs` quick-format with Microsoft Basic Data
+    GUID, including inside LVM thin LVs via `kpartx`).
+  - Software `mdadm` (`mdraid`) RAID creation, management (spare/fail/remove/grow/scrub),
+    nested RAID (`md0` + `md1` -> `md2` or LVM VG), and safe removal.
   - LVM PV / VG creation & extension, LVM RAID (`linear`, `striped`, `raid0`,
     `raid0_meta`, `raid1`, `raid5`, `raid6`, `raid10`) thick LVs & RAID-backed
     Thin Pools, and Thin LVs.
@@ -142,6 +146,18 @@ SUPPORTED_RAID_TYPES: dict[str, dict[str, Any]] = {
     "raid6": {"min_pvs": 5, "label": "RAID 6 (dual parity, >= 5 PVs)"},
     "raid10": {"min_pvs": 4, "label": "RAID 10 (striped mirrors, >= 4 PVs)"},
 }
+
+SUPPORTED_MD_RAID_LEVELS: dict[str, dict[str, Any]] = {
+    "raid0": {"min_devices": 2, "label": "RAID 0 (mdadm striping, >= 2 devices)"},
+    "raid1": {"min_devices": 2, "label": "RAID 1 (mdadm mirroring, >= 2 devices)"},
+    "raid5": {"min_devices": 3, "label": "RAID 5 (mdadm single parity, >= 3 devices)"},
+    "raid6": {"min_devices": 4, "label": "RAID 6 (mdadm dual parity, >= 4 devices)"},
+    "raid10": {"min_devices": 4, "label": "RAID 10 (mdadm striped mirrors, >= 4 devices)"},
+}
+
+DEFAULT_MDADM_CONF = Path("/etc/mdadm/mdadm.conf")
+_MD_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+_MD_KNAME_RE = re.compile(r"^md\d+$")
 
 _LVM_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,126}$")
 _RESERVED_LVM_TOKENS = (
@@ -443,10 +459,12 @@ def detect_host_tools() -> dict[str, bool]:
         "lsblk",
         "blkid",
         "sfdisk",
+        "sgdisk",
         "wipefs",
         "partprobe",
         "partx",
         "kpartx",
+        "mdadm",
         "pvs",
         "vgs",
         "lvs",
@@ -489,8 +507,22 @@ def _extract_node_mounts(node: Mapping[str, Any]) -> list[str]:
     return mounts
 
 
+def _is_incus_pool_mount(mnt: str) -> bool:
+    cleaned = (mnt or "").strip()
+    if not cleaned:
+        return False
+    norm = os.path.normpath(cleaned)
+    for base in ("/var/lib/incus/storage-pools", "/var/snap/lxd/common/lxd/storage-pools"):
+        prefix = base + "/"
+        if norm.startswith(prefix) and len(norm) > len(prefix):
+            return True
+    return False
+
+
 def _is_protected_mount(mnt: str) -> bool:
     if not mnt:
+        return False
+    if _is_incus_pool_mount(mnt):
         return False
     if mnt in PROTECTED_SYSTEM_MOUNTS or mnt.startswith("[SWAP"):
         return True
@@ -844,6 +876,32 @@ def inspect_disk_segments(disk: Mapping[str, Any]) -> dict[str, Any]:
     ro = bool(disk.get("readonly"))
     partitions = [dict(p) for p in (disk.get("partitions") or []) if isinstance(p, Mapping)]
 
+    # Whole disks occupied by mdraid members, whole-disk PVs, or raw filesystems
+    # have no partition table and must NEVER advertise unallocated free space for adding partitions.
+    whole_disk_occupied = (
+        len(partitions) == 0
+        and not pttype
+        and (
+            bool(disk.get("in_use"))
+            or bool(disk.get("protected"))
+            or bool(disk.get("is_pv"))
+            or bool(disk.get("fstype"))
+            or bool(disk.get("md_array"))
+            or bool(disk.get("holders"))
+        )
+    )
+    if whole_disk_occupied:
+        return {
+            "pttype": "",
+            "sector_size": 512,
+            "total_bytes": total_bytes,
+            "allocated_bytes": 0,
+            "unallocated_bytes": 0,
+            "largest_free_bytes": 0,
+            "can_add_partition": False,
+            "segments": [],
+        }
+
     part_by_canon: dict[str, Mapping[str, Any]] = {}
     for part in partitions:
         for alias in nc.canonical_dev_identities(str(part.get("name") or "")):
@@ -1019,7 +1077,7 @@ def inspect_disk_segments(disk: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def query_block_devices(pvs: Sequence[Mapping[str, Any]] | None = None) -> list[dict[str, Any]]:
+def _query_lsblk_raw() -> list[dict[str, Any]]:
     if not shutil.which("lsblk"):
         return []
     res = nc.run_capture(
@@ -1044,6 +1102,17 @@ def query_block_devices(pvs: Sequence[Mapping[str, Any]] | None = None) -> list[
         return []
     raw_devs = parsed.get("blockdevices")
     if not isinstance(raw_devs, list):
+        return []
+    return [dict(item) for item in raw_devs if isinstance(item, Mapping)]
+
+
+def query_block_devices(
+    pvs: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    lsblk_nodes: Sequence[Mapping[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    raw_devs = list(lsblk_nodes) if lsblk_nodes is not None else _query_lsblk_raw()
+    if not raw_devs:
         return []
 
     pv_list = list(pvs) if pvs is not None else query_pvs()
@@ -1193,6 +1262,13 @@ def query_block_devices(pvs: Sequence[Mapping[str, Any]] | None = None) -> list[
             )
 
         disk_pv = disk_sub["pv"]
+        disk_holders = [
+            str(c.get("name") or "").strip()
+            for c in (raw_disk.get("children") or [])
+            if isinstance(c, Mapping)
+            and str(c.get("type") or "").strip().lower() != "part"
+            and c.get("name")
+        ]
         disk_entry: dict[str, Any] = {
             "name": dname,
             "kname": str(raw_disk.get("kname") or ""),
@@ -1209,6 +1285,7 @@ def query_block_devices(pvs: Sequence[Mapping[str, Any]] | None = None) -> list[
             "label": str(raw_disk.get("label") or "").strip(),
             "uuid": str(raw_disk.get("uuid") or "").strip(),
             "mounts": disk_sub["mounts"],
+            "holders": disk_holders,
             "is_pv": disk_pv is not None,
             "vg_name": str(disk_pv.get("vg_name") or "") if disk_pv else "",
             "vgs": disk_sub["vgs"],
@@ -1229,6 +1306,579 @@ def query_block_devices(pvs: Sequence[Mapping[str, Any]] | None = None) -> list[
         disks.append(disk_entry)
 
     return disks
+
+
+def parse_proc_mdstat(mdstat_path: Path = Path("/proc/mdstat")) -> dict[str, dict[str, Any]]:
+    """Parse `/proc/mdstat` into `{kname: {...}}` metadata."""
+    txt = nc.read_text_safe(mdstat_path)
+    if not txt:
+        return {}
+
+    arrays: dict[str, dict[str, Any]] = {}
+    current_kname: str | None = None
+    header_re = re.compile(r"^(md\S+)\s*:\s*(.+)$")
+    member_re = re.compile(r"^([A-Za-z0-9_.-]+)\[(\d+)\](?:\(([A-Z]+)\))?$")
+    blocks_re = re.compile(r"\b(\d+)\s+blocks\b")
+    super_re = re.compile(r"\bsuper\s+([0-9.]+)\b")
+    chunk_re = re.compile(r"\b(\d+)k\s+chunks?\b", re.IGNORECASE)
+    slot_re = re.compile(r"\[(\d+)/(\d+)\]\s+\[([U_]+)\]")
+    sync_re = re.compile(r"\b(recovery|resync|reshape|check)\s*=\s*([\d.]+)%", re.IGNORECASE)
+
+    for raw_line in txt.splitlines():
+        line = raw_line.rstrip("\r")
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("Personalities", "unused devices")):
+            current_kname = None
+            continue
+
+        hm = header_re.match(line)
+        if hm:
+            kname = hm.group(1).strip()
+            rest = hm.group(2).strip().split()
+            state_parts: list[str] = []
+            raid_level = ""
+            members: list[dict[str, Any]] = []
+            for idx, tok in enumerate(rest):
+                if idx == 0 and tok.lower() in {"active", "inactive"}:
+                    state_parts.append(tok.lower())
+                    continue
+                if tok.startswith("(") and tok.endswith(")"):
+                    state_parts.append(tok.strip("()").lower())
+                    continue
+                mm = member_re.match(tok)
+                if mm:
+                    dev_k = mm.group(1)
+                    flags = mm.group(3) or ""
+                    dev_path = dev_k if dev_k.startswith("/dev/") else f"/dev/{dev_k}"
+                    is_spare = "S" in flags
+                    is_faulty = "F" in flags
+                    m_state = "faulty" if is_faulty else ("spare" if is_spare else "active")
+                    members.append(
+                        {
+                            "device": dev_path,
+                            "slot": int(mm.group(2)),
+                            "state": m_state,
+                            "is_spare": is_spare,
+                            "is_faulty": is_faulty,
+                        }
+                    )
+                    continue
+                low = tok.lower()
+                if low in {"raid0", "raid1", "raid4", "raid5", "raid6", "raid10", "linear", "multipath"}:
+                    raid_level = low
+            entry: dict[str, Any] = {
+                "kname": kname,
+                "name": f"/dev/{kname}",
+                "state": ", ".join(state_parts) if state_parts else "active",
+                "raid_level": raid_level,
+                "members": members,
+                "size_bytes": 0,
+                "metadata": "",
+                "chunk_kb": None,
+                "raid_devices": None,
+                "active_devices": None,
+                "sync_action": "",
+                "sync_percent": None,
+            }
+            arrays[kname] = entry
+            current_kname = kname
+            continue
+
+        if current_kname and (raw_line.startswith((" ", "\t")) or not header_re.match(line)):
+            cur = arrays[current_kname]
+            bm = blocks_re.search(line)
+            if bm:
+                cur["size_bytes"] = int(bm.group(1)) * 1024
+            sm = super_re.search(line)
+            if sm:
+                cur["metadata"] = sm.group(1)
+            cm = chunk_re.search(line)
+            if cm:
+                cur["chunk_kb"] = int(cm.group(1))
+            slm = slot_re.search(line)
+            if slm:
+                cur["raid_devices"] = int(slm.group(1))
+                cur["active_devices"] = int(slm.group(2))
+                if "_" in slm.group(3) and "degraded" not in cur["state"]:
+                    cur["state"] = f"{cur['state']}, degraded"
+            sym = sync_re.search(line)
+            if sym:
+                cur["sync_action"] = sym.group(1).lower()
+                try:
+                    cur["sync_percent"] = float(sym.group(2))
+                except ValueError:
+                    pass
+
+    return arrays
+
+
+def parse_mdadm_detail(output: str) -> dict[str, Any]:
+    """Parse `mdadm --detail <dev>` text output cleanly."""
+    if not output or not output.strip():
+        return {}
+
+    info: dict[str, Any] = {"members": []}
+    in_table = False
+    member_row_re = re.compile(
+        r"^\s*\d+\s+\d+\s+\d+\s+(\d+|-)\s+(.+?)\s+(/dev/\S+)\s*$"
+    )
+    chunk_val_re = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kKmMgG])?(?:i?[bB])?\s*$")
+    pct_val_re = re.compile(r"([\d.]+)%")
+
+    for raw in output.splitlines():
+        line = raw.rstrip("\r")
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("Number") and "Major" in stripped and "RaidDevice" in stripped:
+            in_table = True
+            continue
+        if in_table:
+            rm = member_row_re.match(line)
+            if rm:
+                slot_raw = rm.group(1)
+                state_str = " ".join(rm.group(2).split()).lower()
+                dev_path = rm.group(3).strip()
+                is_spare = "spare" in state_str
+                is_faulty = "faulty" in state_str
+                info["members"].append(
+                    {
+                        "device": dev_path,
+                        "slot": int(slot_raw) if slot_raw.isdigit() else None,
+                        "state": state_str,
+                        "is_spare": is_spare,
+                        "is_faulty": is_faulty,
+                    }
+                )
+            continue
+
+        if ":" not in line:
+            continue
+        key, val = line.split(":", 1)
+        k_norm = key.strip().lower()
+        v_str = val.strip()
+        if k_norm == "version":
+            info["metadata"] = v_str
+        elif k_norm == "raid level":
+            info["raid_level"] = v_str.lower()
+        elif k_norm == "array size":
+            first_tok = (v_str.split() or [""])[0]
+            if first_tok.isdigit():
+                info["size_bytes"] = int(first_tok) * 1024
+        elif k_norm == "raid devices":
+            if v_str.isdigit():
+                info["raid_devices"] = int(v_str)
+        elif k_norm == "total devices":
+            if v_str.isdigit():
+                info["total_devices"] = int(v_str)
+        elif k_norm == "active devices":
+            if v_str.isdigit():
+                info["active_devices"] = int(v_str)
+        elif k_norm == "working devices":
+            if v_str.isdigit():
+                info["working_devices"] = int(v_str)
+        elif k_norm == "failed devices":
+            if v_str.isdigit():
+                info["failed_devices"] = int(v_str)
+        elif k_norm == "spare devices":
+            if v_str.isdigit():
+                info["spare_devices"] = int(v_str)
+        elif k_norm == "state":
+            info["state"] = " ".join(v_str.split()).lower()
+        elif k_norm == "chunk size":
+            cm = chunk_val_re.match(v_str)
+            if cm:
+                num = float(cm.group(1))
+                unit = (cm.group(2) or "k").lower()
+                kb = int(num * 1024) if unit == "m" else (int(num // 1024) if unit == "b" else int(num))
+                if kb > 0:
+                    info["chunk_kb"] = kb
+        elif k_norm == "uuid":
+            info["uuid"] = v_str
+        elif k_norm == "name":
+            # e.g. 'mulberry:0  (local to host mulberry)' -> strip parenthesized note
+            cleaned_name = re.sub(r"\s*\(.*?\)\s*$", "", v_str).strip()
+            info["array_name"] = cleaned_name
+        elif k_norm in {"rebuild status", "resync status", "check status", "reshape status"}:
+            info["sync_action"] = k_norm.split()[0]
+            pm = pct_val_re.search(v_str)
+            if pm:
+                try:
+                    info["sync_percent"] = float(pm.group(1))
+                except ValueError:
+                    pass
+
+    return info
+
+
+def _collect_md_subtree_info(node: Mapping[str, Any]) -> dict[str, Any]:
+    """Collect mounts, system mounts, and non-MD child holders under an `lsblk` MD node."""
+    mounts = _extract_node_mounts(node)
+    sys_mounts = [m for m in mounts if _is_protected_mount(m)]
+    holders: list[str] = []
+    outer_mds: list[str] = []
+
+    for child in node.get("children") or []:
+        if not isinstance(child, Mapping):
+            continue
+        cname = str(child.get("name") or "").strip()
+        ctype = str(child.get("type") or "").strip().lower()
+        ckname = str(child.get("kname") or "").strip()
+        if ctype.startswith("raid") or ctype == "md" or _MD_KNAME_RE.match(ckname):
+            if cname and cname not in outer_mds:
+                outer_mds.append(cname)
+            if cname and cname not in holders:
+                holders.append(cname)
+            continue
+        if cname and cname not in holders:
+            holders.append(cname)
+        sub = _collect_md_subtree_info(child)
+        for m in sub["mounts"]:
+            if m not in mounts:
+                mounts.append(m)
+        for sm in sub["system_mounts"]:
+            if sm not in sys_mounts:
+                sys_mounts.append(sm)
+
+    return {
+        "mounts": mounts,
+        "system_mounts": sys_mounts,
+        "holders": holders,
+        "outer_mds": outer_mds,
+    }
+
+
+def query_md_arrays(
+    pvs: Sequence[Mapping[str, Any]] | None = None,
+    disks: Sequence[Mapping[str, Any]] | None = None,
+    *,
+    lsblk_nodes: Sequence[Mapping[str, Any]] | None = None,
+    proc_mounts: Sequence[Mapping[str, str]] | None = None,
+    mdstat_path: Path = Path("/proc/mdstat"),
+) -> list[dict[str, Any]]:
+    """Discover software MD RAID (`mdadm`) arrays, including nested arrays and upper LVM VGs."""
+    raw_nodes = list(lsblk_nodes) if lsblk_nodes is not None else _query_lsblk_raw()
+    mdstat_map = parse_proc_mdstat(mdstat_path)
+    pv_list = list(pvs) if pvs is not None else query_pvs()
+    mounts = list(proc_mounts) if proc_mounts is not None else parse_proc_mounts()
+
+    pv_by_canon: dict[str, Mapping[str, Any]] = {}
+    for pv in pv_list:
+        for alias in nc.canonical_dev_identities(str(pv.get("pv_name") or "")):
+            pv_by_canon[alias] = pv
+
+    # Gather all kname -> fstype/child info from lsblk so mocked lsblk tests on live hosts stay isolated
+    lsblk_disk_by_kname: dict[str, Mapping[str, Any]] = {}
+    lsblk_md_by_kname: dict[str, dict[str, Any]] = {}
+
+    def _walk(node: Mapping[str, Any], parent_name: str = "") -> None:
+        n_name = str(node.get("name") or "").strip()
+        n_kname = str(node.get("kname") or "").strip() or (Path(n_name).name if n_name else "")
+        n_type = str(node.get("type") or "").strip().lower()
+        if n_kname and n_type in {"disk", "part"}:
+            lsblk_disk_by_kname[n_kname] = node
+        is_md = n_type.startswith("raid") or n_type == "md" or (
+            n_type != "part" and bool(n_kname) and _MD_KNAME_RE.match(n_kname)
+        )
+        if is_md and n_kname:
+            sub = _collect_md_subtree_info(node)
+            rec = lsblk_md_by_kname.setdefault(
+                n_kname,
+                {
+                    "kname": n_kname,
+                    "name": n_name or f"/dev/{n_kname}",
+                    "raid_level": n_type if n_type.startswith("raid") else "",
+                    "size_bytes": _parse_int_safe(node.get("size")) or 0,
+                    "fstype": str(node.get("fstype") or "").strip(),
+                    "label": str(node.get("label") or "").strip(),
+                    "uuid": str(node.get("uuid") or "").strip(),
+                    "parents": [],
+                    "holders": [],
+                    "outer_mds": [],
+                    "mounts": [],
+                    "system_mounts": [],
+                },
+            )
+            if not rec["size_bytes"] and _parse_int_safe(node.get("size")):
+                rec["size_bytes"] = _parse_int_safe(node.get("size")) or 0
+            if not rec["fstype"] and node.get("fstype"):
+                rec["fstype"] = str(node.get("fstype") or "").strip()
+            if parent_name and parent_name not in rec["parents"]:
+                rec["parents"].append(parent_name)
+            for h in sub["holders"]:
+                if h not in rec["holders"]:
+                    rec["holders"].append(h)
+            for om in sub["outer_mds"]:
+                if om not in rec["outer_mds"]:
+                    rec["outer_mds"].append(om)
+            for m in sub["mounts"]:
+                if m not in rec["mounts"]:
+                    rec["mounts"].append(m)
+            for sm in sub["system_mounts"]:
+                if sm not in rec["system_mounts"]:
+                    rec["system_mounts"].append(sm)
+
+        for child in node.get("children") or []:
+            if isinstance(child, Mapping):
+                _walk(child, parent_name=n_name)
+
+    for top in raw_nodes:
+        if isinstance(top, Mapping):
+            _walk(top)
+
+    # Determine which arrays from mdstat belong in this snapshot
+    explicit_mdstat = mdstat_path != Path("/proc/mdstat")
+    candidate_knames: list[str] = list(lsblk_md_by_kname.keys())
+    for kname, m_entry in mdstat_map.items():
+        if kname in lsblk_md_by_kname:
+            continue
+        include = explicit_mdstat or not raw_nodes
+        if not include:
+            for mem in m_entry.get("members") or []:
+                mk = Path(str(mem.get("device") or "")).name
+                disk_node = lsblk_disk_by_kname.get(mk)
+                if disk_node and str(disk_node.get("fstype") or "").strip() == "linux_raid_member":
+                    include = True
+                    break
+        if include:
+            candidate_knames.append(kname)
+
+    media_lookup: dict[str, str] = {}
+    for d in disks or ():
+        d_media = str(d.get("media") or "hdd")
+        for alias in nc.canonical_dev_identities(str(d.get("name") or "")):
+            media_lookup[alias] = d_media
+        for p in d.get("partitions") or ():
+            for alias in nc.canonical_dev_identities(str(p.get("name") or "")):
+                media_lookup[alias] = d_media
+
+    md_list: list[dict[str, Any]] = []
+    for kname in candidate_knames:
+        ls_info = lsblk_md_by_kname.get(kname, {})
+        ms_info = mdstat_map.get(kname, {})
+        dev_name = str(ls_info.get("name") or ms_info.get("name") or f"/dev/{kname}")
+        detail_info: dict[str, Any] = {}
+        if shutil.which("mdadm") and (dev_name in {ls_info.get("name"), ms_info.get("name")}):
+            res = nc.run_capture(["mdadm", "--detail", dev_name], timeout=15)
+            if res.returncode == 0 and res.stdout.strip():
+                detail_info = parse_mdadm_detail(res.stdout)
+
+        # Merge members preserving detail > mdstat > lsblk parent list
+        members_by_canon: dict[str, dict[str, Any]] = {}
+        ordered_members: list[dict[str, Any]] = []
+
+        def _merge_member(raw_m: Mapping[str, Any]) -> None:
+            m_dev = str(raw_m.get("device") or "").strip()
+            if not m_dev:
+                return
+            ids = nc.canonical_dev_identities(m_dev)
+            existing = next((members_by_canon[a] for a in ids if a in members_by_canon), None)
+            if existing is None:
+                item = {
+                    "device": m_dev,
+                    "slot": raw_m.get("slot"),
+                    "state": str(raw_m.get("state") or "active"),
+                    "is_spare": bool(raw_m.get("is_spare")),
+                    "is_faulty": bool(raw_m.get("is_faulty")),
+                }
+                for a in ids:
+                    members_by_canon[a] = item
+                ordered_members.append(item)
+            else:
+                if existing.get("slot") is None and raw_m.get("slot") is not None:
+                    existing["slot"] = raw_m.get("slot")
+                if raw_m.get("state") and existing.get("state") in {"", "active"}:
+                    existing["state"] = str(raw_m["state"])
+                existing["is_spare"] = existing["is_spare"] or bool(raw_m.get("is_spare"))
+                existing["is_faulty"] = existing["is_faulty"] or bool(raw_m.get("is_faulty"))
+
+        for m in detail_info.get("members") or []:
+            _merge_member(m)
+        for m in ms_info.get("members") or []:
+            _merge_member(m)
+        for pdev in ls_info.get("parents") or []:
+            _merge_member({"device": pdev, "state": "active"})
+
+        # Check PV membership on /dev/mdX and /dev/md/<name> aliases
+        md_ids = nc.canonical_dev_identities(dev_name)
+        arr_name = str(detail_info.get("array_name") or "").strip()
+        short_alias = arr_name.split(":")[-1].strip() if ":" in arr_name else arr_name
+        alias_paths: list[str] = []
+        if short_alias and _MD_NAME_RE.match(short_alias) and short_alias != kname:
+            alias_dev = f"/dev/md/{short_alias}"
+            alias_paths.append(alias_dev)
+            md_ids |= nc.canonical_dev_identities(alias_dev)
+
+        matched_pv = next((pv_by_canon[a] for a in md_ids if a in pv_by_canon), None)
+        is_pv = matched_pv is not None
+        vg_name = str(matched_pv.get("vg_name") or "").strip() if matched_pv else ""
+
+        md_mounts = list(ls_info.get("mounts") or [])
+        sys_mounts = list(ls_info.get("system_mounts") or [])
+        for pe in mounts:
+            pm_dev = str(pe.get("device") or "")
+            pm_mp = str(pe.get("mountpoint") or "")
+            if pm_dev.startswith("/dev/") and pm_mp and (nc.canonical_dev_identities(pm_dev) & md_ids):
+                if pm_mp not in md_mounts:
+                    md_mounts.append(pm_mp)
+                if _is_protected_mount(pm_mp) and pm_mp not in sys_mounts:
+                    sys_mounts.append(pm_mp)
+
+        raid_level = (
+            str(detail_info.get("raid_level") or ms_info.get("raid_level") or ls_info.get("raid_level") or "")
+            .strip()
+            .lower()
+        )
+        size_bytes = int(detail_info.get("size_bytes") or ls_info.get("size_bytes") or ms_info.get("size_bytes") or 0)
+        total_devs = detail_info.get("total_devices")
+        if total_devs is None:
+            total_devs = len(ordered_members)
+        raid_devs = detail_info.get("raid_devices") or ms_info.get("raid_devices") or total_devs
+        spare_devs = (
+            detail_info.get("spare_devices")
+            if detail_info.get("spare_devices") is not None
+            else sum(1 for m in ordered_members if m.get("is_spare"))
+        )
+        failed_devs = (
+            detail_info.get("failed_devices")
+            if detail_info.get("failed_devices") is not None
+            else sum(1 for m in ordered_members if m.get("is_faulty"))
+        )
+        active_devs = detail_info.get("active_devices")
+        if active_devs is None:
+            active_devs = ms_info.get("active_devices")
+        if active_devs is None:
+            active_devs = sum(1 for m in ordered_members if not m.get("is_spare") and not m.get("is_faulty"))
+
+        member_medias = {
+            media_lookup[a]
+            for m in ordered_members
+            for a in nc.canonical_dev_identities(m["device"])
+            if a in media_lookup
+        }
+        if len(member_medias) == 1:
+            md_media = next(iter(member_medias))
+        elif len(member_medias) > 1:
+            md_media = "mixed"
+        else:
+            md_media = "md"
+
+        md_list.append(
+            {
+                "name": dev_name,
+                "kname": kname,
+                "array_name": short_alias or kname,
+                "alias_paths": alias_paths,
+                "raid_level": raid_level or "md",
+                "state": str(detail_info.get("state") or ms_info.get("state") or "active"),
+                "size_bytes": size_bytes,
+                "chunk_kb": detail_info.get("chunk_kb") or ms_info.get("chunk_kb"),
+                "metadata": str(detail_info.get("metadata") or ms_info.get("metadata") or ""),
+                "uuid": str(detail_info.get("uuid") or ls_info.get("uuid") or ""),
+                "media": md_media,
+                "members": ordered_members,
+                "raid_devices": raid_devs,
+                "active_devices": active_devs,
+                "total_devices": total_devs,
+                "spare_devices": spare_devs,
+                "failed_devices": failed_devs,
+                "sync_action": str(detail_info.get("sync_action") or ms_info.get("sync_action") or ""),
+                "sync_percent": detail_info.get("sync_percent")
+                if detail_info.get("sync_percent") is not None
+                else ms_info.get("sync_percent"),
+                "is_pv": is_pv,
+                "vg_name": vg_name,
+                "fstype": str(ls_info.get("fstype") or ""),
+                "label": str(ls_info.get("label") or ""),
+                "mounts": md_mounts,
+                "system_mounts": sys_mounts,
+                "holders": list(ls_info.get("holders") or []),
+                "outer_mds": list(ls_info.get("outer_mds") or []),
+                "parent_md_array": "",
+                "is_nested_member": False,
+                "nested_member_arrays": [],
+                "has_nested_members": False,
+                "protected": False,
+                "in_use": False,
+                "reasons": [],
+                "can_delete": True,
+                "can_use_as_raid_member": True,
+                "can_pvcreate": True,
+            }
+        )
+
+    # Resolve nested MD array topology across discovered arrays
+    md_by_canon: dict[str, dict[str, Any]] = {}
+    for md in md_list:
+        for alias in nc.canonical_dev_identities(md["name"]):
+            md_by_canon[alias] = md
+        for ap in md.get("alias_paths") or []:
+            for alias in nc.canonical_dev_identities(ap):
+                md_by_canon[alias] = md
+
+    for md in md_list:
+        nested_kids: list[str] = []
+        for mem in md["members"]:
+            sub_md = next(
+                (md_by_canon[a] for a in nc.canonical_dev_identities(mem["device"]) if a in md_by_canon),
+                None,
+            )
+            if sub_md is not None and sub_md["name"] != md["name"]:
+                if sub_md["name"] not in nested_kids:
+                    nested_kids.append(sub_md["name"])
+                if not sub_md["parent_md_array"]:
+                    sub_md["parent_md_array"] = md["name"]
+                    sub_md["is_nested_member"] = True
+        md["nested_member_arrays"] = nested_kids
+        md["has_nested_members"] = bool(nested_kids)
+        if not md["media"] or md["media"] == "md":
+            sub_medias = {
+                md_by_canon[a]["media"]
+                for m in md["members"]
+                for a in nc.canonical_dev_identities(m["device"])
+                if a in md_by_canon and md_by_canon[a].get("media") not in {"", "md"}
+            }
+            if len(sub_medias) == 1:
+                md["media"] = next(iter(sub_medias))
+            elif len(sub_medias) > 1:
+                md["media"] = "mixed"
+
+        for om in md.get("outer_mds") or []:
+            om_md = next((md_by_canon[a] for a in nc.canonical_dev_identities(om) if a in md_by_canon), None)
+            target_parent = om_md["name"] if om_md else om
+            if not md["parent_md_array"]:
+                md["parent_md_array"] = target_parent
+                md["is_nested_member"] = True
+
+    # Populate usage reasons, protection, and capabilities after resolving nesting
+    for md in md_list:
+        reasons: list[str] = []
+        if md["system_mounts"]:
+            reasons.append(f"OS/system mount ({', '.join(md['system_mounts'])})")
+        other_mounts = [m for m in md["mounts"] if m not in md["system_mounts"]]
+        if other_mounts:
+            reasons.append(f"Mounted ({', '.join(other_mounts)})")
+        if md["vg_name"]:
+            reasons.append(f"In LVM VG ({md['vg_name']})")
+        elif md["is_pv"]:
+            reasons.append("Initialized as LVM PV")
+        if md["is_nested_member"] and md["parent_md_array"]:
+            reasons.append(f"Nested member of {md['parent_md_array']}")
+        non_md_holders = [
+            h for h in md.get("holders") or []
+            if not md["vg_name"] and h not in (md.get("outer_mds") or [])
+        ]
+        if non_md_holders and not reasons:
+            reasons.append(f"Has active holders ({', '.join(non_md_holders)})")
+
+        md["protected"] = bool(md["system_mounts"])
+        md["reasons"] = reasons
+        md["in_use"] = bool(reasons) or bool(md["is_pv"]) or bool(md["is_nested_member"]) or bool(md["holders"])
+        md["can_delete"] = not md["protected"] and not md["is_nested_member"]
+        md["can_use_as_raid_member"] = not md["protected"] and not md["in_use"]
+        md["can_pvcreate"] = not md["protected"] and not md["in_use"] and not md["is_pv"]
+
+    return md_list
 
 
 def parse_proc_mounts(proc_mounts_path: Path = Path("/proc/mounts")) -> list[dict[str, str]]:
@@ -1507,6 +2157,7 @@ def collect_host_data_mounts(
                 "is_windows_fs": fs_lower in CASE_INSENSITIVE_OR_WINDOWS_FS_TYPES,
                 "is_staging": bool(norm_staging and norm_mp == norm_staging),
                 "is_master_mount": bool(norm_master and norm_mp == norm_master),
+                "is_incus_pool": _is_incus_pool_mount(norm_mp),
             }
         )
     return out
@@ -1517,14 +2168,23 @@ def collect_storage_inventory(
     env_file: Path | None = None,
     watcher_config: Path | None = None,
     fstab_path: Path = Path("/etc/fstab"),
+    mdstat_path: Path = Path("/proc/mdstat"),
 ) -> dict[str, Any]:
-    """Return full block-device, LVM, cache, RAID, and configured path inventory."""
+    """Return full block-device, MD RAID, LVM, cache, RAID, and configured path inventory."""
     tools = detect_host_tools()
     pvs = query_pvs()
     vgs = query_vgs()
     lvs = query_lvs()
-    disks = query_block_devices(pvs=pvs)
+    raw_lsblk = _query_lsblk_raw()
+    disks = query_block_devices(pvs=pvs, lsblk_nodes=raw_lsblk)
     proc_mounts = parse_proc_mounts()
+    md_arrays = query_md_arrays(
+        pvs=pvs,
+        disks=disks,
+        lsblk_nodes=raw_lsblk,
+        proc_mounts=proc_mounts,
+        mdstat_path=mdstat_path,
+    )
 
     # Enrich LVs with active mountpoints & fstype from /proc/mounts
     for lv in lvs:
@@ -1544,7 +2204,7 @@ def collect_storage_inventory(
         lv["mountpoints"] = lv_mps
         lv["fstype"] = lv_fs
 
-    # Enrich PVs with media type (nvme/ssd/hdd) and model from lsblk
+    # Enrich PVs with media type (nvme/ssd/hdd/md) and model from lsblk & md_arrays
     media_by_canon: dict[str, tuple[str, str, bool]] = {}
     for d in disks:
         d_media = str(d.get("media") or "hdd")
@@ -1556,6 +2216,15 @@ def collect_storage_inventory(
             p_prot = bool(part.get("protected"))
             for alias in nc.canonical_dev_identities(part["name"]):
                 media_by_canon[alias] = (d_media, d_model, p_prot)
+    for md in md_arrays:
+        md_media = str(md.get("media") or "md")
+        md_label = f"MD {str(md.get('raid_level') or 'raid').upper()} ({len(md.get('members') or [])} dev)"
+        md_prot = bool(md.get("protected"))
+        for alias in nc.canonical_dev_identities(md["name"]):
+            media_by_canon[alias] = (md_media, md_label, md_prot)
+        for ap in md.get("alias_paths") or []:
+            for alias in nc.canonical_dev_identities(ap):
+                media_by_canon[alias] = (md_media, md_label, md_prot)
 
     # Summarize PV media breakdown & OS protection per VG
     pvs_by_vg: dict[str, list[dict[str, Any]]] = {}
@@ -1574,6 +2243,17 @@ def collect_storage_inventory(
         if pv.get("vg_name"):
             pvs_by_vg.setdefault(pv["vg_name"], []).append(pv)
 
+    vg_raid_lvs_map: dict[str, list[str]] = {}
+    vg_active_map: dict[str, bool] = {}
+    for lv in lvs:
+        vgn = str(lv.get("vg_name") or "")
+        if not vgn:
+            continue
+        if lv.get("is_active"):
+            vg_active_map[vgn] = True
+        if lv.get("raid_type"):
+            vg_raid_lvs_map.setdefault(vgn, []).append(f"{vgn}/{lv['lv_name']} ({lv['raid_type']})")
+
     vg_by_name: dict[str, dict[str, Any]] = {}
     for vg in vgs:
         vg_pvs = pvs_by_vg.get(vg["vg_name"], [])
@@ -1586,7 +2266,90 @@ def collect_storage_inventory(
         vg["system_mounts"] = mount_info["system_mounts"]
         vg["has_system_mounts"] = bool(mount_info["system_mounts"])
         vg["protected"] = bool(mount_info["system_mounts"])
+        vg["vg_active"] = bool(vg_active_map.get(vg["vg_name"], False))
         vg_by_name[vg["vg_name"]] = vg
+
+    # Propagate VG OS-protection onto MD arrays backing a protected VG, and enrich disks with MD/LVM RAID membership
+    md_member_lookup: dict[str, tuple[str, str]] = {}
+    for md in md_arrays:
+        vg_entry = vg_by_name.get(md["vg_name"]) if md.get("vg_name") else None
+        if vg_entry and vg_entry.get("protected"):
+            md["protected"] = True
+            msg = f"VG {md['vg_name']!r} holds OS/system mounts"
+            if msg not in md["reasons"]:
+                md["reasons"].append(msg)
+            md["can_delete"] = False
+            md["can_use_as_raid_member"] = False
+            md["can_pvcreate"] = False
+        for mem in md.get("members") or []:
+            m_dev = str(mem.get("device") or "")
+            m_state = str(mem.get("state") or "active")
+            if m_dev:
+                for alias in nc.canonical_dev_identities(m_dev):
+                    md_member_lookup[alias] = (md["name"], m_state)
+
+    for d in disks:
+        d_md_match = next(
+            (md_member_lookup[a] for a in nc.canonical_dev_identities(d["name"]) if a in md_member_lookup),
+            ("", ""),
+        )
+        d["md_array"] = d_md_match[0]
+        d["md_member_state"] = d_md_match[1]
+        d_raid_lvs: list[str] = []
+        for vgn in d.get("vgs") or []:
+            for rdesc in vg_raid_lvs_map.get(vgn, []):
+                if rdesc not in d_raid_lvs:
+                    d_raid_lvs.append(rdesc)
+        d["lvm_raid_lvs"] = d_raid_lvs
+        if d["md_array"] or str(d.get("fstype") or "").lower() == "linux_raid_member":
+            d["raid_member_kind"] = "mdraid"
+        elif d_raid_lvs:
+            d["raid_member_kind"] = "lvm_raid"
+        elif d.get("is_pv") or d.get("vgs"):
+            d["raid_member_kind"] = "lvm"
+        else:
+            d["raid_member_kind"] = ""
+        d["is_raid_member"] = bool(d["raid_member_kind"])
+
+        has_part_md = False
+        for part in d.get("partitions") or []:
+            p_md_match = next(
+                (md_member_lookup[a] for a in nc.canonical_dev_identities(part["name"]) if a in md_member_lookup),
+                ("", ""),
+            )
+            part["md_array"] = p_md_match[0]
+            part["md_member_state"] = p_md_match[1]
+            p_vgn = str(part.get("vg_name") or "")
+            part["lvm_raid_lvs"] = list(vg_raid_lvs_map.get(p_vgn, [])) if p_vgn else []
+            if part["md_array"] or str(part.get("fstype") or "").lower() == "linux_raid_member":
+                part["raid_member_kind"] = "mdraid"
+                has_part_md = True
+            elif part["lvm_raid_lvs"]:
+                part["raid_member_kind"] = "lvm_raid"
+            elif part.get("is_pv"):
+                part["raid_member_kind"] = "lvm"
+            else:
+                part["raid_member_kind"] = ""
+            part["is_raid_member"] = bool(part["raid_member_kind"])
+
+        if d["md_array"] and not d.get("partitions") and not d.get("pttype"):
+            d["can_add_partition"] = False
+            d["unallocated_bytes"] = 0
+            d["largest_free_bytes"] = 0
+        d["can_delete_ptable"] = (
+            not bool(d.get("protected"))
+            and not bool(d.get("readonly"))
+            and bool(
+                d.get("pttype")
+                or d.get("partitions")
+                or d.get("fstype")
+                or d.get("is_pv")
+                or d.get("vgs")
+                or d.get("md_array")
+                or has_part_md
+                or d.get("holders")
+            )
+        )
 
     for pv in pvs:
         pv_vg = str(pv.get("vg_name") or "").strip()
@@ -1673,7 +2436,11 @@ def collect_storage_inventory(
         "supported_raid_types": [
             {"type": k, **v} for k, v in SUPPORTED_RAID_TYPES.items()
         ],
+        "supported_md_raid_levels": [
+            {"type": k, **v} for k, v in SUPPORTED_MD_RAID_LEVELS.items()
+        ],
         "disks": disks,
+        "md_arrays": md_arrays,
         "pvs": pvs,
         "vgs": vgs,
         "lvs": lvs,
@@ -1706,15 +2473,27 @@ def collect_storage_inventory(
 # ---------------------------------------------------------------------------
 
 
+def _md_identities(md_entry: Mapping[str, Any]) -> set[str]:
+    ids = nc.canonical_dev_identities(str(md_entry.get("name") or ""))
+    for ap in md_entry.get("alias_paths") or []:
+        ids |= nc.canonical_dev_identities(str(ap))
+    arr_name = str(md_entry.get("array_name") or "").strip()
+    if arr_name and _MD_NAME_RE.match(arr_name):
+        ids |= nc.canonical_dev_identities(f"/dev/md/{arr_name}")
+    return ids
+
+
 def verify_device_safe_for_destructive_op(
     dev_path: str,
     *,
     allow_lvm_lv: bool = False,
+    allow_md_array: bool = False,
     disks: Sequence[Mapping[str, Any]] | None = None,
     lvs: Sequence[Mapping[str, Any]] | None = None,
+    md_arrays: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """
-    Confirm `dev_path` is NOT an OS/protected disk/partition, has NO active mounts,
+    Confirm `dev_path` is NOT an OS/protected disk/partition/MD-array, has NO active mounts,
     and is not open/held by active consumers before partitioning, wiping, or formatting.
     """
     cleaned = validate_dev_path(dev_path)
@@ -1779,11 +2558,86 @@ def verify_device_safe_for_destructive_op(
                     )
                 return {"kind": "lv", "device": lv["dev_path"], "info": dict(lv)}
 
+    if allow_md_array:
+        md_list = (
+            list(md_arrays)
+            if md_arrays is not None
+            else query_md_arrays(disks=disk_list)
+        )
+        for md in md_list:
+            if target_ids & _md_identities(md):
+                if md.get("protected"):
+                    raise StorageError(
+                        "PROTECTED_DEVICE",
+                        f"Refusing destructive operation on protected MD RAID array {md['name']}.",
+                        "; ".join(md.get("reasons") or []),
+                    )
+                if md.get("in_use"):
+                    raise StorageError(
+                        "DEVICE_BUSY",
+                        f"MD RAID array {md['name']} is currently in use.",
+                        "; ".join(md.get("reasons") or []),
+                    )
+                return {"kind": "md", "device": md["name"], "info": dict(md)}
+
     raise StorageError(
         "DEVICE_NOT_FOUND",
         f"Block device {cleaned} was not found among eligible physical disks/partitions"
+        + (", MD arrays" if allow_md_array else "")
         + (" or LVM logical volumes." if allow_lvm_lv else "."),
     )
+
+
+def _validate_no_overlapping_devices(
+    devices: Sequence[str],
+    disks: Sequence[Mapping[str, Any]],
+    md_arrays: Sequence[Mapping[str, Any]],
+) -> None:
+    """Reject duplicate, parent/child (disk + partition), or nested MD ancestor/descendant selections."""
+    disk_by_canon: dict[str, Mapping[str, Any]] = {}
+    for d in disks:
+        for alias in nc.canonical_dev_identities(str(d.get("name") or "")):
+            disk_by_canon[alias] = d
+
+    md_by_canon: dict[str, Mapping[str, Any]] = {}
+    for md in md_arrays:
+        for alias in _md_identities(md):
+            md_by_canon[alias] = md
+
+    def _footprint(dev: str, seen_mds: set[str] | None = None) -> set[str]:
+        ids = set(nc.canonical_dev_identities(dev))
+        d_entry = next((disk_by_canon[a] for a in ids if a in disk_by_canon), None)
+        if d_entry is not None:
+            out = set(ids)
+            for p in d_entry.get("partitions") or []:
+                out |= nc.canonical_dev_identities(str(p.get("name") or ""))
+            return out
+        md_entry = next((md_by_canon[a] for a in ids if a in md_by_canon), None)
+        if md_entry is not None:
+            visited = set(seen_mds or set())
+            md_name = str(md_entry.get("name") or dev)
+            if md_name in visited:
+                return set(ids) | _md_identities(md_entry)
+            visited.add(md_name)
+            out = set(ids) | _md_identities(md_entry)
+            for mem in md_entry.get("members") or []:
+                m_dev = str(mem.get("device") or "")
+                if m_dev:
+                    out |= _footprint(m_dev, visited)
+            return out
+        return ids
+
+    prior: list[tuple[str, set[str]]] = []
+    for raw in devices:
+        fp = _footprint(raw)
+        for prev_dev, prev_fp in prior:
+            if fp & prev_fp:
+                raise StorageError(
+                    "VALIDATION_ERROR",
+                    f"Conflicting or overlapping devices selected: {prev_dev} and {raw}.",
+                    "Do not combine a whole disk with its partitions, duplicate devices, or an MD array with its own members.",
+                )
+        prior.append((raw, fp))
 
 
 # ---------------------------------------------------------------------------
@@ -1856,6 +2710,7 @@ def partition_and_format_device(
     dry_run: bool = False,
     disks: Sequence[Mapping[str, Any]] | None = None,
     lvs: Sequence[Mapping[str, Any]] | None = None,
+    md_arrays: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """
     Create a partition scheme and/or format `device` safely.
@@ -1889,9 +2744,14 @@ def partition_and_format_device(
         )
 
     target = verify_device_safe_for_destructive_op(
-        device, allow_lvm_lv=True, disks=disks, lvs=lvs
+        device,
+        allow_lvm_lv=True,
+        allow_md_array=True,
+        disks=disks,
+        lvs=lvs,
+        md_arrays=md_arrays,
     )
-    kind = target["kind"]  # "disk" | "part" | "lv"
+    kind = target["kind"]  # "disk" | "part" | "lv" | "md"
     dev_path = target["device"]
     fs_label = validate_fs_label(label)
 
@@ -2661,8 +3521,9 @@ def manage_volume_group(
     disks: Sequence[Mapping[str, Any]] | None = None,
     pvs: Sequence[Mapping[str, Any]] | None = None,
     vgs: Sequence[Mapping[str, Any]] | None = None,
+    md_arrays: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Create a new LVM Volume Group or extend an existing VG with unused disks/partitions."""
+    """Create a new LVM Volume Group or extend an existing VG with unused disks, partitions, or MD arrays."""
     norm_vg = validate_lvm_name(vg_name, "Volume Group name")
     norm_action = (action or "").strip().lower()
     if norm_action not in {"create", "extend"}:
@@ -2676,7 +3537,7 @@ def manage_volume_group(
             seen.add(d)
             cleaned_devs.append(d)
     if not cleaned_devs:
-        raise StorageError("VALIDATION_ERROR", "Select at least one physical disk or partition.")
+        raise StorageError("VALIDATION_ERROR", "Select at least one physical disk, partition, or MD array.")
 
     vg_list = list(vgs) if vgs is not None else query_vgs()
     existing_vgs = {v["vg_name"] for v in vg_list}
@@ -2687,6 +3548,15 @@ def manage_volume_group(
 
     pv_list = list(pvs) if pvs is not None else query_pvs()
     disk_list = list(disks) if disks is not None else query_block_devices(pvs=pv_list)
+    need_md_query = md_arrays is None and (
+        disks is None or any(Path(d).name.startswith("md") or "/md/" in d for d in cleaned_devs)
+    )
+    md_list = (
+        list(md_arrays)
+        if md_arrays is not None
+        else (query_md_arrays(pvs=pv_list, disks=disk_list) if need_md_query else [])
+    )
+    _validate_no_overlapping_devices(cleaned_devs, disk_list, md_list)
 
     pv_by_canon: dict[str, Mapping[str, Any]] = {}
     for pv in pv_list:
@@ -2710,7 +3580,11 @@ def manage_volume_group(
                 )
         else:
             target = verify_device_safe_for_destructive_op(
-                dev, allow_lvm_lv=False, disks=disk_list
+                dev,
+                allow_lvm_lv=False,
+                allow_md_array=True,
+                disks=disk_list,
+                md_arrays=md_arrays,
             )
             child_parts = [
                 str(p["name"])
@@ -3752,6 +4626,7 @@ def setup_raid_lvm_stack(
     pvs: Sequence[Mapping[str, Any]] | None = None,
     vgs: Sequence[Mapping[str, Any]] | None = None,
     lvs: Sequence[Mapping[str, Any]] | None = None,
+    md_arrays: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """
     One-shot guided provisioning for an LVM RAID stack from physical disks or an existing VG:
@@ -3911,6 +4786,7 @@ def setup_raid_lvm_stack(
             disks=disk_list,
             pvs=pv_list,
             vgs=vg_list,
+            md_arrays=md_arrays,
         )
         commands.extend(vg_res["commands"])
         if dry_run:
@@ -4566,6 +5442,1290 @@ def detach_lvm_cache(
         "target_lv": norm_target,
         "commands": commands,
         "detail": f"Flushed and detached LVM cache from {norm_vg}/{norm_target}.",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Software MD RAID (`mdadm`) & Partition Table Deletion
+# ---------------------------------------------------------------------------
+
+
+def _atomic_write_text(path: Path, text: str, default_mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    mode = default_mode
+    if path.is_file():
+        try:
+            mode = os.stat(path).st_mode & 0o777
+        except OSError:
+            mode = default_mode
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fp:
+            tmp_path = Path(fp.name)
+            fp.write(text)
+            fp.flush()
+            os.fsync(fp.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def _validate_md_array_target(
+    raw: str,
+    existing_mds: Sequence[Mapping[str, Any]],
+) -> tuple[str, str, str]:
+    """Validate and normalize an MD array target name into `(md_dev, kname, md_name_flag)`."""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        raise StorageError("VALIDATION_ERROR", "MD RAID array name is required (e.g. md0 or games_raid).")
+    if any(ch in cleaned for ch in ("\n", "\r", "\x00", " ", "\t", '"', "'")) or ".." in Path(cleaned).parts:
+        raise StorageError("VALIDATION_ERROR", f"Invalid MD RAID array name: {raw!r}.")
+
+    if cleaned.startswith("/dev/md/"):
+        short = cleaned[len("/dev/md/"):]
+    elif cleaned.startswith("/dev/"):
+        short = cleaned[len("/dev/"):]
+    else:
+        short = cleaned
+    if "/" in short or not _MD_NAME_RE.match(short):
+        raise StorageError(
+            "VALIDATION_ERROR",
+            f"Invalid MD RAID array name {raw!r}.",
+            "Use e.g. 'md0', '/dev/md0', or an alphanumeric name like 'games_raid'.",
+        )
+
+    if _MD_KNAME_RE.match(short):
+        md_dev = f"/dev/{short}"
+        md_name_flag = ""
+    else:
+        md_dev = f"/dev/md/{short}"
+        md_name_flag = short
+
+    target_ids = nc.canonical_dev_identities(md_dev) | nc.canonical_dev_identities(f"/dev/md/{short}")
+    for md in existing_mds:
+        if target_ids & _md_identities(md):
+            raise StorageError(
+                "VALIDATION_ERROR",
+                f"MD RAID array {md_dev} already exists ({md.get('name')}).",
+            )
+    return md_dev, short, md_name_flag
+
+
+def _upsert_mdadm_conf_entry(
+    conf_path: Path,
+    array_line: str,
+    md_dev: str,
+    uuid: str = "",
+) -> None:
+    norm_line = (array_line or "").strip()
+    if not norm_line:
+        return
+    existing = conf_path.read_text(encoding="utf-8", errors="replace").splitlines() if conf_path.is_file() else []
+    dev_variants = {md_dev, os.path.normpath(md_dev)}
+    out: list[str] = []
+    replaced = False
+    for raw in existing:
+        stripped = raw.strip()
+        if stripped.startswith("ARRAY "):
+            cols = stripped.split()
+            line_dev = cols[1] if len(cols) >= 2 else ""
+            uuid_match = bool(uuid and f"UUID={uuid}" in stripped)
+            dev_match = line_dev in dev_variants
+            if uuid_match or dev_match:
+                if not replaced:
+                    out.append(norm_line)
+                    replaced = True
+                continue
+        out.append(raw.rstrip("\r"))
+    if not replaced:
+        out.append(norm_line)
+    _atomic_write_text(conf_path, "\n".join(out) + "\n", default_mode=0o644)
+
+
+def _remove_mdadm_conf_entry(
+    conf_path: Path,
+    md_dev: str,
+    *,
+    alias_paths: Sequence[str] = (),
+    uuid: str = "",
+) -> bool:
+    if not conf_path.is_file():
+        return False
+    existing = conf_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    dev_variants = {md_dev, *(alias_paths or ()), os.path.normpath(md_dev)}
+    out: list[str] = []
+    removed = False
+    for raw in existing:
+        stripped = raw.strip()
+        if stripped.startswith("ARRAY "):
+            cols = stripped.split()
+            line_dev = cols[1] if len(cols) >= 2 else ""
+            uuid_match = bool(uuid and f"UUID={uuid}" in stripped)
+            dev_match = line_dev in dev_variants
+            if uuid_match or dev_match:
+                removed = True
+                continue
+        out.append(raw.rstrip("\r"))
+    if not removed:
+        return False
+    _atomic_write_text(conf_path, ("\n".join(out) + "\n") if out else "", default_mode=0o644)
+    return True
+
+
+def _resolve_md_entry(
+    md_device: str,
+    md_arrays: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    cleaned = validate_dev_path(md_device, "MD RAID device")
+    target_ids = nc.canonical_dev_identities(cleaned)
+    for md in md_arrays:
+        if target_ids & _md_identities(md):
+            return dict(md)
+    raise StorageError("MD_NOT_FOUND", f"MD RAID array {cleaned} was not found.")
+
+
+def create_md_array(
+    array_name: str,
+    devices: Sequence[str],
+    *,
+    raid_level: str = "raid5",
+    spare_devices: Sequence[str] = (),
+    chunk_kb: int | None = None,
+    metadata: str = "1.2",
+    wipe_signatures: bool = False,
+    persist_mdadm_conf: bool = True,
+    lvm_layout: str = "none",
+    lvm_vg_name: str = "",
+    pool_name: str = "thinpool_game",
+    pool_size: str = "90%FREE",
+    meta_size: str = "1G",
+    lv_name: str = "lv_game_master",
+    lv_size: str = "2T",
+    filesystem: str = "gpt-ntfs",
+    fs_label: str = "Games",
+    init_game_dirs: bool = True,
+    run_as_user: str = "",
+    save_env_paths: bool = False,
+    env_file: Path | None = None,
+    fstab_path: Path = Path("/etc/fstab"),
+    mdadm_conf_path: Path = DEFAULT_MDADM_CONF,
+    dry_run: bool = False,
+    disks: Sequence[Mapping[str, Any]] | None = None,
+    pvs: Sequence[Mapping[str, Any]] | None = None,
+    vgs: Sequence[Mapping[str, Any]] | None = None,
+    lvs: Sequence[Mapping[str, Any]] | None = None,
+    md_arrays: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """
+    Create a software `mdadm` RAID array from physical disks, unused partitions, and/or
+    existing idle MD arrays (nested RAID), with optional upper LVM PV/VG/Thin Pool layering.
+    """
+    norm_level = (raid_level or "raid5").strip().lower()
+    if norm_level not in SUPPORTED_MD_RAID_LEVELS:
+        raise StorageError(
+            "VALIDATION_ERROR",
+            f"Unsupported mdadm RAID level {raid_level!r}. Valid: {', '.join(SUPPORTED_MD_RAID_LEVELS)}.",
+        )
+    norm_meta = (metadata or "1.2").strip()
+    if norm_meta not in {"1.2", "1.1", "1.0", "0.90"}:
+        raise StorageError(
+            "VALIDATION_ERROR",
+            f"Unsupported mdadm superblock metadata {metadata!r} (expected '1.2', '1.1', '1.0', or '0.90').",
+        )
+    if chunk_kb is not None:
+        if chunk_kb < 4 or chunk_kb > 4096 or (chunk_kb & (chunk_kb - 1)) != 0:
+            raise StorageError(
+                "VALIDATION_ERROR",
+                f"Chunk size must be a power of 2 between 4 and 4096 KiB (got {chunk_kb}).",
+            )
+
+    norm_upper = (lvm_layout or "none").strip().lower()
+    if norm_upper not in {"none", "pv_only", "vg_only", "thinpool_master", "direct_lv"}:
+        raise StorageError(
+            "VALIDATION_ERROR",
+            f"Unsupported upper LVM layout {lvm_layout!r}.",
+        )
+    if norm_upper in {"vg_only", "thinpool_master", "direct_lv"} and not (lvm_vg_name or "").strip():
+        raise StorageError(
+            "VALIDATION_ERROR",
+            f"Upper LVM layout {norm_upper!r} requires a Volume Group name.",
+        )
+
+    cleaned_active: list[str] = []
+    seen_all: set[str] = set()
+    for raw in devices:
+        d = validate_dev_path(raw)
+        if d not in seen_all:
+            seen_all.add(d)
+            cleaned_active.append(d)
+    cleaned_spares: list[str] = []
+    for raw in spare_devices or ():
+        d = validate_dev_path(raw)
+        if d not in seen_all:
+            seen_all.add(d)
+            cleaned_spares.append(d)
+
+    min_devs = int(SUPPORTED_MD_RAID_LEVELS[norm_level]["min_devices"])
+    if len(cleaned_active) < min_devs:
+        raise StorageError(
+            "VALIDATION_ERROR",
+            f"mdadm {norm_level.upper()} requires at least {min_devs} active device(s) ({len(cleaned_active)} selected).",
+        )
+    if cleaned_spares and norm_level == "raid0":
+        raise StorageError(
+            "VALIDATION_ERROR",
+            "RAID 0 does not support spare devices.",
+        )
+
+    pv_list = list(pvs) if pvs is not None else query_pvs()
+    vg_list = list(vgs) if vgs is not None else query_vgs()
+    lv_list = list(lvs) if lvs is not None else query_lvs()
+    disk_list = list(disks) if disks is not None else query_block_devices(pvs=pv_list)
+    md_list = (
+        list(md_arrays)
+        if md_arrays is not None
+        else query_md_arrays(pvs=pv_list, disks=disk_list)
+    )
+
+    md_dev, md_kname, md_name_flag = _validate_md_array_target(array_name, md_list)
+
+    all_selected = [*cleaned_active, *cleaned_spares]
+    resolved_targets: list[dict[str, Any]] = []
+    has_nested = False
+    for dev in all_selected:
+        t = verify_device_safe_for_destructive_op(
+            dev,
+            allow_lvm_lv=False,
+            allow_md_array=True,
+            disks=disk_list,
+            md_arrays=md_list,
+        )
+        if t["kind"] == "md":
+            has_nested = True
+        child_parts = [
+            str(p["name"])
+            for p in (t["info"].get("partitions") or [])
+            if t["kind"] == "disk" and p.get("name")
+        ]
+        if t["kind"] == "disk" and child_parts and not wipe_signatures:
+            raise StorageError(
+                "DEVICE_HAS_PARTITIONS",
+                f"Disk {dev} has existing partition(s) ({', '.join(child_parts)}); enable 'Wipe existing signatures' before mdadm --create, or select a specific partition.",
+            )
+        t["child_parts"] = child_parts
+        resolved_targets.append(t)
+
+    _validate_no_overlapping_devices(all_selected, disk_list, md_list)
+
+    commands: list[str] = []
+    if wipe_signatures:
+        for t in resolved_targets:
+            for cp in t["child_parts"]:
+                commands.append(format_cmd(["wipefs", "-a", cp]))
+            commands.append(format_cmd(["mdadm", "--zero-superblock", t["device"]]))
+            commands.append(format_cmd(["wipefs", "-a", t["device"]]))
+            if t["kind"] == "disk" and t["child_parts"] and (shutil.which("partprobe") or dry_run):
+                commands.append(format_cmd(["partprobe", t["device"]]))
+
+    md_cmd = [
+        "mdadm",
+        "--create",
+        md_dev,
+        f"--level={norm_level}",
+        f"--raid-devices={len(cleaned_active)}",
+    ]
+    if cleaned_spares:
+        md_cmd.append(f"--spare-devices={len(cleaned_spares)}")
+    md_cmd.extend([f"--metadata={norm_meta}"])
+    if chunk_kb is not None and norm_level != "raid1":
+        md_cmd.append(f"--chunk={chunk_kb}")
+    if md_name_flag:
+        md_cmd.append(f"--name={md_name_flag}")
+    md_cmd.extend(["--run", "--force", *all_selected])
+    commands.append(format_cmd(md_cmd))
+
+    if persist_mdadm_conf:
+        commands.append(
+            f"# Persist {format_cmd(['mdadm', '--detail', '--brief', md_dev])} in {mdadm_conf_path}"
+        )
+
+    # Preview/prepare upper LVM layer on top of the new MD array
+    synthetic_md = {
+        "name": md_dev,
+        "kname": md_kname,
+        "array_name": md_kname,
+        "alias_paths": [f"/dev/md/{md_kname}"] if not _MD_KNAME_RE.match(md_kname) else [],
+        "raid_level": norm_level,
+        "state": "active",
+        "size_bytes": 10**12,
+        "members": [{"device": d, "state": "active"} for d in cleaned_active],
+        "protected": False,
+        "in_use": False,
+        "reasons": [],
+        "partitions": [],
+    }
+    if norm_upper == "pv_only":
+        commands.append(format_cmd(["pvcreate", "-y", md_dev]))
+    elif norm_upper == "vg_only":
+        vg_pre = manage_volume_group(
+            lvm_vg_name,
+            [md_dev],
+            action="create",
+            wipe_signatures=False,
+            dry_run=True,
+            disks=disk_list,
+            pvs=pv_list,
+            vgs=vg_list,
+            md_arrays=[*md_list, synthetic_md],
+        )
+        commands.extend(vg_pre["commands"])
+    elif norm_upper in {"thinpool_master", "direct_lv"}:
+        stack_pre = setup_raid_lvm_stack(
+            lvm_vg_name,
+            use_existing_vg=False,
+            devices=[md_dev],
+            wipe_signatures=False,
+            raid_type="linear",
+            layout=norm_upper,
+            pool_name=pool_name,
+            pool_size=pool_size,
+            meta_size=meta_size,
+            lv_name=lv_name,
+            lv_size=lv_size,
+            filesystem=filesystem,
+            fs_label=fs_label,
+            init_game_dirs=init_game_dirs,
+            run_as_user=run_as_user,
+            save_env_paths=save_env_paths,
+            env_file=env_file,
+            fstab_path=fstab_path,
+            dry_run=True,
+            disks=disk_list,
+            pvs=pv_list,
+            vgs=vg_list,
+            lvs=lv_list,
+            md_arrays=[*md_list, synthetic_md],
+        )
+        commands.extend(stack_pre["commands"])
+
+    if dry_run:
+        return {
+            "dry_run": True,
+            "md_device": md_dev,
+            "raid_level": norm_level,
+            "devices": cleaned_active,
+            "spare_devices": cleaned_spares,
+            "nested": has_nested,
+            "lvm_layout": norm_upper,
+            "vg": lvm_vg_name if norm_upper in {"vg_only", "thinpool_master", "direct_lv"} else "",
+            "commands": commands,
+            "detail": (
+                f"Dry-run preview to create mdadm {norm_level.upper()} {md_dev} "
+                f"across {len(cleaned_active)} device(s)"
+                + (" (nested RAID)" if has_nested else "")
+                + (f" + LVM {norm_upper} ({lvm_vg_name})" if norm_upper not in {"none", "pv_only"} else "")
+                + "."
+            ),
+        }
+
+    _require_tool("mdadm", "mdadm")
+    if wipe_signatures and any(t["child_parts"] for t in resolved_targets):
+        _require_tool("wipefs", "util-linux")
+
+    if wipe_signatures:
+        for t in resolved_targets:
+            for cp in t["child_parts"]:
+                nc.run_capture(["wipefs", "-a", cp], timeout=30)
+            nc.run_capture(["mdadm", "--zero-superblock", t["device"]], timeout=30)
+            if shutil.which("wipefs"):
+                _run_checked(["wipefs", "-a", t["device"]], error_code="WIPEFS_FAILED")
+            if t["kind"] == "disk" and t["child_parts"] and shutil.which("partprobe"):
+                nc.run_capture(["partprobe", t["device"]], timeout=30)
+        nc.udev_settle()
+
+    _run_checked(md_cmd, timeout=180, error_code="MDADM_CREATE_FAILED")
+    nc.udev_settle()
+
+    md_uuid = ""
+    if persist_mdadm_conf:
+        brief_res = nc.run_capture(["mdadm", "--detail", "--brief", md_dev], timeout=15)
+        if brief_res.returncode == 0 and brief_res.stdout.strip():
+            first_line = next(
+                (ln.strip() for ln in brief_res.stdout.splitlines() if ln.strip().startswith("ARRAY ")),
+                "",
+            )
+            um = re.search(r"UUID=(\S+)", first_line)
+            if um:
+                md_uuid = um.group(1)
+            if first_line:
+                _upsert_mdadm_conf_entry(mdadm_conf_path, first_line, md_dev, uuid=md_uuid)
+
+    upper_result: dict[str, Any] | None = None
+    try:
+        if norm_upper == "pv_only":
+            _require_tool("pvcreate", "lvm2")
+            _run_checked(["pvcreate", "-y", md_dev], error_code="PVCREATE_FAILED")
+        elif norm_upper == "vg_only":
+            fresh_mds = query_md_arrays(pvs=query_pvs(), disks=disk_list)
+            upper_result = manage_volume_group(
+                lvm_vg_name,
+                [md_dev],
+                action="create",
+                wipe_signatures=False,
+                dry_run=False,
+                disks=disk_list,
+                md_arrays=fresh_mds or [synthetic_md],
+            )
+        elif norm_upper in {"thinpool_master", "direct_lv"}:
+            fresh_mds = query_md_arrays(pvs=query_pvs(), disks=disk_list)
+            upper_result = setup_raid_lvm_stack(
+                lvm_vg_name,
+                use_existing_vg=False,
+                devices=[md_dev],
+                wipe_signatures=False,
+                raid_type="linear",
+                layout=norm_upper,
+                pool_name=pool_name,
+                pool_size=pool_size,
+                meta_size=meta_size,
+                lv_name=lv_name,
+                lv_size=lv_size,
+                filesystem=filesystem,
+                fs_label=fs_label,
+                init_game_dirs=init_game_dirs,
+                run_as_user=run_as_user,
+                save_env_paths=save_env_paths,
+                env_file=env_file,
+                fstab_path=fstab_path,
+                dry_run=False,
+                disks=disk_list,
+                md_arrays=fresh_mds or [synthetic_md],
+            )
+    except BaseException:
+        # Roll back the newly created MD array if upper LVM provisioning fails before use
+        nc.run_capture(["mdadm", "--stop", md_dev], timeout=30)
+        for mem in all_selected:
+            nc.run_capture(["mdadm", "--zero-superblock", mem], timeout=30)
+        if persist_mdadm_conf:
+            _remove_mdadm_conf_entry(mdadm_conf_path, md_dev, uuid=md_uuid)
+        nc.udev_settle()
+        raise
+
+    return {
+        "dry_run": False,
+        "md_device": md_dev,
+        "raid_level": norm_level,
+        "devices": cleaned_active,
+        "spare_devices": cleaned_spares,
+        "nested": has_nested,
+        "lvm_layout": norm_upper,
+        "vg": lvm_vg_name if norm_upper in {"vg_only", "thinpool_master", "direct_lv"} else "",
+        "upper": upper_result,
+        "commands": commands,
+        "detail": (
+            f"Created mdadm {norm_level.upper()} {md_dev} from {len(cleaned_active)} device(s)"
+            + (" (nested RAID)" if has_nested else "")
+            + (f" and configured LVM {norm_upper} in VG {lvm_vg_name}" if upper_result else "")
+            + "."
+        ),
+    }
+
+
+def manage_md_array(
+    md_device: str,
+    *,
+    action: str,
+    member_device: str = "",
+    raid_devices: int | None = None,
+    wipe_signatures: bool = False,
+    mdadm_conf_path: Path = DEFAULT_MDADM_CONF,
+    dry_run: bool = False,
+    disks: Sequence[Mapping[str, Any]] | None = None,
+    md_arrays: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Edit an active `mdadm` array: add disk/spare, fail/remove member, grow, or scrub/check."""
+    norm_action = (action or "").strip().lower()
+    valid_actions = {"add_device", "fail_member", "remove_member", "grow", "scrub"}
+    if norm_action not in valid_actions:
+        raise StorageError(
+            "VALIDATION_ERROR",
+            f"Unsupported MD manage action {action!r}. Valid: {', '.join(sorted(valid_actions))}.",
+        )
+
+    disk_list = list(disks) if disks is not None else query_block_devices()
+    md_list = list(md_arrays) if md_arrays is not None else query_md_arrays(disks=disk_list)
+    md_entry = _resolve_md_entry(md_device, md_list)
+    md_dev = md_entry["name"]
+    kname = str(md_entry.get("kname") or Path(md_dev).name)
+    level = str(md_entry.get("raid_level") or "").lower()
+
+    if md_entry.get("protected") and norm_action in {"fail_member", "remove_member", "grow"}:
+        raise StorageError(
+            "PROTECTED_DEVICE",
+            f"Refusing {norm_action} on protected OS/system MD RAID array {md_dev}.",
+        )
+
+    commands: list[str] = []
+    if norm_action == "add_device":
+        if level == "raid0":
+            raise StorageError("VALIDATION_ERROR", "Cannot hot-add spares directly to RAID 0.")
+        mem_dev = validate_dev_path(member_device, "New member/spare device")
+        t = verify_device_safe_for_destructive_op(
+            mem_dev,
+            allow_lvm_lv=False,
+            allow_md_array=True,
+            disks=disk_list,
+            md_arrays=md_list,
+        )
+        child_parts = [
+            str(p["name"])
+            for p in (t["info"].get("partitions") or [])
+            if t["kind"] == "disk" and p.get("name")
+        ]
+        if t["kind"] == "disk" and child_parts and not wipe_signatures:
+            raise StorageError(
+                "DEVICE_HAS_PARTITIONS",
+                f"Disk {mem_dev} has partition(s) ({', '.join(child_parts)}); enable 'Wipe existing signatures' or pick a partition.",
+            )
+        _validate_no_overlapping_devices([md_dev, mem_dev], disk_list, md_list)
+        if wipe_signatures:
+            for cp in child_parts:
+                commands.append(format_cmd(["wipefs", "-a", cp]))
+            commands.append(format_cmd(["wipefs", "-a", mem_dev]))
+        add_cmd = ["mdadm", "--manage", md_dev, "--add", mem_dev]
+        commands.append(format_cmd(add_cmd))
+        if not dry_run:
+            _require_tool("mdadm", "mdadm")
+            if wipe_signatures and shutil.which("wipefs"):
+                for cp in child_parts:
+                    nc.run_capture(["wipefs", "-a", cp], timeout=30)
+                _run_checked(["wipefs", "-a", mem_dev], error_code="WIPEFS_FAILED")
+                if t["kind"] == "disk" and child_parts and shutil.which("partprobe"):
+                    nc.run_capture(["partprobe", mem_dev], timeout=30)
+                nc.udev_settle()
+            _run_checked(add_cmd, error_code="MDADM_MANAGE_FAILED")
+        return {
+            "dry_run": dry_run,
+            "md_device": md_dev,
+            "action": norm_action,
+            "member_device": mem_dev,
+            "commands": commands,
+            "detail": f"{'Dry-run preview to add' if dry_run else 'Added'} {mem_dev} to {md_dev}.",
+        }
+
+    if norm_action == "fail_member":
+        if level == "raid0":
+            raise StorageError("VALIDATION_ERROR", "RAID 0 arrays have no redundancy; stop/delete array instead of failing a member.")
+        mem_dev = validate_dev_path(member_device, "Member device")
+        mem_ids = nc.canonical_dev_identities(mem_dev)
+        matched_m = next(
+            (m for m in md_entry.get("members") or [] if mem_ids & nc.canonical_dev_identities(str(m.get("device") or ""))),
+            None,
+        )
+        if matched_m is None:
+            raise StorageError("VALIDATION_ERROR", f"{mem_dev} is not a member of {md_dev}.")
+        fail_cmd = ["mdadm", "--manage", md_dev, "--fail", matched_m["device"]]
+        commands.append(format_cmd(fail_cmd))
+        if not dry_run:
+            _require_tool("mdadm", "mdadm")
+            _run_checked(fail_cmd, error_code="MDADM_MANAGE_FAILED")
+        return {
+            "dry_run": dry_run,
+            "md_device": md_dev,
+            "action": norm_action,
+            "member_device": matched_m["device"],
+            "commands": commands,
+            "detail": f"{'Dry-run preview to mark' if dry_run else 'Marked'} {matched_m['device']} faulty in {md_dev}.",
+        }
+
+    if norm_action == "remove_member":
+        mem_dev = validate_dev_path(member_device, "Member device")
+        mem_ids = nc.canonical_dev_identities(mem_dev)
+        matched_m = next(
+            (m for m in md_entry.get("members") or [] if mem_ids & nc.canonical_dev_identities(str(m.get("device") or ""))),
+            None,
+        )
+        if matched_m is None:
+            raise StorageError("VALIDATION_ERROR", f"{mem_dev} is not a member of {md_dev}.")
+        if not matched_m.get("is_spare") and not matched_m.get("is_faulty"):
+            raise StorageError(
+                "DEVICE_BUSY",
+                f"Member {matched_m['device']} is still active in {md_dev}; fail it first before removing.",
+            )
+        rm_cmd = ["mdadm", "--manage", md_dev, "--remove", matched_m["device"]]
+        zero_cmd = ["mdadm", "--zero-superblock", matched_m["device"]]
+        commands.append(format_cmd(rm_cmd))
+        commands.append(format_cmd(zero_cmd))
+        if not dry_run:
+            _require_tool("mdadm", "mdadm")
+            _run_checked(rm_cmd, error_code="MDADM_MANAGE_FAILED")
+            nc.run_capture(zero_cmd, timeout=30)
+            nc.udev_settle()
+        return {
+            "dry_run": dry_run,
+            "md_device": md_dev,
+            "action": norm_action,
+            "member_device": matched_m["device"],
+            "commands": commands,
+            "detail": f"{'Dry-run preview to remove' if dry_run else 'Removed'} {matched_m['device']} from {md_dev}.",
+        }
+
+    if norm_action == "grow":
+        if level not in {"raid1", "raid5", "raid6", "raid10"}:
+            raise StorageError("VALIDATION_ERROR", f"Growing device count is not supported for {level or 'this array'} via UI.")
+        cur_count = int(md_entry.get("raid_devices") or md_entry.get("active_devices") or len(md_entry.get("members") or []))
+        if raid_devices is None or int(raid_devices) <= cur_count:
+            raise StorageError(
+                "VALIDATION_ERROR",
+                f"Target --raid-devices must be greater than current count ({cur_count}).",
+            )
+        avail_total = len(md_entry.get("members") or [])
+        if int(raid_devices) > avail_total:
+            raise StorageError(
+                "VALIDATION_ERROR",
+                f"Add spare member(s) first: {md_dev} currently has {avail_total} total device(s), cannot grow to {raid_devices}.",
+            )
+        grow_cmd = ["mdadm", "--grow", md_dev, f"--raid-devices={int(raid_devices)}"]
+        commands.append(format_cmd(grow_cmd))
+        if not dry_run:
+            _require_tool("mdadm", "mdadm")
+            _run_checked(grow_cmd, timeout=180, error_code="MDADM_GROW_FAILED")
+            brief_res = nc.run_capture(["mdadm", "--detail", "--brief", md_dev], timeout=15)
+            if brief_res.returncode == 0 and brief_res.stdout.strip() and mdadm_conf_path.parent.is_dir():
+                line = next((ln.strip() for ln in brief_res.stdout.splitlines() if ln.strip().startswith("ARRAY ")), "")
+                if line:
+                    _upsert_mdadm_conf_entry(mdadm_conf_path, line, md_dev, uuid=str(md_entry.get("uuid") or ""))
+        return {
+            "dry_run": dry_run,
+            "md_device": md_dev,
+            "action": norm_action,
+            "raid_devices": int(raid_devices),
+            "commands": commands,
+            "detail": f"{'Dry-run preview to grow' if dry_run else 'Started grow of'} {md_dev} to {int(raid_devices)} devices.",
+        }
+
+    # action == "scrub"
+    if level == "raid0":
+        raise StorageError("VALIDATION_ERROR", "RAID 0 has no parity/mirror redundancy to scrub/check.")
+    sync_path = Path(f"/sys/block/{kname}/md/sync_action")
+    commands.append(f"echo check > {sync_path}")
+    if not dry_run:
+        if not sync_path.is_file():
+            raise StorageError("VALIDATION_ERROR", f"Kernel md sync control {sync_path} was not found.")
+        sync_path.write_text("check\n", encoding="utf-8")
+    return {
+        "dry_run": dry_run,
+        "md_device": md_dev,
+        "action": norm_action,
+        "commands": commands,
+        "detail": f"{'Dry-run preview to start' if dry_run else 'Started'} parity/consistency scrub on {md_dev}.",
+    }
+
+
+def delete_md_array(
+    md_device: str,
+    *,
+    unmount_non_system: bool = False,
+    remove_upper_vg: bool = False,
+    force_remove_lvs: bool = False,
+    zero_superblocks: bool = True,
+    update_mdadm_conf: bool = True,
+    assume_unexported_for_dry_run: bool = False,
+    mdadm_conf_path: Path = DEFAULT_MDADM_CONF,
+    dry_run: bool = False,
+    disks: Sequence[Mapping[str, Any]] | None = None,
+    pvs: Sequence[Mapping[str, Any]] | None = None,
+    vgs: Sequence[Mapping[str, Any]] | None = None,
+    lvs: Sequence[Mapping[str, Any]] | None = None,
+    md_arrays: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """
+    Safely stop and remove a software `mdadm` RAID array, optionally tearing down its upper LVM VG,
+    unmounting non-system filesystems, zeroing member superblocks, and updating `mdadm.conf`.
+    """
+    pv_list = list(pvs) if pvs is not None else query_pvs()
+    vg_list = list(vgs) if vgs is not None else query_vgs()
+    lv_list = list(lvs) if lvs is not None else query_lvs()
+    disk_list = list(disks) if disks is not None else query_block_devices(pvs=pv_list)
+    md_list = (
+        list(md_arrays)
+        if md_arrays is not None
+        else query_md_arrays(pvs=pv_list, disks=disk_list)
+    )
+
+    md_entry = _resolve_md_entry(md_device, md_list)
+    md_dev = md_entry["name"]
+
+    if md_entry.get("protected"):
+        raise StorageError(
+            "PROTECTED_DEVICE",
+            f"Refusing to delete protected MD RAID array {md_dev}: contains OS/system mounts.",
+            "; ".join(md_entry.get("reasons") or []),
+        )
+    if md_entry.get("is_nested_member"):
+        parent_md = md_entry.get("parent_md_array") or "outer MD array"
+        raise StorageError(
+            "DEVICE_BUSY",
+            f"MD RAID array {md_dev} is a nested member of {parent_md}.",
+            f"Delete outer array {parent_md} first.",
+        )
+
+    md_ids = _md_identities(md_entry)
+    matched_pv = next(
+        (pv for pv in pv_list if nc.canonical_dev_identities(str(pv.get("pv_name") or "")) & md_ids),
+        None,
+    )
+    upper_vg = str(md_entry.get("vg_name") or (matched_pv.get("vg_name") if matched_pv else "") or "").strip()
+    is_pv = bool(md_entry.get("is_pv") or matched_pv is not None)
+
+    commands: list[str] = []
+    unmounted_by_vg: set[str] = set()
+    vg_preview: dict[str, Any] | None = None
+    if upper_vg:
+        if not remove_upper_vg:
+            raise StorageError(
+                "DEVICE_BUSY",
+                f"MD RAID array {md_dev} is an LVM PV in Volume Group {upper_vg!r}.",
+                "Enable 'Delete upper LVM VG' (or delete the VG first).",
+            )
+        vg_preview = remove_volume_group(
+            upper_vg,
+            force_remove_lvs=force_remove_lvs,
+            unmount_non_system=unmount_non_system,
+            wipe_pvs=True,
+            assume_unexported_for_dry_run=assume_unexported_for_dry_run,
+            dry_run=True,
+            disks=disk_list,
+            pvs=pv_list,
+            vgs=vg_list,
+            lvs=lv_list,
+        )
+        commands.extend(vg_preview["commands"])
+        for c in vg_preview["commands"]:
+            if c.startswith("umount "):
+                parts = shlex.split(c)
+                if len(parts) >= 2:
+                    unmounted_by_vg.add(os.path.normpath(parts[1]))
+    elif is_pv:
+        commands.append(format_cmd(["pvremove", "-y", md_dev]))
+
+    # Check direct non-VG mounts on md_dev or its child partitions
+    mounts = parse_proc_mounts()
+    direct_mounts: list[str] = []
+    seen_mps: set[str] = set(unmounted_by_vg)
+    for m_dev, m_mp in nc.find_mounted_children(md_dev):
+        norm_mp = os.path.normpath(m_mp) if m_mp else ""
+        if not norm_mp or norm_mp in seen_mps:
+            continue
+        if _is_protected_mount(m_mp):
+            raise StorageError(
+                "PROTECTED_DEVICE",
+                f"Refusing to delete {md_dev}: contains protected OS/system mount ({m_mp}).",
+            )
+        seen_mps.add(norm_mp)
+        direct_mounts.append(m_mp)
+    for entry in mounts:
+        m_dev = str(entry.get("device") or "")
+        m_mp = str(entry.get("mountpoint") or "")
+        norm_mp = os.path.normpath(m_mp) if m_mp else ""
+        if not m_dev.startswith("/dev/") or not norm_mp or norm_mp in seen_mps:
+            continue
+        if nc.canonical_dev_identities(m_dev) & md_ids:
+            if _is_protected_mount(m_mp):
+                raise StorageError(
+                    "PROTECTED_DEVICE",
+                    f"Refusing to delete {md_dev}: contains protected OS/system mount ({m_mp}).",
+                )
+            seen_mps.add(norm_mp)
+            direct_mounts.append(m_mp)
+    direct_mounts.sort(key=len, reverse=True)
+    if direct_mounts and not unmount_non_system:
+        raise StorageError(
+            "DEVICE_BUSY",
+            f"MD RAID array {md_dev} has mounted filesystem(s): {', '.join(direct_mounts)}.",
+            "Unmount filesystems first or enable unmount_non_system.",
+        )
+    for mp in direct_mounts:
+        commands.append(format_cmd(["umount", mp]))
+
+    commands.append(format_cmd(["mdadm", "--stop", md_dev]))
+    member_devs = [str(m.get("device") or "") for m in md_entry.get("members") or [] if m.get("device")]
+    if zero_superblocks:
+        for mem in member_devs:
+            commands.append(format_cmd(["mdadm", "--zero-superblock", mem]))
+            if shutil.which("wipefs") or dry_run:
+                commands.append(format_cmd(["wipefs", "-a", mem]))
+    if update_mdadm_conf:
+        commands.append(f"# Remove ARRAY entry for {md_dev} from {mdadm_conf_path}")
+
+    if dry_run:
+        return {
+            "dry_run": True,
+            "md_device": md_dev,
+            "removed_vg": upper_vg or None,
+            "unmounted": [*sorted(unmounted_by_vg), *direct_mounts],
+            "zeroed_members": member_devs if zero_superblocks else [],
+            "commands": commands,
+            "detail": (
+                f"Dry-run preview to stop & delete MD RAID array {md_dev}"
+                + (f" (and VG {upper_vg})" if upper_vg else "")
+                + "."
+            ),
+        }
+
+    _require_tool("mdadm", "mdadm")
+    if upper_vg:
+        remove_volume_group(
+            upper_vg,
+            force_remove_lvs=force_remove_lvs,
+            unmount_non_system=unmount_non_system,
+            wipe_pvs=True,
+            dry_run=False,
+            disks=disk_list,
+            pvs=pv_list,
+            vgs=vg_list,
+            lvs=lv_list,
+        )
+    elif is_pv:
+        _require_tool("pvremove", "lvm2")
+        _run_checked(["pvremove", "-y", md_dev], timeout=30, error_code="PVREMOVE_FAILED")
+
+    for mp in direct_mounts:
+        _require_tool("umount", "util-linux")
+        _run_checked(["umount", mp], timeout=60, error_code="UMOUNT_FAILED")
+
+    _run_checked(["mdadm", "--stop", md_dev], timeout=60, error_code="MDADM_STOP_FAILED")
+    nc.udev_settle()
+    if zero_superblocks:
+        for mem in member_devs:
+            nc.run_capture(["mdadm", "--zero-superblock", mem], timeout=30)
+            if shutil.which("wipefs"):
+                nc.run_capture(["wipefs", "-a", mem], timeout=30)
+    if update_mdadm_conf:
+        _remove_mdadm_conf_entry(
+            mdadm_conf_path,
+            md_dev,
+            alias_paths=md_entry.get("alias_paths") or (),
+            uuid=str(md_entry.get("uuid") or ""),
+        )
+    nc.udev_settle()
+    return {
+        "dry_run": False,
+        "md_device": md_dev,
+        "removed_vg": upper_vg or None,
+        "unmounted": [*sorted(unmounted_by_vg), *direct_mounts],
+        "zeroed_members": member_devs if zero_superblocks else [],
+        "commands": commands,
+        "detail": (
+            f"Stopped & deleted MD RAID array {md_dev}"
+            + (f" and removed VG {upper_vg}" if upper_vg else "")
+            + "."
+        ),
+    }
+
+
+def _can_hot_remove_md_member(md_entry: Mapping[str, Any], member_info: Mapping[str, Any]) -> bool:
+    if member_info.get("is_spare") or member_info.get("is_faulty"):
+        return True
+    level = str(md_entry.get("raid_level") or "").lower()
+    active_devs = int(md_entry.get("active_devices") or 0)
+    raid_devs = int(md_entry.get("raid_devices") or len(md_entry.get("members") or []))
+    if level == "raid1":
+        return active_devs >= 2
+    if level == "raid5":
+        return raid_devs >= 3 and active_devs >= raid_devs
+    if level == "raid6":
+        return raid_devs >= 4 and active_devs >= (raid_devs - 1)
+    if level == "raid10":
+        return raid_devs >= 4 and active_devs >= raid_devs
+    return False
+
+
+def delete_disk_partition_table(
+    device: str,
+    *,
+    detach_raid_member: bool = False,
+    force_stop_array: bool = False,
+    unmount_non_system: bool = False,
+    assume_unexported_for_dry_run: bool = False,
+    mdadm_conf_path: Path = DEFAULT_MDADM_CONF,
+    dry_run: bool = False,
+    disks: Sequence[Mapping[str, Any]] | None = None,
+    pvs: Sequence[Mapping[str, Any]] | None = None,
+    vgs: Sequence[Mapping[str, Any]] | None = None,
+    lvs: Sequence[Mapping[str, Any]] | None = None,
+    md_arrays: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """
+    Safely wipe all partitions, partition table (GPT/MBR), and RAID/LVM signatures on a
+    physical disk — including disks that are active `mdraid` or LVM RAID members —
+    while strictly protecting OS/system disks and protected mounts.
+    """
+    cleaned = validate_dev_path(device, "Whole disk device")
+    target_ids = nc.canonical_dev_identities(cleaned)
+
+    pv_list = list(pvs) if pvs is not None else query_pvs()
+    vg_list = list(vgs) if vgs is not None else query_vgs()
+    lv_list = list(lvs) if lvs is not None else query_lvs()
+    disk_list = list(disks) if disks is not None else query_block_devices(pvs=pv_list)
+    md_list = (
+        list(md_arrays)
+        if md_arrays is not None
+        else query_md_arrays(pvs=pv_list, disks=disk_list)
+    )
+
+    target_disk: Mapping[str, Any] | None = None
+    for d in disk_list:
+        if target_ids & nc.canonical_dev_identities(d["name"]):
+            target_disk = d
+            break
+        for p in d.get("partitions") or []:
+            if target_ids & nc.canonical_dev_identities(p["name"]):
+                raise StorageError(
+                    "VALIDATION_ERROR",
+                    f"{p['name']} is a partition, not a whole physical disk.",
+                    f"Use Delete Partition on {p['name']}, or Delete Partition Table on parent disk {d['name']}.",
+                )
+    if target_disk is None:
+        raise StorageError("DEVICE_NOT_FOUND", f"Physical disk {cleaned} was not found.")
+
+    disk_dev = str(target_disk["name"])
+    child_parts = [dict(p) for p in (target_disk.get("partitions") or []) if p.get("name")]
+
+    if target_disk.get("protected") or any(p.get("protected") for p in child_parts):
+        raise StorageError(
+            "PROTECTED_DEVICE",
+            f"Refusing to delete partition table on protected OS/system disk {disk_dev}.",
+            "; ".join(target_disk.get("reasons") or []),
+        )
+    if target_disk.get("readonly"):
+        raise StorageError("DEVICE_BUSY", f"Disk {disk_dev} is read-only.")
+
+    # Collect all canonical identities belonging to this disk or any of its partitions
+    disk_and_part_ids: set[str] = set(nc.canonical_dev_identities(disk_dev))
+    part_names: list[str] = []
+    for p in child_parts:
+        pn = str(p["name"])
+        part_names.append(pn)
+        disk_and_part_ids |= nc.canonical_dev_identities(pn)
+
+    commands: list[str] = []
+    detached_md_ops: list[dict[str, Any]] = []
+    stopped_md_names: list[str] = []
+    removed_vg_names: list[str] = []
+    planned_unmounted: set[str] = set()
+    zeroed_already: set[str] = set()
+
+    # 1. Inspect MD RAID memberships for the whole disk or any child partition
+    for md in md_list:
+        matched_members: list[Mapping[str, Any]] = [
+            m
+            for m in md.get("members") or []
+            if m.get("device") and (nc.canonical_dev_identities(str(m["device"])) & disk_and_part_ids)
+        ]
+        if not matched_members:
+            continue
+        if md.get("protected"):
+            raise StorageError(
+                "PROTECTED_DEVICE",
+                f"Refusing to detach {disk_dev} from protected MD RAID array {md['name']}.",
+            )
+        if not detach_raid_member:
+            raise StorageError(
+                "DEVICE_BUSY",
+                f"Disk {disk_dev} is a member of MD RAID array {md['name']} ({md.get('raid_level')}).",
+                "Enable 'Detach from RAID / LVM' to remove it cleanly.",
+            )
+
+        # Hot-remove only if a single member is in this array and redundancy survives, and user didn't force-stop
+        if len(matched_members) == 1 and not force_stop_array and _can_hot_remove_md_member(md, matched_members[0]):
+            mem = matched_members[0]
+            mem_dev = str(mem["device"])
+            need_fail = not bool(mem.get("is_spare") or mem.get("is_faulty"))
+            if need_fail:
+                commands.append(format_cmd(["mdadm", "--manage", md["name"], "--fail", mem_dev]))
+            commands.append(format_cmd(["mdadm", "--manage", md["name"], "--remove", mem_dev]))
+            commands.append(format_cmd(["mdadm", "--zero-superblock", mem_dev]))
+            zeroed_already |= nc.canonical_dev_identities(mem_dev)
+            detached_md_ops.append({"kind": "hot_remove", "md_device": md["name"], "member": mem_dev, "need_fail": need_fail})
+        else:
+            if not force_stop_array:
+                raise StorageError(
+                    "RAID_ARRAY_DESTRUCTIVE",
+                    f"Removing {disk_dev} from {md['name']} ({md.get('raid_level')}) cannot keep the array online.",
+                    "Enable 'Stop & delete parent RAID array / VG' to tear down the array first.",
+                )
+            md_pre = delete_md_array(
+                md["name"],
+                unmount_non_system=unmount_non_system,
+                remove_upper_vg=True,
+                force_remove_lvs=True,
+                zero_superblocks=True,
+                update_mdadm_conf=True,
+                assume_unexported_for_dry_run=assume_unexported_for_dry_run,
+                mdadm_conf_path=mdadm_conf_path,
+                dry_run=True,
+                disks=disk_list,
+                pvs=pv_list,
+                vgs=vg_list,
+                lvs=lv_list,
+                md_arrays=md_list,
+            )
+            commands.extend(md_pre["commands"])
+            stopped_md_names.append(md["name"])
+            if md_pre.get("removed_vg"):
+                removed_vg_names.append(str(md_pre["removed_vg"]))
+            for mp in md_pre.get("unmounted") or []:
+                planned_unmounted.add(os.path.normpath(mp))
+            for zm in md_pre.get("zeroed_members") or []:
+                zeroed_already |= nc.canonical_dev_identities(zm)
+            detached_md_ops.append({"kind": "stop_array", "md_device": md["name"]})
+
+    # 2. Inspect LVM PV / VG memberships on this disk or its partitions
+    lvm_ops: list[dict[str, Any]] = []
+    seen_pvs: set[str] = set()
+    for pv in pv_list:
+        pv_dev = str(pv.get("pv_name") or "")
+        if not pv_dev or pv_dev in seen_pvs:
+            continue
+        if not (nc.canonical_dev_identities(pv_dev) & disk_and_part_ids):
+            continue
+        seen_pvs.add(pv_dev)
+        pv_vg = str(pv.get("vg_name") or "").strip()
+        if pv_vg and pv_vg in removed_vg_names:
+            continue
+        if not detach_raid_member:
+            raise StorageError(
+                "DEVICE_BUSY",
+                f"Disk {disk_dev} contains LVM Physical Volume {pv_dev}"
+                + (f" in VG {pv_vg!r}" if pv_vg else "")
+                + ".",
+                "Enable 'Detach from RAID / LVM' to remove it cleanly.",
+            )
+        if pv_vg:
+            mount_info = _find_vg_mounts(pv_vg, lv_list, pv_list, disk_list)
+            if mount_info["system_mounts"]:
+                raise StorageError(
+                    "PROTECTED_DEVICE",
+                    f"Refusing to detach {disk_dev}: VG {pv_vg!r} contains OS/system mounts ({', '.join(mount_info['system_mounts'])}).",
+                )
+            vg_entry = next((v for v in vg_list if v["vg_name"] == pv_vg), None)
+            vg_pv_count = int(vg_entry.get("pv_count") or 0) if vg_entry else sum(1 for item in pv_list if item.get("vg_name") == pv_vg)
+            pv_used = int(pv.get("pv_used_bytes") or 0)
+            if pv_used == 0 and vg_pv_count > 1 and not force_stop_array:
+                commands.append(format_cmd(["vgreduce", pv_vg, pv_dev]))
+                commands.append(format_cmd(["pvremove", "-y", pv_dev]))
+                lvm_ops.append({"kind": "vgreduce", "vg": pv_vg, "pv_dev": pv_dev})
+            else:
+                if not force_stop_array:
+                    raise StorageError(
+                        "LVM_VG_DESTRUCTIVE",
+                        f"PV {pv_dev} holds active data or is the only PV in VG {pv_vg!r}.",
+                        "Enable 'Stop & delete parent RAID array / VG' to remove LVs and delete the VG first.",
+                    )
+                vg_pre = remove_volume_group(
+                    pv_vg,
+                    force_remove_lvs=True,
+                    unmount_non_system=unmount_non_system,
+                    wipe_pvs=True,
+                    assume_unexported_for_dry_run=assume_unexported_for_dry_run,
+                    dry_run=True,
+                    disks=disk_list,
+                    pvs=pv_list,
+                    vgs=vg_list,
+                    lvs=lv_list,
+                )
+                commands.extend(vg_pre["commands"])
+                for c in vg_pre["commands"]:
+                    if c.startswith("umount "):
+                        ps = shlex.split(c)
+                        if len(ps) >= 2:
+                            planned_unmounted.add(os.path.normpath(ps[1]))
+                removed_vg_names.append(pv_vg)
+                lvm_ops.append({"kind": "remove_vg", "vg": pv_vg})
+        else:
+            commands.append(format_cmd(["pvremove", "-y", pv_dev]))
+            lvm_ops.append({"kind": "pvremove", "pv_dev": pv_dev})
+
+    # 3. Inspect any remaining direct mounts on the disk or its partitions
+    proc_mounts = parse_proc_mounts()
+    direct_mounts: list[str] = []
+    seen_direct: set[str] = set(planned_unmounted)
+    for m_dev, m_mp in nc.find_mounted_children(disk_dev):
+        norm_mp = os.path.normpath(m_mp) if m_mp else ""
+        if not norm_mp or norm_mp in seen_direct:
+            continue
+        if _is_protected_mount(m_mp):
+            raise StorageError("PROTECTED_DEVICE", f"Refusing to wipe {disk_dev}: OS/system mount at {m_mp}.")
+        seen_direct.add(norm_mp)
+        direct_mounts.append(m_mp)
+    for entry in proc_mounts:
+        m_dev = str(entry.get("device") or "")
+        m_mp = str(entry.get("mountpoint") or "")
+        norm_mp = os.path.normpath(m_mp) if m_mp else ""
+        if not m_dev.startswith("/dev/") or not norm_mp or norm_mp in seen_direct:
+            continue
+        if nc.canonical_dev_identities(m_dev) & disk_and_part_ids:
+            if _is_protected_mount(m_mp):
+                raise StorageError("PROTECTED_DEVICE", f"Refusing to wipe {disk_dev}: OS/system mount at {m_mp}.")
+            seen_direct.add(norm_mp)
+            direct_mounts.append(m_mp)
+    for m_mp in target_disk.get("mounts") or []:
+        norm_mp = os.path.normpath(m_mp) if m_mp else ""
+        if not norm_mp or norm_mp in seen_direct:
+            continue
+        if _is_protected_mount(m_mp):
+            raise StorageError("PROTECTED_DEVICE", f"Refusing to wipe {disk_dev}: OS/system mount at {m_mp}.")
+        seen_direct.add(norm_mp)
+        direct_mounts.append(m_mp)
+
+    direct_mounts.sort(key=len, reverse=True)
+    if direct_mounts and not unmount_non_system:
+        raise StorageError(
+            "DEVICE_BUSY",
+            f"Disk {disk_dev} has mounted filesystem(s): {', '.join(direct_mounts)}.",
+            "Unmount filesystems first or enable unmount_non_system.",
+        )
+    for mp in direct_mounts:
+        commands.append(format_cmd(["umount", mp]))
+
+    # 4. Wipe partition superblocks, partition table, and notify kernel
+    for part in child_parts:
+        pn = str(part["name"])
+        if (
+            (str(part.get("fstype") or "").lower() == "linux_raid_member" or part.get("md_array"))
+            and not (nc.canonical_dev_identities(pn) & zeroed_already)
+        ):
+            commands.append(format_cmd(["mdadm", "--zero-superblock", pn]))
+        if shutil.which("wipefs") or dry_run:
+            commands.append(format_cmd(["wipefs", "-a", pn]))
+
+    if (
+        (str(target_disk.get("fstype") or "").lower() == "linux_raid_member" or target_disk.get("md_array"))
+        and not (nc.canonical_dev_identities(disk_dev) & zeroed_already)
+    ):
+        commands.append(format_cmd(["mdadm", "--zero-superblock", disk_dev]))
+    if shutil.which("wipefs") or dry_run:
+        commands.append(format_cmd(["wipefs", "-a", disk_dev]))
+    if shutil.which("sgdisk") or dry_run:
+        commands.append(format_cmd(["sgdisk", "--zap-all", disk_dev]))
+    notify_tool = "partprobe" if (shutil.which("partprobe") or not shutil.which("partx")) else "partx"
+    commands.append(
+        format_cmd(["partprobe", disk_dev] if notify_tool == "partprobe" else ["partx", "-u", disk_dev])
+    )
+
+    all_unmounted = [*sorted(planned_unmounted), *direct_mounts]
+    if dry_run:
+        return {
+            "dry_run": True,
+            "device": disk_dev,
+            "detached_md_arrays": [op["md_device"] for op in detached_md_ops],
+            "stopped_md_arrays": stopped_md_names,
+            "removed_vgs": removed_vg_names,
+            "unmounted": all_unmounted,
+            "commands": commands,
+            "detail": (
+                f"Dry-run preview to delete partition table & signatures on {disk_dev}"
+                + (f" (detaching {', '.join(stopped_md_names or [op['md_device'] for op in detached_md_ops])})" if detached_md_ops else "")
+                + "."
+            ),
+        }
+
+    # Execute steps in order
+    for op in detached_md_ops:
+        if op["kind"] == "hot_remove":
+            _require_tool("mdadm", "mdadm")
+            if op["need_fail"]:
+                _run_checked(["mdadm", "--manage", op["md_device"], "--fail", op["member"]], error_code="MDADM_MANAGE_FAILED")
+            _run_checked(["mdadm", "--manage", op["md_device"], "--remove", op["member"]], error_code="MDADM_MANAGE_FAILED")
+            nc.run_capture(["mdadm", "--zero-superblock", op["member"]], timeout=30)
+        else:
+            delete_md_array(
+                op["md_device"],
+                unmount_non_system=unmount_non_system,
+                remove_upper_vg=True,
+                force_remove_lvs=True,
+                zero_superblocks=True,
+                update_mdadm_conf=True,
+                mdadm_conf_path=mdadm_conf_path,
+                dry_run=False,
+                disks=disk_list,
+                pvs=pv_list,
+                vgs=vg_list,
+                lvs=lv_list,
+                md_arrays=md_list,
+            )
+
+    for lop in lvm_ops:
+        if lop["kind"] == "vgreduce":
+            _require_tool("vgreduce", "lvm2")
+            _require_tool("pvremove", "lvm2")
+            _run_checked(["vgreduce", lop["vg"], lop["pv_dev"]], timeout=30, error_code="VG_OP_FAILED")
+            _run_checked(["pvremove", "-y", lop["pv_dev"]], timeout=30, error_code="PVREMOVE_FAILED")
+        elif lop["kind"] == "pvremove":
+            _require_tool("pvremove", "lvm2")
+            _run_checked(["pvremove", "-y", lop["pv_dev"]], timeout=30, error_code="PVREMOVE_FAILED")
+        elif lop["kind"] == "remove_vg":
+            remove_volume_group(
+                lop["vg"],
+                force_remove_lvs=True,
+                unmount_non_system=unmount_non_system,
+                wipe_pvs=True,
+                dry_run=False,
+                disks=disk_list,
+                pvs=pv_list,
+                vgs=vg_list,
+                lvs=lv_list,
+            )
+
+    for mp in direct_mounts:
+        _require_tool("umount", "util-linux")
+        _run_checked(["umount", mp], timeout=60, error_code="UMOUNT_FAILED")
+
+    for part in child_parts:
+        pn = str(part["name"])
+        if not Path(pn).exists():
+            continue
+        if (
+            (str(part.get("fstype") or "").lower() == "linux_raid_member" or part.get("md_array"))
+            and not (nc.canonical_dev_identities(pn) & zeroed_already)
+            and shutil.which("mdadm")
+        ):
+            nc.run_capture(["mdadm", "--zero-superblock", pn], timeout=30)
+        if shutil.which("wipefs"):
+            nc.run_capture(["wipefs", "-a", pn], timeout=30)
+
+    if (
+        (str(target_disk.get("fstype") or "").lower() == "linux_raid_member" or target_disk.get("md_array"))
+        and not (nc.canonical_dev_identities(disk_dev) & zeroed_already)
+        and shutil.which("mdadm")
+    ):
+        nc.run_capture(["mdadm", "--zero-superblock", disk_dev], timeout=30)
+    if shutil.which("wipefs"):
+        _run_checked(["wipefs", "-a", disk_dev], error_code="WIPEFS_FAILED")
+    if shutil.which("sgdisk"):
+        nc.run_capture(["sgdisk", "--zap-all", disk_dev], timeout=30)
+    _notify_kernel_partition_table(disk_dev)
+
+    return {
+        "dry_run": False,
+        "device": disk_dev,
+        "detached_md_arrays": [op["md_device"] for op in detached_md_ops],
+        "stopped_md_arrays": stopped_md_names,
+        "removed_vgs": removed_vg_names,
+        "unmounted": all_unmounted,
+        "commands": commands,
+        "detail": f"Deleted partition table & RAID/FS signatures on {disk_dev}. Disk is now blank.",
     }
 
 

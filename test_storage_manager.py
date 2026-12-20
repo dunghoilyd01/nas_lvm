@@ -1180,6 +1180,437 @@ class TestStorageManager(unittest.TestCase):
                 self.assertFalse(um_res["dry_run"])
                 self.assertNotIn("/mnt/steam-staging", fstab.read_text(encoding="utf-8"))
 
+    def test_mulberry_md_member_no_false_free_space_and_incus_pool_mount(self) -> None:
+        # Mirrors real host 192.168.1.200: sda (OS + sda4 cache PV + 25.8G free), sdb..sde (active md0 -> vg_raid0 -> lv_media mounted at /mnt/media/hdd and /var/lib/incus/storage-pools/hdd-pool)
+        self.assertFalse(sm._is_protected_mount("/var/lib/incus/storage-pools/hdd-pool"))
+        self.assertFalse(sm._is_protected_mount("/var/snap/lxd/common/lxd/storage-pools/default"))
+        for os_mp in ("/", "/boot", "/boot/efi", "/var", "/var/log", "/var/lib/incus", "[SWAP]", "/snap/core/current"):
+            self.assertTrue(sm._is_protected_mount(os_mp), os_mp)
+
+        gib = 1024**3
+        mulberry_lsblk = json.dumps(
+            {
+                "blockdevices": [
+                    {
+                        "name": "/dev/sda",
+                        "kname": "sda",
+                        "type": "disk",
+                        "size": 233 * gib,
+                        "pttype": "gpt",
+                        "rota": False,
+                        "tran": "sata",
+                        "children": [
+                            {"name": "/dev/sda1", "kname": "sda1", "type": "part", "partn": 1, "size": 1 * gib, "fstype": "vfat", "mountpoints": ["/boot/efi"]},
+                            {"name": "/dev/sda2", "kname": "sda2", "type": "part", "partn": 2, "size": 70 * gib, "fstype": "ext4", "mountpoints": ["/"]},
+                            {"name": "/dev/sda3", "kname": "sda3", "type": "part", "partn": 3, "size": 16 * gib, "fstype": "swap", "mountpoints": ["[SWAP]"]},
+                            {
+                                "name": "/dev/sda4",
+                                "kname": "sda4",
+                                "type": "part",
+                                "partn": 4,
+                                "size": 120 * gib,
+                                "fstype": "LVM2_member",
+                                "children": [{"name": "/dev/mapper/vg_raid0-lv_ssd_cache_cvol", "kname": "dm-0", "type": "lvm", "size": 120 * gib, "mountpoints": []}],
+                            },
+                        ],
+                    },
+                    {
+                        "name": "/dev/sdb",
+                        "kname": "sdb",
+                        "type": "disk",
+                        "size": 466 * gib,
+                        "rota": True,
+                        "tran": "sata",
+                        "fstype": "linux_raid_member",
+                        "children": [
+                            {
+                                "name": "/dev/md0",
+                                "kname": "md0",
+                                "type": "raid0",
+                                "size": 2794 * gib,
+                                "fstype": "LVM2_member",
+                                "children": [
+                                    {
+                                        "name": "/dev/mapper/vg_raid0-lv_media",
+                                        "kname": "dm-1",
+                                        "type": "lvm",
+                                        "size": 994 * gib,
+                                        "fstype": "ext4",
+                                        "mountpoints": ["/var/lib/incus/storage-pools/hdd-pool", "/mnt/media/hdd"],
+                                    }
+                                ],
+                            }
+                        ],
+                    },
+                    {
+                        "name": "/dev/sdc",
+                        "kname": "sdc",
+                        "type": "disk",
+                        "size": 931 * gib,
+                        "rota": True,
+                        "tran": "sata",
+                        "fstype": "linux_raid_member",
+                        "children": [{"name": "/dev/md0", "kname": "md0", "type": "raid0", "size": 2794 * gib, "fstype": "LVM2_member"}],
+                    },
+                ]
+            }
+        )
+        pvs_json = json.dumps(
+            {
+                "report": [
+                    {
+                        "pv": [
+                            {"pv_name": "/dev/md0", "vg_name": "vg_raid0", "pv_size": str(2794 * gib), "pv_free": "0", "pv_used": str(2794 * gib), "dev_size": str(2794 * gib), "pv_attr": "a--"},
+                            {"pv_name": "/dev/sda4", "vg_name": "vg_raid0", "pv_size": str(120 * gib), "pv_free": "0", "pv_used": str(120 * gib), "dev_size": str(120 * gib), "pv_attr": "a--"},
+                        ]
+                    }
+                ]
+            }
+        )
+        vgs_json = json.dumps({"report": [{"vg": [{"vg_name": "vg_raid0", "vg_size": str(2914 * gib), "vg_free": "0", "pv_count": "2", "lv_count": "2", "snap_count": "0", "vg_attr": "wz--n-", "vg_extent_size": "4194304"}]}]})
+        lvs_json = json.dumps(
+            {
+                "report": [
+                    {
+                        "lv": [
+                            {"lv_name": "lv_media", "vg_name": "vg_raid0", "lv_size": str(994 * gib), "lv_attr": "-wi-ao----", "segtype": "linear"},
+                        ]
+                    }
+                ]
+            }
+        )
+        mdstat = self.tmp_path / "mdstat"
+        mdstat.write_text("md0 : active raid0 sdc[1] sdb[0]\n      2929891328 blocks super 1.2 512k chunks\n", encoding="utf-8")
+        proc_mounts = [
+            {"device": "/dev/sda2", "mountpoint": "/", "fstype": "ext4", "options": "rw"},
+            {"device": "/dev/mapper/vg_raid0-lv_media", "mountpoint": "/mnt/media/hdd", "fstype": "ext4", "options": "rw"},
+            {"device": "/dev/mapper/vg_raid0-lv_media", "mountpoint": "/var/lib/incus/storage-pools/hdd-pool", "fstype": "ext4", "options": "rw"},
+        ]
+
+        def fake_run(cmd: list[str], env=None, timeout=None):
+            if cmd[0] == "lsblk":
+                return _cp(0, mulberry_lsblk)
+            if cmd[0] == "pvs":
+                return _cp(0, pvs_json)
+            if cmd[0] == "vgs":
+                return _cp(0, vgs_json)
+            if cmd[0] == "lvs":
+                return _cp(0, lvs_json)
+            if cmd[0] == "sfdisk":
+                return _cp(1, "")
+            if cmd[0] == "mdadm":
+                return _cp(0, "Version : 1.2\nRaid Level : raid0\nArray Size : 2929891328\nRaid Devices : 2\nTotal Devices : 2\nState : clean\nActive Devices : 2\nChunk Size : 512K\nUUID : abc:def\nNumber Major Minor RaidDevice State\n0 8 16 0 active sync /dev/sdb\n1 8 32 1 active sync /dev/sdc\n")
+            return _cp(0, "")
+
+        with (
+            patch.object(sm.shutil, "which", return_value="/usr/sbin/tool"),
+            patch.object(nc, "run_capture", side_effect=fake_run),
+            patch.object(sm, "parse_proc_mounts", return_value=proc_mounts),
+            patch.object(nc, "find_mounted_children", return_value=[]),
+        ):
+            inv = sm.collect_storage_inventory(fstab_path=self.tmp_path / "fstab", mdstat_path=mdstat)
+
+        by_name = {d["name"]: d for d in inv["disks"]}
+        self.assertTrue(by_name["/dev/sda"]["protected"])
+        self.assertTrue(by_name["/dev/sda"]["can_add_partition"])
+        self.assertFalse(by_name["/dev/sda"]["can_delete_ptable"])
+
+        # sdb/sdc are raw mdraid members with NO partition table -> must NOT advertise can_add_partition
+        # and Incus pool bind mount must NOT mark them OS Protected!
+        for md_disk in ("/dev/sdb", "/dev/sdc"):
+            d = by_name[md_disk]
+            self.assertFalse(d["can_add_partition"], md_disk)
+            self.assertEqual(d["unallocated_bytes"], 0, md_disk)
+            self.assertFalse(d["protected"], md_disk)
+            self.assertTrue(d["in_use"], md_disk)
+            self.assertEqual(d["md_array"], "/dev/md0", md_disk)
+            self.assertEqual(d["raid_member_kind"], "mdraid", md_disk)
+            self.assertTrue(d["can_delete_ptable"], md_disk)
+
+        self.assertFalse(inv["vgs"][0]["protected"])
+        self.assertEqual(len(inv["md_arrays"]), 1)
+        self.assertEqual(inv["md_arrays"][0]["name"], "/dev/md0")
+        self.assertFalse(inv["md_arrays"][0]["protected"])
+        incus_mounts = [m for m in inv["host_mounts"] if m["mountpoint"] == "/var/lib/incus/storage-pools/hdd-pool"]
+        self.assertEqual(len(incus_mounts), 1)
+        self.assertTrue(incus_mounts[0]["is_incus_pool"])
+
+    def test_mdadm_discovery_nested_create_manage_and_delete(self) -> None:
+        mdstat = self.tmp_path / "mdstat"
+        mdstat.write_text(
+            "Personalities : [raid0] [raid5] [raid6]\n"
+            "md0 : active raid0 sdb[0] sdc[1]\n"
+            "      1000000 blocks super 1.2 512k chunks\n"
+            "md1 : active raid0 sdd[0] sde[1]\n"
+            "      1000000 blocks super 1.2 512k chunks\n"
+            "md2 : active raid1 md0[0] md1[1]\n"
+            "      999000 blocks super 1.2 [2/2] [UU]\n"
+            "      [=====>...............]  check = 25.0% (1000/4000)\n",
+            encoding="utf-8",
+        )
+        parsed = sm.parse_proc_mdstat(mdstat)
+        self.assertEqual(parsed["md0"]["chunk_kb"], 512)
+        self.assertEqual([m["device"] for m in parsed["md2"]["members"]], ["/dev/md0", "/dev/md1"])
+        self.assertEqual(parsed["md2"]["sync_action"], "check")
+        self.assertEqual(parsed["md2"]["sync_percent"], 25.0)
+
+        with (
+            patch.object(sm.shutil, "which", return_value=None),
+            patch.object(sm, "parse_proc_mounts", return_value=[]),
+        ):
+            mds = sm.query_md_arrays(pvs=[], disks=[], lsblk_nodes=[], mdstat_path=mdstat)
+        md_by_name = {m["name"]: m for m in mds}
+        self.assertTrue(md_by_name["/dev/md0"]["is_nested_member"])
+        self.assertEqual(md_by_name["/dev/md0"]["parent_md_array"], "/dev/md2")
+        self.assertFalse(md_by_name["/dev/md0"]["can_delete"])
+        self.assertFalse(md_by_name["/dev/md0"]["can_use_as_raid_member"])
+        self.assertTrue(md_by_name["/dev/md2"]["has_nested_members"])
+        self.assertTrue(md_by_name["/dev/md2"]["can_use_as_raid_member"])
+
+        # Reject deleting md0 while nested in md2
+        with self.assertRaises(sm.StorageError) as nested_err:
+            sm.delete_md_array("/dev/md0", dry_run=True, disks=[], pvs=[], vgs=[], lvs=[], md_arrays=mds)
+        self.assertEqual(nested_err.exception.code, "DEVICE_BUSY")
+
+        # Test creating nested RAID array from two idle arrays md10 + md11 -> md12, with upper LVM thinpool
+        idle_mds = [
+            {"name": "/dev/md10", "kname": "md10", "raid_level": "raid0", "members": [{"device": "/dev/sdb"}, {"device": "/dev/sdc"}], "protected": False, "in_use": False, "is_nested_member": False, "is_pv": False, "vg_name": "", "reasons": [], "mounts": [], "system_mounts": []},
+            {"name": "/dev/md11", "kname": "md11", "raid_level": "raid0", "members": [{"device": "/dev/sdd"}, {"device": "/dev/sde"}], "protected": False, "in_use": False, "is_nested_member": False, "is_pv": False, "vg_name": "", "reasons": [], "mounts": [], "system_mounts": []},
+        ]
+        idle_disks = [
+            {"name": f"/dev/{k}", "protected": False, "in_use": True, "reasons": [], "partitions": [], "size_bytes": 10**12}
+            for k in ("sdb", "sdc", "sdd", "sde")
+        ] + [
+            {"name": "/dev/sdh", "protected": False, "in_use": False, "reasons": [], "partitions": [], "size_bytes": 10**12},
+            {"name": "/dev/sdi", "protected": False, "in_use": False, "reasons": [], "partitions": [], "size_bytes": 10**12},
+            {"name": "/dev/sdj", "protected": False, "in_use": False, "reasons": [], "partitions": [], "size_bytes": 10**12},
+            {"name": "/dev/sdk", "protected": False, "in_use": False, "reasons": [], "partitions": [], "size_bytes": 10**12},
+        ]
+
+        # Reject overlapping md10 + its own member /dev/sdb
+        idle_disks_overlap = [
+            {**d, "in_use": False} if d["name"] == "/dev/sdb" else d for d in idle_disks
+        ]
+        with self.assertRaises(sm.StorageError) as ov_err:
+            sm.create_md_array("md12", ["/dev/md10", "/dev/sdb"], raid_level="raid1", dry_run=True, disks=idle_disks_overlap, pvs=[], vgs=[], lvs=[], md_arrays=idle_mds)
+        self.assertEqual(ov_err.exception.code, "VALIDATION_ERROR")
+
+        # 4-disk mdadm RAID 6 dry-run preview
+        with patch.object(sm.shutil, "which", return_value="/usr/sbin/tool"):
+            r6_plan = sm.create_md_array(
+                "md5",
+                ["/dev/sdh", "/dev/sdi", "/dev/sdj", "/dev/sdk"],
+                raid_level="raid6",
+                chunk_kb=256,
+                dry_run=True,
+                disks=idle_disks,
+                pvs=[],
+                vgs=[],
+                lvs=[],
+                md_arrays=idle_mds,
+            )
+        self.assertEqual(r6_plan["md_device"], "/dev/md5")
+        self.assertTrue(any("--level=raid6" in c and "--raid-devices=4" in c for c in r6_plan["commands"]))
+
+        # Nested md10 + md11 -> md12 + LVM thinpool_master dry-run
+        with patch.object(sm.shutil, "which", return_value="/usr/sbin/tool"):
+            nest_plan = sm.create_md_array(
+                "md12",
+                ["/dev/md10", "/dev/md11"],
+                raid_level="raid1",
+                lvm_layout="thinpool_master",
+                lvm_vg_name="vg_nested",
+                pool_name="thinpool_game",
+                pool_size="90%FREE",
+                lv_name="lv_game_master",
+                lv_size="2T",
+                dry_run=True,
+                disks=idle_disks,
+                pvs=[],
+                vgs=[],
+                lvs=[],
+                md_arrays=idle_mds,
+            )
+        self.assertTrue(nest_plan["nested"])
+        joined_nest = "\n".join(nest_plan["commands"])
+        self.assertIn("mdadm --create /dev/md12 --level=raid1 --raid-devices=2", joined_nest)
+        self.assertIn("vgcreate -y vg_nested /dev/md12", joined_nest)
+        self.assertIn("mkfs.ntfs -Q -F", joined_nest)
+
+        # Nested md10 + md11 directly into LVM RAID0 VG
+        with patch.object(sm.shutil, "which", return_value="/usr/sbin/tool"):
+            lvm_on_md = sm.setup_raid_lvm_stack(
+                "vg_md_lvm",
+                devices=["/dev/md10", "/dev/md11"],
+                raid_type="raid0",
+                dry_run=True,
+                disks=idle_disks,
+                pvs=[],
+                vgs=[],
+                lvs=[],
+                md_arrays=idle_mds,
+            )
+        self.assertIn("vgcreate -y vg_md_lvm /dev/md10 /dev/md11", lvm_on_md["commands"])
+
+        # Execution test of create_md_array + atomic mdadm.conf + delete_md_array
+        conf_file = self.tmp_path / "mdadm.conf"
+        conf_file.write_text("# header\n", encoding="utf-8")
+        exec_cmds: list[list[str]] = []
+
+        def fake_exec(cmd: list[str], env=None, timeout=None):
+            exec_cmds.append(list(cmd))
+            if cmd[:3] == ["mdadm", "--detail", "--brief"]:
+                return _cp(0, "ARRAY /dev/md5 metadata=1.2 UUID=1111:2222:3333:4444\n")
+            return _cp(0, "")
+
+        with (
+            patch.object(sm.shutil, "which", return_value="/usr/sbin/tool"),
+            patch.object(nc, "run_capture", side_effect=fake_exec),
+            patch.object(nc, "udev_settle"),
+        ):
+            res_c = sm.create_md_array(
+                "md5",
+                ["/dev/sdh", "/dev/sdi", "/dev/sdj", "/dev/sdk"],
+                raid_level="raid5",
+                mdadm_conf_path=conf_file,
+                dry_run=False,
+                disks=idle_disks,
+                pvs=[],
+                vgs=[],
+                lvs=[],
+                md_arrays=[],
+            )
+        self.assertFalse(res_c["dry_run"])
+        self.assertIn("ARRAY /dev/md5 metadata=1.2 UUID=1111:2222:3333:4444", conf_file.read_text(encoding="utf-8"))
+
+        # manage_md_array (add spare, fail, remove, grow, scrub; reject raid0 fail/scrub)
+        md_r5 = [
+            {
+                "name": "/dev/md5",
+                "kname": "md5",
+                "raid_level": "raid5",
+                "state": "clean",
+                "raid_devices": 3,
+                "active_devices": 3,
+                "total_devices": 4,
+                "uuid": "1111:2222:3333:4444",
+                "members": [
+                    {"device": "/dev/sdh", "is_spare": False, "is_faulty": False},
+                    {"device": "/dev/sdi", "is_spare": False, "is_faulty": False},
+                    {"device": "/dev/sdj", "is_spare": False, "is_faulty": False},
+                    {"device": "/dev/sdk", "is_spare": True, "is_faulty": False},
+                ],
+                "protected": False,
+            }
+        ]
+        add_disks = [
+            *idle_disks,
+            {"name": "/dev/sdl", "protected": False, "in_use": True, "partitions": [{"name": "/dev/sdl1", "protected": False, "in_use": False}]},
+        ]
+        # Adding a partition of an existing member (/dev/sdj2) is rejected; adding unused /dev/sdl1 succeeds
+        with self.assertRaises(sm.StorageError):
+            sm.manage_md_array(
+                "/dev/md5",
+                action="add_device",
+                member_device="/dev/sdj2",
+                dry_run=True,
+                disks=[{"name": "/dev/sdj", "protected": False, "in_use": True, "partitions": [{"name": "/dev/sdj2", "protected": False, "in_use": False}]}],
+                md_arrays=md_r5,
+            )
+        add_res = sm.manage_md_array("/dev/md5", action="add_device", member_device="/dev/sdl1", dry_run=True, disks=add_disks, md_arrays=md_r5)
+        self.assertEqual(add_res["commands"][-1], "mdadm --manage /dev/md5 --add /dev/sdl1")
+        rm_res = sm.manage_md_array("/dev/md5", action="remove_member", member_device="/dev/sdk", dry_run=True, disks=idle_disks, md_arrays=md_r5)
+        self.assertEqual(rm_res["commands"][0], "mdadm --manage /dev/md5 --remove /dev/sdk")
+        grow_res = sm.manage_md_array("/dev/md5", action="grow", raid_devices=4, dry_run=True, disks=idle_disks, md_arrays=md_r5)
+        self.assertEqual(grow_res["commands"][0], "mdadm --grow /dev/md5 --raid-devices=4")
+        scrub_res = sm.manage_md_array("/dev/md5", action="scrub", dry_run=True, disks=idle_disks, md_arrays=md_r5)
+        self.assertIn("/sys/block/md5/md/sync_action", scrub_res["commands"][0])
+
+        with self.assertRaises(sm.StorageError):
+            sm.manage_md_array("/dev/md10", action="scrub", dry_run=True, disks=idle_disks, md_arrays=idle_mds)
+
+        # delete_md_array removes ARRAY from conf and zeros member superblocks
+        with (
+            patch.object(sm.shutil, "which", return_value="/usr/sbin/tool"),
+            patch.object(nc, "run_capture", return_value=_cp(0, "")),
+            patch.object(nc, "find_mounted_children", return_value=[]),
+            patch.object(sm, "parse_proc_mounts", return_value=[]),
+            patch.object(nc, "udev_settle"),
+        ):
+            del_md = sm.delete_md_array("/dev/md5", mdadm_conf_path=conf_file, dry_run=False, disks=idle_disks, pvs=[], vgs=[], lvs=[], md_arrays=md_r5)
+        self.assertEqual(del_md["zeroed_members"], ["/dev/sdh", "/dev/sdi", "/dev/sdj", "/dev/sdk"])
+        self.assertNotIn("/dev/md5", conf_file.read_text(encoding="utf-8"))
+
+    def test_delete_disk_partition_table_all_cases(self) -> None:
+        disks = [
+            {"name": "/dev/sda", "protected": True, "in_use": True, "reasons": ["OS/system mount (/)"], "partitions": [{"name": "/dev/sda1", "protected": True, "in_use": True}]},
+            {"name": "/dev/sdx", "protected": False, "in_use": False, "pttype": "gpt", "reasons": [], "partitions": [{"name": "/dev/sdx1", "protected": False, "in_use": False}]},
+            {"name": "/dev/sdb", "protected": False, "in_use": True, "fstype": "linux_raid_member", "reasons": [], "partitions": []},
+            {"name": "/dev/sde", "protected": False, "in_use": True, "fstype": "linux_raid_member", "reasons": [], "partitions": []},
+            {"name": "/dev/sdh", "protected": False, "in_use": True, "reasons": [], "partitions": [{"name": "/dev/sdh1", "protected": False, "in_use": True}]},
+        ]
+        md_arrays = [
+            {"name": "/dev/md0", "kname": "md0", "raid_level": "raid0", "raid_devices": 2, "active_devices": 2, "members": [{"device": "/dev/sdb", "is_spare": False, "is_faulty": False}, {"device": "/dev/sdc", "is_spare": False, "is_faulty": False}], "protected": False, "vg_name": "", "is_pv": False, "is_nested_member": False, "mounts": [], "system_mounts": []},
+            {"name": "/dev/md1", "kname": "md1", "raid_level": "raid5", "raid_devices": 3, "active_devices": 3, "members": [{"device": "/dev/sde", "is_spare": False, "is_faulty": False}, {"device": "/dev/sdf", "is_spare": False, "is_faulty": False}, {"device": "/dev/sdg", "is_spare": False, "is_faulty": False}], "protected": False, "vg_name": "", "is_pv": False, "is_nested_member": False, "mounts": [], "system_mounts": []},
+        ]
+        pvs = [
+            {"pv_name": "/dev/sdh1", "vg_name": "vg_games", "pv_used_bytes": 500_000_000_000, "pv_size_bytes": 10**12, "pv_free_bytes": 500_000_000_000},
+        ]
+        vgs = [{"vg_name": "vg_games", "pv_count": 1, "lv_count": 1}]
+        lvs = [{"vg_name": "vg_games", "lv_name": "lv_master", "dev_path": "/dev/vg_games/lv_master", "role": "thick", "is_open": False, "cached": False}]
+
+        # 1. OS disk is always blocked
+        with self.assertRaises(sm.StorageError) as os_dpt:
+            sm.delete_disk_partition_table("/dev/sda", detach_raid_member=True, force_stop_array=True, dry_run=True, disks=disks, pvs=pvs, vgs=vgs, lvs=lvs, md_arrays=md_arrays)
+        self.assertEqual(os_dpt.exception.code, "PROTECTED_DEVICE")
+
+        # 2. Unused partitioned disk wipes partition + whole disk + sgdisk + partprobe
+        with patch.object(sm.shutil, "which", return_value="/usr/sbin/tool"):
+            unused_plan = sm.delete_disk_partition_table("/dev/sdx", dry_run=True, disks=disks, pvs=pvs, vgs=vgs, lvs=lvs, md_arrays=md_arrays)
+        self.assertIn("wipefs -a /dev/sdx1", unused_plan["commands"])
+        self.assertIn("wipefs -a /dev/sdx", unused_plan["commands"])
+        self.assertIn("sgdisk --zap-all /dev/sdx", unused_plan["commands"])
+
+        # 3. Redundant RAID 5 member detaches cleanly with --fail + --remove + --zero-superblock without stopping array
+        with (
+            patch.object(sm.shutil, "which", return_value="/usr/sbin/tool"),
+            patch.object(sm, "parse_proc_mounts", return_value=[]),
+            patch.object(nc, "find_mounted_children", return_value=[]),
+        ):
+            r5_mem = sm.delete_disk_partition_table("/dev/sde", detach_raid_member=True, dry_run=True, disks=disks, pvs=pvs, vgs=vgs, lvs=lvs, md_arrays=md_arrays)
+        self.assertIn("mdadm --manage /dev/md1 --fail /dev/sde", r5_mem["commands"])
+        self.assertIn("mdadm --manage /dev/md1 --remove /dev/sde", r5_mem["commands"])
+        self.assertEqual(r5_mem["stopped_md_arrays"], [])
+
+        # 4. Non-redundant RAID 0 member requires force_stop_array=True, then tears down md0 + wipes sdb
+        with (
+            patch.object(sm.shutil, "which", return_value="/usr/sbin/tool"),
+            patch.object(sm, "parse_proc_mounts", return_value=[]),
+            patch.object(nc, "find_mounted_children", return_value=[]),
+        ):
+            with self.assertRaises(sm.StorageError) as r0_need_force:
+                sm.delete_disk_partition_table("/dev/sdb", detach_raid_member=True, force_stop_array=False, dry_run=True, disks=disks, pvs=pvs, vgs=vgs, lvs=lvs, md_arrays=md_arrays)
+            self.assertEqual(r0_need_force.exception.code, "RAID_ARRAY_DESTRUCTIVE")
+
+            r0_stop = sm.delete_disk_partition_table("/dev/sdb", detach_raid_member=True, force_stop_array=True, dry_run=True, disks=disks, pvs=pvs, vgs=vgs, lvs=lvs, md_arrays=md_arrays)
+        self.assertEqual(r0_stop["stopped_md_arrays"], ["/dev/md0"])
+        self.assertIn("mdadm --stop /dev/md0", r0_stop["commands"])
+
+        # 5. Allocated LVM VG/RAID member requires force_stop_array=True, then deletes VG + wipes partition & disk
+        with (
+            patch.object(sm.shutil, "which", return_value="/usr/sbin/tool"),
+            patch.object(sm, "parse_proc_mounts", return_value=[]),
+            patch.object(nc, "find_mounted_children", return_value=[]),
+        ):
+            with self.assertRaises(sm.StorageError) as lv_need_force:
+                sm.delete_disk_partition_table("/dev/sdh", detach_raid_member=True, force_stop_array=False, dry_run=True, disks=disks, pvs=pvs, vgs=vgs, lvs=lvs, md_arrays=md_arrays)
+            self.assertEqual(lv_need_force.exception.code, "LVM_VG_DESTRUCTIVE")
+
+            lv_stop = sm.delete_disk_partition_table("/dev/sdh", detach_raid_member=True, force_stop_array=True, dry_run=True, disks=disks, pvs=pvs, vgs=vgs, lvs=lvs, md_arrays=md_arrays)
+        self.assertEqual(lv_stop["removed_vgs"], ["vg_games"])
+        self.assertIn("vgremove -y vg_games", lv_stop["commands"])
+        self.assertIn("sgdisk --zap-all /dev/sdh", lv_stop["commands"])
+
 
 if __name__ == "__main__":
     unittest.main()

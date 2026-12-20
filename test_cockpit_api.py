@@ -2706,6 +2706,268 @@ class TestCockpitApi(unittest.TestCase):
             self.assertTrue(p6["ok"])
             mock_pm.assert_called_once()
 
+    def test_phase2_mdadm_delete_ptable_setup_mode_and_plan_json(self) -> None:
+        # 1. Regression test for Mapping import fix in storage-raid-setup --plan-json
+        plan_payload = {
+            "cache_config": {"fast_device": "/dev/nvme0n1p3", "cache_size": "80%PVS", "wipe_signatures": True},
+            "extra_volumes": [{"lv_name": "lv_jellyfin", "raid_type": "raid5", "size": "1T", "filesystem": "ext4"}],
+        }
+        with (
+            patch.object(api, "query_systemd_units", return_value={u: api._default_unit_dict(u) for u in api.ALL_STATUS_UNITS}),
+            patch.object(api.sm, "setup_raid_lvm_stack", return_value={"dry_run": True, "vg": "vg_new", "layout": "thinpool_master", "pool_name": "thinpool_game", "lv_name": "lv_game_master", "commands": ["vgcreate vg_new /dev/sdb /dev/sdc /dev/sdd"]}) as mock_stack,
+        ):
+            rc_pj, p_pj = self._run_cli(
+                [
+                    "storage-raid-setup",
+                    "--vg",
+                    "vg_new",
+                    "--devices",
+                    "/dev/sdb,/dev/sdc,/dev/sdd",
+                    "--plan-json",
+                    json.dumps(plan_payload),
+                    "--dry-run",
+                ]
+            )
+        self.assertEqual(rc_pj, 0)
+        self.assertTrue(p_pj["ok"])
+        self.assertEqual(mock_stack.call_args.kwargs["cache_config"], plan_payload["cache_config"])
+        self.assertEqual(mock_stack.call_args.kwargs["extra_volumes"], plan_payload["extra_volumes"])
+
+        # 2. storage-md-create / storage-md-manage / storage-md-delete / storage-delete-ptable dispatch & master backup cleanup
+        backup_file = self.tmp_path / "master_lio_backup.json"
+        setup_state_file = self.tmp_path / "setup_mode_state.json"
+        custom_paths = api.ApiPaths(
+            repo_dir=self.paths.repo_dir,
+            schedule_config=self.sched_cfg,
+            watcher_config=self.watch_cfg,
+            systemd_dir=self.systemd_dir,
+            lock_file=self.lock_file,
+            log_dir=self.log_dir,
+            vg="vg_raid0",
+            master_lv="lv_game_master",
+            thinpool_lv="thinpool_game",
+            vm_name="tiny10",
+            mount_dir=self.tmp_path / "mnt_master",
+            run_as_user="nasuser",
+            python_bin=sys.executable,
+            clone_state_dir=self.paths.clone_state_dir,
+            maintenance_state_dir=self.paths.maintenance_state_dir,
+            master_lio_backup=backup_file,
+            vm_status_log=self.paths.vm_status_log,
+            setup_mode_state_file=setup_state_file,
+        )
+        backup_file.write_text("{}", encoding="utf-8")
+        with (
+            patch.object(api.ApiPaths, "from_env", return_value=custom_paths),
+            patch.object(api, "query_systemd_units", return_value={u: api._default_unit_dict(u) for u in api.ALL_STATUS_UNITS}),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(api.sm, "create_md_array", return_value={"dry_run": True, "md_device": "/dev/md0", "commands": ["mdadm --create /dev/md0"]}) as mock_mdc,
+            patch.object(api.sm, "manage_md_array", return_value={"dry_run": True, "md_device": "/dev/md0", "commands": ["echo check > /sys/block/md0/md/sync_action"]}) as mock_mdm,
+            patch.object(api.sm, "query_lvs", return_value=[{"vg_name": "vg_raid0", "lv_name": "lv_game_master", "role": "thin"}]),
+            patch.object(cs, "deprovision_clone_target", return_value={"removed_targets": ["iqn.2026-01.lan.nas:master"], "removed_backstores": ["iblock/master"]}) as mock_dep,
+            patch.object(
+                api.sm,
+                "delete_md_array",
+                side_effect=[
+                    {"dry_run": True, "md_device": "/dev/md0", "removed_vg": "vg_raid0", "commands": ["mdadm --stop /dev/md0"]},
+                    {"dry_run": False, "md_device": "/dev/md0", "removed_vg": "vg_raid0", "commands": ["mdadm --stop /dev/md0"], "detail": "Stopped md0"},
+                ],
+            ) as mock_mdd,
+            patch.object(
+                api.sm,
+                "delete_disk_partition_table",
+                side_effect=[
+                    {"dry_run": True, "device": "/dev/sdb", "removed_vgs": ["vg_other"], "commands": ["wipefs -a /dev/sdb"]},
+                    {"dry_run": False, "device": "/dev/sdb", "removed_vgs": ["vg_other"], "commands": ["wipefs -a /dev/sdb"], "detail": "Wiped sdb"},
+                ],
+            ) as mock_dpt,
+        ):
+            rc1, p1 = self._run_cli(["storage-md-create", "--name", "md0", "--devices", "/dev/sdb,/dev/sdc,/dev/sdd", "--raid-level", "raid5", "--dry-run"])
+            self.assertEqual(rc1, 0)
+            self.assertTrue(p1["ok"])
+            mock_mdc.assert_called_once()
+
+            rc2, p2 = self._run_cli(["storage-md-manage", "--device", "/dev/md0", "--action", "scrub", "--dry-run"])
+            self.assertEqual(rc2, 0)
+            self.assertTrue(p2["ok"])
+            mock_mdm.assert_called_once()
+
+            rc3, p3 = self._run_cli(["storage-md-delete", "--device", "/dev/md0", "--remove-upper-vg", "--force-remove-lvs", "--unmount-non-system", "--unexport-iscsi"])
+            self.assertEqual(rc3, 0)
+            self.assertTrue(p3["ok"])
+            self.assertEqual(mock_mdd.call_count, 2)
+            mock_dep.assert_called_once()
+            self.assertFalse(backup_file.exists())
+
+            rc4, p4 = self._run_cli(["storage-delete-ptable", "--device", "/dev/sdb", "--detach-raid-member", "--force-stop-array", "--unmount-non-system"])
+            self.assertEqual(rc4, 0)
+            self.assertTrue(p4["ok"])
+            self.assertEqual(mock_dpt.call_count, 2)
+
+        # 3. Setup Mode enter -> idempotent re-enter -> exit
+        units_active = {u: api._default_unit_dict(u) for u in api.ALL_STATUS_UNITS}
+        for active_unit in (
+            api.TARGET_TIMER_UNITS["vm"],
+            api.TARGET_TIMER_UNITS["steam"],
+            api.TARGET_TIMER_UNITS["hoyo"],
+            api.WATCHER_SERVICE_UNIT,
+        ):
+            (self.systemd_dir / active_unit).write_text("[Unit]\n", encoding="utf-8")
+            units_active[active_unit]["installed"] = True
+            units_active[active_unit]["enabled"] = True
+            units_active[active_unit]["running"] = True
+
+        # Disabled legacy timer should stay untouched on exit
+        units_after_enter = {u: dict(info) for u, info in units_active.items()}
+        for active_unit in (
+            api.TARGET_TIMER_UNITS["vm"],
+            api.TARGET_TIMER_UNITS["steam"],
+            api.TARGET_TIMER_UNITS["hoyo"],
+            api.WATCHER_SERVICE_UNIT,
+        ):
+            units_after_enter[active_unit]["enabled"] = False
+            units_after_enter[active_unit]["running"] = False
+
+        # Maintenance state on pc1
+        maint_dir = self.paths.maintenance_state_dir
+        maint_dir.mkdir(parents=True, exist_ok=True)
+        (maint_dir / "vg_raid0_lv_game_pc1.json").write_text(
+            json.dumps({"lv": "lv_game_pc1", "mount_dir": str(self.tmp_path / "maint_pc1")}),
+            encoding="utf-8",
+        )
+
+        setup_cmds: list[list[str]] = []
+
+        def fake_setup_run(cmd: list[str], env=None, timeout=None):
+            setup_cmds.append(list(cmd))
+            return _cp(0, "")
+
+        fake_proc_mounts = [
+            {"device": "/dev/sda2", "mountpoint": "/", "fstype": "ext4", "options": "rw"},
+            {"device": "/dev/sda1", "mountpoint": "/boot/efi", "fstype": "vfat", "options": "rw"},
+            {"device": "/dev/mapper/vg_raid0-lv_media", "mountpoint": "/mnt/media/hdd", "fstype": "ext4", "options": "rw"},
+            {"device": "/dev/mapper/vg_raid0-lv_media", "mountpoint": "/var/lib/incus/storage-pools/hdd-pool", "fstype": "ext4", "options": "rw"},
+        ]
+        fake_inv = {
+            "vgs": [{"vg_name": "vg_raid0", "protected": False, "vg_active": True}],
+            "lvs": [{"vg_name": "vg_raid0", "lv_name": "lv_media"}],
+            "md_arrays": [
+                {"name": "/dev/md0", "protected": False, "is_nested_member": True},
+                {"name": "/dev/md2", "protected": False, "is_nested_member": False},
+            ],
+        }
+        fake_clones = {
+            "lv_game_pc1": cs.CloneServingStatus(
+                clone_lv="lv_game_pc1",
+                vg="vg_raid0",
+                backend="lio",
+                state="IDLE",
+                targets=("iqn.2026-01.lan.nas:game-pc1/tpg1",),
+                lv_exists=True,
+                lv_active=True,
+            )
+        }
+        fake_master_iscsi = {"exposed": True, "active_sessions": [], "targets": ["iqn.2026-01.lan.nas:master/tpg1"]}
+
+        with (
+            patch.object(api.ApiPaths, "from_env", return_value=custom_paths),
+            patch.object(api, "query_systemd_units", return_value=units_active),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(api.mm, "managed_targets", side_effect=[["lv_game_pc1"], ["lv_game_pc1"]]),
+            patch.object(api.mm, "_load_state", return_value={"lv": "lv_game_pc1", "mount_dir": "/mnt/lv_game_pc1"}),
+            patch.object(api.mm, "_teardown_state") as mock_teardown,
+            patch.object(cs, "get_master_iscsi_status", return_value=fake_master_iscsi),
+            patch.object(cs, "unexpose_master_lio", return_value={"changed": True}) as mock_unexpose_master,
+            patch.object(cs, "get_clone_serving_statuses", return_value=fake_clones),
+            patch.object(cs, "deprovision_clone_target", return_value={"removed_targets": ["t1"], "removed_backstores": ["b1"]}) as mock_deprov_clone,
+            patch.object(api.sm, "parse_proc_mounts", return_value=fake_proc_mounts),
+            patch.object(api.sm, "collect_storage_inventory", return_value=fake_inv),
+            patch.object(api.uag, "detach_kpartx_maps"),
+            patch.object(nc, "udev_settle"),
+            patch.object(nc, "run_capture", side_effect=fake_setup_run),
+        ):
+            # Dry-run preview first
+            rc_sm_dry, p_sm_dry = self._run_cli(["storage-setup-mode", "--action", "enter", "--release-arrays", "--dry-run"])
+            self.assertEqual(rc_sm_dry, 0)
+            self.assertTrue(p_sm_dry["dry_run"])
+            self.assertEqual(len(p_sm_dry["timers_to_stop"]), 3)
+            self.assertTrue(p_sm_dry["watcher_to_stop"])
+            self.assertEqual(p_sm_dry["md_arrays_to_stop"], ["/dev/md2", "/dev/md0"])
+            self.assertIn("/var/lib/incus/storage-pools/hdd-pool", p_sm_dry["mounts_to_unmount"])
+            self.assertNotIn("/", p_sm_dry["mounts_to_unmount"])
+            self.assertNotIn("/boot/efi", p_sm_dry["mounts_to_unmount"])
+            self.assertFalse(setup_state_file.exists())
+
+            # Execute Enter Setup Mode
+            rc_sm_go, p_sm_go = self._run_cli(["storage-setup-mode", "--action", "enter", "--release-arrays"])
+
+        self.assertEqual(rc_sm_go, 0)
+        self.assertTrue(p_sm_go["ok"])
+        self.assertTrue(setup_state_file.is_file())
+        self.assertTrue(p_sm_go["setup_mode"]["active"])
+        mock_teardown.assert_called_once()
+        self.assertFalse(mock_teardown.call_args.kwargs["restore_exports"])
+        mock_unexpose_master.assert_called_once()
+        mock_deprov_clone.assert_called_once()
+        self.assertIn(["systemctl", "disable", "--now", "nas-game-updater-vm.timer"], setup_cmds)
+        self.assertIn(["systemctl", "disable", "--now", "nas-game-updater-steam.timer"], setup_cmds)
+        self.assertIn(["systemctl", "disable", "--now", "nas-game-updater-hoyo.timer"], setup_cmds)
+        self.assertIn(["systemctl", "disable", "--now", "nas-clone-watcher.service"], setup_cmds)
+        self.assertIn(["umount", "/var/lib/incus/storage-pools/hdd-pool"], setup_cmds)
+        self.assertIn(["umount", "/mnt/media/hdd"], setup_cmds)
+        self.assertNotIn(["umount", "/"], setup_cmds)
+        self.assertIn(["vgchange", "-an", "vg_raid0"], setup_cmds)
+        self.assertIn(["mdadm", "--stop", "/dev/md2"], setup_cmds)
+        self.assertIn(["mdadm", "--stop", "/dev/md0"], setup_cmds)
+
+        # Idempotent re-enter preserves saved enabled timers even when units are now stopped
+        setup_cmds.clear()
+        with (
+            patch.object(api.ApiPaths, "from_env", return_value=custom_paths),
+            patch.object(api, "query_systemd_units", return_value=units_after_enter),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(api.mm, "managed_targets", return_value=[]),
+            patch.object(cs, "get_master_iscsi_status", return_value={"exposed": False, "active_sessions": []}),
+            patch.object(cs, "get_clone_serving_statuses", return_value={}),
+            patch.object(api.sm, "parse_proc_mounts", return_value=[]),
+            patch.object(api.uag, "detach_kpartx_maps"),
+            patch.object(nc, "udev_settle"),
+        ):
+            rc_re, p_re = self._run_cli(["storage-setup-mode", "--action", "enter"])
+        self.assertEqual(rc_re, 0)
+        self.assertTrue(p_re["setup_mode"]["saved_units"]["nas-game-updater-vm.timer"]["was_enabled"])
+
+        # Verify cmd_storage_status includes setup_mode & md_arrays
+        with (
+            patch.object(api.ApiPaths, "from_env", return_value=custom_paths),
+            patch.object(api.sm, "collect_storage_inventory", return_value={"disks": [], "md_arrays": [], "pvs": [], "vgs": [], "lvs": [], "host_mounts": [], "paths": {}, "tools": {}, "supported_raid_types": []}),
+            patch.object(cs, "get_clone_serving_statuses", return_value={}),
+            patch.object(cs, "get_master_iscsi_status", return_value={"exposed": False, "targets": [], "saved_targets": []}),
+        ):
+            rc_ss, p_ss = self._run_cli(["storage-status"])
+        self.assertEqual(rc_ss, 0)
+        self.assertTrue(p_ss["setup_mode"]["active"])
+
+        # Exit Setup Mode restores previously enabled timers + watcher and deletes state file
+        exit_cmds: list[list[str]] = []
+        with (
+            patch.object(api.ApiPaths, "from_env", return_value=custom_paths),
+            patch.object(api, "query_systemd_units", return_value=units_after_enter),
+            patch.object(nc, "run_capture", side_effect=lambda cmd, env=None, timeout=None: exit_cmds.append(list(cmd)) or _cp(0, "")),
+        ):
+            rc_ex, p_ex = self._run_cli(["storage-setup-mode", "--action", "exit"])
+        self.assertEqual(rc_ex, 0)
+        self.assertTrue(p_ex["ok"])
+        self.assertFalse(setup_state_file.exists())
+        self.assertFalse(p_ex["setup_mode"]["active"])
+        for u in (
+            "nas-game-updater-vm.timer",
+            "nas-game-updater-steam.timer",
+            "nas-game-updater-hoyo.timer",
+            "nas-clone-watcher.service",
+        ):
+            self.assertIn(["systemctl", "enable", "--now", u], exit_cmds)
+
 
 if __name__ == "__main__":
     unittest.main()

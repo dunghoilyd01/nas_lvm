@@ -956,6 +956,8 @@ def _teardown_state(
     cfg: MaintenanceConfig,
     state: dict[str, Any],
     logger: Any,
+    *,
+    restore_exports: bool = True,
 ) -> None:
     """Unmount/detach/restore everything described by `state`, then delete it."""
     lv = str(state.get("lv") or "")
@@ -976,15 +978,19 @@ def _teardown_state(
         nc.udev_settle()
         time.sleep(0.25)
 
-    _restore_exports(state, logger)
+    if restore_exports:
+        _restore_exports(state, logger)
     _state_path(target, cfg).unlink(missing_ok=True)
-    logger.log(f"[MAINT] Maintenance mount for {cfg.vg}/{lv} is fully released.")
+    suffix = " without restoring exports" if not restore_exports else ""
+    logger.log(f"[MAINT] Maintenance mount for {cfg.vg}/{lv} is fully released{suffix}.")
 
 
 def unmount_target(
     target: str,
     cfg: MaintenanceConfig,
     logger: Any,
+    *,
+    restore_exports: bool = True,
 ) -> dict[str, Any]:
     lv, _kind = _select_target_lv(target, cfg)
     lock = nc.ExclusiveLock(cfg.lock_file)
@@ -1013,14 +1019,21 @@ def unmount_target(
                 "changed": False,
                 "dry_run": True,
                 **_summary(target, cfg, state),
-                "message": f"[DRY-RUN] Would unmount {cfg.vg}/{lv} and restore exports.",
+                "message": (
+                    f"[DRY-RUN] Would unmount {cfg.vg}/{lv}"
+                    + (" and restore exports." if restore_exports else " without restoring exports.")
+                ),
             }
 
-        _teardown_state(target, cfg, state, logger)
+        _teardown_state(target, cfg, state, logger, restore_exports=restore_exports)
         return {
             "changed": True,
             **_summary(target, cfg, None),
-            "message": f"Unmounted {cfg.vg}/{lv} and restored its exports.",
+            "message": (
+                f"Unmounted {cfg.vg}/{lv} and restored its exports."
+                if restore_exports
+                else f"Unmounted {cfg.vg}/{lv} without restoring exports."
+            ),
         }
     finally:
         lock.release()

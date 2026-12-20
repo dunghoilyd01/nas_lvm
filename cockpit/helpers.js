@@ -1301,7 +1301,18 @@
         raid10: 4,
     };
 
-    function estimateRaidUsableBytes(raidType, diskSizesBytes) {
+    const MD_RAID_MIN_DEVICES = {
+        raid0: 2,
+        raid1: 2,
+        raid5: 3,
+        raid6: 4,
+        raid10: 4,
+    };
+
+    function estimateRaidUsableBytes(raidType, diskSizesBytes, options) {
+        const opts = options || {};
+        const backend = String(opts.backend || "lvm").trim().toLowerCase() === "mdraid" ? "mdraid" : "lvm";
+        const minMap = backend === "mdraid" ? MD_RAID_MIN_DEVICES : RAID_MIN_PVS;
         const norm = String(raidType || "linear").trim().toLowerCase();
         const sizes = (Array.isArray(diskSizesBytes) ? diskSizesBytes : [])
             .map((v) => Number(v))
@@ -1309,30 +1320,32 @@
         const pvCount = sizes.length;
         const rawBytes = sizes.reduce((sum, n) => sum + n, 0);
 
-        if (!Object.prototype.hasOwnProperty.call(RAID_MIN_PVS, norm)) {
+        if (!Object.prototype.hasOwnProperty.call(minMap, norm)) {
             return {
                 valid: false,
+                backend,
                 raidType: norm,
                 minPvs: 1,
                 pvCount,
                 rawBytes,
                 usableBytes: 0,
                 faultTolerance: 0,
-                note: `Unsupported RAID type '${norm}'.`,
+                note: `Unsupported ${backend} RAID type '${norm}'.`,
             };
         }
 
-        const minPvs = RAID_MIN_PVS[norm];
+        const minPvs = minMap[norm];
         if (pvCount < minPvs) {
             return {
                 valid: false,
+                backend,
                 raidType: norm,
                 minPvs,
                 pvCount,
                 rawBytes,
                 usableBytes: 0,
                 faultTolerance: 0,
-                note: `${norm.toUpperCase()} requires at least ${minPvs} disk(s)/PV(s) (${pvCount} selected).`,
+                note: `${norm.toUpperCase()} (${backend}) requires at least ${minPvs} disk(s)/member(s) (${pvCount} selected).`,
             };
         }
 
@@ -1346,12 +1359,17 @@
             usableBytes = rawBytes;
             note = `Concatenates ${pvCount} disk(s) for maximum capacity (no redundancy).`;
         } else if (norm === "striped" || norm === "raid0" || norm === "raid0_meta") {
-            usableBytes = minSize * pvCount;
-            note = `Striped across ${pvCount} disk(s) for maximum throughput (no redundancy).`;
+            if (backend === "mdraid") {
+                usableBytes = rawBytes;
+                note = `mdadm RAID 0 striped across ${pvCount} device(s) (no redundancy).`;
+            } else {
+                usableBytes = minSize * pvCount;
+                note = `Striped across ${pvCount} disk(s) for maximum throughput (no redundancy).`;
+            }
         } else if (norm === "raid1") {
             usableBytes = minSize;
             faultTolerance = pvCount - 1;
-            note = `2-way/N-way mirror across ${pvCount} disk(s) (tolerates ${faultTolerance} failure(s)).`;
+            note = `2-way/N-way mirror across ${pvCount} device(s) (tolerates ${faultTolerance} failure(s)).`;
         } else if (norm === "raid5") {
             usableBytes = minSize * (pvCount - 1);
             faultTolerance = 1;
@@ -1361,18 +1379,29 @@
             faultTolerance = 2;
             note = `RAID 6 dual parity (${pvCount - 2} data + 2 parity; tolerates 2 disk failures).`;
         } else if (norm === "raid10") {
-            const pairs = Math.floor(pvCount / 2);
-            usableBytes = minSize * pairs;
-            faultTolerance = 1;
-            note = `RAID 10 (${pairs} mirrored pair(s); tolerates 1+ disk failure).`;
+            if (backend === "mdraid") {
+                usableBytes = Math.floor((minSize * pvCount) / 2);
+                faultTolerance = 1;
+                note = `mdadm RAID 10 across ${pvCount} device(s) (2 copies; tolerates 1+ disk failure).`;
+            } else {
+                const pairs = Math.floor(pvCount / 2);
+                usableBytes = minSize * pairs;
+                faultTolerance = 1;
+                note = `RAID 10 (${pairs} mirrored pair(s); tolerates 1+ disk failure).`;
+            }
         }
 
         if (norm !== "linear" && maxSize > minSize) {
-            note += ` Mixed disk sizes cap LVM RAID stripes at ${formatBytes(minSize)}/disk.`;
+            if (backend === "mdraid" && norm === "raid0") {
+                note += " Mixed disk sizes use full raw capacity (striped across equal zones, linear tail).";
+            } else {
+                note += ` Mixed disk sizes cap ${backend === "mdraid" ? "array" : "LVM RAID"} members at ${formatBytes(minSize)}/disk.`;
+            }
         }
 
         return {
             valid: true,
+            backend,
             raidType: norm,
             minPvs,
             pvCount,
@@ -1381,6 +1410,26 @@
             faultTolerance,
             note,
         };
+    }
+
+    function suggestNextMdName(existingMdArrays) {
+        const list = Array.isArray(existingMdArrays) ? existingMdArrays : [];
+        const used = new Set();
+        for (const md of list) {
+            const k = String((md && (md.kname || md.name)) || "").trim().replace(/^\/dev\/(?:md\/)?/, "");
+            if (k) {
+                used.add(k.toLowerCase());
+            }
+            const arr = String((md && md.array_name) || "").trim();
+            if (arr) {
+                used.add(arr.toLowerCase());
+            }
+        }
+        let n = 0;
+        while (used.has(`md${n}`)) {
+            n += 1;
+        }
+        return `md${n}`;
     }
 
     const VM_QUIESCENT_STATES = new Set([
@@ -1806,9 +1855,11 @@
         suggestBackstoreName,
         extractIqnFromTargetLabel,
         suggestCloneIqn,
+        MD_RAID_MIN_DEVICES,
         formatRaidBadgeLabel,
         formatCacheSummary,
         estimateRaidUsableBytes,
+        suggestNextMdName,
         isVmQuiescentState,
         formatStorageSize,
         parseSizeInputToBytes,

@@ -10,7 +10,7 @@ game updates, and log inspection to the existing `nas_updater` scripts.
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
@@ -159,6 +159,7 @@ class ApiPaths:
     vm_status_log: Path = Path("/tmp/fco_vm_status.log")
     progress_file: Path | None = None
     env_file: Path | None = None
+    setup_mode_state_file: Path = Path("/var/lib/nas-game-updater/setup_mode_state.json")
 
     def resolved_progress_file(self) -> Path:
         return self.progress_file or nc.progress_file_for_lock(self.lock_file)
@@ -211,6 +212,12 @@ class ApiPaths:
             ),
             progress_file=nc.progress_file_for_lock(lock_file),
             env_file=nc.get_dotenv_path(),
+            setup_mode_state_file=Path(
+                nc.resolve_env_value(
+                    "NAS_SETUP_MODE_STATE_FILE",
+                    "/var/lib/nas-game-updater/setup_mode_state.json",
+                )
+            ),
         )
 
 
@@ -1312,6 +1319,7 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
             "watch_clones_csv": ",".join(clones),
             "service_installed": bool(watcher_unit["installed"]),
         },
+        "setup_mode": _read_setup_mode_state(paths),
         "units": units,
     }
 
@@ -3617,6 +3625,7 @@ def cmd_storage_status(paths: ApiPaths) -> dict[str, Any]:
             "suggested_backstore": cs.suggest_backstore_name(paths.master_lv),
             "suggested_iqn": cs.suggest_clone_iqn(paths.master_lv, existing_targets),
         },
+        "setup_mode": _read_setup_mode_state(paths),
     }
 
 
@@ -4301,7 +4310,7 @@ def cmd_add_clone(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
         if serve_iscsi:
             try:
                 cur_st = cs.get_clone_serving_statuses(paths.vg, [clone_lv]).get(clone_lv)
-                already_served = bool(cur_st and (cur_st.targets or cur_st.backstores))
+                already_served = bool(cur_st and (cur_st.targets or cur_st.backend in {"lio", "tgt"}))
             except Exception:
                 already_served = False
         if not serve_iscsi or already_served:
@@ -4667,6 +4676,791 @@ def cmd_provision_master_iscsi(paths: ApiPaths, args: argparse.Namespace) -> dic
         lock.release()
 
     return {"ok": True, **res, "message": res["detail"]}
+
+
+def _read_setup_mode_state(paths: ApiPaths) -> dict[str, Any]:
+    state_file = paths.setup_mode_state_file
+    default: dict[str, Any] = {
+        "active": False,
+        "state_file": str(state_file),
+        "entered_at_iso": None,
+        "saved_units": {},
+        "stopped_timers": [],
+        "stopped_watcher": False,
+        "unmounted_paths": [],
+        "unexposed_targets": [],
+        "deactivated_vgs": [],
+        "stopped_md_arrays": [],
+        "warnings": [],
+    }
+    if not state_file.is_file():
+        return default
+    try:
+        parsed = json.loads(state_file.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return default
+    if not isinstance(parsed, Mapping):
+        return default
+    return {**default, **dict(parsed), "state_file": str(state_file)}
+
+
+def _write_setup_mode_state(paths: ApiPaths, payload: Mapping[str, Any]) -> None:
+    sm._atomic_write_text(
+        paths.setup_mode_state_file,
+        json.dumps(dict(payload), indent=2) + "\n",
+        default_mode=0o600,
+    )
+
+
+def _unexport_vg_iscsi_targets(
+    paths: ApiPaths,
+    vg_name: str,
+    disconnect_clients: bool,
+) -> tuple[list[str], list[str]]:
+    """Deprovision all active LIO/tgt iSCSI targets pointing at any LV inside `vg_name`."""
+    deprov_targets: list[str] = []
+    deprov_backstores: list[str] = []
+    logger = _NullLogger(paths.log_dir)
+    try:
+        vg_lvs = [
+            item
+            for item in sm.query_lvs()
+            if item.get("vg_name") == vg_name and item.get("role") != "thin-pool"
+        ]
+        for lv in vg_lvs:
+            dep = cs.deprovision_clone_target(
+                vg_name,
+                lv["lv_name"],
+                logger,
+                disconnect_clients=disconnect_clients,
+            )
+            deprov_targets.extend(dep.get("removed_targets") or [])
+            deprov_backstores.extend(dep.get("removed_backstores") or [])
+    finally:
+        logger.close()
+    return deprov_targets, deprov_backstores
+
+
+def cmd_storage_md_create(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    dry_run = bool(args.dry_run)
+    if not dry_run:
+        require_privileged(f"create MD RAID array {args.name}")
+
+    devices = [d.strip() for d in (args.devices or "").split(",") if d.strip()]
+    spares = [s.strip() for s in (args.spares or "").split(",") if s.strip()]
+    lvm_vg = (args.vg or "").strip()
+    lvm_layout = (args.lvm_layout or "none").strip().lower()
+    update_env = bool(args.update_env_paths) and lvm_layout in {"thinpool_master", "direct_lv"}
+
+    lock: nc.ExclusiveLock | None = None
+    if not dry_run:
+        units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+        _check_busy_or_raise(paths, units)
+        if lvm_vg and lvm_vg == paths.vg:
+            _maintenance_guard(paths, f"create MD RAID + VG {paths.vg}")
+        lock = _acquire_exclusive_lock_or_raise(paths)
+
+    env_updated = False
+    try:
+        res = sm.create_md_array(
+            args.name,
+            devices,
+            raid_level=args.raid_level,
+            spare_devices=spares,
+            chunk_kb=args.chunk_kb,
+            metadata=args.metadata,
+            wipe_signatures=bool(args.wipe_signatures),
+            persist_mdadm_conf=not bool(args.no_persist_conf),
+            lvm_layout=lvm_layout,
+            lvm_vg_name=lvm_vg,
+            pool_name=args.pool_name,
+            pool_size=args.pool_size,
+            meta_size=args.meta_size,
+            lv_name=args.lv_name,
+            lv_size=args.lv_size,
+            filesystem=args.filesystem,
+            fs_label=args.fs_label,
+            init_game_dirs=bool(args.init_game_dirs),
+            run_as_user=paths.run_as_user,
+            save_env_paths=False,
+            env_file=paths.env_file,
+            dry_run=dry_run,
+        )
+        if update_env and not dry_run and paths.env_file is not None:
+            sm.save_storage_paths_config(
+                paths.env_file,
+                vg=lvm_vg,
+                thinpool_lv=args.pool_name if lvm_layout == "thinpool_master" else None,
+                master_lv=args.lv_name,
+                owner_user=paths.run_as_user,
+            )
+            env_updated = True
+    except sm.StorageError as exc:
+        raise _wrap_storage_error(exc) from exc
+    finally:
+        if lock is not None:
+            lock.release()
+
+    if dry_run and update_env:
+        env_keys = (
+            f"NAS_VG={lvm_vg}, NAS_THINPOOL_LV={args.pool_name}, NAS_MASTER_LV={args.lv_name}"
+            if lvm_layout == "thinpool_master"
+            else f"NAS_VG={lvm_vg}, NAS_MASTER_LV={args.lv_name}"
+        )
+        res["commands"] = [*res["commands"], f"# Save .env paths: {env_keys}"]
+
+    return {"ok": True, "env_updated": env_updated, **res}
+
+
+def cmd_storage_md_manage(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    dry_run = bool(args.dry_run)
+    if not dry_run:
+        require_privileged(f"manage MD RAID array {args.device}")
+
+    lock: nc.ExclusiveLock | None = None
+    if not dry_run:
+        units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+        _check_busy_or_raise(paths, units)
+        lock = _acquire_exclusive_lock_or_raise(paths)
+
+    try:
+        res = sm.manage_md_array(
+            args.device,
+            action=args.action,
+            member_device=args.member,
+            raid_devices=args.raid_devices,
+            wipe_signatures=bool(args.wipe_signatures),
+            dry_run=dry_run,
+        )
+    except sm.StorageError as exc:
+        raise _wrap_storage_error(exc) from exc
+    finally:
+        if lock is not None:
+            lock.release()
+
+    return {"ok": True, **res}
+
+
+def cmd_storage_md_delete(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    dry_run = bool(args.dry_run)
+    unmount_non_system = bool(args.unmount_non_system)
+    remove_upper_vg = bool(args.remove_upper_vg)
+    force_remove_lvs = bool(args.force_remove_lvs)
+    unexport_iscsi = bool(args.unexport_iscsi)
+    disconnect_clients = bool(args.disconnect_clients)
+    zero_superblocks = not bool(args.keep_superblocks)
+    update_conf = not bool(args.keep_mdadm_conf)
+
+    if not dry_run:
+        require_privileged(f"delete MD RAID array {args.device}")
+
+    lock: nc.ExclusiveLock | None = None
+    deprov_targets: list[str] = []
+    deprov_backstores: list[str] = []
+
+    if not dry_run:
+        units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+        _check_busy_or_raise(paths, units)
+        lock = _acquire_exclusive_lock_or_raise(paths)
+
+    removed_vg = ""
+    try:
+        pre_res = sm.delete_md_array(
+            args.device,
+            unmount_non_system=unmount_non_system,
+            remove_upper_vg=remove_upper_vg,
+            force_remove_lvs=force_remove_lvs,
+            zero_superblocks=zero_superblocks,
+            update_mdadm_conf=update_conf,
+            assume_unexported_for_dry_run=unexport_iscsi,
+            dry_run=True,
+        )
+        upper_vg = str(pre_res.get("removed_vg") or "")
+        if not dry_run and upper_vg and upper_vg == paths.vg:
+            _maintenance_guard(paths, f"delete MD array {args.device} holding VG {upper_vg}")
+            vm_state = nc.get_incus_vm_state(paths.vm_name, paths.run_as_user)
+            if not nc.is_vm_quiescent_state(vm_state):
+                raise ApiError(
+                    "VM_RUNNING",
+                    f"Stop VM '{paths.vm_name}' (currently {vm_state}) before deleting MD array backing VG '{upper_vg}'.",
+                )
+        if not dry_run and upper_vg and unexport_iscsi:
+            dt, db = _unexport_vg_iscsi_targets(paths, upper_vg, disconnect_clients)
+            deprov_targets.extend(dt)
+            deprov_backstores.extend(db)
+
+        res = sm.delete_md_array(
+            args.device,
+            unmount_non_system=unmount_non_system,
+            remove_upper_vg=remove_upper_vg,
+            force_remove_lvs=force_remove_lvs,
+            zero_superblocks=zero_superblocks,
+            update_mdadm_conf=update_conf,
+            assume_unexported_for_dry_run=unexport_iscsi,
+            dry_run=dry_run,
+        )
+        removed_vg = str(res.get("removed_vg") or "")
+        if not dry_run and removed_vg == paths.vg:
+            paths.master_lio_backup.unlink(missing_ok=True)
+    except sm.StorageError as exc:
+        raise _wrap_storage_error(exc) from exc
+    except nc.SafetyAbortError as exc:
+        raise ApiError("SAFETY_ABORT", str(exc)) from exc
+    finally:
+        if lock is not None:
+            lock.release()
+
+    if dry_run and unexport_iscsi:
+        res["commands"] = [
+            f"# Unexport any LIO/tgt iSCSI targets using {args.device}",
+            *res["commands"],
+        ]
+
+    return {
+        "ok": True,
+        "removed_targets": deprov_targets,
+        "removed_backstores": deprov_backstores,
+        **res,
+    }
+
+
+def cmd_storage_delete_ptable(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    dry_run = bool(args.dry_run)
+    detach_raid_member = bool(args.detach_raid_member)
+    force_stop_array = bool(args.force_stop_array)
+    unmount_non_system = bool(args.unmount_non_system)
+    unexport_iscsi = bool(args.unexport_iscsi)
+    disconnect_clients = bool(args.disconnect_clients)
+
+    if not dry_run:
+        require_privileged(f"delete partition table on {args.device}")
+
+    lock: nc.ExclusiveLock | None = None
+    deprov_targets: list[str] = []
+    deprov_backstores: list[str] = []
+    if not dry_run:
+        units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+        _check_busy_or_raise(paths, units)
+        lock = _acquire_exclusive_lock_or_raise(paths)
+
+    try:
+        pre_res = sm.delete_disk_partition_table(
+            args.device,
+            detach_raid_member=detach_raid_member,
+            force_stop_array=force_stop_array,
+            unmount_non_system=unmount_non_system,
+            assume_unexported_for_dry_run=unexport_iscsi,
+            dry_run=True,
+        )
+        affected_vgs = list(pre_res.get("removed_vgs") or [])
+        if not dry_run and paths.vg in affected_vgs:
+            _maintenance_guard(paths, f"delete partition table on {args.device} holding VG {paths.vg}")
+            vm_state = nc.get_incus_vm_state(paths.vm_name, paths.run_as_user)
+            if not nc.is_vm_quiescent_state(vm_state):
+                raise ApiError(
+                    "VM_RUNNING",
+                    f"Stop VM '{paths.vm_name}' (currently {vm_state}) before tearing down VG '{paths.vg}'.",
+                )
+        if not dry_run and unexport_iscsi and force_stop_array:
+            for vgn in affected_vgs:
+                dt, db = _unexport_vg_iscsi_targets(paths, vgn, disconnect_clients)
+                deprov_targets.extend(dt)
+                deprov_backstores.extend(db)
+
+        res = sm.delete_disk_partition_table(
+            args.device,
+            detach_raid_member=detach_raid_member,
+            force_stop_array=force_stop_array,
+            unmount_non_system=unmount_non_system,
+            assume_unexported_for_dry_run=unexport_iscsi,
+            dry_run=dry_run,
+        )
+        if not dry_run and paths.vg in (res.get("removed_vgs") or []):
+            paths.master_lio_backup.unlink(missing_ok=True)
+    except sm.StorageError as exc:
+        raise _wrap_storage_error(exc) from exc
+    except nc.SafetyAbortError as exc:
+        raise ApiError("SAFETY_ABORT", str(exc)) from exc
+    finally:
+        if lock is not None:
+            lock.release()
+
+    if dry_run and unexport_iscsi and pre_res.get("removed_vgs"):
+        res["commands"] = [
+            f"# Unexport any LIO/tgt iSCSI targets for VG(s): {', '.join(pre_res['removed_vgs'])}",
+            *res["commands"],
+        ]
+
+    return {
+        "ok": True,
+        "removed_targets": deprov_targets,
+        "removed_backstores": deprov_backstores,
+        **res,
+    }
+
+
+def _collect_setup_mode_non_system_mounts(paths: ApiPaths) -> list[dict[str, str]]:
+    """List non-OS host mountpoints holding disks/LVs/MD arrays, sorted deepest first."""
+    proc_mounts = sm.parse_proc_mounts()
+    norm_master_dir = os.path.normpath(str(paths.mount_dir))
+    entries: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for m in proc_mounts:
+        dev = str(m.get("device") or "").strip()
+        mp = str(m.get("mountpoint") or "").strip()
+        fs = str(m.get("fstype") or "").strip().lower()
+        if not mp or not dev.startswith("/dev/") or fs in sm._PSEUDO_FS_TYPES:
+            continue
+        if sm._is_protected_mount(mp) or any(
+            mp.startswith(p)
+            for p in ("/dev/", "/proc/", "/sys/", "/run/", "/tmp/", "/home/", "/root/", "/opt/")
+        ):
+            continue
+        norm_mp = os.path.normpath(mp)
+        if norm_mp in seen:
+            continue
+        seen.add(norm_mp)
+        entries.append(
+            {
+                "device": dev,
+                "mountpoint": norm_mp,
+                "fstype": fs,
+                "is_incus_pool": "true" if sm._is_incus_pool_mount(norm_mp) else "false",
+                "is_master_dir": "true" if norm_mp == norm_master_dir else "false",
+            }
+        )
+    entries.sort(key=lambda item: len(item["mountpoint"]), reverse=True)
+    return entries
+
+
+def cmd_storage_setup_mode(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    action = (args.action or "").strip().lower()
+    if action == "status":
+        return {"ok": True, "setup_mode": _read_setup_mode_state(paths)}
+    if action not in {"enter", "exit"}:
+        raise ApiError("VALIDATION_ERROR", f"Unsupported setup mode action: {action!r}.", exit_code=2)
+
+    dry_run = bool(args.dry_run)
+    if not dry_run:
+        require_privileged(f"{action} NAS Setup Mode")
+
+    units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+    prev_state = _read_setup_mode_state(paths)
+
+    if action == "exit":
+        if not prev_state.get("active"):
+            return {
+                "ok": True,
+                "action": "exit",
+                "dry_run": dry_run,
+                "commands": [],
+                "setup_mode": prev_state,
+                "message": "Setup Mode is not currently active.",
+            }
+        restore_arrays = bool(args.restore_arrays)
+        saved_units = prev_state.get("saved_units") or {}
+        if not isinstance(saved_units, Mapping):
+            saved_units = {}
+
+        commands: list[str] = []
+        units_to_restore: list[tuple[str, bool, bool]] = []
+        for unit_name, u_meta in saved_units.items():
+            if not isinstance(u_meta, Mapping):
+                continue
+            was_enabled = bool(u_meta.get("was_enabled"))
+            was_running = bool(u_meta.get("was_running"))
+            if not was_enabled and not was_running:
+                continue
+            unit_info = units.get(unit_name) or {}
+            if not unit_info.get("installed") and not (paths.systemd_dir / unit_name).is_file():
+                continue
+            if was_enabled:
+                commands.append(sm.format_cmd(["systemctl", "enable", "--now", unit_name]))
+            else:
+                commands.append(sm.format_cmd(["systemctl", "start", unit_name]))
+            units_to_restore.append((unit_name, was_enabled, was_running))
+
+        if restore_arrays:
+            if shutil.which("mdadm") or dry_run:
+                commands.append(sm.format_cmd(["mdadm", "--assemble", "--scan"]))
+            if shutil.which("vgchange") or dry_run:
+                commands.append(sm.format_cmd(["vgchange", "-ay"]))
+            commands.append(sm.format_cmd(["mount", "-a"]))
+
+        if dry_run:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "action": "exit",
+                "restored_units": [u[0] for u in units_to_restore],
+                "restore_arrays": restore_arrays,
+                "commands": commands,
+                "setup_mode": prev_state,
+                "detail": f"Dry-run preview to exit Setup Mode and restore {len(units_to_restore)} schedule/watcher unit(s).",
+            }
+
+        lock = _acquire_exclusive_lock_or_raise(paths)
+        restored: list[str] = []
+        warnings: list[str] = []
+        try:
+            if restore_arrays:
+                if shutil.which("mdadm"):
+                    r_md = nc.run_capture(["mdadm", "--assemble", "--scan"], timeout=60)
+                    if r_md.returncode != 0 and (r_md.stderr or "").strip():
+                        warnings.append(f"mdadm --assemble --scan: {r_md.stderr.strip()}")
+                if shutil.which("vgchange"):
+                    r_vg = nc.run_capture(["vgchange", "-ay"], timeout=60)
+                    if r_vg.returncode != 0 and (r_vg.stderr or "").strip():
+                        warnings.append(f"vgchange -ay: {r_vg.stderr.strip()}")
+                r_mnt = nc.run_capture(["mount", "-a"], timeout=60)
+                if r_mnt.returncode != 0 and (r_mnt.stderr or "").strip():
+                    warnings.append(f"mount -a: {r_mnt.stderr.strip()}")
+
+            for unit_name, was_enabled, _was_running in units_to_restore:
+                cmd = (
+                    ["systemctl", "enable", "--now", unit_name]
+                    if was_enabled
+                    else ["systemctl", "start", unit_name]
+                )
+                r_u = nc.run_capture(cmd, timeout=30)
+                if r_u.returncode == 0:
+                    restored.append(unit_name)
+                else:
+                    detail = (r_u.stderr or r_u.stdout or f"exit {r_u.returncode}").strip()
+                    warnings.append(f"Could not restore {unit_name}: {detail}")
+
+            paths.setup_mode_state_file.unlink(missing_ok=True)
+        finally:
+            lock.release()
+
+        next_state = _read_setup_mode_state(paths)
+        return {
+            "ok": True,
+            "dry_run": False,
+            "action": "exit",
+            "restored_units": restored,
+            "warnings": warnings,
+            "commands": commands,
+            "setup_mode": next_state,
+            "message": (
+                f"Exited Setup Mode (restored {len(restored)} unit(s))"
+                + (f" with {len(warnings)} warning(s)." if warnings else ".")
+            ),
+        }
+
+    # action == "enter"
+    if not dry_run:
+        _check_busy_or_raise(paths, units)
+
+    disconnect_clients = bool(args.disconnect_clients)
+    stop_vm = bool(args.stop_vm)
+    release_arrays = bool(args.release_arrays)
+
+    managed_units = [*TARGET_TIMER_UNITS.values(), LEGACY_TIMER_UNIT, WATCHER_SERVICE_UNIT]
+    timers_to_stop: list[str] = []
+    watcher_to_stop = False
+    units_to_stop: list[tuple[str, bool, bool]] = []  # (unit, is_enabled, is_running)
+    prior_saved = prev_state.get("saved_units") if (prev_state.get("active") and isinstance(prev_state.get("saved_units"), Mapping)) else {}
+    saved_units: dict[str, dict[str, bool]] = {
+        k: dict(v) for k, v in prior_saved.items() if isinstance(v, Mapping)
+    }
+    for u_name in managed_units:
+        u_info = units.get(u_name) or {}
+        if not u_info.get("installed"):
+            continue
+        is_enabled = bool(u_info.get("enabled"))
+        is_running = bool(u_info.get("running"))
+        if u_name not in saved_units:
+            saved_units[u_name] = {"was_enabled": is_enabled, "was_running": is_running}
+        if is_enabled or is_running:
+            units_to_stop.append((u_name, is_enabled, is_running))
+            if u_name == WATCHER_SERVICE_UNIT:
+                watcher_to_stop = True
+            else:
+                timers_to_stop.append(u_name)
+
+    vm_state = nc.get_incus_vm_state(paths.vm_name, paths.run_as_user)
+    vm_needs_stop = not nc.is_vm_quiescent_state(vm_state)
+    if vm_needs_stop and not stop_vm:
+        raise ApiError(
+            "VM_RUNNING",
+            f"Windows Updater VM '{paths.vm_name}' is currently {vm_state}.",
+            "Enable 'Stop Windows Updater VM' or shut down the VM before entering Setup Mode.",
+        )
+
+    clones = _configured_clones(paths)
+    maint_cfg = _maintenance_config(paths)
+    maint_targets = mm.managed_targets(paths.vg, clones, paths.maintenance_state_dir)
+
+    warnings: list[str] = []
+    try:
+        master_iscsi = cs.get_master_iscsi_status(
+            paths.vg, paths.master_lv, backup_file=paths.master_lio_backup
+        )
+    except Exception as exc:
+        warnings.append(f"Could not inspect master iSCSI status: {exc}")
+        master_iscsi = {"exposed": False, "active_sessions": [], "targets": []}
+
+    try:
+        clone_statuses = cs.get_clone_serving_statuses(paths.vg, clones)
+    except Exception as exc:
+        warnings.append(f"Could not inspect clone iSCSI status: {exc}")
+        clone_statuses = {}
+
+    busy_clients: list[str] = []
+    if master_iscsi.get("active_sessions"):
+        busy_clients.append(paths.master_lv)
+    clones_to_unexpose: list[str] = []
+    for c in clones:
+        st = clone_statuses.get(c)
+        if st is None:
+            continue
+        if st.active_sessions or st.state == cs.CLONE_STATE_ACTIVE:
+            busy_clients.append(c)
+        if st.targets or st.backend in {"lio", "tgt"} or st.lv_open:
+            clones_to_unexpose.append(c)
+
+    if busy_clients and not disconnect_clients:
+        raise ApiError(
+            "CLIENTS_CONNECTED",
+            f"Active iSCSI client session(s) detected on: {', '.join(busy_clients)}.",
+            "Enable 'Force disconnect active iSCSI clients' or shut down client PCs first.",
+        )
+
+    master_needs_unexpose = bool(master_iscsi.get("exposed"))
+    non_sys_mounts = _collect_setup_mode_non_system_mounts(paths)
+
+    inv_for_release: dict[str, Any] = {}
+    vgs_to_deactivate: list[str] = []
+    md_arrays_to_stop: list[str] = []
+    if release_arrays:
+        inv_for_release = sm.collect_storage_inventory(
+            env_file=paths.env_file, watcher_config=paths.watcher_config
+        )
+        for vg in inv_for_release.get("vgs") or []:
+            if not vg.get("protected") and vg.get("vg_active", True):
+                vgs_to_deactivate.append(str(vg["vg_name"]))
+        # Stop outer nested MD arrays before inner member arrays
+        md_list = [m for m in (inv_for_release.get("md_arrays") or []) if not m.get("protected")]
+        outer_first = [m["name"] for m in md_list if not m.get("is_nested_member")]
+        inner_next = [m["name"] for m in md_list if m.get("is_nested_member")]
+        md_arrays_to_stop = [*outer_first, *inner_next]
+
+    commands: list[str] = []
+    for u_name, is_enabled, _is_running in units_to_stop:
+        if is_enabled:
+            commands.append(sm.format_cmd(["systemctl", "disable", "--now", u_name]))
+        else:
+            commands.append(sm.format_cmd(["systemctl", "stop", u_name]))
+    if vm_needs_stop and stop_vm:
+        vm_cmd, _ = nc.build_user_command(["incus", "stop", paths.vm_name], run_as_user=paths.run_as_user)
+        commands.append(sm.format_cmd(vm_cmd))
+    for mt in maint_targets:
+        commands.append(f"# Teardown maintenance mount {mt} without restoring iSCSI exports")
+    if master_needs_unexpose:
+        commands.append(f"# Unexpose master LIO iSCSI target for {paths.vg}/{paths.master_lv} (backup kept)")
+    for c in clones_to_unexpose:
+        commands.append(f"# Unexpose clone iSCSI target for {paths.vg}/{c}")
+    for m_entry in non_sys_mounts:
+        commands.append(sm.format_cmd(["umount", m_entry["mountpoint"]]))
+    if release_arrays:
+        for vgn in vgs_to_deactivate:
+            commands.append(sm.format_cmd(["vgchange", "-an", vgn]))
+        for mdn in md_arrays_to_stop:
+            commands.append(sm.format_cmd(["mdadm", "--stop", mdn]))
+
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "action": "enter",
+            "timers_to_stop": timers_to_stop,
+            "watcher_to_stop": watcher_to_stop,
+            "vm_to_stop": paths.vm_name if (vm_needs_stop and stop_vm) else None,
+            "maintenance_to_unmount": list(maint_targets),
+            "iscsi_to_unexpose": ([paths.master_lv] if master_needs_unexpose else []) + clones_to_unexpose,
+            "mounts_to_unmount": [m["mountpoint"] for m in non_sys_mounts],
+            "vgs_to_deactivate": vgs_to_deactivate,
+            "md_arrays_to_stop": md_arrays_to_stop,
+            "warnings": warnings,
+            "commands": commands,
+            "detail": (
+                f"Dry-run preview for Setup Mode: stop {len(units_to_stop)} unit(s), "
+                f"unexpose {len(clones_to_unexpose) + (1 if master_needs_unexpose else 0)} iSCSI target(s), "
+                f"unmount {len(maint_targets) + len(non_sys_mounts)} filesystem(s)."
+            ),
+        }
+
+    lock = _acquire_exclusive_lock_or_raise(paths)
+    logger = _NullLogger(paths.log_dir)
+    stopped_units_actual: list[str] = list(prev_state.get("stopped_timers") or []) if prev_state.get("active") else []
+    unmounted_paths: list[str] = list(prev_state.get("unmounted_paths") or []) if prev_state.get("active") else []
+    unexposed_targets: list[str] = list(prev_state.get("unexposed_targets") or []) if prev_state.get("active") else []
+    deactivated_vgs: list[str] = list(prev_state.get("deactivated_vgs") or []) if prev_state.get("active") else []
+    stopped_mds: list[str] = list(prev_state.get("stopped_md_arrays") or []) if prev_state.get("active") else []
+
+    try:
+        # A. Stop & disable timers + watcher first so nothing re-triggers mid-teardown
+        for u_name, is_enabled, _is_running in units_to_stop:
+            u_cmd = ["systemctl", "disable", "--now", u_name] if is_enabled else ["systemctl", "stop", u_name]
+            r_u = nc.run_capture(u_cmd, timeout=30)
+            if r_u.returncode == 0:
+                if u_name != WATCHER_SERVICE_UNIT and u_name not in stopped_units_actual:
+                    stopped_units_actual.append(u_name)
+            else:
+                warnings.append(f"Failed to stop {u_name}: {(r_u.stderr or r_u.stdout).strip()}")
+
+        # B. Stop Updater VM if requested and still running
+        if vm_needs_stop and stop_vm:
+            vm_cmd, vm_env = nc.build_user_command(["incus", "stop", paths.vm_name], run_as_user=paths.run_as_user)
+            r_vm = nc.run_capture(vm_cmd, env=vm_env, timeout=120)
+            if r_vm.returncode != 0:
+                vm_force_cmd, vm_env = nc.build_user_command(["incus", "stop", "--force", paths.vm_name], run_as_user=paths.run_as_user)
+                r_vm_f = nc.run_capture(vm_force_cmd, env=vm_env, timeout=60)
+                if r_vm_f.returncode != 0:
+                    raise ApiError(
+                        "VM_ERROR",
+                        f"Unable to stop VM '{paths.vm_name}': {(r_vm_f.stderr or r_vm_f.stdout).strip()}",
+                    )
+
+        # C. Unmount managed maintenance mounts WITHOUT restoring iSCSI exports
+        #    (Invoke _teardown_state directly since we already hold paths.lock_file.)
+        for mt in maint_targets:
+            try:
+                st = mm._load_state(mt, maint_cfg)
+                if st is not None:
+                    mm._teardown_state(mt, maint_cfg, st, logger, restore_exports=False)
+                    mp_str = str(st.get("mount_dir") or mm.target_mount_dir(mt, maint_cfg))
+                    if mp_str not in unmounted_paths:
+                        unmounted_paths.append(mp_str)
+            except Exception as exc:
+                warnings.append(f"Maintenance unmount {mt} failed: {exc}")
+
+        # D. Unexpose master (saving LIO backup) and clone iSCSI targets
+        if master_needs_unexpose:
+            serving_cfg = cs.ServingConfig(
+                vg=paths.vg,
+                master_lv=paths.master_lv,
+                clones=clones,
+                mount_dir=paths.mount_dir,
+                vm_name=paths.vm_name,
+                run_as_user=paths.run_as_user,
+            )
+            try:
+                u_res = cs.unexpose_master_lio(
+                    serving_cfg, logger, backup_file=paths.master_lio_backup
+                )
+                if u_res.get("changed") and paths.master_lv not in unexposed_targets:
+                    unexposed_targets.append(paths.master_lv)
+            except Exception as exc:
+                warnings.append(f"Master LIO unexpose: {exc}")
+
+        for c in clones_to_unexpose:
+            try:
+                dep = cs.deprovision_clone_target(
+                    paths.vg, c, logger, disconnect_clients=disconnect_clients
+                )
+                if (dep.get("removed_targets") or dep.get("removed_backstores")) and c not in unexposed_targets:
+                    unexposed_targets.append(c)
+            except Exception as exc:
+                warnings.append(f"Clone {c} unexpose: {exc}")
+
+        # E. Unmount all non-system host mounts (deepest first), tracking busy failures cleanly
+        busy_mount_devs: set[str] = set()
+        for m_entry in non_sys_mounts:
+            mp = m_entry["mountpoint"]
+            r_um = nc.run_capture(["umount", mp], timeout=60)
+            if r_um.returncode == 0:
+                if mp not in unmounted_paths:
+                    unmounted_paths.append(mp)
+            else:
+                detail = (r_um.stderr or r_um.stdout or f"exit {r_um.returncode}").strip()
+                if m_entry["is_incus_pool"] == "true":
+                    warnings.append(
+                        f"Mount {mp} (Incus storage pool) is still busy ({detail}); stop Incus pool consumers if you plan to wipe its array."
+                    )
+                else:
+                    warnings.append(f"Could not unmount {mp}: {detail}")
+                busy_mount_devs.add(m_entry["device"])
+
+        # Detach any leftover kpartx DM mappings on master/clones
+        for lv_name in (paths.master_lv, *clones):
+            uag.detach_kpartx_maps(f"/dev/{paths.vg}/{lv_name}")
+        nc.udev_settle()
+
+        # F. Optionally deactivate idle non-OS VGs and stop idle non-OS MD arrays
+        if release_arrays:
+            vg_by_name = {v["vg_name"]: v for v in (inv_for_release.get("vgs") or [])}
+            lvs_all = list(inv_for_release.get("lvs") or [])
+            for vgn in vgs_to_deactivate:
+                vg_still_busy = False
+                for lv in lvs_all:
+                    if lv.get("vg_name") == vgn:
+                        lv_ids = nc.clone_dev_identities(vgn, lv["lv_name"])
+                        if any(nc.canonical_dev_identities(bd) & lv_ids for bd in busy_mount_devs):
+                            vg_still_busy = True
+                            break
+                if vg_still_busy:
+                    warnings.append(f"Skipped deactivating VG {vgn} because a mount on it remained busy.")
+                    continue
+                r_vg = nc.run_capture(["vgchange", "-an", vgn], timeout=60)
+                if r_vg.returncode == 0:
+                    if vgn not in deactivated_vgs:
+                        deactivated_vgs.append(vgn)
+                else:
+                    warnings.append(f"vgchange -an {vgn}: {(r_vg.stderr or r_vg.stdout).strip()}")
+
+            for mdn in md_arrays_to_stop:
+                r_md = nc.run_capture(["mdadm", "--stop", mdn], timeout=60)
+                if r_md.returncode == 0:
+                    if mdn not in stopped_mds:
+                        stopped_mds.append(mdn)
+                else:
+                    warnings.append(f"mdadm --stop {mdn}: {(r_md.stderr or r_md.stdout).strip()}")
+            nc.udev_settle()
+
+        watcher_stopped_flag = bool(
+            (saved_units.get(WATCHER_SERVICE_UNIT) or {}).get("was_running")
+            or (saved_units.get(WATCHER_SERVICE_UNIT) or {}).get("was_enabled")
+            or watcher_to_stop
+        )
+        new_state = {
+            "active": True,
+            "entered_at_iso": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "saved_units": saved_units,
+            "stopped_timers": stopped_units_actual,
+            "stopped_watcher": watcher_stopped_flag,
+            "unmounted_paths": unmounted_paths,
+            "unexposed_targets": unexposed_targets,
+            "deactivated_vgs": deactivated_vgs,
+            "stopped_md_arrays": stopped_mds,
+            "warnings": warnings,
+        }
+        _write_setup_mode_state(paths, new_state)
+    finally:
+        logger.close()
+        lock.release()
+
+    return {
+        "ok": True,
+        "dry_run": False,
+        "action": "enter",
+        "stopped_timers": stopped_units_actual,
+        "stopped_watcher": bool(new_state["stopped_watcher"]),
+        "unmounted_paths": unmounted_paths,
+        "unexposed_targets": unexposed_targets,
+        "deactivated_vgs": deactivated_vgs,
+        "stopped_md_arrays": stopped_mds,
+        "warnings": warnings,
+        "commands": commands,
+        "setup_mode": _read_setup_mode_state(paths),
+        "message": (
+            f"Setup Mode active: stopped {len(stopped_units_actual)} schedule timer(s), "
+            f"unexposed {len(unexposed_targets)} target(s), unmounted {len(unmounted_paths)} path(s)"
+            + (f" ({len(warnings)} warning(s))" if warnings else "")
+            + "."
+        ),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -5293,6 +6087,95 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_prov_master.add_argument("--initiators", default="")
     p_prov_master.add_argument("--expose-now", action="store_true")
 
+    p_md_create = subparsers.add_parser(
+        "storage-md-create",
+        help="Create an mdadm RAID array (from disks, partitions, or existing MD arrays for nested RAID)",
+    )
+    p_md_create.add_argument("--name", required=True, help="Array name or device (e.g. md0 or /dev/md/games)")
+    p_md_create.add_argument("--devices", required=True, help="Comma-separated member devices or MD arrays")
+    p_md_create.add_argument(
+        "--raid-level",
+        default="raid5",
+        choices=("raid0", "raid1", "raid5", "raid6", "raid10"),
+    )
+    p_md_create.add_argument("--spares", default="", help="Optional comma-separated spare devices")
+    p_md_create.add_argument("--chunk-kb", type=int, default=None)
+    p_md_create.add_argument("--metadata", default="1.2")
+    p_md_create.add_argument("--wipe-signatures", action="store_true")
+    p_md_create.add_argument("--no-persist-conf", action="store_true")
+    p_md_create.add_argument(
+        "--lvm-layout",
+        default="none",
+        choices=("none", "pv_only", "vg_only", "thinpool_master", "direct_lv"),
+    )
+    p_md_create.add_argument("--vg", default="")
+    p_md_create.add_argument("--pool-name", default="thinpool_game")
+    p_md_create.add_argument("--pool-size", default="90%FREE")
+    p_md_create.add_argument("--meta-size", default="1G")
+    p_md_create.add_argument("--lv-name", default="lv_game_master")
+    p_md_create.add_argument("--lv-size", default="2T")
+    p_md_create.add_argument(
+        "--filesystem",
+        default="gpt-ntfs",
+        choices=("none", "gpt-ntfs", "mbr-ntfs", "gpt-ext4", "raw-ntfs", "raw-ext4"),
+    )
+    p_md_create.add_argument("--fs-label", default="Games")
+    p_md_create.add_argument("--init-game-dirs", action="store_true")
+    p_md_create.add_argument("--update-env-paths", action="store_true")
+    p_md_create.add_argument("--dry-run", action="store_true")
+
+    p_md_manage = subparsers.add_parser(
+        "storage-md-manage",
+        help="Manage an existing mdadm array (add member/spare, fail, remove, grow, or scrub)",
+    )
+    p_md_manage.add_argument("--device", required=True)
+    p_md_manage.add_argument(
+        "--action",
+        required=True,
+        choices=("add_device", "fail_member", "remove_member", "grow", "scrub"),
+    )
+    p_md_manage.add_argument("--member", default="")
+    p_md_manage.add_argument("--raid-devices", type=int, default=None)
+    p_md_manage.add_argument("--wipe-signatures", action="store_true")
+    p_md_manage.add_argument("--dry-run", action="store_true")
+
+    p_md_delete = subparsers.add_parser(
+        "storage-md-delete",
+        help="Safely stop and delete an mdadm RAID array and optionally its upper VG",
+    )
+    p_md_delete.add_argument("--device", required=True)
+    p_md_delete.add_argument("--unmount-non-system", action="store_true")
+    p_md_delete.add_argument("--remove-upper-vg", action="store_true")
+    p_md_delete.add_argument("--force-remove-lvs", action="store_true")
+    p_md_delete.add_argument("--unexport-iscsi", action="store_true")
+    p_md_delete.add_argument("--disconnect-clients", action="store_true")
+    p_md_delete.add_argument("--keep-superblocks", action="store_true")
+    p_md_delete.add_argument("--keep-mdadm-conf", action="store_true")
+    p_md_delete.add_argument("--dry-run", action="store_true")
+
+    p_del_pt = subparsers.add_parser(
+        "storage-delete-ptable",
+        help="Wipe partition table and RAID/LVM signatures on a whole physical disk",
+    )
+    p_del_pt.add_argument("--device", required=True)
+    p_del_pt.add_argument("--detach-raid-member", action="store_true")
+    p_del_pt.add_argument("--force-stop-array", action="store_true")
+    p_del_pt.add_argument("--unmount-non-system", action="store_true")
+    p_del_pt.add_argument("--unexport-iscsi", action="store_true")
+    p_del_pt.add_argument("--disconnect-clients", action="store_true")
+    p_del_pt.add_argument("--dry-run", action="store_true")
+
+    p_setup_mode = subparsers.add_parser(
+        "storage-setup-mode",
+        help="Enter or exit NAS Setup Mode (stop schedules/watcher, unexpose iSCSI, unmount data disks)",
+    )
+    p_setup_mode.add_argument("--action", required=True, choices=("enter", "exit", "status"))
+    p_setup_mode.add_argument("--disconnect-clients", action="store_true")
+    p_setup_mode.add_argument("--stop-vm", action="store_true")
+    p_setup_mode.add_argument("--release-arrays", action="store_true")
+    p_setup_mode.add_argument("--restore-arrays", action="store_true")
+    p_setup_mode.add_argument("--dry-run", action="store_true")
+
     return parser
 
 
@@ -5410,6 +6293,16 @@ def dispatch(args: argparse.Namespace, paths: ApiPaths) -> dict[str, Any]:
         return cmd_set_target_iqn(paths, args)
     if cmd == "provision-master-iscsi":
         return cmd_provision_master_iscsi(paths, args)
+    if cmd == "storage-md-create":
+        return cmd_storage_md_create(paths, args)
+    if cmd == "storage-md-manage":
+        return cmd_storage_md_manage(paths, args)
+    if cmd == "storage-md-delete":
+        return cmd_storage_md_delete(paths, args)
+    if cmd == "storage-delete-ptable":
+        return cmd_storage_delete_ptable(paths, args)
+    if cmd == "storage-setup-mode":
+        return cmd_storage_setup_mode(paths, args)
     raise ApiError("UNKNOWN_COMMAND", f"Unsupported command: {cmd}", exit_code=2)
 
 

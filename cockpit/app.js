@@ -132,6 +132,10 @@
         editIqnTarget: null,
         deleteVgTarget: null,
         deleteLvTarget: null,
+        mdManageTarget: null,
+        mdDeleteTarget: null,
+        delPtableDisk: null,
+        setupModeAction: "enter",
         partPlanRows: [{ role: "lvm", size: "remaining", label: "" }],
         raidWizardExtras: [],
         provisionMasterCustomIqn: false,
@@ -359,6 +363,44 @@
             "storage-stg-fstab-row", "storage-stg-fstab",
             "btn-storage-stg-preview", "storage-stg-preview", "storage-stg-msg",
             "btn-storage-stg-cancel", "btn-storage-stg-ok",
+            "btn-storage-setup-mode-enter", "storage-setup-mode-banner", "storage-setup-mode-text",
+            "btn-storage-setup-mode-exit", "btn-storage-open-create-raid", "btn-storage-md-create-open",
+            "storage-md-tbody",
+            "storage-create-raid-modal", "storage-cr-title", "storage-cr-backend", "storage-cr-level",
+            "storage-cr-devices-list", "storage-cr-wipe", "storage-cr-chunk",
+            "storage-cr-mirrors-row", "storage-cr-mirrors", "storage-cr-capacity",
+            "storage-cr-md-section", "storage-cr-md-name", "storage-cr-md-meta",
+            "storage-cr-md-upper", "storage-cr-md-persist", "storage-cr-spares-row", "storage-cr-spares-list",
+            "storage-cr-lvm-section", "storage-cr-vg", "storage-cr-lvm-layout-row", "storage-cr-lvm-layout",
+            "storage-cr-pool-row", "storage-cr-pool-name", "storage-cr-pool-size", "storage-cr-meta-size",
+            "storage-cr-lv-row", "storage-cr-lv-name", "storage-cr-lv-size",
+            "storage-cr-fs-row", "storage-cr-fs", "storage-cr-fs-label-row", "storage-cr-fs-label",
+            "storage-cr-init-dirs-row", "storage-cr-init-dirs", "storage-cr-update-env-row", "storage-cr-update-env",
+            "btn-storage-cr-preview", "storage-cr-preview", "storage-cr-msg",
+            "btn-storage-cr-cancel", "btn-storage-cr-ok",
+            "storage-md-manage-modal", "storage-mdm-title", "storage-mdm-target", "storage-mdm-action",
+            "storage-mdm-member-row", "storage-mdm-member", "storage-mdm-wipe-row", "storage-mdm-wipe",
+            "storage-mdm-grow-row", "storage-mdm-raid-devices",
+            "btn-storage-mdm-preview", "storage-mdm-preview", "storage-mdm-msg",
+            "btn-storage-mdm-cancel", "btn-storage-mdm-ok",
+            "storage-md-delete-modal", "storage-mdd-title", "storage-mdd-summary",
+            "storage-mdd-vg-row", "storage-mdd-remove-vg", "storage-mdd-force-lvs",
+            "storage-mdd-unmount", "storage-mdd-unexport", "storage-mdd-disconnect",
+            "storage-mdd-zero-sb", "storage-mdd-update-conf",
+            "btn-storage-mdd-preview", "storage-mdd-preview",
+            "storage-mdd-expected", "storage-mdd-confirm", "storage-mdd-msg",
+            "btn-storage-mdd-cancel", "btn-storage-mdd-ok",
+            "storage-del-ptable-modal", "storage-dpt-title", "storage-dpt-summary", "storage-dpt-raid-warn",
+            "storage-dpt-detach", "storage-dpt-force-stop", "storage-dpt-unmount",
+            "storage-dpt-unexport", "storage-dpt-disconnect",
+            "btn-storage-dpt-preview", "storage-dpt-preview",
+            "storage-dpt-expected", "storage-dpt-confirm", "storage-dpt-msg",
+            "btn-storage-dpt-cancel", "btn-storage-dpt-ok",
+            "storage-setup-mode-modal", "storage-sm-title", "storage-sm-summary",
+            "storage-sm-enter-opts", "storage-sm-stop-vm", "storage-sm-disconnect", "storage-sm-release-arrays",
+            "storage-sm-exit-opts", "storage-sm-restore-arrays",
+            "btn-storage-sm-preview", "storage-sm-preview", "storage-sm-msg",
+            "btn-storage-sm-cancel", "btn-storage-sm-ok",
         ];
         for (const id of ids) {
             dom[id] = $(id);
@@ -1212,6 +1254,151 @@
             tdAct.appendChild(actWrap);
             tr.appendChild(tdAct);
 
+            return tr;
+        });
+
+        tbody.replaceChildren(...rows);
+    }
+
+    function renderStorageMdArraysTable(inv, canEdit, busy) {
+        const tbody = dom["storage-md-tbody"];
+        const mds = Array.isArray(inv && inv.md_arrays) ? inv.md_arrays : [];
+        if (!mds.length) {
+            const tr = document.createElement("tr");
+            const td = document.createElement("td");
+            td.colSpan = 7;
+            td.className = "empty-cell";
+            td.textContent = "No software MD RAID arrays detected. Click \"+ Create RAID Array...\" to create one.";
+            tr.appendChild(td);
+            tbody.replaceChildren(tr);
+            return;
+        }
+
+        const rows = mds.map((md) => {
+            const tr = document.createElement("tr");
+
+            const tdName = document.createElement("td");
+            const code = document.createElement("code");
+            code.textContent = md.name;
+            tdName.appendChild(code);
+            if (md.has_nested_members) {
+                tdName.appendChild(createPill("Nested RAID", "info", "pill-ml"));
+            }
+            if (md.is_nested_member && md.parent_md_array) {
+                tdName.appendChild(createPill(`In ${md.parent_md_array}`, "info", "pill-ml"));
+            }
+            if (md.metadata) {
+                const sub = document.createElement("div");
+                sub.className = "helper-text";
+                sub.textContent = `super ${md.metadata}${md.array_name && md.array_name !== md.kname ? ` · ${md.array_name}` : ""}`;
+                tdName.appendChild(sub);
+            }
+            tr.appendChild(tdName);
+
+            const tdLvl = document.createElement("td");
+            const lvl = String(md.raid_level || "md").toUpperCase();
+            tdLvl.appendChild(createPill(lvl, md.raid_level === "raid0" ? "warn" : "ok"));
+            if (md.chunk_kb) {
+                const cSub = document.createElement("div");
+                cSub.className = "helper-text";
+                cSub.textContent = `${md.chunk_kb} KiB chunks`;
+                tdLvl.appendChild(cSub);
+            }
+            tr.appendChild(tdLvl);
+
+            const tdCap = document.createElement("td");
+            tdCap.textContent = md.size_bytes > 0 ? H.formatStorageSize(md.size_bytes) : "-";
+            tr.appendChild(tdCap);
+
+            const tdMem = document.createElement("td");
+            const pills = document.createElement("div");
+            pills.className = "md-member-pills";
+            for (const m of md.members || []) {
+                const variant = m.is_faulty ? "danger" : (m.is_spare ? "warn" : "neutral");
+                const suffix = m.is_faulty ? " (F)" : (m.is_spare ? " (S)" : "");
+                pills.appendChild(createPill(`${m.device}${suffix}`, variant));
+            }
+            tdMem.appendChild(pills);
+            tr.appendChild(tdMem);
+
+            const tdHealth = document.createElement("td");
+            const stText = String(md.state || "active");
+            const bad = /degraded|inactive|fail/.test(stText);
+            tdHealth.appendChild(createPill(stText, bad ? "warn" : "ok"));
+            if (md.sync_action && md.sync_percent !== null && md.sync_percent !== undefined) {
+                const sSub = document.createElement("div");
+                sSub.className = "helper-text";
+                sSub.textContent = `${md.sync_action}: ${md.sync_percent}%`;
+                tdHealth.appendChild(sSub);
+            }
+            tr.appendChild(tdHealth);
+
+            const tdUpper = document.createElement("td");
+            if (md.protected) {
+                tdUpper.appendChild(createPill("OS Protected", "warn"));
+            } else if (md.is_nested_member) {
+                tdUpper.appendChild(createPill(`Member of ${md.parent_md_array}`, "info"));
+            } else if (md.vg_name) {
+                tdUpper.appendChild(createPill(`VG: ${md.vg_name}`, "ok"));
+            } else if (Array.isArray(md.mounts) && md.mounts.length) {
+                tdUpper.appendChild(createPill(`Mounted: ${md.mounts[0]}`, "info"));
+            } else if (md.is_pv) {
+                tdUpper.appendChild(createPill("LVM PV (free)", "info"));
+            } else {
+                tdUpper.appendChild(createPill("Idle / Ready", "ok"));
+            }
+            if (Array.isArray(md.reasons) && md.reasons.length) {
+                const uSub = document.createElement("div");
+                uSub.className = "helper-text";
+                uSub.textContent = md.reasons.join("; ");
+                tdUpper.appendChild(uSub);
+            }
+            tr.appendChild(tdUpper);
+
+            const tdAct = document.createElement("td");
+            tdAct.className = "col-actions";
+            const wrap = document.createElement("div");
+            wrap.className = "col-actions-wrap";
+            const mgBtn = document.createElement("button");
+            mgBtn.type = "button";
+            mgBtn.className = "btn btn-sm btn-secondary";
+            mgBtn.textContent = "Manage...";
+            mgBtn.disabled = !canEdit || busy;
+            mgBtn.addEventListener("click", () => {
+                openStorageMdManageModal(md);
+            });
+            wrap.appendChild(mgBtn);
+
+            if (md.can_use_as_raid_member) {
+                const nestBtn = document.createElement("button");
+                nestBtn.type = "button";
+                nestBtn.className = "btn btn-sm btn-ghost";
+                nestBtn.textContent = "Nested RAID";
+                nestBtn.disabled = !canEdit || busy;
+                nestBtn.title = `Use ${md.name} as a member of a nested RAID array or LVM RAID`;
+                nestBtn.addEventListener("click", () => {
+                    openStorageCreateRaidModal("mdraid", [md.name]);
+                });
+                wrap.appendChild(nestBtn);
+            }
+
+            const delBtn = document.createElement("button");
+            delBtn.type = "button";
+            delBtn.className = "btn btn-sm btn-danger";
+            delBtn.textContent = "Delete...";
+            delBtn.disabled = !canEdit || busy || !md.can_delete;
+            delBtn.title = md.can_delete
+                ? `Stop and delete ${md.name}`
+                : (md.is_nested_member
+                    ? `Delete outer array ${md.parent_md_array} first`
+                    : "OS/system array cannot be deleted");
+            delBtn.addEventListener("click", () => {
+                openStorageMdDeleteModal(md);
+            });
+            wrap.appendChild(delBtn);
+
+            tdAct.appendChild(wrap);
+            tr.appendChild(tdAct);
             return tr;
         });
 
@@ -2234,6 +2421,151 @@
         tbody.replaceChildren(...rows);
     }
 
+    function renderStorageMdArraysTable(inv, canEdit, busy) {
+        const tbody = dom["storage-md-tbody"];
+        const mds = Array.isArray(inv && inv.md_arrays) ? inv.md_arrays : [];
+        if (!mds.length) {
+            const tr = document.createElement("tr");
+            const td = document.createElement("td");
+            td.colSpan = 7;
+            td.className = "empty-cell";
+            td.textContent = "No software MD RAID arrays detected. Click \"+ Create RAID Array...\" to create one.";
+            tr.appendChild(td);
+            tbody.replaceChildren(tr);
+            return;
+        }
+
+        const rows = mds.map((md) => {
+            const tr = document.createElement("tr");
+
+            const tdName = document.createElement("td");
+            const code = document.createElement("code");
+            code.textContent = md.name;
+            tdName.appendChild(code);
+            if (md.has_nested_members) {
+                tdName.appendChild(createPill("Nested RAID", "info", "pill-ml"));
+            }
+            if (md.is_nested_member && md.parent_md_array) {
+                tdName.appendChild(createPill(`In ${md.parent_md_array}`, "info", "pill-ml"));
+            }
+            if (md.metadata) {
+                const sub = document.createElement("div");
+                sub.className = "helper-text";
+                sub.textContent = `super ${md.metadata}${md.array_name && md.array_name !== md.kname ? ` · ${md.array_name}` : ""}`;
+                tdName.appendChild(sub);
+            }
+            tr.appendChild(tdName);
+
+            const tdLvl = document.createElement("td");
+            const lvl = String(md.raid_level || "md").toUpperCase();
+            tdLvl.appendChild(createPill(lvl, md.raid_level === "raid0" ? "warn" : "ok"));
+            if (md.chunk_kb) {
+                const cSub = document.createElement("div");
+                cSub.className = "helper-text";
+                cSub.textContent = `${md.chunk_kb} KiB chunks`;
+                tdLvl.appendChild(cSub);
+            }
+            tr.appendChild(tdLvl);
+
+            const tdCap = document.createElement("td");
+            tdCap.textContent = md.size_bytes > 0 ? H.formatStorageSize(md.size_bytes) : "-";
+            tr.appendChild(tdCap);
+
+            const tdMem = document.createElement("td");
+            const pills = document.createElement("div");
+            pills.className = "md-member-pills";
+            for (const m of md.members || []) {
+                const variant = m.is_faulty ? "danger" : (m.is_spare ? "warn" : "neutral");
+                const suffix = m.is_faulty ? " (F)" : (m.is_spare ? " (S)" : "");
+                pills.appendChild(createPill(`${m.device}${suffix}`, variant));
+            }
+            tdMem.appendChild(pills);
+            tr.appendChild(tdMem);
+
+            const tdHealth = document.createElement("td");
+            const stText = String(md.state || "active");
+            const bad = /degraded|inactive|fail/.test(stText);
+            tdHealth.appendChild(createPill(stText, bad ? "warn" : "ok"));
+            if (md.sync_action && md.sync_percent !== null && md.sync_percent !== undefined) {
+                const sSub = document.createElement("div");
+                sSub.className = "helper-text";
+                sSub.textContent = `${md.sync_action}: ${md.sync_percent}%`;
+                tdHealth.appendChild(sSub);
+            }
+            tr.appendChild(tdHealth);
+
+            const tdUpper = document.createElement("td");
+            if (md.protected) {
+                tdUpper.appendChild(createPill("OS Protected", "warn"));
+            } else if (md.is_nested_member) {
+                tdUpper.appendChild(createPill(`Member of ${md.parent_md_array}`, "info"));
+            } else if (md.vg_name) {
+                tdUpper.appendChild(createPill(`VG: ${md.vg_name}`, "ok"));
+            } else if (Array.isArray(md.mounts) && md.mounts.length) {
+                tdUpper.appendChild(createPill(`Mounted: ${md.mounts[0]}`, "info"));
+            } else if (md.is_pv) {
+                tdUpper.appendChild(createPill("LVM PV (free)", "info"));
+            } else {
+                tdUpper.appendChild(createPill("Idle / Ready", "ok"));
+            }
+            if (Array.isArray(md.reasons) && md.reasons.length) {
+                const uSub = document.createElement("div");
+                uSub.className = "helper-text";
+                uSub.textContent = md.reasons.join("; ");
+                tdUpper.appendChild(uSub);
+            }
+            tr.appendChild(tdUpper);
+
+            const tdAct = document.createElement("td");
+            tdAct.className = "col-actions";
+            const wrap = document.createElement("div");
+            wrap.className = "col-actions-wrap";
+            const mgBtn = document.createElement("button");
+            mgBtn.type = "button";
+            mgBtn.className = "btn btn-sm btn-secondary";
+            mgBtn.textContent = "Manage...";
+            mgBtn.disabled = !canEdit || busy;
+            mgBtn.addEventListener("click", () => {
+                openStorageMdManageModal(md);
+            });
+            wrap.appendChild(mgBtn);
+
+            if (md.can_use_as_raid_member) {
+                const nestBtn = document.createElement("button");
+                nestBtn.type = "button";
+                nestBtn.className = "btn btn-sm btn-ghost";
+                nestBtn.textContent = "Nested RAID";
+                nestBtn.disabled = !canEdit || busy;
+                nestBtn.title = `Use ${md.name} as a member of a nested RAID array or LVM RAID`;
+                nestBtn.addEventListener("click", () => {
+                    openStorageCreateRaidModal("mdraid", [md.name]);
+                });
+                wrap.appendChild(nestBtn);
+            }
+
+            const delBtn = document.createElement("button");
+            delBtn.type = "button";
+            delBtn.className = "btn btn-sm btn-danger";
+            delBtn.textContent = "Delete...";
+            delBtn.disabled = !canEdit || busy || !md.can_delete;
+            delBtn.title = md.can_delete
+                ? `Stop and delete ${md.name}`
+                : (md.is_nested_member
+                    ? `Delete outer array ${md.parent_md_array} first`
+                    : "OS/system array cannot be deleted");
+            delBtn.addEventListener("click", () => {
+                openStorageMdDeleteModal(md);
+            });
+            wrap.appendChild(delBtn);
+
+            tdAct.appendChild(wrap);
+            tr.appendChild(tdAct);
+            return tr;
+        });
+
+        tbody.replaceChildren(...rows);
+    }
+
     function renderTabVm(st) {
         if (!st) {
             return;
@@ -2629,6 +2961,151 @@
                 group.appendChild(btnRemove);
             }
             tdAct.appendChild(group);
+            tr.appendChild(tdAct);
+            return tr;
+        });
+
+        tbody.replaceChildren(...rows);
+    }
+
+    function renderStorageMdArraysTable(inv, canEdit, busy) {
+        const tbody = dom["storage-md-tbody"];
+        const mds = Array.isArray(inv && inv.md_arrays) ? inv.md_arrays : [];
+        if (!mds.length) {
+            const tr = document.createElement("tr");
+            const td = document.createElement("td");
+            td.colSpan = 7;
+            td.className = "empty-cell";
+            td.textContent = "No software MD RAID arrays detected. Click \"+ Create RAID Array...\" to create one.";
+            tr.appendChild(td);
+            tbody.replaceChildren(tr);
+            return;
+        }
+
+        const rows = mds.map((md) => {
+            const tr = document.createElement("tr");
+
+            const tdName = document.createElement("td");
+            const code = document.createElement("code");
+            code.textContent = md.name;
+            tdName.appendChild(code);
+            if (md.has_nested_members) {
+                tdName.appendChild(createPill("Nested RAID", "info", "pill-ml"));
+            }
+            if (md.is_nested_member && md.parent_md_array) {
+                tdName.appendChild(createPill(`In ${md.parent_md_array}`, "info", "pill-ml"));
+            }
+            if (md.metadata) {
+                const sub = document.createElement("div");
+                sub.className = "helper-text";
+                sub.textContent = `super ${md.metadata}${md.array_name && md.array_name !== md.kname ? ` · ${md.array_name}` : ""}`;
+                tdName.appendChild(sub);
+            }
+            tr.appendChild(tdName);
+
+            const tdLvl = document.createElement("td");
+            const lvl = String(md.raid_level || "md").toUpperCase();
+            tdLvl.appendChild(createPill(lvl, md.raid_level === "raid0" ? "warn" : "ok"));
+            if (md.chunk_kb) {
+                const cSub = document.createElement("div");
+                cSub.className = "helper-text";
+                cSub.textContent = `${md.chunk_kb} KiB chunks`;
+                tdLvl.appendChild(cSub);
+            }
+            tr.appendChild(tdLvl);
+
+            const tdCap = document.createElement("td");
+            tdCap.textContent = md.size_bytes > 0 ? H.formatStorageSize(md.size_bytes) : "-";
+            tr.appendChild(tdCap);
+
+            const tdMem = document.createElement("td");
+            const pills = document.createElement("div");
+            pills.className = "md-member-pills";
+            for (const m of md.members || []) {
+                const variant = m.is_faulty ? "danger" : (m.is_spare ? "warn" : "neutral");
+                const suffix = m.is_faulty ? " (F)" : (m.is_spare ? " (S)" : "");
+                pills.appendChild(createPill(`${m.device}${suffix}`, variant));
+            }
+            tdMem.appendChild(pills);
+            tr.appendChild(tdMem);
+
+            const tdHealth = document.createElement("td");
+            const stText = String(md.state || "active");
+            const bad = /degraded|inactive|fail/.test(stText);
+            tdHealth.appendChild(createPill(stText, bad ? "warn" : "ok"));
+            if (md.sync_action && md.sync_percent !== null && md.sync_percent !== undefined) {
+                const sSub = document.createElement("div");
+                sSub.className = "helper-text";
+                sSub.textContent = `${md.sync_action}: ${md.sync_percent}%`;
+                tdHealth.appendChild(sSub);
+            }
+            tr.appendChild(tdHealth);
+
+            const tdUpper = document.createElement("td");
+            if (md.protected) {
+                tdUpper.appendChild(createPill("OS Protected", "warn"));
+            } else if (md.is_nested_member) {
+                tdUpper.appendChild(createPill(`Member of ${md.parent_md_array}`, "info"));
+            } else if (md.vg_name) {
+                tdUpper.appendChild(createPill(`VG: ${md.vg_name}`, "ok"));
+            } else if (Array.isArray(md.mounts) && md.mounts.length) {
+                tdUpper.appendChild(createPill(`Mounted: ${md.mounts[0]}`, "info"));
+            } else if (md.is_pv) {
+                tdUpper.appendChild(createPill("LVM PV (free)", "info"));
+            } else {
+                tdUpper.appendChild(createPill("Idle / Ready", "ok"));
+            }
+            if (Array.isArray(md.reasons) && md.reasons.length) {
+                const uSub = document.createElement("div");
+                uSub.className = "helper-text";
+                uSub.textContent = md.reasons.join("; ");
+                tdUpper.appendChild(uSub);
+            }
+            tr.appendChild(tdUpper);
+
+            const tdAct = document.createElement("td");
+            tdAct.className = "col-actions";
+            const wrap = document.createElement("div");
+            wrap.className = "col-actions-wrap";
+            const mgBtn = document.createElement("button");
+            mgBtn.type = "button";
+            mgBtn.className = "btn btn-sm btn-secondary";
+            mgBtn.textContent = "Manage...";
+            mgBtn.disabled = !canEdit || busy;
+            mgBtn.addEventListener("click", () => {
+                openStorageMdManageModal(md);
+            });
+            wrap.appendChild(mgBtn);
+
+            if (md.can_use_as_raid_member) {
+                const nestBtn = document.createElement("button");
+                nestBtn.type = "button";
+                nestBtn.className = "btn btn-sm btn-ghost";
+                nestBtn.textContent = "Nested RAID";
+                nestBtn.disabled = !canEdit || busy;
+                nestBtn.title = `Use ${md.name} as a member of a nested RAID array or LVM RAID`;
+                nestBtn.addEventListener("click", () => {
+                    openStorageCreateRaidModal("mdraid", [md.name]);
+                });
+                wrap.appendChild(nestBtn);
+            }
+
+            const delBtn = document.createElement("button");
+            delBtn.type = "button";
+            delBtn.className = "btn btn-sm btn-danger";
+            delBtn.textContent = "Delete...";
+            delBtn.disabled = !canEdit || busy || !md.can_delete;
+            delBtn.title = md.can_delete
+                ? `Stop and delete ${md.name}`
+                : (md.is_nested_member
+                    ? `Delete outer array ${md.parent_md_array} first`
+                    : "OS/system array cannot be deleted");
+            delBtn.addEventListener("click", () => {
+                openStorageMdDeleteModal(md);
+            });
+            wrap.appendChild(delBtn);
+
+            tdAct.appendChild(wrap);
             tr.appendChild(tdAct);
             return tr;
         });
@@ -3067,6 +3544,151 @@
             }
 
             tdAct.appendChild(group);
+            tr.appendChild(tdAct);
+            return tr;
+        });
+
+        tbody.replaceChildren(...rows);
+    }
+
+    function renderStorageMdArraysTable(inv, canEdit, busy) {
+        const tbody = dom["storage-md-tbody"];
+        const mds = Array.isArray(inv && inv.md_arrays) ? inv.md_arrays : [];
+        if (!mds.length) {
+            const tr = document.createElement("tr");
+            const td = document.createElement("td");
+            td.colSpan = 7;
+            td.className = "empty-cell";
+            td.textContent = "No software MD RAID arrays detected. Click \"+ Create RAID Array...\" to create one.";
+            tr.appendChild(td);
+            tbody.replaceChildren(tr);
+            return;
+        }
+
+        const rows = mds.map((md) => {
+            const tr = document.createElement("tr");
+
+            const tdName = document.createElement("td");
+            const code = document.createElement("code");
+            code.textContent = md.name;
+            tdName.appendChild(code);
+            if (md.has_nested_members) {
+                tdName.appendChild(createPill("Nested RAID", "info", "pill-ml"));
+            }
+            if (md.is_nested_member && md.parent_md_array) {
+                tdName.appendChild(createPill(`In ${md.parent_md_array}`, "info", "pill-ml"));
+            }
+            if (md.metadata) {
+                const sub = document.createElement("div");
+                sub.className = "helper-text";
+                sub.textContent = `super ${md.metadata}${md.array_name && md.array_name !== md.kname ? ` · ${md.array_name}` : ""}`;
+                tdName.appendChild(sub);
+            }
+            tr.appendChild(tdName);
+
+            const tdLvl = document.createElement("td");
+            const lvl = String(md.raid_level || "md").toUpperCase();
+            tdLvl.appendChild(createPill(lvl, md.raid_level === "raid0" ? "warn" : "ok"));
+            if (md.chunk_kb) {
+                const cSub = document.createElement("div");
+                cSub.className = "helper-text";
+                cSub.textContent = `${md.chunk_kb} KiB chunks`;
+                tdLvl.appendChild(cSub);
+            }
+            tr.appendChild(tdLvl);
+
+            const tdCap = document.createElement("td");
+            tdCap.textContent = md.size_bytes > 0 ? H.formatStorageSize(md.size_bytes) : "-";
+            tr.appendChild(tdCap);
+
+            const tdMem = document.createElement("td");
+            const pills = document.createElement("div");
+            pills.className = "md-member-pills";
+            for (const m of md.members || []) {
+                const variant = m.is_faulty ? "danger" : (m.is_spare ? "warn" : "neutral");
+                const suffix = m.is_faulty ? " (F)" : (m.is_spare ? " (S)" : "");
+                pills.appendChild(createPill(`${m.device}${suffix}`, variant));
+            }
+            tdMem.appendChild(pills);
+            tr.appendChild(tdMem);
+
+            const tdHealth = document.createElement("td");
+            const stText = String(md.state || "active");
+            const bad = /degraded|inactive|fail/.test(stText);
+            tdHealth.appendChild(createPill(stText, bad ? "warn" : "ok"));
+            if (md.sync_action && md.sync_percent !== null && md.sync_percent !== undefined) {
+                const sSub = document.createElement("div");
+                sSub.className = "helper-text";
+                sSub.textContent = `${md.sync_action}: ${md.sync_percent}%`;
+                tdHealth.appendChild(sSub);
+            }
+            tr.appendChild(tdHealth);
+
+            const tdUpper = document.createElement("td");
+            if (md.protected) {
+                tdUpper.appendChild(createPill("OS Protected", "warn"));
+            } else if (md.is_nested_member) {
+                tdUpper.appendChild(createPill(`Member of ${md.parent_md_array}`, "info"));
+            } else if (md.vg_name) {
+                tdUpper.appendChild(createPill(`VG: ${md.vg_name}`, "ok"));
+            } else if (Array.isArray(md.mounts) && md.mounts.length) {
+                tdUpper.appendChild(createPill(`Mounted: ${md.mounts[0]}`, "info"));
+            } else if (md.is_pv) {
+                tdUpper.appendChild(createPill("LVM PV (free)", "info"));
+            } else {
+                tdUpper.appendChild(createPill("Idle / Ready", "ok"));
+            }
+            if (Array.isArray(md.reasons) && md.reasons.length) {
+                const uSub = document.createElement("div");
+                uSub.className = "helper-text";
+                uSub.textContent = md.reasons.join("; ");
+                tdUpper.appendChild(uSub);
+            }
+            tr.appendChild(tdUpper);
+
+            const tdAct = document.createElement("td");
+            tdAct.className = "col-actions";
+            const wrap = document.createElement("div");
+            wrap.className = "col-actions-wrap";
+            const mgBtn = document.createElement("button");
+            mgBtn.type = "button";
+            mgBtn.className = "btn btn-sm btn-secondary";
+            mgBtn.textContent = "Manage...";
+            mgBtn.disabled = !canEdit || busy;
+            mgBtn.addEventListener("click", () => {
+                openStorageMdManageModal(md);
+            });
+            wrap.appendChild(mgBtn);
+
+            if (md.can_use_as_raid_member) {
+                const nestBtn = document.createElement("button");
+                nestBtn.type = "button";
+                nestBtn.className = "btn btn-sm btn-ghost";
+                nestBtn.textContent = "Nested RAID";
+                nestBtn.disabled = !canEdit || busy;
+                nestBtn.title = `Use ${md.name} as a member of a nested RAID array or LVM RAID`;
+                nestBtn.addEventListener("click", () => {
+                    openStorageCreateRaidModal("mdraid", [md.name]);
+                });
+                wrap.appendChild(nestBtn);
+            }
+
+            const delBtn = document.createElement("button");
+            delBtn.type = "button";
+            delBtn.className = "btn btn-sm btn-danger";
+            delBtn.textContent = "Delete...";
+            delBtn.disabled = !canEdit || busy || !md.can_delete;
+            delBtn.title = md.can_delete
+                ? `Stop and delete ${md.name}`
+                : (md.is_nested_member
+                    ? `Delete outer array ${md.parent_md_array} first`
+                    : "OS/system array cannot be deleted");
+            delBtn.addEventListener("click", () => {
+                openStorageMdDeleteModal(md);
+            });
+            wrap.appendChild(delBtn);
+
+            tdAct.appendChild(wrap);
             tr.appendChild(tdAct);
             return tr;
         });
@@ -5829,11 +6451,17 @@
         if (dom["btn-storage-open-part-plan"]) {
             dom["btn-storage-open-part-plan"].disabled = !canEdit || busy;
         }
+        dom["btn-storage-open-create-raid"].disabled = !canEdit || busy;
+        dom["btn-storage-md-create-open"].disabled = !canEdit || busy;
+        dom["btn-storage-setup-mode-enter"].disabled = !canEdit || busy;
+        dom["btn-storage-setup-mode-exit"].disabled = !canEdit || busy;
         dom["btn-storage-open-format"].disabled = !canEdit || busy;
         dom["btn-storage-open-raid-wizard"].disabled = !canEdit || busy;
         dom["btn-storage-open-vg"].disabled = !canEdit || busy;
         dom["btn-storage-open-lv"].disabled = !canEdit || busy;
         dom["btn-storage-open-cache"].disabled = !canEdit || busy;
+
+        renderStorageSetupModeBanner(st, inv, canEdit, busy);
 
         if (!inv) {
             if (!state.storageLoading && st && state.activeTab === "storage") {
@@ -5887,9 +6515,44 @@
         );
 
         renderStorageDisksTable(inv, canEdit, busy);
+        renderStorageMdArraysTable(inv, canEdit, busy);
         renderStorageVgsAndLvs(inv, canEdit, busy);
         renderStorageCacheTable(inv, canEdit, busy);
         renderStorageHostMountsTable(inv, canEdit, busy);
+    }
+
+    function renderStorageSetupModeBanner(st, inv, canEdit, busy) {
+        const smInfo = (inv && inv.setup_mode) || (st && st.setup_mode) || {};
+        const active = Boolean(smInfo.active);
+        dom["storage-setup-mode-banner"].hidden = !active;
+        dom["btn-storage-setup-mode-enter"].textContent = active ? "Re-run Setup Mode..." : "Setup Mode...";
+        dom["btn-storage-setup-mode-exit"].disabled = !canEdit || busy || !active;
+        if (active) {
+            const parts = [];
+            if (Array.isArray(smInfo.stopped_timers) && smInfo.stopped_timers.length) {
+                parts.push(`${smInfo.stopped_timers.length} timer(s) paused`);
+            }
+            if (smInfo.stopped_watcher) {
+                parts.push("clone watcher paused");
+            }
+            if (Array.isArray(smInfo.unexposed_targets) && smInfo.unexposed_targets.length) {
+                parts.push(`${smInfo.unexposed_targets.length} iSCSI target(s) unexposed`);
+            }
+            if (Array.isArray(smInfo.unmounted_paths) && smInfo.unmounted_paths.length) {
+                parts.push(`${smInfo.unmounted_paths.length} mount(s) released`);
+            }
+            if (Array.isArray(smInfo.deactivated_vgs) && smInfo.deactivated_vgs.length) {
+                parts.push(`VG(s) deactivated: ${smInfo.deactivated_vgs.join(", ")}`);
+            }
+            if (Array.isArray(smInfo.stopped_md_arrays) && smInfo.stopped_md_arrays.length) {
+                parts.push(`MD stopped: ${smInfo.stopped_md_arrays.join(", ")}`);
+            }
+            if (smInfo.entered_at_iso) {
+                parts.push(`since ${smInfo.entered_at_iso}`);
+            }
+            dom["storage-setup-mode-text"].textContent =
+                parts.join(" · ") || "Update schedules and active game mounts are paused for disk setup.";
+        }
     }
 
     function renderVisualBarInto(barEl, legendEl, segments) {
@@ -5957,13 +6620,15 @@
         const requiredTools = ["sfdisk", "pvcreate", "vgcreate", "lvcreate", "mkfs.ntfs", "mkfs.ext4"];
         const missing = requiredTools.filter((t) => tools[t] === false);
         if (toolsWarn) {
+            const notes = [];
             if (missing.length) {
-                toolsWarn.hidden = false;
-                toolsWarn.textContent = `Missing host storage utilities: ${missing.join(", ")}. Install lvm2, fdisk, ntfs-3g, e2fsprogs, thin-provisioning-tools, and python3-rtslib-fb before provisioning.`;
-            } else {
-                toolsWarn.hidden = true;
-                toolsWarn.textContent = "";
+                notes.push(`Missing host storage utilities: ${missing.join(", ")}. Install lvm2, fdisk, ntfs-3g, e2fsprogs, thin-provisioning-tools, and python3-rtslib-fb before provisioning.`);
             }
+            if (tools.mdadm === false) {
+                notes.push("Optional tool 'mdadm' is not installed (required only for mdraid arrays; LVM RAID remains available).");
+            }
+            toolsWarn.hidden = notes.length === 0;
+            toolsWarn.textContent = notes.join(" ");
         }
 
         const disks = Array.isArray(inv.disks) ? inv.disks : [];
@@ -6237,12 +6902,22 @@
             if (disk.fstype) {
                 fsParts.push(disk.fstype);
             }
+            if (disk.md_array) {
+                fsParts.push(
+                    disk.md_member_state && disk.md_member_state !== "active"
+                        ? `MD: ${disk.md_array} (${disk.md_member_state})`
+                        : `MD: ${disk.md_array}`
+                );
+            }
             if (disk.vg_name) {
                 fsParts.push(`PV: ${disk.vg_name}`);
             } else if (Array.isArray(disk.vgs) && disk.vgs.length) {
                 fsParts.push(`VG: ${disk.vgs.join(", ")}`);
             } else if (Array.isArray(disk.partitions) && disk.partitions.length) {
                 fsParts.push(`${disk.partitions.length} partition(s)`);
+            }
+            if (Array.isArray(disk.lvm_raid_lvs) && disk.lvm_raid_lvs.length) {
+                fsParts.push(`LVM RAID: ${disk.lvm_raid_lvs.join(", ")}`);
             }
             const fsSummary = document.createElement("div");
             fsSummary.textContent = fsParts.join(" · ") || "blank / unformatted";
@@ -6344,6 +7019,18 @@
                 openStorageFormatModal(disk.name, "gpt-ntfs");
             });
             dWrap.appendChild(fmtBtn);
+            if (disk.can_delete_ptable) {
+                const delPtBtn = document.createElement("button");
+                delPtBtn.type = "button";
+                delPtBtn.className = "btn btn-sm btn-danger";
+                delPtBtn.textContent = "Delete Partition Table...";
+                delPtBtn.disabled = !canEdit || busy;
+                delPtBtn.title = `Wipe partition table and RAID/LVM signatures on ${disk.name}`;
+                delPtBtn.addEventListener("click", () => {
+                    openStorageDelPtableModal(disk);
+                });
+                dWrap.appendChild(delPtBtn);
+            }
             tdAct.appendChild(dWrap);
             tr.appendChild(tdAct);
             rows.push(tr);
@@ -6381,6 +7068,9 @@
                 const pFsItems = [];
                 if (part.fstype) {
                     pFsItems.push(part.fstype);
+                }
+                if (part.md_array) {
+                    pFsItems.push(`MD: ${part.md_array}`);
                 }
                 if (part.vg_name) {
                     pFsItems.push(`VG: ${part.vg_name}`);
@@ -6484,6 +7174,151 @@
                 rows.push(ptr);
             }
         }
+
+        tbody.replaceChildren(...rows);
+    }
+
+    function renderStorageMdArraysTable(inv, canEdit, busy) {
+        const tbody = dom["storage-md-tbody"];
+        const mds = Array.isArray(inv && inv.md_arrays) ? inv.md_arrays : [];
+        if (!mds.length) {
+            const tr = document.createElement("tr");
+            const td = document.createElement("td");
+            td.colSpan = 7;
+            td.className = "empty-cell";
+            td.textContent = "No software MD RAID arrays detected. Click \"+ Create RAID Array...\" to create one.";
+            tr.appendChild(td);
+            tbody.replaceChildren(tr);
+            return;
+        }
+
+        const rows = mds.map((md) => {
+            const tr = document.createElement("tr");
+
+            const tdName = document.createElement("td");
+            const code = document.createElement("code");
+            code.textContent = md.name;
+            tdName.appendChild(code);
+            if (md.has_nested_members) {
+                tdName.appendChild(createPill("Nested RAID", "info", "pill-ml"));
+            }
+            if (md.is_nested_member && md.parent_md_array) {
+                tdName.appendChild(createPill(`In ${md.parent_md_array}`, "info", "pill-ml"));
+            }
+            if (md.metadata) {
+                const sub = document.createElement("div");
+                sub.className = "helper-text";
+                sub.textContent = `super ${md.metadata}${md.array_name && md.array_name !== md.kname ? ` · ${md.array_name}` : ""}`;
+                tdName.appendChild(sub);
+            }
+            tr.appendChild(tdName);
+
+            const tdLvl = document.createElement("td");
+            const lvl = String(md.raid_level || "md").toUpperCase();
+            tdLvl.appendChild(createPill(lvl, md.raid_level === "raid0" ? "warn" : "ok"));
+            if (md.chunk_kb) {
+                const cSub = document.createElement("div");
+                cSub.className = "helper-text";
+                cSub.textContent = `${md.chunk_kb} KiB chunks`;
+                tdLvl.appendChild(cSub);
+            }
+            tr.appendChild(tdLvl);
+
+            const tdCap = document.createElement("td");
+            tdCap.textContent = md.size_bytes > 0 ? H.formatStorageSize(md.size_bytes) : "-";
+            tr.appendChild(tdCap);
+
+            const tdMem = document.createElement("td");
+            const pills = document.createElement("div");
+            pills.className = "md-member-pills";
+            for (const m of md.members || []) {
+                const variant = m.is_faulty ? "danger" : (m.is_spare ? "warn" : "neutral");
+                const suffix = m.is_faulty ? " (F)" : (m.is_spare ? " (S)" : "");
+                pills.appendChild(createPill(`${m.device}${suffix}`, variant));
+            }
+            tdMem.appendChild(pills);
+            tr.appendChild(tdMem);
+
+            const tdHealth = document.createElement("td");
+            const stText = String(md.state || "active");
+            const bad = /degraded|inactive|fail/.test(stText);
+            tdHealth.appendChild(createPill(stText, bad ? "warn" : "ok"));
+            if (md.sync_action && md.sync_percent !== null && md.sync_percent !== undefined) {
+                const sSub = document.createElement("div");
+                sSub.className = "helper-text";
+                sSub.textContent = `${md.sync_action}: ${md.sync_percent}%`;
+                tdHealth.appendChild(sSub);
+            }
+            tr.appendChild(tdHealth);
+
+            const tdUpper = document.createElement("td");
+            if (md.protected) {
+                tdUpper.appendChild(createPill("OS Protected", "warn"));
+            } else if (md.is_nested_member) {
+                tdUpper.appendChild(createPill(`Member of ${md.parent_md_array}`, "info"));
+            } else if (md.vg_name) {
+                tdUpper.appendChild(createPill(`VG: ${md.vg_name}`, "ok"));
+            } else if (Array.isArray(md.mounts) && md.mounts.length) {
+                tdUpper.appendChild(createPill(`Mounted: ${md.mounts[0]}`, "info"));
+            } else if (md.is_pv) {
+                tdUpper.appendChild(createPill("LVM PV (free)", "info"));
+            } else {
+                tdUpper.appendChild(createPill("Idle / Ready", "ok"));
+            }
+            if (Array.isArray(md.reasons) && md.reasons.length) {
+                const uSub = document.createElement("div");
+                uSub.className = "helper-text";
+                uSub.textContent = md.reasons.join("; ");
+                tdUpper.appendChild(uSub);
+            }
+            tr.appendChild(tdUpper);
+
+            const tdAct = document.createElement("td");
+            tdAct.className = "col-actions";
+            const wrap = document.createElement("div");
+            wrap.className = "col-actions-wrap";
+            const mgBtn = document.createElement("button");
+            mgBtn.type = "button";
+            mgBtn.className = "btn btn-sm btn-secondary";
+            mgBtn.textContent = "Manage...";
+            mgBtn.disabled = !canEdit || busy;
+            mgBtn.addEventListener("click", () => {
+                openStorageMdManageModal(md);
+            });
+            wrap.appendChild(mgBtn);
+
+            if (md.can_use_as_raid_member) {
+                const nestBtn = document.createElement("button");
+                nestBtn.type = "button";
+                nestBtn.className = "btn btn-sm btn-ghost";
+                nestBtn.textContent = "Nested RAID";
+                nestBtn.disabled = !canEdit || busy;
+                nestBtn.title = `Use ${md.name} as a member of a nested RAID array or LVM RAID`;
+                nestBtn.addEventListener("click", () => {
+                    openStorageCreateRaidModal("mdraid", [md.name]);
+                });
+                wrap.appendChild(nestBtn);
+            }
+
+            const delBtn = document.createElement("button");
+            delBtn.type = "button";
+            delBtn.className = "btn btn-sm btn-danger";
+            delBtn.textContent = "Delete...";
+            delBtn.disabled = !canEdit || busy || !md.can_delete;
+            delBtn.title = md.can_delete
+                ? `Stop and delete ${md.name}`
+                : (md.is_nested_member
+                    ? `Delete outer array ${md.parent_md_array} first`
+                    : "OS/system array cannot be deleted");
+            delBtn.addEventListener("click", () => {
+                openStorageMdDeleteModal(md);
+            });
+            wrap.appendChild(delBtn);
+
+            tdAct.appendChild(wrap);
+            tr.appendChild(tdAct);
+            return tr;
+        });
 
         tbody.replaceChildren(...rows);
     }
@@ -6866,6 +7701,151 @@
         tbody.replaceChildren(...rows);
     }
 
+    function renderStorageMdArraysTable(inv, canEdit, busy) {
+        const tbody = dom["storage-md-tbody"];
+        const mds = Array.isArray(inv && inv.md_arrays) ? inv.md_arrays : [];
+        if (!mds.length) {
+            const tr = document.createElement("tr");
+            const td = document.createElement("td");
+            td.colSpan = 7;
+            td.className = "empty-cell";
+            td.textContent = "No software MD RAID arrays detected. Click \"+ Create RAID Array...\" to create one.";
+            tr.appendChild(td);
+            tbody.replaceChildren(tr);
+            return;
+        }
+
+        const rows = mds.map((md) => {
+            const tr = document.createElement("tr");
+
+            const tdName = document.createElement("td");
+            const code = document.createElement("code");
+            code.textContent = md.name;
+            tdName.appendChild(code);
+            if (md.has_nested_members) {
+                tdName.appendChild(createPill("Nested RAID", "info", "pill-ml"));
+            }
+            if (md.is_nested_member && md.parent_md_array) {
+                tdName.appendChild(createPill(`In ${md.parent_md_array}`, "info", "pill-ml"));
+            }
+            if (md.metadata) {
+                const sub = document.createElement("div");
+                sub.className = "helper-text";
+                sub.textContent = `super ${md.metadata}${md.array_name && md.array_name !== md.kname ? ` · ${md.array_name}` : ""}`;
+                tdName.appendChild(sub);
+            }
+            tr.appendChild(tdName);
+
+            const tdLvl = document.createElement("td");
+            const lvl = String(md.raid_level || "md").toUpperCase();
+            tdLvl.appendChild(createPill(lvl, md.raid_level === "raid0" ? "warn" : "ok"));
+            if (md.chunk_kb) {
+                const cSub = document.createElement("div");
+                cSub.className = "helper-text";
+                cSub.textContent = `${md.chunk_kb} KiB chunks`;
+                tdLvl.appendChild(cSub);
+            }
+            tr.appendChild(tdLvl);
+
+            const tdCap = document.createElement("td");
+            tdCap.textContent = md.size_bytes > 0 ? H.formatStorageSize(md.size_bytes) : "-";
+            tr.appendChild(tdCap);
+
+            const tdMem = document.createElement("td");
+            const pills = document.createElement("div");
+            pills.className = "md-member-pills";
+            for (const m of md.members || []) {
+                const variant = m.is_faulty ? "danger" : (m.is_spare ? "warn" : "neutral");
+                const suffix = m.is_faulty ? " (F)" : (m.is_spare ? " (S)" : "");
+                pills.appendChild(createPill(`${m.device}${suffix}`, variant));
+            }
+            tdMem.appendChild(pills);
+            tr.appendChild(tdMem);
+
+            const tdHealth = document.createElement("td");
+            const stText = String(md.state || "active");
+            const bad = /degraded|inactive|fail/.test(stText);
+            tdHealth.appendChild(createPill(stText, bad ? "warn" : "ok"));
+            if (md.sync_action && md.sync_percent !== null && md.sync_percent !== undefined) {
+                const sSub = document.createElement("div");
+                sSub.className = "helper-text";
+                sSub.textContent = `${md.sync_action}: ${md.sync_percent}%`;
+                tdHealth.appendChild(sSub);
+            }
+            tr.appendChild(tdHealth);
+
+            const tdUpper = document.createElement("td");
+            if (md.protected) {
+                tdUpper.appendChild(createPill("OS Protected", "warn"));
+            } else if (md.is_nested_member) {
+                tdUpper.appendChild(createPill(`Member of ${md.parent_md_array}`, "info"));
+            } else if (md.vg_name) {
+                tdUpper.appendChild(createPill(`VG: ${md.vg_name}`, "ok"));
+            } else if (Array.isArray(md.mounts) && md.mounts.length) {
+                tdUpper.appendChild(createPill(`Mounted: ${md.mounts[0]}`, "info"));
+            } else if (md.is_pv) {
+                tdUpper.appendChild(createPill("LVM PV (free)", "info"));
+            } else {
+                tdUpper.appendChild(createPill("Idle / Ready", "ok"));
+            }
+            if (Array.isArray(md.reasons) && md.reasons.length) {
+                const uSub = document.createElement("div");
+                uSub.className = "helper-text";
+                uSub.textContent = md.reasons.join("; ");
+                tdUpper.appendChild(uSub);
+            }
+            tr.appendChild(tdUpper);
+
+            const tdAct = document.createElement("td");
+            tdAct.className = "col-actions";
+            const wrap = document.createElement("div");
+            wrap.className = "col-actions-wrap";
+            const mgBtn = document.createElement("button");
+            mgBtn.type = "button";
+            mgBtn.className = "btn btn-sm btn-secondary";
+            mgBtn.textContent = "Manage...";
+            mgBtn.disabled = !canEdit || busy;
+            mgBtn.addEventListener("click", () => {
+                openStorageMdManageModal(md);
+            });
+            wrap.appendChild(mgBtn);
+
+            if (md.can_use_as_raid_member) {
+                const nestBtn = document.createElement("button");
+                nestBtn.type = "button";
+                nestBtn.className = "btn btn-sm btn-ghost";
+                nestBtn.textContent = "Nested RAID";
+                nestBtn.disabled = !canEdit || busy;
+                nestBtn.title = `Use ${md.name} as a member of a nested RAID array or LVM RAID`;
+                nestBtn.addEventListener("click", () => {
+                    openStorageCreateRaidModal("mdraid", [md.name]);
+                });
+                wrap.appendChild(nestBtn);
+            }
+
+            const delBtn = document.createElement("button");
+            delBtn.type = "button";
+            delBtn.className = "btn btn-sm btn-danger";
+            delBtn.textContent = "Delete...";
+            delBtn.disabled = !canEdit || busy || !md.can_delete;
+            delBtn.title = md.can_delete
+                ? `Stop and delete ${md.name}`
+                : (md.is_nested_member
+                    ? `Delete outer array ${md.parent_md_array} first`
+                    : "OS/system array cannot be deleted");
+            delBtn.addEventListener("click", () => {
+                openStorageMdDeleteModal(md);
+            });
+            wrap.appendChild(delBtn);
+
+            tdAct.appendChild(wrap);
+            tr.appendChild(tdAct);
+            return tr;
+        });
+
+        tbody.replaceChildren(...rows);
+    }
+
     async function handleSaveStoragePaths() {
         const args = [
             "save-storage-paths",
@@ -7028,42 +8008,69 @@
         }
     }
 
-    function openStorageVgModal() {
-        const inv = state.storageData;
-        if (!inv) {
-            loadStorageStatus({ quiet: false });
-            return;
+    function collectEligibleRaidDevices(inv, options) {
+        const opts = options || {};
+        const groups = { md: [], disks: [], parts: [], pvs: [] };
+        if (opts.includePvs) {
+            for (const pv of (inv && inv.pvs) || []) {
+                if (!pv.vg_name) {
+                    groups.pvs.push({
+                        dev: pv.pv_name,
+                        group: "pv",
+                        sizeBytes: Number(pv.pv_size_bytes) || 0,
+                        hasPartitions: false,
+                        text: `${pv.pv_name} — Unassigned LVM PV (${String(pv.media || "").toUpperCase()} ${H.formatBytes(pv.pv_size_bytes)})`,
+                    });
+                }
+            }
         }
-        const candidates = [];
-        for (const pv of inv.pvs || []) {
-            if (!pv.vg_name) {
-                candidates.push({
-                    dev: pv.pv_name,
+        for (const md of (inv && inv.md_arrays) || []) {
+            if (md.can_use_as_raid_member) {
+                const lvl = String(md.raid_level || "md").toUpperCase();
+                groups.md.push({
+                    dev: md.name,
+                    group: "md",
+                    sizeBytes: Number(md.size_bytes) || 0,
                     hasPartitions: false,
-                    text: `${pv.pv_name} — Unassigned LVM PV (${String(pv.media || "").toUpperCase()} ${H.formatBytes(pv.pv_size_bytes)})`,
+                    text: `${md.name} — MD ${lvl} (${H.formatStorageSize(md.size_bytes)}, ${(md.members || []).length} members) [Nested RAID]`,
                 });
             }
         }
-        for (const d of inv.disks || []) {
+        for (const d of (inv && inv.disks) || []) {
             if (d.can_pvcreate || d.can_pvcreate_with_wipe) {
                 const partCount = Array.isArray(d.partitions) ? d.partitions.length : 0;
                 const suffix = partCount > 0 ? ` — has ${partCount} unused partition(s), auto-wipes if checked` : "";
-                candidates.push({
+                groups.disks.push({
                     dev: d.name,
+                    group: "disk",
+                    sizeBytes: Number(d.size_bytes) || 0,
                     hasPartitions: partCount > 0,
                     text: `${d.name} — Whole ${String(d.media || "disk").toUpperCase()} ${H.formatBytes(d.size_bytes)} (${d.model || "disk"})${suffix}`,
                 });
             }
             for (const p of d.partitions || []) {
-                if (p.can_pvcreate && !p.vg_name && !candidates.some((c) => c.dev === p.name)) {
-                    candidates.push({
+                if (p.can_pvcreate && !p.vg_name) {
+                    groups.parts.push({
                         dev: p.name,
+                        group: "part",
+                        sizeBytes: Number(p.size_bytes) || 0,
                         hasPartitions: false,
                         text: `${p.name} — Partition ${H.formatBytes(p.size_bytes)} (${String(d.media || "disk").toUpperCase()}${p.on_os_disk ? ", on OS disk" : ""})`,
                     });
                 }
             }
         }
+        return groups;
+    }
+
+    function openStorageVgModal() {
+        const inv = state.storageData;
+        if (!inv) {
+            loadStorageStatus({ quiet: false });
+            return;
+        }
+        const groups = collectEligibleRaidDevices(inv, { includePvs: true });
+        const candidates = [...groups.pvs, ...groups.md, ...groups.disks, ...groups.parts];
 
         const listEl = dom["storage-vg-devices-list"];
         dom["storage-vg-wipe"].checked = false;
@@ -7789,30 +8796,16 @@
         const candidates = [];
 
         if (mode === "new_vg") {
-            dom["storage-rw-devices-label"].textContent = "Select Physical Disks / Unassigned PVs";
-            for (const pv of inv.pvs || []) {
-                if (!pv.vg_name) {
-                    candidates.push({
-                        dev: pv.pv_name,
-                        sizeBytes: Number(pv.pv_size_bytes) || 0,
-                        hasPartitions: false,
-                        checked: false,
-                        text: `${pv.pv_name} — Unassigned LVM PV (${String(pv.media || "").toUpperCase()} ${H.formatBytes(pv.pv_size_bytes)})`,
-                    });
-                }
-            }
-            for (const d of inv.disks || []) {
-                if (d.can_pvcreate || d.can_pvcreate_with_wipe) {
-                    const partCount = Array.isArray(d.partitions) ? d.partitions.length : 0;
-                    const suffix = partCount > 0 ? ` [has ${partCount} partition(s) — auto-wipes]` : "";
-                    candidates.push({
-                        dev: d.name,
-                        sizeBytes: Number(d.size_bytes) || 0,
-                        hasPartitions: partCount > 0,
-                        checked: false,
-                        text: `${d.name} — Whole ${String(d.media || "disk").toUpperCase()} ${H.formatBytes(d.size_bytes)} (${d.model || "disk"})${suffix}`,
-                    });
-                }
+            dom["storage-rw-devices-label"].textContent = "Select Physical Disks, Nested MD Arrays, or Unassigned PVs";
+            const groups = collectEligibleRaidDevices(inv, { includePvs: true });
+            for (const item of [...groups.pvs, ...groups.md, ...groups.disks]) {
+                candidates.push({
+                    dev: item.dev,
+                    sizeBytes: item.sizeBytes,
+                    hasPartitions: item.hasPartitions,
+                    checked: false,
+                    text: item.text,
+                });
             }
         } else {
             const selVg = dom["storage-rw-vg-existing"].value;
@@ -8964,6 +9957,719 @@
     }
 
     // -----------------------------------------------------------------------
+    // Create RAID Array Modal (mdraid vs LVM RAID + Nested RAID), Manage/Delete MD, Delete PTable, Setup Mode
+    // -----------------------------------------------------------------------
+
+    function openStorageCreateRaidModal(preselectBackend, preselectDevices) {
+        const inv = state.storageData;
+        if (!inv) {
+            loadStorageStatus({ quiet: false }).then(() => {
+                if (state.storageData) {
+                    openStorageCreateRaidModal(preselectBackend, preselectDevices);
+                }
+            });
+            return;
+        }
+        dom["storage-cr-backend"].value = preselectBackend || ((inv.tools && inv.tools.mdadm === false) ? "lvm" : "mdraid");
+        dom["storage-cr-level"].value = "raid5";
+        dom["storage-cr-wipe"].checked = false;
+        dom["storage-cr-chunk"].value = "";
+        dom["storage-cr-mirrors"].value = "1";
+        dom["storage-cr-md-name"].value = H.suggestNextMdName(inv.md_arrays || []);
+        dom["storage-cr-md-meta"].value = "1.2";
+        dom["storage-cr-md-upper"].value = "none";
+        dom["storage-cr-md-persist"].checked = true;
+        dom["storage-cr-vg"].value = (inv.paths && inv.paths.vg) ? `${inv.paths.vg}_new` : "vg_games";
+        dom["storage-cr-lvm-layout"].value = "thinpool_master";
+        dom["storage-cr-pool-name"].value = (inv.paths && inv.paths.thinpool_lv) || "thinpool_game";
+        dom["storage-cr-pool-size"].value = "90%FREE";
+        dom["storage-cr-meta-size"].value = "1G";
+        dom["storage-cr-lv-name"].value = (inv.paths && inv.paths.master_lv) || "lv_game_master";
+        dom["storage-cr-lv-size"].value = "2T";
+        dom["storage-cr-fs"].value = "gpt-ntfs";
+        dom["storage-cr-fs-label"].value = "Games";
+        dom["storage-cr-init-dirs"].checked = true;
+        dom["storage-cr-update-env"].checked = true;
+        dom["storage-cr-preview"].hidden = true;
+        setValidationMessage(dom["storage-cr-msg"], "");
+
+        populateStorageCreateRaidDevices(Array.isArray(preselectDevices) ? preselectDevices : []);
+        syncStorageCreateRaidState();
+        dom["storage-create-raid-modal"].hidden = false;
+    }
+
+    function closeStorageCreateRaidModal() {
+        dom["storage-create-raid-modal"].hidden = true;
+    }
+
+    function _renderGroupedChecklist(listEl, groups, preselectSet, onChangeCb, emptyMsg) {
+        const nodes = [];
+        for (const [heading, items] of groups) {
+            if (!items || !items.length) {
+                continue;
+            }
+            const hd = document.createElement("div");
+            hd.className = "checklist-group-heading";
+            hd.textContent = heading;
+            nodes.push(hd);
+            for (const item of items) {
+                const lbl = document.createElement("label");
+                lbl.className = "check-label";
+                const cb = document.createElement("input");
+                cb.type = "checkbox";
+                cb.value = item.dev;
+                cb.checked = Boolean(preselectSet && preselectSet.has(item.dev));
+                cb.dataset.sizeBytes = String(item.sizeBytes || 0);
+                cb.dataset.hasPartitions = item.hasPartitions ? "1" : "0";
+                cb.addEventListener("change", () => onChangeCb(cb));
+                const sp = document.createElement("span");
+                sp.textContent = item.text;
+                lbl.append(cb, sp);
+                nodes.push(lbl);
+            }
+        }
+        if (!nodes.length) {
+            const p = document.createElement("p");
+            p.className = "muted";
+            p.textContent = emptyMsg;
+            listEl.replaceChildren(p);
+            return;
+        }
+        listEl.replaceChildren(...nodes);
+    }
+
+    function populateStorageCreateRaidDevices(preselectDevices) {
+        const inv = state.storageData || {};
+        const backend = dom["storage-cr-backend"].value || "mdraid";
+        const prevSelected = new Set(
+            Array.isArray(preselectDevices) && preselectDevices.length
+                ? preselectDevices
+                : Array.from(dom["storage-cr-devices-list"].querySelectorAll("input[type='checkbox']:checked")).map((el) => el.value)
+        );
+        const prevSpares = new Set(
+            Array.from(dom["storage-cr-spares-list"].querySelectorAll("input[type='checkbox']:checked")).map((el) => el.value)
+        );
+
+        const groups = collectEligibleRaidDevices(inv, { includePvs: backend === "lvm" });
+        const orderedGroups = [
+            ["Existing Idle Software RAID Arrays (Nested RAID)", groups.md],
+            ["Available Whole Physical Disks", groups.disks],
+            ["Unused Partitions", groups.parts],
+        ];
+        if (backend === "lvm") {
+            orderedGroups.push(["Unassigned LVM Physical Volumes", groups.pvs]);
+        }
+
+        _renderGroupedChecklist(
+            dom["storage-cr-devices-list"],
+            orderedGroups,
+            prevSelected,
+            (cb) => {
+                if (cb.checked && cb.dataset.hasPartitions === "1") {
+                    dom["storage-cr-wipe"].checked = true;
+                }
+                if (cb.checked) {
+                    const matchSpare = Array.from(
+                        dom["storage-cr-spares-list"].querySelectorAll("input[type='checkbox']")
+                    ).find((s) => s.value === cb.value);
+                    if (matchSpare) {
+                        matchSpare.checked = false;
+                    }
+                }
+                syncStorageCreateRaidState();
+            },
+            "No eligible free disks, unused partitions, or idle MD arrays found (enter Setup Mode or delete old arrays/VGs to free disks)."
+        );
+
+        const spareGroups = [
+            ["Idle MD Arrays (Nested Spare)", groups.md],
+            ["Whole Physical Disks", groups.disks],
+            ["Unused Partitions", groups.parts],
+        ];
+        _renderGroupedChecklist(
+            dom["storage-cr-spares-list"],
+            spareGroups,
+            prevSpares,
+            (cb) => {
+                if (cb.checked) {
+                    const matchMain = Array.from(
+                        dom["storage-cr-devices-list"].querySelectorAll("input[type='checkbox']")
+                    ).find((m) => m.value === cb.value);
+                    if (matchMain) {
+                        matchMain.checked = false;
+                    }
+                    if (cb.dataset.hasPartitions === "1") {
+                        dom["storage-cr-wipe"].checked = true;
+                    }
+                }
+                syncStorageCreateRaidState();
+            },
+            "No additional devices available for hot spares."
+        );
+    }
+
+    function syncStorageCreateRaidState() {
+        const backend = dom["storage-cr-backend"].value || "mdraid";
+        const isMd = backend === "mdraid";
+        const levelSel = dom["storage-cr-level"];
+        const lvmOnlyLevels = new Set(["raid0_meta", "striped", "linear"]);
+        for (const opt of Array.from(levelSel.options)) {
+            const dis = isMd && lvmOnlyLevels.has(opt.value);
+            opt.disabled = dis;
+            opt.hidden = dis;
+        }
+        if (isMd && lvmOnlyLevels.has(levelSel.value)) {
+            levelSel.value = "raid5";
+        }
+        const level = levelSel.value;
+
+        dom["storage-cr-mirrors-row"].hidden = isMd || level !== "raid1";
+        dom["storage-cr-md-section"].hidden = !isMd;
+        dom["storage-cr-spares-row"].hidden = !isMd || level === "raid0";
+
+        const mdUpper = dom["storage-cr-md-upper"].value || "none";
+        const showLvm = !isMd || mdUpper === "vg_only" || mdUpper === "thinpool_master" || mdUpper === "direct_lv";
+        dom["storage-cr-lvm-section"].hidden = !showLvm;
+        dom["storage-cr-lvm-layout-row"].hidden = isMd;
+
+        const effLayout = isMd ? mdUpper : (dom["storage-cr-lvm-layout"].value || "thinpool_master");
+        const isVgOnly = effLayout === "vg_only";
+        const isThinpool = effLayout === "thinpool_master";
+        dom["storage-cr-pool-row"].hidden = !isThinpool;
+        dom["storage-cr-lv-row"].hidden = isVgOnly || !showLvm;
+        dom["storage-cr-fs-row"].hidden = isVgOnly || !showLvm;
+        const fs = dom["storage-cr-fs"].value || "gpt-ntfs";
+        dom["storage-cr-fs-label-row"].hidden = isVgOnly || !showLvm || fs === "none";
+        dom["storage-cr-init-dirs-row"].hidden =
+            isVgOnly || !showLvm || !(fs === "gpt-ntfs" || fs === "mbr-ntfs" || fs === "raw-ntfs");
+        dom["storage-cr-update-env-row"].hidden = isVgOnly || !showLvm;
+
+        const checked = Array.from(
+            dom["storage-cr-devices-list"].querySelectorAll("input[type='checkbox']:checked")
+        );
+        const sizes = checked.map((el) => Number(el.dataset.sizeBytes || 0)).filter((n) => n > 0);
+        const capEl = dom["storage-cr-capacity"];
+        if (!sizes.length) {
+            capEl.className = "alert alert-info storage-wizard-banner";
+            capEl.textContent = "Check member disks, partitions, or idle MD arrays above to estimate usable RAID capacity.";
+        } else {
+            const est = H.estimateRaidUsableBytes(level, sizes, { backend });
+            if (!est.valid) {
+                capEl.className = "alert alert-warning storage-wizard-banner";
+                capEl.textContent = est.note;
+            } else {
+                capEl.className = "alert alert-info storage-wizard-banner";
+                capEl.textContent = `Usable capacity (${backend === "mdraid" ? "mdadm" : "LVM RAID"} ${level.toUpperCase()}): ~${H.formatStorageSize(est.usableBytes)} from ${est.pvCount} member(s) (${H.formatStorageSize(est.rawBytes)} raw). ${est.note}`;
+            }
+        }
+    }
+
+    async function runStorageCreateRaid(dryRun) {
+        const backend = dom["storage-cr-backend"].value || "mdraid";
+        const level = dom["storage-cr-level"].value;
+        const selectedDevs = Array.from(
+            dom["storage-cr-devices-list"].querySelectorAll("input[type='checkbox']:checked")
+        ).map((el) => el.value);
+        if (!selectedDevs.length) {
+            setValidationMessage(dom["storage-cr-msg"], "Select at least one member device.", "error");
+            return;
+        }
+        const est = H.estimateRaidUsableBytes(
+            level,
+            selectedDevs.map((_, idx) => Number((dom["storage-cr-devices-list"].querySelectorAll("input[type='checkbox']:checked")[idx] || {}).dataset.sizeBytes || 1)),
+            { backend }
+        );
+        if (!est.valid) {
+            setValidationMessage(dom["storage-cr-msg"], est.note, "error");
+            return;
+        }
+
+        const chunkVal = String(dom["storage-cr-chunk"].value || "").trim();
+        let args;
+        if (backend === "mdraid") {
+            const mdName = String(dom["storage-cr-md-name"].value || "").trim();
+            if (!mdName) {
+                setValidationMessage(dom["storage-cr-msg"], "Enter an MD RAID array name (e.g. md0).", "error");
+                return;
+            }
+            const spares = Array.from(
+                dom["storage-cr-spares-list"].querySelectorAll("input[type='checkbox']:checked")
+            ).map((el) => el.value);
+            const upper = dom["storage-cr-md-upper"].value || "none";
+            args = [
+                "storage-md-create",
+                "--name", mdName,
+                "--devices", selectedDevs.join(","),
+                "--raid-level", level,
+                "--metadata", dom["storage-cr-md-meta"].value || "1.2",
+                "--lvm-layout", upper,
+            ];
+            if (spares.length) {
+                args.push("--spares", spares.join(","));
+            }
+            if (chunkVal) {
+                args.push("--chunk-kb", chunkVal);
+            }
+            if (dom["storage-cr-wipe"].checked) {
+                args.push("--wipe-signatures");
+            }
+            if (!dom["storage-cr-md-persist"].checked) {
+                args.push("--no-persist-conf");
+            }
+            if (upper === "vg_only" || upper === "thinpool_master" || upper === "direct_lv") {
+                const vgName = String(dom["storage-cr-vg"].value || "").trim();
+                if (!vgName) {
+                    setValidationMessage(dom["storage-cr-msg"], "Enter a Volume Group name for the upper LVM layer.", "error");
+                    return;
+                }
+                args.push("--vg", vgName);
+            }
+            if (upper === "thinpool_master" || upper === "direct_lv") {
+                args.push(
+                    "--pool-name", String(dom["storage-cr-pool-name"].value || "thinpool_game").trim(),
+                    "--pool-size", String(dom["storage-cr-pool-size"].value || "90%FREE").trim(),
+                    "--meta-size", String(dom["storage-cr-meta-size"].value || "1G").trim(),
+                    "--lv-name", String(dom["storage-cr-lv-name"].value || "lv_game_master").trim(),
+                    "--lv-size", String(dom["storage-cr-lv-size"].value || "2T").trim(),
+                    "--filesystem", dom["storage-cr-fs"].value || "gpt-ntfs",
+                    "--fs-label", String(dom["storage-cr-fs-label"].value || "").trim()
+                );
+                if (dom["storage-cr-init-dirs"].checked) {
+                    args.push("--init-game-dirs");
+                }
+                if (dom["storage-cr-update-env"].checked) {
+                    args.push("--update-env-paths");
+                }
+            }
+        } else {
+            const vgName = String(dom["storage-cr-vg"].value || "").trim();
+            if (!vgName) {
+                setValidationMessage(dom["storage-cr-msg"], "Enter a Volume Group name.", "error");
+                return;
+            }
+            const layout = dom["storage-cr-lvm-layout"].value || "thinpool_master";
+            args = [
+                "storage-raid-setup",
+                "--vg", vgName,
+                "--devices", selectedDevs.join(","),
+                "--raid-type", level,
+                "--layout", layout,
+                "--pool-name", String(dom["storage-cr-pool-name"].value || "thinpool_game").trim(),
+                "--pool-size", String(dom["storage-cr-pool-size"].value || "90%FREE").trim(),
+                "--meta-size", String(dom["storage-cr-meta-size"].value || "1G").trim(),
+                "--lv-name", String(dom["storage-cr-lv-name"].value || "lv_game_master").trim(),
+                "--lv-size", String(dom["storage-cr-lv-size"].value || "2T").trim(),
+                "--filesystem", dom["storage-cr-fs"].value || "gpt-ntfs",
+                "--fs-label", String(dom["storage-cr-fs-label"].value || "").trim(),
+            ];
+            if (dom["storage-cr-wipe"].checked) {
+                args.push("--wipe-signatures");
+            }
+            if (chunkVal) {
+                args.push("--stripe-size-kb", chunkVal);
+            }
+            if (level === "raid1") {
+                args.push("--mirrors", String(Math.max(1, Number(dom["storage-cr-mirrors"].value || 1))));
+            }
+            if (dom["storage-cr-init-dirs"].checked) {
+                args.push("--init-game-dirs");
+            }
+            if (dom["storage-cr-update-env"].checked) {
+                args.push("--update-env-paths");
+            }
+        }
+        if (dryRun) {
+            args.push("--dry-run");
+        }
+        state.busyAction = true;
+        try {
+            const res = await runApi(args, { requireAdmin: !dryRun });
+            if (dryRun) {
+                dom["storage-cr-preview"].textContent = (res.commands || []).join("\n");
+                dom["storage-cr-preview"].hidden = false;
+                setValidationMessage(dom["storage-cr-msg"], "Dry-run preview ready.", "ok");
+            } else {
+                closeStorageCreateRaidModal();
+                showToast(res.detail || "Created RAID array.", "ok");
+                await loadStorageStatus({ quiet: true });
+                await refreshStatus({ quiet: true });
+            }
+        } catch (err) {
+            setValidationMessage(dom["storage-cr-msg"], H.formatCockpitError(err), "error");
+        } finally {
+            state.busyAction = false;
+        }
+    }
+
+    function openStorageMdManageModal(md) {
+        state.mdManageTarget = md;
+        dom["storage-mdm-target"].textContent = `${md.name} (${String(md.raid_level || "md").toUpperCase()}, ${md.state || "active"})`;
+        dom["storage-mdm-action"].value = md.raid_level === "raid0" ? "add_device" : "scrub";
+        dom["storage-mdm-wipe"].checked = false;
+        dom["storage-mdm-raid-devices"].value = String(Math.max(2, Number(md.total_devices || (md.members || []).length || 2)));
+        dom["storage-mdm-preview"].hidden = true;
+        setValidationMessage(dom["storage-mdm-msg"], "");
+        syncStorageMdManageState();
+        dom["storage-md-manage-modal"].hidden = false;
+    }
+
+    function closeStorageMdManageModal() {
+        dom["storage-md-manage-modal"].hidden = true;
+        state.mdManageTarget = null;
+    }
+
+    function syncStorageMdManageState() {
+        const md = state.mdManageTarget;
+        if (!md) {
+            return;
+        }
+        const action = dom["storage-mdm-action"].value;
+        const needsMember = action === "add_device" || action === "fail_member" || action === "remove_member";
+        dom["storage-mdm-member-row"].hidden = !needsMember;
+        dom["storage-mdm-wipe-row"].hidden = action !== "add_device";
+        dom["storage-mdm-grow-row"].hidden = action !== "grow";
+
+        if (needsMember) {
+            const opts = [];
+            if (action === "add_device") {
+                const inv = state.storageData || {};
+                const groups = collectEligibleRaidDevices(inv, { includePvs: false });
+                const memberDevs = new Set((md.members || []).map((m) => m.device));
+                for (const item of [...groups.md, ...groups.disks, ...groups.parts]) {
+                    if (item.dev !== md.name && !memberDevs.has(item.dev)) {
+                        opts.push({ value: item.dev, label: item.text, hasParts: item.hasPartitions });
+                    }
+                }
+            } else {
+                const members = Array.isArray(md.members) ? md.members : [];
+                const filtered = action === "remove_member"
+                    ? members.filter((m) => m.is_spare || m.is_faulty)
+                    : members.filter((m) => !m.is_faulty);
+                for (const m of filtered) {
+                    opts.push({ value: m.device, label: `${m.device} (${m.state || "active"})`, hasParts: false });
+                }
+            }
+            if (!opts.length) {
+                const o = document.createElement("option");
+                o.value = "";
+                o.textContent = action === "add_device" ? "(no free device available)" : "(no matching member)";
+                dom["storage-mdm-member"].replaceChildren(o);
+            } else {
+                dom["storage-mdm-member"].replaceChildren(
+                    ...opts.map((item) => {
+                        const o = document.createElement("option");
+                        o.value = item.value;
+                        o.textContent = item.label;
+                        o.dataset.hasParts = item.hasParts ? "1" : "0";
+                        return o;
+                    })
+                );
+            }
+        }
+    }
+
+    async function runStorageMdManage(dryRun) {
+        const md = state.mdManageTarget;
+        if (!md) {
+            return;
+        }
+        const action = dom["storage-mdm-action"].value;
+        const args = ["storage-md-manage", "--device", md.name, "--action", action];
+        if (action === "add_device" || action === "fail_member" || action === "remove_member") {
+            const member = dom["storage-mdm-member"].value;
+            if (!member) {
+                setValidationMessage(dom["storage-mdm-msg"], "Select a target device/member.", "error");
+                return;
+            }
+            args.push("--member", member);
+            if (action === "add_device" && dom["storage-mdm-wipe"].checked) {
+                args.push("--wipe-signatures");
+            }
+        } else if (action === "grow") {
+            const cnt = Number(dom["storage-mdm-raid-devices"].value || 0);
+            if (!Number.isInteger(cnt) || cnt < 2) {
+                setValidationMessage(dom["storage-mdm-msg"], "Enter a valid active RAID device count (>= 2).", "error");
+                return;
+            }
+            args.push("--raid-devices", String(cnt));
+        }
+        if (dryRun) {
+            args.push("--dry-run");
+        }
+        state.busyAction = true;
+        try {
+            const res = await runApi(args, { requireAdmin: !dryRun });
+            if (dryRun) {
+                dom["storage-mdm-preview"].textContent = (res.commands || []).join("\n");
+                dom["storage-mdm-preview"].hidden = false;
+                setValidationMessage(dom["storage-mdm-msg"], "Dry-run preview ready.", "ok");
+            } else {
+                closeStorageMdManageModal();
+                showToast(res.detail || `Updated ${md.name}.`, "ok");
+                await loadStorageStatus({ quiet: true });
+                await refreshStatus({ quiet: true });
+            }
+        } catch (err) {
+            setValidationMessage(dom["storage-mdm-msg"], H.formatCockpitError(err), "error");
+        } finally {
+            state.busyAction = false;
+        }
+    }
+
+    function openStorageMdDeleteModal(md) {
+        state.mdDeleteTarget = md;
+        const hasVg = Boolean(md.vg_name);
+        dom["storage-mdd-summary"].textContent =
+            `Array: ${md.name} (${String(md.raid_level || "md").toUpperCase()}, ${H.formatStorageSize(md.size_bytes)}, ${(md.members || []).length} members)` +
+            (hasVg ? ` · Upper VG: ${md.vg_name}` : "");
+        dom["storage-mdd-vg-row"].hidden = !hasVg;
+        dom["storage-mdd-remove-vg"].checked = hasVg;
+        dom["storage-mdd-force-lvs"].checked = hasVg;
+        dom["storage-mdd-unmount"].checked = Array.isArray(md.mounts) && md.mounts.length > 0;
+        dom["storage-mdd-unexport"].checked = hasVg;
+        dom["storage-mdd-disconnect"].checked = false;
+        dom["storage-mdd-zero-sb"].checked = true;
+        dom["storage-mdd-update-conf"].checked = true;
+        dom["storage-mdd-expected"].textContent = md.name;
+        dom["storage-mdd-confirm"].value = "";
+        dom["storage-mdd-preview"].hidden = true;
+        setValidationMessage(dom["storage-mdd-msg"], "");
+        syncStorageMdDeleteState();
+        dom["storage-md-delete-modal"].hidden = false;
+    }
+
+    function closeStorageMdDeleteModal() {
+        dom["storage-md-delete-modal"].hidden = true;
+        state.mdDeleteTarget = null;
+    }
+
+    function syncStorageMdDeleteState() {
+        const md = state.mdDeleteTarget;
+        const typed = String(dom["storage-mdd-confirm"].value || "").trim();
+        dom["btn-storage-mdd-ok"].disabled = !md || typed !== md.name || state.busyAction;
+    }
+
+    async function runStorageMdDelete(dryRun) {
+        const md = state.mdDeleteTarget;
+        if (!md) {
+            return;
+        }
+        const args = ["storage-md-delete", "--device", md.name];
+        if (dom["storage-mdd-remove-vg"].checked) {
+            args.push("--remove-upper-vg");
+        }
+        if (dom["storage-mdd-force-lvs"].checked) {
+            args.push("--force-remove-lvs");
+        }
+        if (dom["storage-mdd-unmount"].checked) {
+            args.push("--unmount-non-system");
+        }
+        if (dom["storage-mdd-unexport"].checked) {
+            args.push("--unexport-iscsi");
+        }
+        if (dom["storage-mdd-disconnect"].checked) {
+            args.push("--disconnect-clients");
+        }
+        if (!dom["storage-mdd-zero-sb"].checked) {
+            args.push("--keep-superblocks");
+        }
+        if (!dom["storage-mdd-update-conf"].checked) {
+            args.push("--keep-mdadm-conf");
+        }
+        if (dryRun) {
+            args.push("--dry-run");
+        }
+        state.busyAction = true;
+        syncStorageMdDeleteState();
+        try {
+            const res = await runApi(args, { requireAdmin: !dryRun });
+            if (dryRun) {
+                dom["storage-mdd-preview"].textContent = (res.commands || []).join("\n");
+                dom["storage-mdd-preview"].hidden = false;
+                setValidationMessage(dom["storage-mdd-msg"], "Dry-run preview ready.", "ok");
+            } else {
+                closeStorageMdDeleteModal();
+                showToast(res.detail || `Deleted MD RAID array ${md.name}.`, "ok");
+                await loadStorageStatus({ quiet: true });
+                await refreshStatus({ quiet: true });
+            }
+        } catch (err) {
+            setValidationMessage(dom["storage-mdd-msg"], H.formatCockpitError(err), "error");
+        } finally {
+            state.busyAction = false;
+            syncStorageMdDeleteState();
+        }
+    }
+
+    function openStorageDelPtableModal(disk) {
+        state.delPtableDisk = disk;
+        const isRaid = Boolean(disk.is_raid_member || disk.md_array || (disk.vgs && disk.vgs.length));
+        dom["storage-dpt-summary"].textContent =
+            `Disk: ${disk.name} (${String(disk.media || "disk").toUpperCase()}, ${H.formatBytes(disk.size_bytes)}` +
+            (disk.model ? `, ${disk.model}` : "") + ")";
+
+        const warnEl = dom["storage-dpt-raid-warn"];
+        const notes = [];
+        if (disk.md_array) {
+            notes.push(`Member of MD RAID array ${disk.md_array}`);
+        }
+        if (Array.isArray(disk.vgs) && disk.vgs.length) {
+            notes.push(`Contains LVM VG(s): ${disk.vgs.join(", ")}`);
+        }
+        if (Array.isArray(disk.lvm_raid_lvs) && disk.lvm_raid_lvs.length) {
+            notes.push(`LVM RAID volumes: ${disk.lvm_raid_lvs.join(", ")}`);
+        }
+        if (notes.length) {
+            warnEl.hidden = false;
+            warnEl.textContent = `${notes.join(" · ")}. Enable "Detach disk" (and "Stop & delete parent array/VG" if non-redundant or allocated) to cleanly tear down membership before wiping.`;
+        } else {
+            warnEl.hidden = true;
+            warnEl.textContent = "";
+        }
+
+        dom["storage-dpt-detach"].checked = isRaid;
+        dom["storage-dpt-force-stop"].checked = false;
+        dom["storage-dpt-unmount"].checked = Array.isArray(disk.mounts) && disk.mounts.length > 0;
+        dom["storage-dpt-unexport"].checked = isRaid;
+        dom["storage-dpt-disconnect"].checked = false;
+        dom["storage-dpt-expected"].textContent = disk.name;
+        dom["storage-dpt-confirm"].value = "";
+        dom["storage-dpt-preview"].hidden = true;
+        setValidationMessage(dom["storage-dpt-msg"], "");
+        syncStorageDelPtableState();
+        dom["storage-del-ptable-modal"].hidden = false;
+    }
+
+    function closeStorageDelPtableModal() {
+        dom["storage-del-ptable-modal"].hidden = true;
+        state.delPtableDisk = null;
+    }
+
+    function syncStorageDelPtableState() {
+        const disk = state.delPtableDisk;
+        const typed = String(dom["storage-dpt-confirm"].value || "").trim();
+        dom["btn-storage-dpt-ok"].disabled = !disk || typed !== disk.name || state.busyAction;
+    }
+
+    async function runStorageDelPtable(dryRun) {
+        const disk = state.delPtableDisk;
+        if (!disk) {
+            return;
+        }
+        const args = ["storage-delete-ptable", "--device", disk.name];
+        if (dom["storage-dpt-detach"].checked) {
+            args.push("--detach-raid-member");
+        }
+        if (dom["storage-dpt-force-stop"].checked) {
+            args.push("--force-stop-array");
+        }
+        if (dom["storage-dpt-unmount"].checked) {
+            args.push("--unmount-non-system");
+        }
+        if (dom["storage-dpt-unexport"].checked) {
+            args.push("--unexport-iscsi");
+        }
+        if (dom["storage-dpt-disconnect"].checked) {
+            args.push("--disconnect-clients");
+        }
+        if (dryRun) {
+            args.push("--dry-run");
+        }
+        state.busyAction = true;
+        syncStorageDelPtableState();
+        try {
+            const res = await runApi(args, { requireAdmin: !dryRun });
+            if (dryRun) {
+                dom["storage-dpt-preview"].textContent = (res.commands || []).join("\n");
+                dom["storage-dpt-preview"].hidden = false;
+                setValidationMessage(dom["storage-dpt-msg"], "Dry-run preview ready.", "ok");
+            } else {
+                closeStorageDelPtableModal();
+                showToast(res.detail || `Deleted partition table on ${disk.name}.`, "ok");
+                await loadStorageStatus({ quiet: true });
+                await refreshStatus({ quiet: true });
+            }
+        } catch (err) {
+            setValidationMessage(dom["storage-dpt-msg"], H.formatCockpitError(err), "error");
+        } finally {
+            state.busyAction = false;
+            syncStorageDelPtableState();
+        }
+    }
+
+    function openStorageSetupModeModal(action) {
+        const normAction = action === "exit" ? "exit" : "enter";
+        state.setupModeAction = normAction;
+        const isExit = normAction === "exit";
+        dom["storage-sm-title"].textContent = isExit
+            ? "Exit NAS Setup Mode"
+            : "Enter NAS Setup Mode";
+        dom["storage-sm-summary"].textContent = isExit
+            ? "Re-enable and start all update timers (VM, Steam, HoYo) and the clone watcher that were paused when entering Setup Mode."
+            : "Stop all update schedules (VM, Steam, HoYo) and clone watcher, unexpose iSCSI game targets, and unmount all game/data disks (never touching OS mounts) so disks are free for RAID creation or deletion.";
+        dom["storage-sm-enter-opts"].hidden = isExit;
+        dom["storage-sm-exit-opts"].hidden = !isExit;
+        dom["btn-storage-sm-ok"].textContent = isExit
+            ? "Exit Setup Mode & Restore Schedules"
+            : "Enter Setup Mode";
+        dom["btn-storage-sm-ok"].className = isExit ? "btn btn-primary" : "btn btn-warning";
+        dom["storage-sm-preview"].hidden = true;
+        setValidationMessage(dom["storage-sm-msg"], "");
+        dom["storage-setup-mode-modal"].hidden = false;
+    }
+
+    function closeStorageSetupModeModal() {
+        dom["storage-setup-mode-modal"].hidden = true;
+    }
+
+    async function runStorageSetupMode(dryRun) {
+        const action = state.setupModeAction || "enter";
+        const args = ["storage-setup-mode", "--action", action];
+        if (action === "enter") {
+            if (dom["storage-sm-stop-vm"].checked) {
+                args.push("--stop-vm");
+            }
+            if (dom["storage-sm-disconnect"].checked) {
+                args.push("--disconnect-clients");
+            }
+            if (dom["storage-sm-release-arrays"].checked) {
+                args.push("--release-arrays");
+            }
+        } else if (dom["storage-sm-restore-arrays"].checked) {
+            args.push("--restore-arrays");
+        }
+        if (dryRun) {
+            args.push("--dry-run");
+        }
+        state.busyAction = true;
+        try {
+            const res = await runApi(args, { requireAdmin: !dryRun });
+            if (dryRun) {
+                const lines = (res.commands || []).slice();
+                if (Array.isArray(res.warnings) && res.warnings.length) {
+                    lines.push("", ...res.warnings.map((w) => `# Warning: ${w}`));
+                }
+                dom["storage-sm-preview"].textContent = lines.join("\n") || "(no active units/mounts to change)";
+                dom["storage-sm-preview"].hidden = false;
+                setValidationMessage(dom["storage-sm-msg"], res.detail || "Dry-run preview ready.", "ok");
+            } else {
+                closeStorageSetupModeModal();
+                const hasWarns = Array.isArray(res.warnings) && res.warnings.length > 0;
+                showToast(
+                    res.message || (action === "enter" ? "Setup Mode entered." : "Setup Mode exited."),
+                    hasWarns ? "warn" : "ok"
+                );
+                await loadStorageStatus({ quiet: true });
+                await refreshStatus({ quiet: true });
+            }
+        } catch (err) {
+            setValidationMessage(dom["storage-sm-msg"], H.formatCockpitError(err), "error");
+        } finally {
+            state.busyAction = false;
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // Event Wiring
     // -----------------------------------------------------------------------
 
@@ -9957,6 +11663,53 @@
         dom["btn-storage-stg-ok"].addEventListener("click", () => runStorageStagingSetup(false));
         dom["btn-storage-stg-cancel"].addEventListener("click", closeStorageStagingModal);
 
+        dom["btn-storage-setup-mode-enter"].addEventListener("click", () => {
+            openStorageSetupModeModal("enter");
+        });
+        dom["btn-storage-setup-mode-exit"].addEventListener("click", () => {
+            openStorageSetupModeModal("exit");
+        });
+        dom["btn-storage-sm-preview"].addEventListener("click", () => runStorageSetupMode(true));
+        dom["btn-storage-sm-ok"].addEventListener("click", () => runStorageSetupMode(false));
+        dom["btn-storage-sm-cancel"].addEventListener("click", closeStorageSetupModeModal);
+
+        dom["btn-storage-open-create-raid"].addEventListener("click", () => {
+            openStorageCreateRaidModal("", []);
+        });
+        dom["btn-storage-md-create-open"].addEventListener("click", () => {
+            openStorageCreateRaidModal("mdraid", []);
+        });
+        dom["storage-cr-backend"].addEventListener("change", () => {
+            populateStorageCreateRaidDevices();
+            syncStorageCreateRaidState();
+        });
+        dom["storage-cr-level"].addEventListener("change", syncStorageCreateRaidState);
+        dom["storage-cr-md-upper"].addEventListener("change", syncStorageCreateRaidState);
+        dom["storage-cr-lvm-layout"].addEventListener("change", syncStorageCreateRaidState);
+        dom["storage-cr-fs"].addEventListener("change", syncStorageCreateRaidState);
+        dom["btn-storage-cr-preview"].addEventListener("click", () => runStorageCreateRaid(true));
+        dom["btn-storage-cr-ok"].addEventListener("click", () => runStorageCreateRaid(false));
+        dom["btn-storage-cr-cancel"].addEventListener("click", closeStorageCreateRaidModal);
+
+        dom["storage-mdm-action"].addEventListener("change", syncStorageMdManageState);
+        dom["storage-mdm-member"].addEventListener("change", () => {
+            const opt = dom["storage-mdm-member"].selectedOptions[0];
+            dom["storage-mdm-wipe"].checked = Boolean(opt && opt.dataset.hasParts === "1");
+        });
+        dom["btn-storage-mdm-preview"].addEventListener("click", () => runStorageMdManage(true));
+        dom["btn-storage-mdm-ok"].addEventListener("click", () => runStorageMdManage(false));
+        dom["btn-storage-mdm-cancel"].addEventListener("click", closeStorageMdManageModal);
+
+        dom["storage-mdd-confirm"].addEventListener("input", syncStorageMdDeleteState);
+        dom["btn-storage-mdd-preview"].addEventListener("click", () => runStorageMdDelete(true));
+        dom["btn-storage-mdd-ok"].addEventListener("click", () => runStorageMdDelete(false));
+        dom["btn-storage-mdd-cancel"].addEventListener("click", closeStorageMdDeleteModal);
+
+        dom["storage-dpt-confirm"].addEventListener("input", syncStorageDelPtableState);
+        dom["btn-storage-dpt-preview"].addEventListener("click", () => runStorageDelPtable(true));
+        dom["btn-storage-dpt-ok"].addEventListener("click", () => runStorageDelPtable(false));
+        dom["btn-storage-dpt-cancel"].addEventListener("click", closeStorageDelPtableModal);
+
         for (const [modalId, closeFn] of [
             ["add-clone-modal", closeAddCloneModal],
             ["remove-clone-modal", closeRemoveCloneModal],
@@ -9973,6 +11726,11 @@
             ["storage-part-plan-modal", closeStoragePartPlanModal],
             ["storage-part-add-modal", closeStoragePartAddModal],
             ["storage-staging-modal", closeStorageStagingModal],
+            ["storage-create-raid-modal", closeStorageCreateRaidModal],
+            ["storage-md-manage-modal", closeStorageMdManageModal],
+            ["storage-md-delete-modal", closeStorageMdDeleteModal],
+            ["storage-del-ptable-modal", closeStorageDelPtableModal],
+            ["storage-setup-mode-modal", closeStorageSetupModeModal],
         ]) {
             dom[modalId].addEventListener("click", (ev) => {
                 if (ev.target === dom[modalId]) {
@@ -10021,6 +11779,16 @@
                     closeStoragePartAddModal();
                 } else if (!dom["storage-staging-modal"].hidden) {
                     closeStorageStagingModal();
+                } else if (!dom["storage-create-raid-modal"].hidden) {
+                    closeStorageCreateRaidModal();
+                } else if (!dom["storage-md-manage-modal"].hidden) {
+                    closeStorageMdManageModal();
+                } else if (!dom["storage-md-delete-modal"].hidden) {
+                    closeStorageMdDeleteModal();
+                } else if (!dom["storage-del-ptable-modal"].hidden) {
+                    closeStorageDelPtableModal();
+                } else if (!dom["storage-setup-mode-modal"].hidden) {
+                    closeStorageSetupModeModal();
                 }
             }
         });

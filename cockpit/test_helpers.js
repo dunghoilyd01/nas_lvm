@@ -593,3 +593,32 @@ test("computeNasSpacePlan accurately models RAID capacity, spare LVs, and overco
     assert.equal(overcommit.valid, false);
     assert.equal(overcommit.overflow, true);
 });
+
+test("estimateRaidUsableBytes supports mdraid vs lvm backends and suggestNextMdName picks lowest free mdN", () => {
+    const gb = 1000 * 1000 * 1000;
+    const tb = 1000 * gb;
+
+    // mdadm RAID 6 allows 4+ devices (LVM RAID 6 requires 5+)
+    const mdR6 = H.estimateRaidUsableBytes("raid6", [2 * tb, 2 * tb, 2 * tb, 2 * tb], { backend: "mdraid" });
+    assert.equal(mdR6.valid, true);
+    assert.equal(mdR6.minPvs, 4);
+    assert.equal(mdR6.usableBytes, 4 * tb);
+    assert.equal(mdR6.faultTolerance, 2);
+
+    const lvmR6 = H.estimateRaidUsableBytes("raid6", [2 * tb, 2 * tb, 2 * tb, 2 * tb], { backend: "lvm" });
+    assert.equal(lvmR6.valid, false);
+    assert.equal(lvmR6.minPvs, 5);
+
+    // Mixed-disk mdadm RAID 0 sums full raw capacity (mulberry topology: 500G + 1T + 500G + 1T = 3T)
+    const mdR0 = H.estimateRaidUsableBytes("raid0", [500 * gb, 1000 * gb, 500 * gb, 1000 * gb], { backend: "mdraid" });
+    assert.equal(mdR0.valid, true);
+    assert.equal(mdR0.usableBytes, 3000 * gb);
+
+    // suggestNextMdName finds lowest unused md<N>
+    assert.equal(H.suggestNextMdName([]), "md0");
+    assert.equal(H.suggestNextMdName([{ name: "/dev/md0", kname: "md0" }]), "md1");
+    assert.equal(
+        H.suggestNextMdName([{ name: "/dev/md0", kname: "md0" }, { name: "/dev/md2", kname: "md2" }]),
+        "md1"
+    );
+});

@@ -635,6 +635,16 @@ select:focus-visible {
   color: var(--danger-fg);
 }
 
+.btn-warning {
+  background-color: var(--warn-bg);
+  border-color: var(--warn-fg);
+  color: var(--warn-fg);
+}
+
+.btn-warning:hover:not(:disabled) {
+  filter: brightness(0.95);
+}
+
 .btn-sm {
   padding: 4px 10px;
   font-size: 12.5px;
@@ -1723,6 +1733,66 @@ select:focus-visible {
 
 .pill-ml {
   margin-left: 4px;
+}
+
+.setup-mode-banner {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  border-left: 4px solid var(--warn-fg);
+  margin-bottom: 12px;
+}
+
+.setup-mode-banner-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 240px;
+  flex: 1 1 auto;
+}
+
+.backend-radio-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.backend-option-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 11px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  cursor: pointer;
+}
+
+.backend-option-card.is-selected {
+  border-color: var(--accent, #228be6);
+  background: var(--bg-surface);
+}
+
+.md-member-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+}
+
+.checklist-group-heading {
+  font-size: 11.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--fg-secondary);
+  margin: 6px 0 2px;
+}
+
+.checklist-group-heading:first-child {
+  margin-top: 0;
 }
 
 @media (max-width: 1024px) {
