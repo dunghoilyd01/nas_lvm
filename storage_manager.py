@@ -42,6 +42,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any
 
 if os.geteuid() == 0:
@@ -475,6 +476,7 @@ def detect_host_tools() -> dict[str, bool]:
         "vgremove",
         "vgreduce",
         "lvcreate",
+        "lvextend",
         "lvconvert",
         "lvremove",
         "lvchange",
@@ -3903,6 +3905,54 @@ def _resolve_raid_lv_size_args(
     return list(size_args)
 
 
+def _is_lvm_raid_fragmentation_error(exc: StorageError) -> bool:
+    """
+    Detect the upstream LVM2 `lvcreate` allocator bug (`lib/metadata/lv_manip.c`,
+    `A_CLING_TO_ALLOCATED` setting `num_positional_areas = ah->area_count` without
+    `+ ah->parity_count`): when a PV's free space is split across multiple non-contiguous
+    segments, `lvcreate --type raid5/6` can place a parity `_rimage` segment on a PV
+    already holding another `_rimage` and abort with:
+      `LV <vg>/<lv>_rimage_N using PV <pv> is not redundant.`
+    """
+    return "is not redundant" in (exc.message or "").lower()
+
+
+def _wait_for_raid_lv_sync(
+    vg_name: str,
+    lv_name: str,
+    *,
+    timeout: float = 30.0,
+    poll_interval: float = 0.25,
+) -> None:
+    """
+    Wait for a newly created tiny RAID seed LV (1 extent per leg) to finish its
+    initial sync so `lvextend --alloc cling` can extend it immediately.
+    """
+    lv_spec = f"{vg_name}/{lv_name}"
+    deadline = time.monotonic() + timeout
+    last_pct: float | None = None
+    while True:
+        res = nc.run_capture(
+            ["lvs", "--noheadings", "--nosuffix", "-o", "copy_percent", lv_spec],
+            timeout=15,
+        )
+        raw = (res.stdout or "").strip() if res.returncode == 0 else ""
+        if res.returncode == 0:
+            if not raw:
+                return
+            pct = _parse_float_safe(raw)
+            if pct is None or pct >= 100.0:
+                return
+            last_pct = pct
+        if time.monotonic() >= deadline:
+            pct_str = f"{last_pct:.1f}%" if last_pct is not None else "unknown"
+            raise StorageError(
+                "LVCREATE_FAILED",
+                f"Timed out waiting for RAID seed LV {lv_spec} to finish initial sync (copy_percent={pct_str}).",
+            )
+        time.sleep(poll_interval)
+
+
 def create_lvm_volume(
     vg_name: str,
     lv_name: str,
@@ -3985,6 +4035,7 @@ def create_lvm_volume(
 
     eff_pv_count = len(selected_pvs) if selected_pvs else max(len(vg_pvs), int(vg_entry.get("pv_count") or 0))
     commands: list[str] = []
+    raid_fallback_ctx: dict[str, Any] | None = None
 
     if norm_kind == "thin":
         norm_pool = validate_lvm_name(thinpool_lv, "Thin Pool LV")
@@ -4064,6 +4115,13 @@ def create_lvm_volume(
                 redundant_meta=redundant_meta,
                 label="Thin pool data size",
             )
+            if norm_raid in {"raid1", "raid5", "raid6", "raid10"}:
+                raid_fallback_ctx = {
+                    "raid_args": raid_args,
+                    "resolved_size_args": resolved_size_args,
+                    "data_stripes": data_stripes,
+                    "selected_pvs": selected_pvs,
+                }
             create_cmds = [
                 [
                     "lvcreate",
@@ -4127,6 +4185,13 @@ def create_lvm_volume(
             is_thinpool=False,
             label="LV size",
         )
+        if norm_raid in {"raid1", "raid5", "raid6", "raid10"}:
+            raid_fallback_ctx = {
+                "raid_args": raid_args,
+                "resolved_size_args": resolved_size_args,
+                "data_stripes": data_stripes,
+                "selected_pvs": selected_pvs,
+            }
         create_cmds = [
             [
                 "lvcreate",
@@ -4195,15 +4260,61 @@ def create_lvm_volume(
         )
 
     executed_lvs: list[str] = []
+    used_fragmentation_fallback = False
     try:
-        for c in create_cmds:
-            _run_checked(c, timeout=180, error_code="LVCREATE_FAILED")
-            if c[0] == "lvcreate" and "-n" in c:
-                executed_lvs.append(c[c.index("-n") + 1])
+        for idx, c in enumerate(create_cmds):
+            is_primary_raid_create = (
+                raid_fallback_ctx is not None
+                and c[0] == "lvcreate"
+                and "-n" in c
+                and c[c.index("-n") + 1] == norm_lv
+            )
+            try:
+                _run_checked(c, timeout=180, error_code="LVCREATE_FAILED")
+                if c[0] == "lvcreate" and "-n" in c:
+                    executed_lvs.append(c[c.index("-n") + 1])
+            except StorageError as exc:
+                if not is_primary_raid_create or not _is_lvm_raid_fragmentation_error(exc):
+                    raise
+                assert raid_fallback_ctx is not None
+                seed_size_args = ["-l", str(raid_fallback_ctx["data_stripes"])]
+                if raid_fallback_ctx["resolved_size_args"] == seed_size_args:
+                    raise
+                _require_tool("lvextend", "lvm2")
+                seed_cmd = [
+                    "lvcreate",
+                    "-y",
+                    *raid_fallback_ctx["raid_args"],
+                    *seed_size_args,
+                    "-n",
+                    norm_lv,
+                    norm_vg,
+                    *raid_fallback_ctx["selected_pvs"],
+                ]
+                extend_cmd = [
+                    "lvextend",
+                    "-y",
+                    "--alloc",
+                    "cling",
+                    *raid_fallback_ctx["resolved_size_args"],
+                    f"{norm_vg}/{norm_lv}",
+                    *raid_fallback_ctx["selected_pvs"],
+                ]
+                _run_checked(seed_cmd, timeout=180, error_code="LVCREATE_FAILED")
+                executed_lvs.append(norm_lv)
+                used_fragmentation_fallback = True
+                _wait_for_raid_lv_sync(norm_vg, norm_lv)
+                _run_checked(extend_cmd, timeout=180, error_code="LVCREATE_FAILED")
+                orig_fmt = format_cmd(c)
+                if orig_fmt in commands:
+                    pos = commands.index(orig_fmt)
+                    commands[pos : pos + 1] = [format_cmd(seed_cmd), format_cmd(extend_cmd)]
+                else:
+                    commands.extend([format_cmd(seed_cmd), format_cmd(extend_cmd)])
         nc.udev_settle()
     except BaseException:
-        # Clean up partial multi-step RAID thinpool creation if step 2 or 3 fails
-        if len(create_cmds) > 1:
+        # Clean up partial multi-step RAID thinpool or seed-and-extend creation if a later step fails
+        if len(create_cmds) > 1 or used_fragmentation_fallback:
             for created_name in reversed(executed_lvs):
                 nc.run_capture(["lvremove", "-y", f"{norm_vg}/{created_name}"], timeout=30)
         raise

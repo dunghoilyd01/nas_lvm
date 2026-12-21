@@ -1808,6 +1808,119 @@ class TestStorageManager(unittest.TestCase):
         self.assertIn("vgremove -y vg_games", lv_stop["commands"])
         self.assertIn("sgdisk --zap-all /dev/sdh", lv_stop["commands"])
 
+    def test_create_raid5_lv_fragmented_pv_seed_and_extend_fallback(self) -> None:
+        extent = 4 * 1024 * 1024
+        pvs = [
+            {"pv_name": "/dev/md0", "vg_name": "vg_raid0", "pv_size_bytes": 931 * 1024**3, "pv_free_bytes": 39682 * extent},
+            {"pv_name": "/dev/sda4", "vg_name": "vg_raid0", "pv_size_bytes": 120 * 1024**3, "pv_free_bytes": 0},
+            {"pv_name": "/dev/sdc", "vg_name": "vg_raid0", "pv_size_bytes": 931 * 1024**3, "pv_free_bytes": 40012 * extent},
+            {"pv_name": "/dev/sde", "vg_name": "vg_raid0", "pv_size_bytes": 931 * 1024**3, "pv_free_bytes": 40268 * extent},
+            {"pv_name": "/dev/sdf", "vg_name": "vg_raid0", "pv_size_bytes": 931 * 1024**3, "pv_free_bytes": 40268 * extent},
+        ]
+        vgs = [
+            {
+                "vg_name": "vg_raid0",
+                "pv_count": 5,
+                "lv_count": 3,
+                "extent_size_bytes": extent,
+                "vg_free_bytes": sum(p["pv_free_bytes"] for p in pvs),
+            }
+        ]
+        selected = ["/dev/md0", "/dev/sdc", "/dev/sde", "/dev/sdf"]
+
+        calls: list[list[str]] = []
+        sync_polls = iter(["  50.00\n", " 100.00\n"])
+
+        def fake_run_capture(cmd: list[str], timeout: int = 120):
+            calls.append(list(cmd))
+            if cmd[0] == "lvcreate" and "-l" in cmd and cmd[cmd.index("-l") + 1] == "107136":
+                return _cp(
+                    5,
+                    "",
+                    "  LV vg_raid0/lv_media_rimage_3 using PV /dev/md0 is not redundant.\n"
+                    "  Insufficient suitable allocatable extents for logical volume vg_raid0/lv_media\n",
+                )
+            if cmd[0] == "lvs":
+                return _cp(0, next(sync_polls, " 100.00\n"))
+            return _cp(0, "")
+
+        with (
+            patch.object(sm.shutil, "which", return_value="/usr/sbin/tool"),
+            patch.object(nc, "run_capture", side_effect=fake_run_capture),
+            patch.object(nc, "udev_settle"),
+            patch.object(sm.time, "sleep"),
+        ):
+            res = sm.create_lvm_volume(
+                "vg_raid0",
+                "lv_media",
+                kind="thick",
+                size="90%FREE",
+                raid_type="raid5",
+                pv_devices=selected,
+                filesystem="none",
+                dry_run=False,
+                pvs=pvs,
+                vgs=vgs,
+                lvs=[],
+            )
+
+        self.assertEqual(
+            calls[0],
+            ["lvcreate", "-y", "--type", "raid5", "-i", "3", "-l", "107136", "-n", "lv_media", "vg_raid0", *selected],
+        )
+        self.assertEqual(
+            calls[1],
+            ["lvcreate", "-y", "--type", "raid5", "-i", "3", "-l", "3", "-n", "lv_media", "vg_raid0", *selected],
+        )
+        self.assertEqual(calls[2][0], "lvs")
+        self.assertEqual(calls[3][0], "lvs")
+        self.assertEqual(
+            calls[4],
+            ["lvextend", "-y", "--alloc", "cling", "-l", "107136", "vg_raid0/lv_media", *selected],
+        )
+        self.assertEqual(
+            res["commands"],
+            [
+                "lvcreate -y --type raid5 -i 3 -l 3 -n lv_media vg_raid0 /dev/md0 /dev/sdc /dev/sde /dev/sdf",
+                "lvextend -y --alloc cling -l 107136 vg_raid0/lv_media /dev/md0 /dev/sdc /dev/sde /dev/sdf",
+            ],
+        )
+
+        # If lvextend fails after seed creation, the partial seed LV must be removed
+        cleanup_calls: list[list[str]] = []
+
+        def fake_fail_extend(cmd: list[str], timeout: int = 120):
+            cleanup_calls.append(list(cmd))
+            if cmd[0] == "lvcreate" and "-l" in cmd and cmd[cmd.index("-l") + 1] == "107136":
+                return _cp(5, "", "LV vg_raid0/lv_media_rimage_3 using PV /dev/md0 is not redundant.")
+            if cmd[0] == "lvs":
+                return _cp(0, " 100.00\n")
+            if cmd[0] == "lvextend":
+                return _cp(5, "", "simulated lvextend failure")
+            return _cp(0, "")
+
+        with (
+            patch.object(sm.shutil, "which", return_value="/usr/sbin/tool"),
+            patch.object(nc, "run_capture", side_effect=fake_fail_extend),
+            patch.object(nc, "udev_settle"),
+            patch.object(sm.time, "sleep"),
+        ):
+            with self.assertRaises(sm.StorageError):
+                sm.create_lvm_volume(
+                    "vg_raid0",
+                    "lv_media",
+                    kind="thick",
+                    size="90%FREE",
+                    raid_type="raid5",
+                    pv_devices=selected,
+                    filesystem="none",
+                    dry_run=False,
+                    pvs=pvs,
+                    vgs=vgs,
+                    lvs=[],
+                )
+        self.assertIn(["lvremove", "-y", "vg_raid0/lv_media"], cleanup_calls)
+
 
 if __name__ == "__main__":
     unittest.main()
