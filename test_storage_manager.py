@@ -1922,5 +1922,239 @@ class TestStorageManager(unittest.TestCase):
         self.assertIn(["lvremove", "-y", "vg_raid0/lv_media"], cleanup_calls)
 
 
+class TestDiskActivityAndHealth(unittest.TestCase):
+    def test_parse_diskstats_and_compute_io_rates(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "diskstats"
+            p.write_text(
+                "   8       0 sda 100 0 2000 50 40 0 800 20 2 100 120\n"
+                " 259       0 nvme0n1 500 0 10000 100 200 0 4000 80 0 200 250\n",
+                encoding="utf-8",
+            )
+            s1 = sm.parse_proc_diskstats(p)
+            p.write_text(
+                "   8       0 sda 200 0 4048 150 90 0 1824 60 3 600 700\n"
+                " 259       0 nvme0n1 500 0 10000 100 200 0 4000 80 0 200 250\n",
+                encoding="utf-8",
+            )
+            s2 = sm.parse_proc_diskstats(p)
+
+        rates = sm.compute_disk_io_rates(s1, s2, elapsed_sec=2.0)
+        self.assertIn("sda", rates)
+        # delta sectors read = 2048 -> 2048 * 512 / 2s = 524288 B/s
+        self.assertAlmostEqual(rates["sda"]["read_bytes_per_sec"], 524288.0)
+        # delta sectors written = 1024 -> 1024 * 512 / 2s = 262144 B/s
+        self.assertAlmostEqual(rates["sda"]["write_bytes_per_sec"], 262144.0)
+        self.assertAlmostEqual(rates["sda"]["read_iops"], 50.0)
+        self.assertAlmostEqual(rates["sda"]["write_iops"], 25.0)
+        self.assertAlmostEqual(rates["sda"]["total_iops"], 75.0)
+        self.assertAlmostEqual(rates["sda"]["util_percent"], 25.0)
+        self.assertEqual(rates["sda"]["queue_depth"], 3)
+        self.assertEqual(rates["nvme0n1"]["total_iops"], 0.0)
+
+    def test_resolve_vg_backing_disks_handles_partitions_and_nested_md(self) -> None:
+        vgs = [{"vg_name": "vg_games"}, {"vg_name": "vg_other"}]
+        pvs = [
+            {"pv_name": "/dev/md0", "vg_name": "vg_games"},
+            {"pv_name": "/dev/nvme0n1p1", "vg_name": "vg_games"},
+            {"pv_name": "/dev/sdd", "vg_name": "vg_other"},
+        ]
+        md_arrays = [
+            {
+                "name": "/dev/md0",
+                "kname": "md0",
+                "raid_level": "raid5",
+                "members": [
+                    {"device": "/dev/sda", "state": "active"},
+                    {"device": "/dev/sdb", "state": "active"},
+                    {"device": "/dev/sdc1", "state": "active"},
+                ],
+            }
+        ]
+        disks = [
+            {"name": "/dev/sda", "kname": "sda", "media": "hdd", "model": "WD Red", "serial": "SN1", "size_bytes": 4_000_000_000_000, "partitions": []},
+            {"name": "/dev/sdb", "kname": "sdb", "media": "hdd", "model": "WD Red", "serial": "SN2", "size_bytes": 4_000_000_000_000, "partitions": []},
+            {"name": "/dev/sdc", "kname": "sdc", "media": "hdd", "model": "WD Red", "serial": "SN3", "size_bytes": 4_000_000_000_000, "partitions": [{"name": "/dev/sdc1"}]},
+            {"name": "/dev/sdd", "kname": "sdd", "media": "hdd", "model": "Seagate", "serial": "SN4", "size_bytes": 2_000_000_000_000, "partitions": []},
+            {"name": "/dev/nvme0n1", "kname": "nvme0n1", "media": "nvme", "model": "Samsung 990", "serial": "NV1", "size_bytes": 1_000_000_000_000, "partitions": [{"name": "/dev/nvme0n1p1"}]},
+        ]
+
+        vg_games_disks = sm.resolve_vg_backing_disks(vgs, pvs, md_arrays, disks, vg_filter="vg_games")
+        stat_knames = [d["stat_kname"] for d in vg_games_disks]
+        self.assertEqual(stat_knames, ["nvme0n1p1", "sda", "sdb", "sdc1"])
+        sdc_row = next(d for d in vg_games_disks if d["stat_kname"] == "sdc1")
+        self.assertEqual(sdc_row["disk_name"], "/dev/sdc")
+        self.assertIn("md0 (RAID5)", sdc_row["role"])
+
+        all_disks = sm.resolve_vg_backing_disks(vgs, pvs, md_arrays, disks)
+        self.assertEqual(len(all_disks), 5)
+
+    def test_classify_md_and_lvm_raid_health(self) -> None:
+        healthy_md = sm.classify_md_raid_health(
+            {"state": "clean", "raid_level": "raid5", "raid_devices": 3, "active_devices": 3, "failed_devices": 0, "members": []}
+        )
+        self.assertEqual(healthy_md["health_status"], "healthy")
+        self.assertEqual(healthy_md["health_label"], "Healthy")
+
+        degraded_md = sm.classify_md_raid_health(
+            {
+                "state": "clean, degraded",
+                "raid_level": "raid5",
+                "raid_devices": 3,
+                "active_devices": 2,
+                "failed_devices": 1,
+                "members": [
+                    {"device": "/dev/sda", "is_faulty": False, "errors": 0},
+                    {"device": "/dev/sdb", "is_faulty": True, "errors": 5},
+                ],
+            }
+        )
+        self.assertEqual(degraded_md["health_status"], "degraded")
+        self.assertEqual(degraded_md["health_label"], "Degraded")
+        self.assertEqual(degraded_md["faulty_members"], ["/dev/sdb"])
+
+        rebuilding_md = sm.classify_md_raid_health(
+            {
+                "state": "clean, degraded, recovering",
+                "raid_level": "raid5",
+                "raid_devices": 3,
+                "active_devices": 2,
+                "failed_devices": 0,
+                "sync_action": "recovery",
+                "sync_percent": 42.5,
+                "members": [],
+            }
+        )
+        self.assertEqual(rebuilding_md["health_status"], "rebuilding")
+
+        degraded_lv = sm.classify_lvm_raid_health(
+            {
+                "vg_name": "vg_games",
+                "raid_type": "raid1",
+                "raid_health": "partial",
+                "lv_attr": "rwi-a-r-p-",
+                "raid_members": [
+                    {"sub_lv": "lv_rimage_0", "devices": ["/dev/sda"], "is_faulty": False},
+                    {"sub_lv": "lv_rimage_1", "devices": ["/dev/sdb"], "is_faulty": True},
+                ],
+            }
+        )
+        self.assertEqual(degraded_lv["health_status"], "degraded")
+        self.assertEqual(degraded_lv["faulty_members"], ["/dev/sdb"])
+
+    def test_parse_smartctl_json_sata_and_nvme(self) -> None:
+        sata_failing = json.dumps(
+            {
+                "device": {"protocol": "ATA"},
+                "model_name": "WDC WD40EFAX",
+                "serial_number": "WD-12345",
+                "smart_support": {"available": True, "enabled": True},
+                "smart_status": {"passed": True},
+                "temperature": {"current": 38},
+                "power_on_time": {"hours": 12000},
+                "ata_smart_attributes": {
+                    "table": [
+                        {"id": 5, "raw": {"value": 4}},
+                        {"id": 197, "raw": {"value": 12}},
+                        {"id": 198, "raw": {"value": 2}},
+                        {"id": 199, "raw": {"value": 0}},
+                    ]
+                },
+            }
+        )
+        parsed = sm.parse_smartctl_json(sata_failing, "/dev/sdb", returncode=16)
+        self.assertEqual(parsed["health_status"], "failing")
+        self.assertEqual(parsed["serial"], "WD-12345")
+        self.assertEqual(parsed["temperature_c"], 38)
+        self.assertEqual(parsed["indicators"]["current_pending_sectors"], 12)
+        self.assertTrue(any("pending" in w.lower() for w in parsed["warnings"]))
+
+        nvme_healthy = json.dumps(
+            {
+                "device": {"protocol": "NVMe"},
+                "model_name": "Samsung SSD 990 PRO",
+                "serial_number": "S7000",
+                "smart_status": {"passed": True},
+                "nvme_smart_health_information_log": {
+                    "critical_warning": 0,
+                    "temperature": 41,
+                    "available_spare": 100,
+                    "available_spare_threshold": 10,
+                    "percentage_used": 3,
+                    "media_errors": 0,
+                    "power_on_hours": 800,
+                },
+            }
+        )
+        parsed_nvme = sm.parse_smartctl_json(nvme_healthy, "/dev/nvme0n1", returncode=0)
+        self.assertEqual(parsed_nvme["health_status"], "healthy")
+        self.assertEqual(parsed_nvme["temperature_c"], 41)
+        self.assertEqual(parsed_nvme["indicators"]["percentage_used"], 3)
+
+    def test_smart_cache_30_min_ttl_and_boot_invalidation(self) -> None:
+        disks = [{"name": "/dev/sda"}, {"name": "/dev/sdb"}]
+        calls: list[str] = []
+
+        def fake_smart(dev: str) -> dict[str, Any]:
+            calls.append(dev)
+            return {
+                "device": dev,
+                "model": "TestDisk",
+                "serial": f"SN-{dev[-1]}",
+                "protocol": "ata",
+                "smart_supported": True,
+                "smart_passed": True,
+                "temperature_c": 35,
+                "power_on_hours": 100,
+                "health_status": "healthy",
+                "health_label": "Healthy",
+                "warnings": [],
+                "indicators": {"current_pending_sectors": 0},
+                "error": "",
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            cache_file = Path(td) / "smart_cache.json"
+
+            # 1. First run after boot -> polls fresh
+            r1 = sm.collect_smart_health_cached(
+                disks, cache_file=cache_file, ttl_sec=1800, now=1000.0, boot_id="boot-1", smart_runner=fake_smart
+            )
+            self.assertFalse(r1["cached"])
+            self.assertTrue(r1["boot_fresh"])
+            self.assertEqual(len(calls), 2)
+
+            # 2. 10 minutes later, same boot -> served from cache (no new smartctl calls!)
+            r2 = sm.collect_smart_health_cached(
+                disks, cache_file=cache_file, ttl_sec=1800, now=1600.0, boot_id="boot-1", smart_runner=fake_smart
+            )
+            self.assertTrue(r2["cached"])
+            self.assertEqual(r2["age_sec"], 600)
+            self.assertEqual(r2["next_check_in_sec"], 1200)
+            self.assertEqual(len(calls), 2)
+
+            # 3. 31 minutes later, same boot -> TTL expired, polls fresh
+            r3 = sm.collect_smart_health_cached(
+                disks, cache_file=cache_file, ttl_sec=1800, now=2860.0, boot_id="boot-1", smart_runner=fake_smart
+            )
+            self.assertFalse(r3["cached"])
+            self.assertEqual(len(calls), 4)
+
+            # 4. NAS rebooted (new boot_id) even 1 minute later -> polls fresh!
+            r4 = sm.collect_smart_health_cached(
+                disks, cache_file=cache_file, ttl_sec=1800, now=2920.0, boot_id="boot-2", smart_runner=fake_smart
+            )
+            self.assertFalse(r4["cached"])
+            self.assertTrue(r4["boot_fresh"])
+            self.assertEqual(len(calls), 6)
+
+            # 5. Force refresh bypasses cache
+            r5 = sm.collect_smart_health_cached(
+                disks, cache_file=cache_file, ttl_sec=1800, force=True, now=2930.0, boot_id="boot-2", smart_runner=fake_smart
+            )
+            self.assertFalse(r5["cached"])
+            self.assertEqual(len(calls), 8)
+
+
 if __name__ == "__main__":
     unittest.main()

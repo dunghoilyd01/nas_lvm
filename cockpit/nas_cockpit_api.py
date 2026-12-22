@@ -161,6 +161,7 @@ class ApiPaths:
     progress_file: Path | None = None
     env_file: Path | None = None
     setup_mode_state_file: Path = Path("/var/lib/nas-game-updater/setup_mode_state.json")
+    smart_cache_file: Path = sm.DEFAULT_SMART_CACHE_FILE
 
     def resolved_progress_file(self) -> Path:
         return self.progress_file or nc.progress_file_for_lock(self.lock_file)
@@ -223,6 +224,12 @@ class ApiPaths:
                 nc.resolve_env_value(
                     "NAS_SETUP_MODE_STATE_FILE",
                     "/var/lib/nas-game-updater/setup_mode_state.json",
+                )
+            ),
+            smart_cache_file=Path(
+                nc.resolve_env_value(
+                    "NAS_SMART_CACHE_FILE",
+                    str(sm.DEFAULT_SMART_CACHE_FILE),
                 )
             ),
         )
@@ -4575,6 +4582,140 @@ def cmd_storage_status(paths: ApiPaths) -> dict[str, Any]:
     }
 
 
+def cmd_storage_health(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    """Return RAID health (MD + LVM) and 30-min/boot-cached SMART disk health."""
+    try:
+        inv = sm.collect_storage_inventory(
+            env_file=paths.env_file,
+            watcher_config=paths.watcher_config,
+        )
+        ttl_sec = max(60, int(getattr(args, "ttl_sec", sm.DEFAULT_SMART_CACHE_TTL_SEC) or sm.DEFAULT_SMART_CACHE_TTL_SEC))
+        health = sm.collect_storage_health(
+            inv,
+            cache_file=paths.smart_cache_file,
+            ttl_sec=ttl_sec,
+            force_smart=bool(getattr(args, "force", False)),
+        )
+    except sm.StorageError as exc:
+        raise _wrap_storage_error(exc) from exc
+    return {
+        "ok": True,
+        **health,
+    }
+
+
+def _build_disk_activity_payload(
+    vg_disks: list[dict[str, Any]],
+    available_vgs: list[str],
+    vg_filter: str,
+    prev_stats: dict[str, dict[str, int]],
+    curr_stats: dict[str, dict[str, int]],
+    elapsed_sec: float,
+) -> dict[str, Any]:
+    rates = sm.compute_disk_io_rates(prev_stats, curr_stats, elapsed_sec)
+    rows: list[dict[str, Any]] = []
+    tot_r_bps = 0.0
+    tot_w_bps = 0.0
+    tot_r_iops = 0.0
+    tot_w_iops = 0.0
+    for item in vg_disks:
+        stat_k = item["stat_kname"]
+        disk_k = item["disk_kname"]
+        r = rates.get(stat_k) or rates.get(disk_k) or {
+            "read_bytes_per_sec": 0.0,
+            "write_bytes_per_sec": 0.0,
+            "read_iops": 0.0,
+            "write_iops": 0.0,
+            "total_iops": 0.0,
+            "util_percent": 0.0,
+            "queue_depth": 0,
+        }
+        tot_r_bps += float(r["read_bytes_per_sec"])
+        tot_w_bps += float(r["write_bytes_per_sec"])
+        tot_r_iops += float(r["read_iops"])
+        tot_w_iops += float(r["write_iops"])
+        rows.append({**item, **r})
+    return {
+        "ok": True,
+        "timestamp": time.time(),
+        "interval_sec": round(elapsed_sec, 3),
+        "vg_filter": vg_filter,
+        "vgs": available_vgs,
+        "disks": rows,
+        "totals": {
+            "read_bytes_per_sec": round(tot_r_bps, 1),
+            "write_bytes_per_sec": round(tot_w_bps, 1),
+            "read_iops": round(tot_r_iops, 1),
+            "write_iops": round(tot_w_iops, 1),
+            "total_iops": round(tot_r_iops + tot_w_iops, 1),
+        },
+    }
+
+
+def cmd_storage_disk_activity(
+    paths: ApiPaths,
+    args: argparse.Namespace,
+) -> dict[str, Any] | None:
+    """Sample or stream real-time read/write throughput & IOPS for VG backing disks."""
+    try:
+        inv = sm.collect_storage_inventory(
+            env_file=paths.env_file,
+            watcher_config=paths.watcher_config,
+        )
+    except sm.StorageError as exc:
+        raise _wrap_storage_error(exc) from exc
+
+    vg_filter = str(getattr(args, "vg", "") or "").strip()
+    available_vgs = sorted(
+        {str(v.get("vg_name") or "").strip() for v in (inv.get("vgs") or []) if str(v.get("vg_name") or "").strip()}
+    )
+    vg_disks = sm.resolve_vg_backing_disks(
+        inv.get("vgs") or [],
+        inv.get("pvs") or [],
+        inv.get("md_arrays") or [],
+        inv.get("disks") or [],
+        vg_filter=vg_filter or None,
+    )
+
+    interval = float(getattr(args, "interval", 1.0) or 1.0)
+    interval = max(0.25, min(10.0, interval))
+    stream_mode = bool(getattr(args, "stream", False))
+    count = int(getattr(args, "count", 0 if stream_mode else 1) or 0)
+
+    prev_stats = sm.parse_proc_diskstats()
+    prev_t = time.monotonic()
+
+    if not stream_mode:
+        time.sleep(interval)
+        curr_stats = sm.parse_proc_diskstats()
+        curr_t = time.monotonic()
+        return _build_disk_activity_payload(
+            vg_disks, available_vgs, vg_filter, prev_stats, curr_stats, curr_t - prev_t
+        )
+
+    # Streaming NDJSON mode: emit an immediate baseline row, then sample every `interval` sec
+    emitted = 0
+    try:
+        init_payload = _build_disk_activity_payload(
+            vg_disks, available_vgs, vg_filter, prev_stats, prev_stats, interval
+        )
+        print(json.dumps(init_payload, separators=(",", ":")), flush=True)
+        while count == 0 or emitted < count:
+            time.sleep(interval)
+            curr_stats = sm.parse_proc_diskstats()
+            curr_t = time.monotonic()
+            payload = _build_disk_activity_payload(
+                vg_disks, available_vgs, vg_filter, prev_stats, curr_stats, curr_t - prev_t
+            )
+            print(json.dumps(payload, separators=(",", ":")), flush=True)
+            prev_stats = curr_stats
+            prev_t = curr_t
+            emitted += 1
+    except (BrokenPipeError, KeyboardInterrupt):
+        pass
+    return None
+
+
 def cmd_save_storage_paths(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
     require_privileged("save storage paths and mount points")
     if paths.env_file is None:
@@ -7413,6 +7554,22 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_setup_mode.add_argument("--disconnect-clients", action="store_true")
     p_setup_mode.add_argument("--stop-vm", action="store_true")
     p_setup_mode.add_argument("--release-arrays", action="store_true")
+
+    p_health = subparsers.add_parser(
+        "storage-health",
+        help="Query RAID health (MD + LVM) and 30-min/boot-cached SMART disk health",
+    )
+    p_health.add_argument("--force", action="store_true", help="Force fresh SMART poll bypassing 30-min cache")
+    p_health.add_argument("--ttl-sec", type=int, default=sm.DEFAULT_SMART_CACHE_TTL_SEC)
+
+    p_io = subparsers.add_parser(
+        "storage-disk-activity",
+        help="Sample or stream real-time read/write throughput and IOPS for LVM VG backing disks",
+    )
+    p_io.add_argument("--vg", default="", help="Optional VG name filter (empty = all VGs)")
+    p_io.add_argument("--interval", type=float, default=1.0, help="Sampling interval in seconds (0.25..10)")
+    p_io.add_argument("--stream", action="store_true", help="Stream NDJSON lines continuously")
+    p_io.add_argument("--count", type=int, default=0, help="Number of samples in stream mode (0 = unlimited)")
     p_setup_mode.add_argument("--restore-arrays", action="store_true")
     p_setup_mode.add_argument("--dry-run", action="store_true")
 
@@ -7553,6 +7710,10 @@ def dispatch(args: argparse.Namespace, paths: ApiPaths) -> dict[str, Any]:
         return cmd_storage_delete_ptable(paths, args)
     if cmd == "storage-setup-mode":
         return cmd_storage_setup_mode(paths, args)
+    if cmd == "storage-health":
+        return cmd_storage_health(paths, args)
+    if cmd == "storage-disk-activity":
+        return cmd_storage_disk_activity(paths, args)
     raise ApiError("UNKNOWN_COMMAND", f"Unsupported command: {cmd}", exit_code=2)
 
 
@@ -7566,7 +7727,8 @@ def main(argv: list[str] | None = None) -> int:
         cockpit_mode = bool(args.cockpit)
         paths = ApiPaths.from_env()
         payload = dispatch(args, paths)
-        print(json.dumps(payload, indent=2))
+        if payload is not None:
+            print(json.dumps(payload, indent=2))
         return 0
     except ApiError as exc:
         print(json.dumps(exc.to_payload(), indent=2))

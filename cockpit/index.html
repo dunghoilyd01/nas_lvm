@@ -1604,6 +1604,115 @@
           </div>
         </article>
 
+        <!-- Card 1.5: Real-Time LVM Volume Group Disk Activity -->
+        <article class="card card-full">
+          <div class="card-header">
+            <div>
+              <h2>
+                LVM Volume Group Disk Activity
+                <span id="storage-io-live-badge" class="pill pill-neutral pill-ml">Idle</span>
+              </h2>
+              <p class="helper-text">
+                Real-time Disk Read, Disk Write, and IOPS for every physical disk backing your LVM Volume Group(s) (including disks inside MD RAID arrays).
+              </p>
+            </div>
+            <div class="btn-row">
+              <label for="storage-io-vg-select" class="sr-only">Filter Volume Group</label>
+              <select id="storage-io-vg-select" class="form-control form-control-sm">
+                <option value="">All Volume Groups</option>
+              </select>
+              <button id="btn-storage-io-toggle" type="button" class="btn btn-secondary btn-sm">
+                Pause Live
+              </button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table storage-io-table">
+              <thead>
+                <tr>
+                  <th>Disk</th>
+                  <th>Volume Group / Role</th>
+                  <th class="col-num">Disk Read</th>
+                  <th class="col-num">Disk Write</th>
+                  <th class="col-num">IOPS (Total / R·W)</th>
+                  <th class="col-num">Util / Queue</th>
+                </tr>
+              </thead>
+              <tbody id="storage-io-tbody">
+                <tr>
+                  <td colspan="6" class="empty-cell">Waiting for live disk activity stream...</td>
+                </tr>
+              </tbody>
+              <tfoot id="storage-io-tfoot" hidden></tfoot>
+            </table>
+          </div>
+        </article>
+
+        <!-- Card 1.75: RAID Health & Predictive Disk Health (SMART) -->
+        <article class="card card-full">
+          <div class="card-header">
+            <div>
+              <h2>
+                RAID &amp; Disk Health (SMART)
+                <span id="storage-raid-overall-badge" class="pill pill-neutral pill-ml">Checking...</span>
+              </h2>
+              <p id="storage-smart-cache-meta" class="helper-text">
+                RAID health is checked live; SMART disk health is polled once after boot and cached for 30 minutes.
+              </p>
+            </div>
+            <div class="btn-row">
+              <button id="btn-storage-health-refresh" type="button" class="btn btn-secondary btn-sm">
+                Check SMART Now
+              </button>
+            </div>
+          </div>
+          <div class="card-body">
+            <div id="storage-health-alert" class="alert alert-danger" hidden></div>
+
+            <h3 class="storage-subtable-heading">RAID Array Health (MD RAID &amp; LVM RAID)</h3>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Array / Volume</th>
+                    <th>Type &amp; Level</th>
+                    <th>Status</th>
+                    <th>Members</th>
+                    <th>Sync / Mismatches</th>
+                    <th>Diagnostics</th>
+                  </tr>
+                </thead>
+                <tbody id="storage-raid-health-tbody">
+                  <tr>
+                    <td colspan="6" class="empty-cell">Loading RAID health...</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <h3 class="storage-subtable-heading">Predictive Disk Health (SMART / NVMe)</h3>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Disk &amp; Serial</th>
+                    <th>VG / RAID Role</th>
+                    <th>Health</th>
+                    <th class="col-num">Temp</th>
+                    <th>SMART Indicators</th>
+                    <th>Diagnosis</th>
+                  </tr>
+                </thead>
+                <tbody id="storage-disk-health-tbody">
+                  <tr>
+                    <td colspan="6" class="empty-cell">Loading SMART disk health...</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </article>
+
         <!-- Card 2: Physical Disks & Partitioning -->
         <article class="card card-full">
           <div class="card-header">

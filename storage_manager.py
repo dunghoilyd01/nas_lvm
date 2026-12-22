@@ -29,7 +29,7 @@ commands that would be executed without modifying the host.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import importlib.util
 import json
 import math
@@ -486,6 +486,7 @@ def detect_host_tools() -> dict[str, bool]:
         "cache_check",
         "targetcli",
         "umount",
+        "smartctl",
     )
     out = {name: bool(shutil.which(name)) for name in tools}
     try:
@@ -767,6 +768,7 @@ def query_lvs() -> list[dict[str, Any]]:
         stripes = _parse_int_safe(item.get("stripes"))
 
         # Roll up thin-pool `_tdata` and cached `_corig` subvolumes
+        raid_root = raw_name if raid_segtype else ""
         for sub_name in (f"{raw_name}_tdata", f"{raw_name}_corig", f"{raw_name}_tdata_corig"):
             sub = internal_by_key.get((vg_name, sub_name))
             if sub is None:
@@ -777,6 +779,7 @@ def query_lvs() -> list[dict[str, Any]]:
             sub_seg = sub_segs[0] if sub_segs else str(sub.get("segtype") or "").strip()
             if not raid_segtype and (sub_seg.startswith("raid") or sub_seg == "striped"):
                 raid_segtype = sub_seg
+                raid_root = sub_name
                 raid_health = str(sub.get("lv_health_status") or "").strip() or raid_health
                 raid_sync_pct = _parse_float_safe(sub.get("copy_percent")) or raid_sync_pct
                 raid_sync_action = str(sub.get("raid_sync_action") or "").strip() or raid_sync_action
@@ -786,6 +789,32 @@ def query_lvs() -> list[dict[str, Any]]:
                     else raid_mismatches
                 )
                 stripes = _parse_int_safe(sub.get("stripes")) or stripes
+
+        # Collect per-leg RAID image sub-LVs (e.g. `foo_rimage_0`, `foo_tdata_rimage_1`)
+        raid_members: list[dict[str, Any]] = []
+        if raid_segtype and raid_root:
+            rimage_prefix = f"{raid_root}_rimage_"
+            for (ivg, iname), iitem in sorted(internal_by_key.items()):
+                if ivg != vg_name or not iname.startswith(rimage_prefix):
+                    continue
+                iattr = str(iitem.get("lv_attr") or "").strip()
+                ihealth = str(iitem.get("lv_health_status") or "").strip()
+                idevs = list(iitem.get("_devices_list") or [])
+                is_partial = (len(iattr) >= 9 and iattr[8] == "p") or ("partial" in ihealth.lower())
+                is_missing = any("unknown" in d.lower() or "missing" in d.lower() for d in idevs)
+                raid_members.append(
+                    {
+                        "sub_lv": iname,
+                        "devices": idevs,
+                        "lv_attr": iattr,
+                        "health": ihealth or ("partial" if is_partial else "ok"),
+                        "is_faulty": bool(
+                            is_partial
+                            or is_missing
+                            or (ihealth and ihealth.lower() not in {"ok", "healthy"})
+                        ),
+                    }
+                )
 
         cache_pool_lv = ""
         if cache_info is not None:
@@ -813,6 +842,7 @@ def query_lvs() -> list[dict[str, Any]]:
                 "raid_sync_percent": raid_sync_pct,
                 "raid_sync_action": raid_sync_action or None,
                 "raid_mismatches": raid_mismatches,
+                "raid_members": raid_members,
                 "pool_lv": pool_lv if is_thin else "",
                 "origin": origin if not origin.endswith("_corig") else "",
                 "is_active": is_active,
@@ -1765,49 +1795,58 @@ def query_md_arrays(
         else:
             md_media = "md"
 
-        md_list.append(
-            {
-                "name": dev_name,
-                "kname": kname,
-                "array_name": short_alias or kname,
-                "alias_paths": alias_paths,
-                "raid_level": raid_level or "md",
-                "state": str(detail_info.get("state") or ms_info.get("state") or "active"),
-                "size_bytes": size_bytes,
-                "chunk_kb": detail_info.get("chunk_kb") or ms_info.get("chunk_kb"),
-                "metadata": str(detail_info.get("metadata") or ms_info.get("metadata") or ""),
-                "uuid": str(detail_info.get("uuid") or ls_info.get("uuid") or ""),
-                "media": md_media,
-                "members": ordered_members,
-                "raid_devices": raid_devs,
-                "active_devices": active_devs,
-                "total_devices": total_devs,
-                "spare_devices": spare_devs,
-                "failed_devices": failed_devs,
-                "sync_action": str(detail_info.get("sync_action") or ms_info.get("sync_action") or ""),
-                "sync_percent": detail_info.get("sync_percent")
-                if detail_info.get("sync_percent") is not None
-                else ms_info.get("sync_percent"),
-                "is_pv": is_pv,
-                "vg_name": vg_name,
-                "fstype": str(ls_info.get("fstype") or ""),
-                "label": str(ls_info.get("label") or ""),
-                "mounts": md_mounts,
-                "system_mounts": sys_mounts,
-                "holders": list(ls_info.get("holders") or []),
-                "outer_mds": list(ls_info.get("outer_mds") or []),
-                "parent_md_array": "",
-                "is_nested_member": False,
-                "nested_member_arrays": [],
-                "has_nested_members": False,
-                "protected": False,
-                "in_use": False,
-                "reasons": [],
-                "can_delete": True,
-                "can_use_as_raid_member": True,
-                "can_pvcreate": True,
-            }
-        )
+        # Read sysfs mismatch_cnt and per-member error counts when available
+        sys_md_dir = Path(f"/sys/block/{kname}/md")
+        mismatch_cnt = _parse_int_safe(nc.read_text_safe(sys_md_dir / "mismatch_cnt").strip())
+        for m in ordered_members:
+            m_kname = Path(str(m.get("device") or "")).name
+            m_err = _parse_int_safe(nc.read_text_safe(sys_md_dir / f"dev-{m_kname}" / "errors").strip())
+            m["errors"] = m_err if m_err is not None else 0
+
+        md_entry: dict[str, Any] = {
+            "name": dev_name,
+            "kname": kname,
+            "array_name": short_alias or kname,
+            "alias_paths": alias_paths,
+            "raid_level": raid_level or "md",
+            "state": str(detail_info.get("state") or ms_info.get("state") or "active"),
+            "size_bytes": size_bytes,
+            "chunk_kb": detail_info.get("chunk_kb") or ms_info.get("chunk_kb"),
+            "metadata": str(detail_info.get("metadata") or ms_info.get("metadata") or ""),
+            "uuid": str(detail_info.get("uuid") or ls_info.get("uuid") or ""),
+            "media": md_media,
+            "members": ordered_members,
+            "raid_devices": raid_devs,
+            "active_devices": active_devs,
+            "total_devices": total_devs,
+            "spare_devices": spare_devs,
+            "failed_devices": failed_devs,
+            "mismatch_cnt": mismatch_cnt,
+            "sync_action": str(detail_info.get("sync_action") or ms_info.get("sync_action") or ""),
+            "sync_percent": detail_info.get("sync_percent")
+            if detail_info.get("sync_percent") is not None
+            else ms_info.get("sync_percent"),
+            "is_pv": is_pv,
+            "vg_name": vg_name,
+            "fstype": str(ls_info.get("fstype") or ""),
+            "label": str(ls_info.get("label") or ""),
+            "mounts": md_mounts,
+            "system_mounts": sys_mounts,
+            "holders": list(ls_info.get("holders") or []),
+            "outer_mds": list(ls_info.get("outer_mds") or []),
+            "parent_md_array": "",
+            "is_nested_member": False,
+            "nested_member_arrays": [],
+            "has_nested_members": False,
+            "protected": False,
+            "in_use": False,
+            "reasons": [],
+            "can_delete": True,
+            "can_use_as_raid_member": True,
+            "can_pvcreate": True,
+        }
+        md_entry.update(classify_md_raid_health(md_entry))
+        md_list.append(md_entry)
 
     # Resolve nested MD array topology across discovered arrays
     md_by_canon: dict[str, dict[str, Any]] = {}
@@ -2433,6 +2472,16 @@ def collect_storage_inventory(
         staging_cfg=staging_cfg,
     )
 
+    for lv in lvs:
+        if lv.get("raid_type"):
+            lh = classify_lvm_raid_health(lv, pvs=pvs)
+            lv["raid_status"] = lh["health_status"]
+            lv["raid_status_label"] = lh["health_label"]
+            lv["raid_reasons"] = lh["health_reasons"]
+            lv["raid_faulty_members"] = lh["faulty_members"]
+
+    vg_backing_disks = resolve_vg_backing_disks(vgs, pvs, md_arrays, disks)
+
     return {
         "tools": tools,
         "supported_raid_types": [
@@ -2446,6 +2495,7 @@ def collect_storage_inventory(
         "pvs": pvs,
         "vgs": vgs,
         "lvs": lvs,
+        "vg_backing_disks": vg_backing_disks,
         "host_mounts": host_mounts,
         "paths": {
             "env_file": str(target_env) if target_env else "",
@@ -7450,4 +7500,885 @@ def save_storage_paths_config(
         "env_file": str(env_file),
         "updated_keys": list(updates.keys()),
         "values": parsed,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Real-Time VG Disk Activity (/proc/diskstats)
+# ---------------------------------------------------------------------------
+
+DEFAULT_SMART_CACHE_TTL_SEC = 1800  # 30 minutes
+DEFAULT_SMART_CACHE_FILE = Path("/var/lib/nas-game-updater/smart_health_cache.json")
+DISKSTATS_SECTOR_BYTES = 512
+
+
+def parse_proc_diskstats(
+    diskstats_path: Path = Path("/proc/diskstats"),
+) -> dict[str, dict[str, int]]:
+    """Parse `/proc/diskstats` into `{kname: {...}}` cumulative kernel I/O counters."""
+    raw = nc.read_text_safe(diskstats_path)
+    out: dict[str, dict[str, int]] = {}
+    for line in raw.splitlines():
+        parts = line.split()
+        if len(parts) < 14:
+            continue
+        kname = parts[2]
+        try:
+            out[kname] = {
+                "reads_completed": int(parts[3]),
+                "reads_merged": int(parts[4]),
+                "sectors_read": int(parts[5]),
+                "read_ms": int(parts[6]),
+                "writes_completed": int(parts[7]),
+                "writes_merged": int(parts[8]),
+                "sectors_written": int(parts[9]),
+                "write_ms": int(parts[10]),
+                "io_in_progress": int(parts[11]),
+                "io_ms": int(parts[12]),
+                "weighted_io_ms": int(parts[13]),
+            }
+        except ValueError:
+            continue
+    return out
+
+
+def compute_disk_io_rates(
+    prev_sample: Mapping[str, Mapping[str, int]],
+    curr_sample: Mapping[str, Mapping[str, int]],
+    elapsed_sec: float,
+) -> dict[str, dict[str, float | int]]:
+    """Compute per-device read/write throughput (bytes/sec), IOPS, util %, and queue depth."""
+    dt = max(float(elapsed_sec), 1e-6)
+    rates: dict[str, dict[str, float | int]] = {}
+    for kname, curr in curr_sample.items():
+        prev = prev_sample.get(kname)
+        if prev is None:
+            continue
+        d_reads = max(0, int(curr.get("reads_completed", 0)) - int(prev.get("reads_completed", 0)))
+        d_writes = max(0, int(curr.get("writes_completed", 0)) - int(prev.get("writes_completed", 0)))
+        d_sec_r = max(0, int(curr.get("sectors_read", 0)) - int(prev.get("sectors_read", 0)))
+        d_sec_w = max(0, int(curr.get("sectors_written", 0)) - int(prev.get("sectors_written", 0)))
+        d_io_ms = max(0, int(curr.get("io_ms", 0)) - int(prev.get("io_ms", 0)))
+
+        read_bps = (d_sec_r * DISKSTATS_SECTOR_BYTES) / dt
+        write_bps = (d_sec_w * DISKSTATS_SECTOR_BYTES) / dt
+        read_iops = d_reads / dt
+        write_iops = d_writes / dt
+        util_pct = min(100.0, (d_io_ms / (dt * 1000.0)) * 100.0)
+        rates[kname] = {
+            "read_bytes_per_sec": round(read_bps, 1),
+            "write_bytes_per_sec": round(write_bps, 1),
+            "read_iops": round(read_iops, 1),
+            "write_iops": round(write_iops, 1),
+            "total_iops": round(read_iops + write_iops, 1),
+            "util_percent": round(util_pct, 1),
+            "queue_depth": max(0, int(curr.get("io_in_progress", 0))),
+        }
+    return rates
+
+
+def resolve_vg_backing_disks(
+    vgs: Sequence[Mapping[str, Any]],
+    pvs: Sequence[Mapping[str, Any]],
+    md_arrays: Sequence[Mapping[str, Any]],
+    disks: Sequence[Mapping[str, Any]],
+    *,
+    vg_filter: str | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Resolve every LVM Volume Group down to its underlying physical disks/partitions.
+
+    Handles:
+      - Whole-disk PVs (`/dev/sda`)
+      - Partition PVs (`/dev/sda1`) -> tracks `stat_kname` (`sda1`) and parent `disk_name` (`/dev/sda`)
+      - Software MD RAID PVs (`/dev/md0`) and nested MD RAID (`md2 -> md0/md1 -> sda/sdb`)
+    """
+    # Build lookup tables for physical disks & partitions
+    part_to_disk: dict[str, dict[str, Any]] = {}
+    disk_by_canon: dict[str, dict[str, Any]] = {}
+    for d in disks:
+        d_name = str(d.get("name") or "").strip()
+        if not d_name:
+            continue
+        for alias in nc.canonical_dev_identities(d_name):
+            disk_by_canon[alias] = dict(d)
+        for p in d.get("partitions") or []:
+            p_name = str(p.get("name") or "").strip()
+            if not p_name:
+                continue
+            for alias in nc.canonical_dev_identities(p_name):
+                part_to_disk[alias] = dict(d)
+
+    # Build lookup table for MD RAID arrays
+    md_by_canon: dict[str, dict[str, Any]] = {}
+    for md in md_arrays:
+        m_name = str(md.get("name") or "").strip()
+        if not m_name:
+            continue
+        for alias in nc.canonical_dev_identities(m_name):
+            md_by_canon[alias] = dict(md)
+        for ap in md.get("alias_paths") or []:
+            for alias in nc.canonical_dev_identities(str(ap)):
+                md_by_canon[alias] = dict(md)
+
+    valid_vgs = {str(v.get("vg_name") or "").strip() for v in vgs if str(v.get("vg_name") or "").strip()}
+    target_vg = str(vg_filter or "").strip() or None
+
+    resolved: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
+
+    def _expand_device(
+        vg_name: str,
+        pv_name: str,
+        dev_path: str,
+        via_chain: list[str],
+        visited_mds: set[str],
+    ) -> None:
+        ids = nc.canonical_dev_identities(dev_path)
+        md_hit = next((md_by_canon[a] for a in ids if a in md_by_canon), None)
+        if md_hit is not None:
+            md_kname = str(md_hit.get("kname") or Path(str(md_hit.get("name") or dev_path)).name)
+            if md_kname in visited_mds:
+                return
+            next_visited = visited_mds | {md_kname}
+            lvl = str(md_hit.get("raid_level") or "raid").upper()
+            label = f"{md_kname} ({lvl})"
+            for member in md_hit.get("members") or []:
+                m_dev = str(member.get("device") or "").strip()
+                if not m_dev:
+                    continue
+                _expand_device(vg_name, pv_name, m_dev, [*via_chain, label], next_visited)
+            return
+
+        # Leaf physical disk or partition
+        parent_disk = next((disk_by_canon[a] for a in ids if a in disk_by_canon), None)
+        if parent_disk is None:
+            parent_disk = next((part_to_disk[a] for a in ids if a in part_to_disk), None)
+
+        stat_kname = Path(dev_path).name
+        disk_name = str(parent_disk.get("name") or dev_path) if parent_disk else dev_path
+        disk_kname = str(parent_disk.get("kname") or Path(disk_name).name) if parent_disk else stat_kname
+
+        dedup_key = (vg_name, stat_kname)
+        if dedup_key in seen_keys:
+            return
+        seen_keys.add(dedup_key)
+
+        resolved.append(
+            {
+                "vg_name": vg_name,
+                "pv_name": pv_name,
+                "device": dev_path,
+                "stat_kname": stat_kname,
+                "disk_name": disk_name,
+                "disk_kname": disk_kname,
+                "media": str((parent_disk or {}).get("media") or "unknown"),
+                "model": str((parent_disk or {}).get("model") or ""),
+                "serial": str((parent_disk or {}).get("serial") or ""),
+                "size_bytes": int((parent_disk or {}).get("size_bytes") or 0),
+                "via_raid": list(via_chain),
+                "role": (
+                    f"MD {' -> '.join(via_chain)}"
+                    if via_chain
+                    else f"LVM PV ({Path(pv_name).name})"
+                ),
+            }
+        )
+
+    for pv in pvs:
+        vg_name = str(pv.get("vg_name") or "").strip()
+        pv_name = str(pv.get("pv_name") or "").strip()
+        if not vg_name or not pv_name:
+            continue
+        if valid_vgs and vg_name not in valid_vgs:
+            continue
+        if target_vg and vg_name != target_vg:
+            continue
+        _expand_device(vg_name, pv_name, pv_name, [], set())
+
+    resolved.sort(key=lambda item: (item["vg_name"], item["disk_kname"], item["stat_kname"]))
+    return resolved
+
+
+# ---------------------------------------------------------------------------
+# RAID Health Classification (MD RAID & LVM RAID)
+# ---------------------------------------------------------------------------
+
+
+def classify_md_raid_health(md: Mapping[str, Any]) -> dict[str, Any]:
+    """Classify an mdadm array into Healthy / Degraded / Rebuilding / Warning / Failed / Inactive."""
+    state_raw = str(md.get("state") or "active").lower()
+    raid_level = str(md.get("raid_level") or "").lower()
+    sync_action = str(md.get("sync_action") or "").lower()
+    sync_pct = md.get("sync_percent")
+    raid_devs = int(md.get("raid_devices") or 0)
+    active_devs = int(md.get("active_devices") or 0)
+    failed_devs = int(md.get("failed_devices") or 0)
+    mismatch_cnt = _parse_int_safe(md.get("mismatch_cnt")) or 0
+    members = list(md.get("members") or [])
+
+    faulty_members = [str(m.get("device") or "") for m in members if m.get("is_faulty")]
+    err_members = [
+        f"{m.get('device')} ({int(m.get('errors') or 0)} I/O err)"
+        for m in members
+        if int(m.get("errors") or 0) > 0
+    ]
+
+    reasons: list[str] = []
+    if faulty_members:
+        reasons.append(f"Faulty member(s): {', '.join(faulty_members)}")
+    if failed_devs > 0 and not faulty_members:
+        reasons.append(f"{failed_devs} failed device(s)")
+    if raid_devs > 0 and active_devs < raid_devs:
+        reasons.append(f"Only {active_devs}/{raid_devs} active devices")
+    if mismatch_cnt > 0:
+        reasons.append(f"{mismatch_cnt} parity mismatch(es)")
+    if err_members:
+        reasons.append(f"Member errors: {', '.join(err_members)}")
+
+    is_rebuilding = sync_action in {"recovery", "rebuild", "reshape", "resync", "repair"} or any(
+        tok in state_raw for tok in ("recovering", "resyncing", "reshaping")
+    )
+    if is_rebuilding:
+        pct_str = f" ({sync_pct}%)" if sync_pct is not None else ""
+        reasons.append(f"{sync_action or 'sync'} in progress{pct_str}")
+
+    if "inactive" in state_raw:
+        status, label = "inactive", "Inactive"
+    elif active_devs == 0 and raid_devs > 0:
+        status, label = "failed", "Failed"
+    elif "degraded" in state_raw or failed_devs > 0 or bool(faulty_members) or (
+        raid_devs > 0 and active_devs < raid_devs
+    ):
+        if is_rebuilding:
+            status, label = "rebuilding", "Degraded (Rebuilding)"
+        else:
+            status, label = "degraded", "Degraded"
+    elif is_rebuilding:
+        status, label = "rebuilding", "Rebuilding"
+    elif mismatch_cnt > 0 or err_members:
+        status, label = "warning", "Warning"
+    else:
+        status = "healthy"
+        label = "Healthy (No Redundancy)" if raid_level == "raid0" else "Healthy"
+
+    return {
+        "health_status": status,
+        "health_label": label,
+        "health_reasons": reasons,
+        "faulty_members": faulty_members,
+    }
+
+
+def classify_lvm_raid_health(
+    lv: Mapping[str, Any],
+    pvs: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Classify an LVM RAID / striped LV into Healthy / Degraded / Rebuilding / Warning."""
+    raid_type = str(lv.get("raid_type") or "").lower()
+    raw_health = str(lv.get("raid_health") or "").strip().lower()
+    sync_action = str(lv.get("raid_sync_action") or "").strip().lower()
+    sync_pct = lv.get("raid_sync_percent")
+    mismatches = _parse_int_safe(lv.get("raid_mismatches")) or 0
+    lv_attr = str(lv.get("lv_attr") or "")
+    vg_name = str(lv.get("vg_name") or "")
+    raid_members = list(lv.get("raid_members") or [])
+
+    faulty_devs: list[str] = []
+    for rm in raid_members:
+        if rm.get("is_faulty"):
+            devs = [str(d) for d in (rm.get("devices") or []) if d]
+            faulty_devs.append(", ".join(devs) if devs else str(rm.get("sub_lv") or "unknown"))
+
+    missing_pvs: list[str] = []
+    if pvs:
+        for pv in pvs:
+            if str(pv.get("vg_name") or "") == vg_name:
+                pattr = str(pv.get("pv_attr") or "")
+                if len(pattr) >= 3 and pattr[2] == "m":
+                    missing_pvs.append(str(pv.get("pv_name") or "unknown"))
+
+    reasons: list[str] = []
+    if raw_health and raw_health not in {"ok", "healthy"}:
+        reasons.append(f"LVM health: {raw_health}")
+    if len(lv_attr) >= 9 and lv_attr[8] == "p":
+        reasons.append("Partial LV (one or more PVs missing)")
+    if faulty_devs:
+        reasons.append(f"Faulty RAID leg(s): {', '.join(faulty_devs)}")
+    if missing_pvs:
+        reasons.append(f"Missing PV(s) in VG: {', '.join(missing_pvs)}")
+    if mismatches > 0:
+        reasons.append(f"{mismatches} RAID mismatch(es)")
+
+    is_rebuilding = sync_action in {"recover", "resync", "repair", "reshape"}
+    if is_rebuilding:
+        pct_str = f" ({sync_pct:.1f}%)" if isinstance(sync_pct, (int, float)) else ""
+        reasons.append(f"{sync_action} in progress{pct_str}")
+
+    is_degraded = (
+        raw_health in {"partial", "refresh needed", "mismatches exist"}
+        or (len(lv_attr) >= 9 and lv_attr[8] == "p")
+        or bool(faulty_devs)
+        or bool(missing_pvs)
+    )
+    if is_degraded and raw_health != "mismatches exist":
+        status = "rebuilding" if is_rebuilding else "degraded"
+        label = "Degraded (Rebuilding)" if is_rebuilding else "Degraded"
+    elif is_rebuilding:
+        status, label = "rebuilding", "Rebuilding"
+    elif mismatches > 0 or raw_health == "mismatches exist":
+        status, label = "warning", "Warning"
+    else:
+        status = "healthy"
+        label = (
+            "Healthy (No Redundancy)"
+            if raid_type in {"raid0", "raid0_meta", "striped"}
+            else "Healthy"
+        )
+
+    return {
+        "health_status": status,
+        "health_label": label,
+        "health_reasons": reasons,
+        "faulty_members": faulty_devs or missing_pvs,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Predictive Disk Health (SMART / NVMe) with 30-Min & Boot-Aware Caching
+# ---------------------------------------------------------------------------
+
+
+def read_system_boot_id(
+    boot_id_path: Path = Path("/proc/sys/kernel/random/boot_id"),
+) -> str:
+    """Return the kernel boot UUID (changes on every NAS reboot)."""
+    return nc.read_text_safe(boot_id_path).strip() or "unknown-boot"
+
+
+def parse_smartctl_json(
+    raw_stdout: str,
+    device: str,
+    returncode: int = 0,
+) -> dict[str, Any]:
+    """
+    Parse `smartctl -j -H -A -i <device>` JSON output into a normalized health record.
+
+    Note: `smartctl` uses a bitmask exit code (e.g. bit 3 = disk failing, bit 4 = prefail),
+    so non-zero exit codes often contain valid JSON with critical failure details.
+    """
+    base: dict[str, Any] = {
+        "device": device,
+        "model": "",
+        "serial": "",
+        "protocol": "unknown",
+        "smart_supported": False,
+        "smart_enabled": False,
+        "smart_passed": None,
+        "temperature_c": None,
+        "power_on_hours": None,
+        "health_status": "unavailable",
+        "health_label": "Unavailable",
+        "warnings": [],
+        "indicators": {},
+        "returncode": returncode,
+        "error": "",
+    }
+    if not raw_stdout or not raw_stdout.strip():
+        base["error"] = f"smartctl produced no output (exit {returncode})"
+        return base
+
+    try:
+        data = json.loads(raw_stdout)
+    except Exception as exc:
+        base["error"] = f"Invalid smartctl JSON: {exc}"
+        return base
+
+    if not isinstance(data, dict):
+        base["error"] = "Unexpected smartctl JSON root"
+        return base
+
+    dev_info = data.get("device") if isinstance(data.get("device"), dict) else {}
+    proto = str(dev_info.get("protocol") or dev_info.get("type") or "unknown").lower()
+    base["protocol"] = proto
+    base["model"] = str(data.get("model_name") or data.get("scsi_model_name") or "").strip()
+    base["serial"] = str(data.get("serial_number") or "").strip()
+
+    smart_support = data.get("smart_support") if isinstance(data.get("smart_support"), dict) else {}
+    base["smart_supported"] = bool(smart_support.get("available"))
+    base["smart_enabled"] = bool(smart_support.get("enabled"))
+
+    smart_status = data.get("smart_status") if isinstance(data.get("smart_status"), dict) else {}
+    if "passed" in smart_status and smart_status["passed"] is not None:
+        base["smart_passed"] = bool(smart_status["passed"])
+        if not base["smart_supported"]:
+            base["smart_supported"] = True
+            base["smart_enabled"] = True
+
+    temp_obj = data.get("temperature") if isinstance(data.get("temperature"), dict) else {}
+    if isinstance(temp_obj.get("current"), (int, float)):
+        base["temperature_c"] = int(temp_obj["current"])
+
+    poh_obj = data.get("power_on_time") if isinstance(data.get("power_on_time"), dict) else {}
+    if isinstance(poh_obj.get("hours"), (int, float)):
+        base["power_on_hours"] = int(poh_obj["hours"])
+
+    # Capture smartctl messages if device open failed
+    sc_msgs = []
+    sc_meta = data.get("smartctl") if isinstance(data.get("smartctl"), dict) else {}
+    for msg in sc_meta.get("messages") or []:
+        if isinstance(msg, dict) and msg.get("string"):
+            sc_msgs.append(str(msg["string"]).strip())
+
+    warnings: list[str] = []
+    failing = False
+    warning = False
+    indicators: dict[str, int] = {}
+
+    if base["smart_passed"] is False:
+        failing = True
+        warnings.append("SMART overall health assessment FAILED — replace disk immediately")
+
+    # Parse SATA/ATA SMART attribute table
+    ata_table = (
+        data.get("ata_smart_attributes", {}).get("table")
+        if isinstance(data.get("ata_smart_attributes"), dict)
+        else None
+    )
+    if isinstance(ata_table, list):
+        attr_by_id: dict[int, int] = {}
+        for row in ata_table:
+            if not isinstance(row, dict):
+                continue
+            aid = _parse_int_safe(row.get("id"))
+            raw_obj = row.get("raw") if isinstance(row.get("raw"), dict) else {}
+            raw_val = _parse_int_safe(raw_obj.get("value"))
+            if aid is not None and raw_val is not None:
+                attr_by_id[aid] = raw_val
+
+        reallocated = attr_by_id.get(5, 0)
+        uncorrect = attr_by_id.get(187, 0)
+        cmd_timeout = attr_by_id.get(188, 0)
+        pending = attr_by_id.get(197, 0)
+        offline_unc = attr_by_id.get(198, 0)
+        crc_err = attr_by_id.get(199, 0)
+
+        # Keep lower 16 bits for multi-word raw values like Command_Timeout if huge
+        if cmd_timeout > 0xFFFF:
+            cmd_timeout = cmd_timeout & 0xFFFF
+
+        indicators.update(
+            {
+                "reallocated_sectors": reallocated,
+                "reported_uncorrect": uncorrect,
+                "command_timeout": cmd_timeout,
+                "current_pending_sectors": pending,
+                "offline_uncorrectable": offline_unc,
+                "udma_crc_errors": crc_err,
+            }
+        )
+
+        if pending > 0:
+            if pending >= 10 or offline_unc > 0:
+                failing = True
+            else:
+                warning = True
+            warnings.append(f"{pending} current pending sector(s) — unreadable sectors detected")
+        if offline_unc > 0:
+            failing = True
+            warnings.append(f"{offline_unc} offline uncorrectable sector(s) — disk surface failing")
+        if reallocated > 0:
+            if reallocated >= 50:
+                failing = True
+            else:
+                warning = True
+            warnings.append(f"{reallocated} reallocated sector(s)")
+        if uncorrect > 0:
+            warning = True
+            warnings.append(f"{uncorrect} reported uncorrectable error(s)")
+        if crc_err > 0:
+            warning = True
+            warnings.append(f"{crc_err} UDMA CRC error(s) — check SATA cable/backplane")
+
+    # Parse NVMe SMART health log
+    nvme_log = data.get("nvme_smart_health_information_log")
+    if isinstance(nvme_log, dict):
+        crit_warn = _parse_int_safe(nvme_log.get("critical_warning")) or 0
+        media_err = _parse_int_safe(nvme_log.get("media_errors")) or 0
+        avail_spare = _parse_int_safe(nvme_log.get("available_spare"))
+        spare_thresh = _parse_int_safe(nvme_log.get("available_spare_threshold"))
+        pct_used = _parse_int_safe(nvme_log.get("percentage_used"))
+        if base["temperature_c"] is None and isinstance(nvme_log.get("temperature"), (int, float)):
+            base["temperature_c"] = int(nvme_log["temperature"])
+        if base["power_on_hours"] is None and isinstance(nvme_log.get("power_on_hours"), (int, float)):
+            base["power_on_hours"] = int(nvme_log["power_on_hours"])
+
+        indicators["critical_warning"] = crit_warn
+        indicators["media_errors"] = media_err
+        if avail_spare is not None:
+            indicators["available_spare"] = avail_spare
+        if pct_used is not None:
+            indicators["percentage_used"] = pct_used
+
+        if crit_warn > 0:
+            failing = True
+            warnings.append(f"NVMe critical warning flag (0x{crit_warn:x}) — replace SSD")
+        if media_err > 0:
+            failing = True
+            warnings.append(f"{media_err} NVMe media/integrity error(s)")
+        if avail_spare is not None and spare_thresh is not None and avail_spare <= spare_thresh:
+            failing = True
+            warnings.append(f"NVMe available spare ({avail_spare}%) at/below threshold ({spare_thresh}%)")
+        if pct_used is not None and pct_used >= 90:
+            warning = True
+            warnings.append(f"NVMe wear at {pct_used}%")
+
+    # Temperature check
+    temp_c = base["temperature_c"]
+    if temp_c is not None:
+        if temp_c >= 70:
+            failing = True
+            warnings.append(f"Critical drive temperature ({temp_c}°C)")
+        elif temp_c >= 58:
+            warning = True
+            warnings.append(f"High drive temperature ({temp_c}°C)")
+
+    base["indicators"] = indicators
+    base["warnings"] = warnings
+
+    if base["smart_passed"] is None and not indicators:
+        base["health_status"] = "unavailable"
+        base["health_label"] = "Unavailable"
+        if sc_msgs:
+            base["error"] = "; ".join(sc_msgs[:2])
+    elif failing:
+        base["health_status"] = "failing"
+        base["health_label"] = "Failing"
+    elif warning:
+        base["health_status"] = "warning"
+        base["health_label"] = "Warning"
+    else:
+        base["health_status"] = "healthy"
+        base["health_label"] = "Healthy"
+
+    return base
+
+
+def query_disk_smart(device: str, timeout: int = 15) -> dict[str, Any]:
+    """Run `smartctl -j -H -A -i <device>` and return parsed health metrics."""
+    if not shutil.which("smartctl"):
+        return {
+            "device": device,
+            "model": "",
+            "serial": "",
+            "protocol": "unknown",
+            "smart_supported": False,
+            "smart_enabled": False,
+            "smart_passed": None,
+            "temperature_c": None,
+            "power_on_hours": None,
+            "health_status": "unavailable",
+            "health_label": "smartctl missing",
+            "warnings": [],
+            "indicators": {},
+            "returncode": 127,
+            "error": "smartmontools (smartctl) is not installed on this host.",
+        }
+    res = nc.run_capture(["smartctl", "-j", "-H", "-A", "-i", device], timeout=timeout)
+    return parse_smartctl_json(res.stdout, device, returncode=res.returncode)
+
+
+def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2)
+                fh.write("\n")
+            os.replace(tmp_name, path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+    except OSError:
+        # Non-fatal if cache directory is read-only (e.g. non-admin read)
+        pass
+
+
+def collect_smart_health_cached(
+    disks: Sequence[Mapping[str, Any]],
+    *,
+    cache_file: Path = DEFAULT_SMART_CACHE_FILE,
+    ttl_sec: int = DEFAULT_SMART_CACHE_TTL_SEC,
+    force: bool = False,
+    now: float | None = None,
+    boot_id: str | None = None,
+    smart_runner: Callable[[str], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """
+    Collect SMART/NVMe health for all physical disks, polling at most once per `ttl_sec`
+    (default 30 minutes) OR once after a NAS reboot (detected via kernel `boot_id`).
+    """
+    now_ts = float(time.time() if now is None else now)
+    cur_boot_id = boot_id if boot_id is not None else read_system_boot_id()
+    smartctl_avail = bool(shutil.which("smartctl")) if smart_runner is None else True
+    disk_names = [
+        str(d.get("name") or "").strip()
+        for d in disks
+        if str(d.get("name") or "").strip()
+    ]
+
+    cached_data: dict[str, Any] | None = None
+    if not force and cache_file.exists():
+        try:
+            loaded = json.loads(cache_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cached_data = loaded
+        except Exception:
+            cached_data = None
+
+    if cached_data is not None:
+        c_boot = str(cached_data.get("boot_id") or "")
+        c_checked = float(cached_data.get("checked_at") or 0.0)
+        c_disks = cached_data.get("disks") if isinstance(cached_data.get("disks"), dict) else {}
+        age = max(0.0, now_ts - c_checked)
+        same_boot = (c_boot == cur_boot_id)
+        all_present = all(dn in c_disks for dn in disk_names)
+        if same_boot and age < ttl_sec and all_present:
+            return {
+                "checked_at": c_checked,
+                "boot_id": cur_boot_id,
+                "ttl_sec": ttl_sec,
+                "cached": True,
+                "boot_fresh": False,
+                "age_sec": int(age),
+                "next_check_in_sec": max(0, int(ttl_sec - age)),
+                "smartctl_available": bool(cached_data.get("smartctl_available", smartctl_avail)),
+                "disks": {dn: c_disks[dn] for dn in disk_names},
+            }
+
+    runner = smart_runner or query_disk_smart
+    fresh_disks: dict[str, dict[str, Any]] = {}
+    for dn in disk_names:
+        fresh_disks[dn] = runner(dn)
+
+    boot_fresh = (
+        cached_data is None
+        or str(cached_data.get("boot_id") or "") != cur_boot_id
+    )
+    payload = {
+        "checked_at": now_ts,
+        "boot_id": cur_boot_id,
+        "ttl_sec": ttl_sec,
+        "smartctl_available": smartctl_avail,
+        "disks": fresh_disks,
+    }
+    _atomic_write_json(cache_file, payload)
+
+    return {
+        "checked_at": now_ts,
+        "boot_id": cur_boot_id,
+        "ttl_sec": ttl_sec,
+        "cached": False,
+        "boot_fresh": boot_fresh and not force,
+        "age_sec": 0,
+        "next_check_in_sec": int(ttl_sec),
+        "smartctl_available": smartctl_avail,
+        "disks": fresh_disks,
+    }
+
+
+def collect_storage_health(
+    inv: Mapping[str, Any],
+    *,
+    cache_file: Path = DEFAULT_SMART_CACHE_FILE,
+    ttl_sec: int = DEFAULT_SMART_CACHE_TTL_SEC,
+    force_smart: bool = False,
+    now: float | None = None,
+    boot_id: str | None = None,
+    smart_runner: Callable[[str], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """
+    Combine real-time RAID health (MD RAID + LVM RAID) with 30-min/boot-cached
+    SMART predictive disk health.
+    """
+    disks = list(inv.get("disks") or [])
+    pvs = list(inv.get("pvs") or [])
+    vgs = list(inv.get("vgs") or [])
+    lvs = list(inv.get("lvs") or [])
+    md_arrays = list(inv.get("md_arrays") or [])
+
+    # 1. Unified RAID health list (MD RAID + LVM RAID)
+    raid_entries: list[dict[str, Any]] = []
+    for md in md_arrays:
+        h = classify_md_raid_health(md)
+        raid_entries.append(
+            {
+                "kind": "mdraid",
+                "name": str(md.get("name") or ""),
+                "vg_name": str(md.get("vg_name") or ""),
+                "raid_level": str(md.get("raid_level") or "md"),
+                "state": str(md.get("state") or ""),
+                "active_devices": int(md.get("active_devices") or 0),
+                "raid_devices": int(md.get("raid_devices") or 0),
+                "failed_devices": int(md.get("failed_devices") or 0),
+                "spare_devices": int(md.get("spare_devices") or 0),
+                "mismatch_cnt": md.get("mismatch_cnt"),
+                "sync_action": str(md.get("sync_action") or ""),
+                "sync_percent": md.get("sync_percent"),
+                "members": list(md.get("members") or []),
+                **h,
+            }
+        )
+
+    for lv in lvs:
+        if not lv.get("raid_type"):
+            continue
+        h = classify_lvm_raid_health(lv, pvs=pvs)
+        rm = list(lv.get("raid_members") or [])
+        total_legs = len(rm) or int(lv.get("stripes") or 0)
+        faulty_legs = sum(1 for m in rm if m.get("is_faulty"))
+        raid_entries.append(
+            {
+                "kind": "lvm-raid",
+                "name": f"{lv.get('vg_name')}/{lv.get('lv_name')}",
+                "vg_name": str(lv.get("vg_name") or ""),
+                "raid_level": str(lv.get("raid_type") or ""),
+                "state": str(lv.get("raid_health") or "ok"),
+                "active_devices": max(0, total_legs - faulty_legs),
+                "raid_devices": total_legs,
+                "failed_devices": faulty_legs,
+                "spare_devices": 0,
+                "mismatch_cnt": lv.get("raid_mismatches"),
+                "sync_action": str(lv.get("raid_sync_action") or ""),
+                "sync_percent": lv.get("raid_sync_percent"),
+                "members": rm,
+                **h,
+            }
+        )
+
+    # Compute overall RAID severity
+    severity_rank = {"failed": 5, "inactive": 4, "degraded": 3, "rebuilding": 2, "warning": 1, "healthy": 0}
+    if not raid_entries:
+        overall_raid_status = "none"
+        overall_raid_label = "No RAID Arrays"
+    else:
+        worst = max(raid_entries, key=lambda r: severity_rank.get(str(r.get("health_status")), 0))
+        overall_raid_status = str(worst["health_status"])
+        overall_raid_label = {
+            "failed": "Failed",
+            "inactive": "Inactive",
+            "degraded": "Degraded",
+            "rebuilding": "Rebuilding",
+            "warning": "Warning",
+            "healthy": "Healthy",
+        }.get(overall_raid_status, overall_raid_status.title())
+
+    # 2. Map physical disks to VG/RAID roles
+    vg_disks = resolve_vg_backing_disks(vgs, pvs, md_arrays, disks)
+    roles_by_disk: dict[str, list[str]] = {}
+    vgs_by_disk: dict[str, list[str]] = {}
+    for item in vg_disks:
+        dn = item["disk_name"]
+        vg_n = item["vg_name"]
+        vgs_by_disk.setdefault(dn, [])
+        if vg_n not in vgs_by_disk[dn]:
+            vgs_by_disk[dn].append(vg_n)
+        role_txt = f"{vg_n} ({item['role']})"
+        roles_by_disk.setdefault(dn, [])
+        if role_txt not in roles_by_disk[dn]:
+            roles_by_disk[dn].append(role_txt)
+
+    # Also detect RAID faulty status per physical disk
+    raid_faulty_by_disk: dict[str, list[str]] = {}
+    for re_item in raid_entries:
+        for fm in re_item.get("faulty_members") or []:
+            fm_ids = nc.canonical_dev_identities(fm)
+            for d in disks:
+                d_name = str(d.get("name") or "")
+                d_ids = nc.canonical_dev_identities(d_name)
+                for p in d.get("partitions") or []:
+                    d_ids |= nc.canonical_dev_identities(str(p.get("name") or ""))
+                if fm_ids & d_ids:
+                    raid_faulty_by_disk.setdefault(d_name, []).append(
+                        f"Faulty in {re_item['name']} ({re_item['raid_level'].upper()})"
+                    )
+
+    # 3. Cached SMART / NVMe predictive health
+    smart_result = collect_smart_health_cached(
+        disks,
+        cache_file=cache_file,
+        ttl_sec=ttl_sec,
+        force=force_smart,
+        now=now,
+        boot_id=boot_id,
+        smart_runner=smart_runner,
+    )
+    smart_map = smart_result.get("disks") or {}
+
+    disk_health_rows: list[dict[str, Any]] = []
+    failing_disks: list[str] = []
+    for d in disks:
+        d_name = str(d.get("name") or "")
+        if not d_name:
+            continue
+        sm_info = dict(smart_map.get(d_name) or {})
+        raid_faults = raid_faulty_by_disk.get(d_name, [])
+        warnings = list(sm_info.get("warnings") or [])
+        for rf in raid_faults:
+            if rf not in warnings:
+                warnings.insert(0, rf)
+
+        status = str(sm_info.get("health_status") or "unavailable")
+        label = str(sm_info.get("health_label") or "Unavailable")
+        if raid_faults:
+            status = "failing"
+            label = "Failing (RAID Fault)"
+
+        if status in {"failing", "warning"}:
+            failing_disks.append(d_name)
+
+        disk_health_rows.append(
+            {
+                "device": d_name,
+                "kname": str(d.get("kname") or Path(d_name).name),
+                "media": str(d.get("media") or "hdd"),
+                "size_bytes": int(d.get("size_bytes") or 0),
+                "model": str(sm_info.get("model") or d.get("model") or ""),
+                "serial": str(sm_info.get("serial") or d.get("serial") or ""),
+                "vgs": vgs_by_disk.get(d_name, []),
+                "roles": roles_by_disk.get(d_name, []),
+                "in_vg": bool(vgs_by_disk.get(d_name)),
+                "protocol": str(sm_info.get("protocol") or "unknown"),
+                "smart_supported": bool(sm_info.get("smart_supported")),
+                "smart_passed": sm_info.get("smart_passed"),
+                "temperature_c": sm_info.get("temperature_c"),
+                "power_on_hours": sm_info.get("power_on_hours"),
+                "health_status": status,
+                "health_label": label,
+                "warnings": warnings,
+                "indicators": dict(sm_info.get("indicators") or {}),
+                "error": str(sm_info.get("error") or ""),
+            }
+        )
+
+    return {
+        "overall_raid_status": overall_raid_status,
+        "overall_raid_label": overall_raid_label,
+        "raid_arrays": raid_entries,
+        "disk_health": disk_health_rows,
+        "failing_disks": failing_disks,
+        "smart_cache": {
+            "checked_at": smart_result.get("checked_at"),
+            "boot_id": smart_result.get("boot_id"),
+            "ttl_sec": smart_result.get("ttl_sec"),
+            "cached": bool(smart_result.get("cached")),
+            "boot_fresh": bool(smart_result.get("boot_fresh")),
+            "age_sec": int(smart_result.get("age_sec") or 0),
+            "next_check_in_sec": int(smart_result.get("next_check_in_sec") or 0),
+            "smartctl_available": bool(smart_result.get("smartctl_available")),
+        },
     }

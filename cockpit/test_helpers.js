@@ -792,3 +792,46 @@ test("storage targeted lock classification helpers identify game vs independent 
     assert.equal(H.isStorageMdLockedByGameJob({ vg_name: "vg_raid0", mounts: [] }, cfgPaths), true);
     assert.equal(H.isStorageMdLockedByGameJob({ vg_name: "vg_media", mounts: [] }, cfgPaths), false);
 });
+
+test("disk activity throughput/IOPS and RAID/SMART health formatters work correctly", () => {
+    assert.equal(H.formatThroughput(0), "0 B/s");
+    assert.equal(H.formatThroughput(512), "512 B/s");
+    assert.equal(H.formatThroughput(1024 * 12.5), "12.5 KB/s");
+    assert.equal(H.formatThroughput(1024 * 1024 * 150), "150 MB/s");
+
+    assert.equal(H.formatIops(0), "0");
+    assert.equal(H.formatIops(4.5), "4.5");
+    assert.equal(H.formatIops(42), "42");
+    assert.equal(H.formatIops(12500), "12.5k");
+
+    assert.equal(H.classifyRaidHealthPillVariant("healthy"), "ok");
+    assert.equal(H.classifyRaidHealthPillVariant("rebuilding"), "warn");
+    assert.equal(H.classifyRaidHealthPillVariant("degraded"), "danger");
+    assert.equal(H.classifyRaidHealthPillVariant("none"), "neutral");
+
+    assert.equal(H.classifySmartHealthPillVariant("healthy"), "ok");
+    assert.equal(H.classifySmartHealthPillVariant("warning"), "warn");
+    assert.equal(H.classifySmartHealthPillVariant("failing"), "danger");
+
+    const cacheMsg = H.formatSmartCacheSummary({
+        cached: true,
+        age_sec: 600,
+        next_check_in_sec: 1200,
+        smartctl_available: true,
+    });
+    assert.match(cacheMsg, /Cached \(10m ago\)/);
+    assert.match(cacheMsg, /next in 20m/);
+
+    assert.equal(
+        H.formatSmartIndicatorsSummary({
+            indicators: { current_pending_sectors: 2, reallocated_sectors: 1, offline_uncorrectable: 0, udma_crc_errors: 3 },
+        }),
+        "Pending 2 · Realloc 1 · Uncorr 0 · CRC 3"
+    );
+    assert.equal(
+        H.formatSmartIndicatorsSummary({
+            indicators: { percentage_used: 5, available_spare: 100, media_errors: 0 },
+        }),
+        "Wear 5% · Spare 100% · Media Err 0"
+    );
+});

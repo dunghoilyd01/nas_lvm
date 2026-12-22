@@ -132,6 +132,14 @@
         storageLoading: false,
         storageLoadedOnce: false,
         storagePathsDirty: false,
+        storageHealthData: null,
+        storageHealthLoading: false,
+        storageIoStream: null,
+        storageIoBuffer: "",
+        storageIoPaused: false,
+        storageIoVgFilter: "",
+        storageIoVgInitialized: false,
+        storageIoLastSample: null,
         addCloneCustomIqn: false,
         addCloneCustomBackstore: false,
         removeCloneTarget: null,
@@ -390,6 +398,11 @@
             "btn-storage-setup-mode-enter", "storage-setup-mode-banner", "storage-setup-mode-text",
             "btn-storage-setup-mode-exit", "btn-storage-open-create-raid", "btn-storage-md-create-open",
             "storage-md-tbody",
+            "storage-io-live-badge", "storage-io-vg-select", "btn-storage-io-toggle",
+            "storage-io-tbody", "storage-io-tfoot",
+            "storage-raid-overall-badge", "storage-smart-cache-meta",
+            "btn-storage-health-refresh", "storage-health-alert",
+            "storage-raid-health-tbody", "storage-disk-health-tbody",
             "storage-create-raid-modal", "storage-cr-title", "storage-cr-backend", "storage-cr-level",
             "storage-cr-devices-list", "storage-cr-wipe", "storage-cr-chunk",
             "storage-cr-mirrors-row", "storage-cr-mirrors", "storage-cr-capacity",
@@ -615,6 +628,9 @@
             cockpit.location.go([resolved]);
         }
 
+        if (resolved !== "storage") {
+            stopStorageIoStream();
+        }
         if (resolved === "steam") {
             onSteamTabActivated();
         } else if (resolved === "hoyo") {
@@ -6520,6 +6536,552 @@
 
     function onStorageTabActivated() {
         loadStorageStatus({ quiet: true });
+        loadStorageHealth({ quiet: true, force: false });
+        if (!state.storageIoPaused) {
+            startStorageIoStream();
+        }
+    }
+
+    async function loadStorageHealth(options) {
+        const opts = options || {};
+        if (state.storageHealthLoading) {
+            return;
+        }
+        state.storageHealthLoading = true;
+        if (dom["btn-storage-health-refresh"]) {
+            dom["btn-storage-health-refresh"].disabled = true;
+            if (opts.force) {
+                dom["btn-storage-health-refresh"].textContent = "Checking SMART...";
+            }
+        }
+        try {
+            const args = ["storage-health"];
+            if (opts.force) {
+                args.push("--force");
+            }
+            const payload = await runApi(args, { requireAdmin: false });
+            state.storageHealthData = payload;
+            renderStorageHealthCard();
+            if (opts.force) {
+                showToast("SMART and RAID health check completed.", "success");
+            }
+        } catch (err) {
+            if (!opts.quiet) {
+                showToast(`Failed to check RAID/SMART health: ${H.formatCockpitError(err)}`, "error");
+            }
+        } finally {
+            state.storageHealthLoading = false;
+            if (dom["btn-storage-health-refresh"]) {
+                dom["btn-storage-health-refresh"].disabled = false;
+                dom["btn-storage-health-refresh"].textContent = "Check SMART Now";
+            }
+        }
+    }
+
+    function renderStorageHealthCard() {
+        const data = state.storageHealthData;
+        const badgeEl = dom["storage-raid-overall-badge"];
+        const metaEl = dom["storage-smart-cache-meta"];
+        const alertEl = dom["storage-health-alert"];
+        const raidTbody = dom["storage-raid-health-tbody"];
+        const diskTbody = dom["storage-disk-health-tbody"];
+        if (!badgeEl || !raidTbody || !diskTbody) {
+            return;
+        }
+        if (!data) {
+            return;
+        }
+
+        const overallStatus = String(data.overall_raid_status || "none");
+        const overallLabel = String(data.overall_raid_label || "No RAID Arrays");
+        badgeEl.className = `pill pill-${H.classifyRaidHealthPillVariant(overallStatus)} pill-ml`;
+        badgeEl.textContent = overallLabel;
+
+        if (metaEl) {
+            metaEl.textContent = H.formatSmartCacheSummary(data.smart_cache);
+        }
+
+        // Alert banner for degraded RAID or failing/warning disks
+        const raidArrays = Array.isArray(data.raid_arrays) ? data.raid_arrays : [];
+        const diskRows = Array.isArray(data.disk_health) ? data.disk_health : [];
+        const badRaids = raidArrays.filter((r) =>
+            ["degraded", "failed", "inactive", "rebuilding", "warning"].includes(String(r.health_status || ""))
+        );
+        const badDisks = diskRows.filter((d) => ["failing", "warning"].includes(String(d.health_status || "")));
+
+        if (alertEl) {
+            if (badRaids.length > 0 || badDisks.length > 0) {
+                const msgs = [];
+                for (const r of badRaids) {
+                    const reasonStr = (r.health_reasons || []).join("; ");
+                    msgs.push(`RAID ${r.name} (${String(r.raid_level || "").toUpperCase()}): ${r.health_label}${reasonStr ? ` — ${reasonStr}` : ""}`);
+                }
+                for (const d of badDisks) {
+                    const reasonStr = (d.warnings || []).join("; ");
+                    const serialStr = d.serial ? ` [S/N: ${d.serial}]` : "";
+                    msgs.push(`Disk ${d.device}${serialStr}: ${d.health_label}${reasonStr ? ` — ${reasonStr}` : ""}`);
+                }
+                const hasCritical =
+                    badRaids.some((r) => ["degraded", "failed", "inactive"].includes(r.health_status)) ||
+                    badDisks.some((d) => d.health_status === "failing");
+                alertEl.className = `alert ${hasCritical ? "alert-danger" : "alert-warning"}`;
+                alertEl.textContent = msgs.join(" | ");
+                alertEl.hidden = false;
+            } else {
+                alertEl.hidden = true;
+                alertEl.textContent = "";
+            }
+        }
+
+        // 1. Unified RAID Array Health table
+        if (!raidArrays.length) {
+            const tr = document.createElement("tr");
+            const td = document.createElement("td");
+            td.colSpan = 6;
+            td.className = "empty-cell";
+            td.textContent = "No MD RAID or LVM RAID arrays detected.";
+            tr.appendChild(td);
+            raidTbody.replaceChildren(tr);
+        } else {
+            const rows = raidArrays.map((r) => {
+                const tr = document.createElement("tr");
+
+                const tdName = document.createElement("td");
+                const code = document.createElement("code");
+                code.textContent = r.name;
+                tdName.appendChild(code);
+                if (r.vg_name && r.kind === "mdraid") {
+                    tdName.appendChild(createPill(`VG: ${r.vg_name}`, "info", "pill-ml"));
+                }
+
+                const tdType = document.createElement("td");
+                const kindLabel = r.kind === "mdraid" ? "MD" : "LVM";
+                tdType.appendChild(
+                    createPill(
+                        `${kindLabel} ${String(r.raid_level || "raid").toUpperCase()}`,
+                        String(r.raid_level || "").startsWith("raid0") ? "warn" : "info"
+                    )
+                );
+
+                const tdStatus = document.createElement("td");
+                tdStatus.appendChild(
+                    createPill(
+                        r.health_label || r.health_status || "Unknown",
+                        H.classifyRaidHealthPillVariant(r.health_status)
+                    )
+                );
+
+                const tdMembers = document.createElement("td");
+                const ratioText =
+                    r.raid_devices > 0
+                        ? `${r.active_devices}/${r.raid_devices} active`
+                        : `${(r.members || []).length} member(s)`;
+                const ratioDiv = document.createElement("div");
+                ratioDiv.textContent = ratioText + (r.spare_devices > 0 ? ` · ${r.spare_devices} spare` : "");
+                tdMembers.appendChild(ratioDiv);
+                if (r.failed_devices > 0) {
+                    const fDiv = document.createElement("div");
+                    fDiv.className = "helper-text";
+                    fDiv.textContent = `${r.failed_devices} failed`;
+                    tdMembers.appendChild(fDiv);
+                }
+
+                const tdSync = document.createElement("td");
+                const syncParts = [];
+                if (r.sync_action) {
+                    const pct = typeof r.sync_percent === "number" ? ` ${r.sync_percent.toFixed(1)}%` : "";
+                    syncParts.push(`${r.sync_action}${pct}`);
+                }
+                if (typeof r.mismatch_cnt === "number" && r.mismatch_cnt > 0) {
+                    syncParts.push(`${r.mismatch_cnt} mismatch(es)`);
+                }
+                tdSync.textContent = syncParts.length ? syncParts.join(" · ") : "Clean";
+
+                const tdDiag = document.createElement("td");
+                const reasons = Array.isArray(r.health_reasons) ? r.health_reasons : [];
+                if (reasons.length) {
+                    tdDiag.textContent = reasons.join("; ");
+                } else {
+                    tdDiag.className = "helper-text";
+                    tdDiag.textContent = "No faults detected";
+                }
+
+                tr.append(tdName, tdType, tdStatus, tdMembers, tdSync, tdDiag);
+                return tr;
+            });
+            raidTbody.replaceChildren(...rows);
+        }
+
+        // 2. Predictive Disk Health (SMART / NVMe) table
+        if (!diskRows.length) {
+            const tr = document.createElement("tr");
+            const td = document.createElement("td");
+            td.colSpan = 6;
+            td.className = "empty-cell";
+            td.textContent = "No physical disks detected.";
+            tr.appendChild(td);
+            diskTbody.replaceChildren(tr);
+        } else {
+            const rows = diskRows.map((d) => {
+                const tr = document.createElement("tr");
+
+                const tdDisk = document.createElement("td");
+                const code = document.createElement("code");
+                code.textContent = d.device;
+                tdDisk.appendChild(code);
+                tdDisk.appendChild(createPill(String(d.media || "hdd").toUpperCase(), "neutral", "pill-ml"));
+                const metaParts = [];
+                if (d.model) {
+                    metaParts.push(d.model);
+                }
+                if (d.serial) {
+                    metaParts.push(`S/N ${d.serial}`);
+                }
+                if (metaParts.length) {
+                    const sub = document.createElement("div");
+                    sub.className = "helper-text";
+                    sub.textContent = metaParts.join(" · ");
+                    tdDisk.appendChild(sub);
+                }
+
+                const tdRole = document.createElement("td");
+                const roles = Array.isArray(d.roles) ? d.roles : [];
+                if (roles.length) {
+                    tdRole.textContent = roles.join(", ");
+                } else {
+                    tdRole.className = "helper-text";
+                    tdRole.textContent = "Not in LVM VG";
+                }
+
+                const tdHealth = document.createElement("td");
+                tdHealth.appendChild(
+                    createPill(
+                        d.health_label || d.health_status || "Unavailable",
+                        H.classifySmartHealthPillVariant(d.health_status)
+                    )
+                );
+
+                const tdTemp = document.createElement("td");
+                tdTemp.className = "col-num";
+                tdTemp.textContent =
+                    typeof d.temperature_c === "number" ? `${d.temperature_c} °C` : "-";
+
+                const tdInd = document.createElement("td");
+                tdInd.textContent = H.formatSmartIndicatorsSummary(d);
+                if (typeof d.power_on_hours === "number" && d.power_on_hours > 0) {
+                    const poh = document.createElement("div");
+                    poh.className = "helper-text";
+                    poh.textContent = `${d.power_on_hours.toLocaleString("en-US")} power-on hrs`;
+                    tdInd.appendChild(poh);
+                }
+
+                const tdDiag = document.createElement("td");
+                const warns = Array.isArray(d.warnings) ? d.warnings : [];
+                if (warns.length) {
+                    tdDiag.textContent = warns.join("; ");
+                } else if (d.error) {
+                    tdDiag.className = "helper-text";
+                    tdDiag.textContent = d.error;
+                } else if (d.health_status === "healthy") {
+                    tdDiag.className = "helper-text";
+                    tdDiag.textContent = "No predictive failure signs";
+                } else {
+                    tdDiag.className = "helper-text";
+                    tdDiag.textContent = "-";
+                }
+
+                tr.append(tdDisk, tdRole, tdHealth, tdTemp, tdInd, tdDiag);
+                return tr;
+            });
+            diskTbody.replaceChildren(...rows);
+        }
+    }
+
+    function syncStorageIoVgOptions(vgsList, defaultVg) {
+        const sel = dom["storage-io-vg-select"];
+        if (!sel) {
+            return;
+        }
+        const names = (Array.isArray(vgsList) ? vgsList : [])
+            .map((v) => (typeof v === "string" ? v : v && v.vg_name ? String(v.vg_name) : ""))
+            .filter(Boolean);
+        const unique = Array.from(new Set(names)).sort();
+
+        if (!state.storageIoVgInitialized && unique.length > 0) {
+            state.storageIoVgInitialized = true;
+            if (defaultVg && unique.includes(defaultVg)) {
+                state.storageIoVgFilter = defaultVg;
+            }
+        }
+
+        const currentValues = Array.from(sel.options).map((o) => o.value);
+        const desiredValues = ["", ...unique];
+        if (
+            currentValues.length !== desiredValues.length ||
+            currentValues.some((v, idx) => v !== desiredValues[idx])
+        ) {
+            const opts = [
+                (() => {
+                    const o = document.createElement("option");
+                    o.value = "";
+                    o.textContent = "All Volume Groups";
+                    return o;
+                })(),
+                ...unique.map((vg) => {
+                    const o = document.createElement("option");
+                    o.value = vg;
+                    o.textContent = `VG: ${vg}`;
+                    return o;
+                }),
+            ];
+            sel.replaceChildren(...opts);
+        }
+        sel.value = unique.includes(state.storageIoVgFilter) ? state.storageIoVgFilter : "";
+    }
+
+    function updateStorageIoStatusBadge() {
+        const badge = dom["storage-io-live-badge"];
+        const btn = dom["btn-storage-io-toggle"];
+        if (badge) {
+            if (state.storageIoPaused) {
+                badge.className = "pill pill-warn pill-ml";
+                badge.textContent = "Paused";
+            } else if (state.storageIoStream) {
+                badge.className = "pill pill-ok pill-ml";
+                badge.textContent = "Live · 1s";
+            } else {
+                badge.className = "pill pill-neutral pill-ml";
+                badge.textContent = "Stopped";
+            }
+        }
+        if (btn) {
+            btn.textContent = state.storageIoPaused ? "Resume Live" : "Pause Live";
+        }
+    }
+
+    function stopStorageIoStream() {
+        if (state.storageIoStream) {
+            const proc = state.storageIoStream;
+            state.storageIoStream = null;
+            try {
+                proc.close("terminated");
+            } catch (_err) {
+                // ignore
+            }
+        }
+        state.storageIoBuffer = "";
+        updateStorageIoStatusBadge();
+    }
+
+    function startStorageIoStream() {
+        if (state.activeTab !== "storage" || state.storageIoPaused || document.hidden) {
+            return;
+        }
+        if (typeof cockpit === "undefined") {
+            return;
+        }
+        stopStorageIoStream();
+
+        const args = [
+            state.config.pythonBin,
+            state.config.apiScript,
+            "--cockpit",
+            "storage-disk-activity",
+            "--stream",
+            "--interval",
+            "1.0",
+        ];
+        if (state.storageIoVgFilter) {
+            args.push("--vg", state.storageIoVgFilter);
+        }
+
+        const proc = cockpit.spawn(args, {
+            superuser: "try",
+            err: "message",
+            environ: ["PYTHONDONTWRITEBYTECODE=1", "PYTHONUNBUFFERED=1"],
+        });
+        state.storageIoStream = proc;
+        state.storageIoBuffer = "";
+        updateStorageIoStatusBadge();
+
+        proc.stream((chunk) => {
+            if (state.storageIoStream !== proc) {
+                return;
+            }
+            state.storageIoBuffer += chunk;
+            let nlIdx = state.storageIoBuffer.indexOf("\n");
+            while (nlIdx !== -1) {
+                const line = state.storageIoBuffer.slice(0, nlIdx).trim();
+                state.storageIoBuffer = state.storageIoBuffer.slice(nlIdx + 1);
+                if (line) {
+                    try {
+                        const parsed = JSON.parse(line);
+                        if (parsed && parsed.ok) {
+                            state.storageIoLastSample = parsed;
+                            const cfgVg =
+                                (state.storageData && state.storageData.paths && state.storageData.paths.vg) ||
+                                (state.status && state.status.master && state.status.master.vg) ||
+                                "";
+                            syncStorageIoVgOptions(parsed.vgs, cfgVg);
+                            renderStorageIoTable(parsed);
+                        }
+                    } catch (_parseErr) {
+                        // ignore partial/non-JSON lines
+                    }
+                }
+                nlIdx = state.storageIoBuffer.indexOf("\n");
+            }
+        });
+
+        proc.catch((err) => {
+            if (state.storageIoStream !== proc) {
+                return;
+            }
+            state.storageIoStream = null;
+            updateStorageIoStatusBadge();
+            if (err && err.problem !== "terminated" && state.activeTab === "storage") {
+                const tbody = dom["storage-io-tbody"];
+                if (tbody) {
+                    const tr = document.createElement("tr");
+                    const td = document.createElement("td");
+                    td.colSpan = 6;
+                    td.className = "empty-cell";
+                    td.textContent = `Disk activity stream stopped: ${H.formatCockpitError(err)}`;
+                    tr.appendChild(td);
+                    tbody.replaceChildren(tr);
+                }
+            }
+        });
+    }
+
+    function renderStorageIoTable(sample) {
+        const tbody = dom["storage-io-tbody"];
+        const tfoot = dom["storage-io-tfoot"];
+        if (!tbody) {
+            return;
+        }
+        const disks = Array.isArray(sample && sample.disks) ? sample.disks : [];
+        if (!disks.length) {
+            const tr = document.createElement("tr");
+            const td = document.createElement("td");
+            td.colSpan = 6;
+            td.className = "empty-cell";
+            td.textContent = state.storageIoVgFilter
+                ? `No physical disks found backing Volume Group "${state.storageIoVgFilter}".`
+                : "No LVM Volume Group disks detected.";
+            tr.appendChild(td);
+            tbody.replaceChildren(tr);
+            if (tfoot) {
+                tfoot.hidden = true;
+                tfoot.replaceChildren();
+            }
+            return;
+        }
+
+        const rows = disks.map((d) => {
+            const tr = document.createElement("tr");
+
+            const tdDisk = document.createElement("td");
+            const code = document.createElement("code");
+            code.textContent = d.device || d.disk_name;
+            tdDisk.appendChild(code);
+            tdDisk.appendChild(createPill(String(d.media || "disk").toUpperCase(), "neutral", "pill-ml"));
+            if (d.model) {
+                const sub = document.createElement("div");
+                sub.className = "helper-text";
+                sub.textContent = d.model;
+                tdDisk.appendChild(sub);
+            }
+
+            const tdVg = document.createElement("td");
+            tdVg.appendChild(createPill(d.vg_name || "-", "info"));
+            if (d.role) {
+                const sub = document.createElement("div");
+                sub.className = "helper-text";
+                sub.textContent = d.role;
+                tdVg.appendChild(sub);
+            }
+
+            const tdRead = document.createElement("td");
+            tdRead.className = "col-num";
+            const rBps = Number(d.read_bytes_per_sec) || 0;
+            const rSpan = document.createElement("span");
+            rSpan.textContent = H.formatThroughput(rBps);
+            if (rBps > 0) {
+                rSpan.className = "io-metric-active";
+            }
+            tdRead.appendChild(rSpan);
+
+            const tdWrite = document.createElement("td");
+            tdWrite.className = "col-num";
+            const wBps = Number(d.write_bytes_per_sec) || 0;
+            const wSpan = document.createElement("span");
+            wSpan.textContent = H.formatThroughput(wBps);
+            if (wBps > 0) {
+                wSpan.className = "io-metric-active";
+            }
+            tdWrite.appendChild(wSpan);
+
+            const tdIops = document.createElement("td");
+            tdIops.className = "col-num";
+            const totIops = Number(d.total_iops) || 0;
+            const iopsSpan = document.createElement("span");
+            iopsSpan.textContent = `${H.formatIops(totIops)} IOPS`;
+            if (totIops > 0) {
+                iopsSpan.className = "io-metric-active";
+            }
+            const iopsSub = document.createElement("span");
+            iopsSub.className = "io-sub-metric";
+            iopsSub.textContent = `R ${H.formatIops(d.read_iops)} · W ${H.formatIops(d.write_iops)}`;
+            tdIops.append(iopsSpan, iopsSub);
+
+            const tdUtil = document.createElement("td");
+            tdUtil.className = "col-num";
+            const utilPct = Number(d.util_percent) || 0;
+            const qd = Number(d.queue_depth) || 0;
+            tdUtil.textContent = `${utilPct.toFixed(0)}%`;
+            const qSub = document.createElement("span");
+            qSub.className = "io-sub-metric";
+            qSub.textContent = `QD ${qd}`;
+            tdUtil.appendChild(qSub);
+
+            tr.append(tdDisk, tdVg, tdRead, tdWrite, tdIops, tdUtil);
+            return tr;
+        });
+        tbody.replaceChildren(...rows);
+
+        if (tfoot && sample && sample.totals) {
+            const t = sample.totals;
+            const tr = document.createElement("tr");
+
+            const tdLbl = document.createElement("td");
+            tdLbl.colSpan = 2;
+            tdLbl.textContent = `Total (${disks.length} disk${disks.length === 1 ? "" : "s"})`;
+
+            const tdTotR = document.createElement("td");
+            tdTotR.className = "col-num";
+            tdTotR.textContent = H.formatThroughput(t.read_bytes_per_sec);
+
+            const tdTotW = document.createElement("td");
+            tdTotW.className = "col-num";
+            tdTotW.textContent = H.formatThroughput(t.write_bytes_per_sec);
+
+            const tdTotIops = document.createElement("td");
+            tdTotIops.className = "col-num";
+            tdTotIops.textContent = `${H.formatIops(t.total_iops)} IOPS`;
+            const sub = document.createElement("span");
+            sub.className = "io-sub-metric";
+            sub.textContent = `R ${H.formatIops(t.read_iops)} · W ${H.formatIops(t.write_iops)}`;
+            tdTotIops.appendChild(sub);
+
+            const tdEmpty = document.createElement("td");
+            tdEmpty.className = "col-num";
+            tdEmpty.textContent = "-";
+
+            tr.append(tdLbl, tdTotR, tdTotW, tdTotIops, tdEmpty);
+            tfoot.replaceChildren(tr);
+            tfoot.hidden = false;
+        }
     }
 
     async function loadStorageStatus(options) {
@@ -6694,6 +7256,10 @@
         renderStorageVgsAndLvs(inv, canEdit, actionBusy, gameJobBusy);
         renderStorageCacheTable(inv, canEdit, actionBusy, gameJobBusy);
         renderStorageHostMountsTable(inv, canEdit, actionBusy, gameJobBusy);
+        syncStorageIoVgOptions(vgs, pathsInfo.vg || "");
+        if (state.storageHealthData) {
+            renderStorageHealthCard();
+        }
     }
 
     function renderStorageSetupModeBanner(st, inv, canEdit, gameJobBusy) {
@@ -7422,14 +7988,22 @@
             tr.appendChild(tdMem);
 
             const tdHealth = document.createElement("td");
-            const stText = String(md.state || "active");
-            const bad = /degraded|inactive|fail/.test(stText);
-            tdHealth.appendChild(createPill(stText, bad ? "warn" : "ok"));
+            const hLabel = md.health_label || String(md.state || "active");
+            const hVariant = md.health_status
+                ? H.classifyRaidHealthPillVariant(md.health_status)
+                : (/degraded|inactive|fail/.test(String(md.state || "")) ? "danger" : "ok");
+            tdHealth.appendChild(createPill(hLabel, hVariant));
             if (md.sync_action && md.sync_percent !== null && md.sync_percent !== undefined) {
                 const sSub = document.createElement("div");
                 sSub.className = "helper-text";
                 sSub.textContent = `${md.sync_action}: ${md.sync_percent}%`;
                 tdHealth.appendChild(sSub);
+            }
+            if (Array.isArray(md.health_reasons) && md.health_reasons.length) {
+                const rSub = document.createElement("div");
+                rSub.className = "helper-text";
+                rSub.textContent = md.health_reasons.join("; ");
+                tdHealth.appendChild(rSub);
             }
             tr.appendChild(tdHealth);
 
@@ -7699,10 +8273,18 @@
             const tdRaid = document.createElement("td");
             const raidVariant = !lv.raid_type
                 ? "neutral"
-                : lv.raid_health && lv.raid_health !== "ok"
-                  ? "warn"
-                  : "ok";
+                : lv.raid_status
+                  ? H.classifyRaidHealthPillVariant(lv.raid_status)
+                  : lv.raid_health && lv.raid_health !== "ok"
+                    ? "warn"
+                    : "ok";
             tdRaid.appendChild(createPill(H.formatRaidBadgeLabel(lv), raidVariant));
+            if (lv.raid_type && lv.raid_status_label) {
+                const stSub = document.createElement("div");
+                stSub.className = "helper-text";
+                stSub.textContent = lv.raid_status_label;
+                tdRaid.appendChild(stSub);
+            }
             if (typeof lv.raid_sync_percent === "number") {
                 const syncSub = document.createElement("div");
                 syncSub.className = "helper-text";
@@ -11734,6 +12316,7 @@
         // Storage & Disks tab bindings
         dom["btn-storage-reload"].addEventListener("click", () => {
             loadStorageStatus({ quiet: false });
+            loadStorageHealth({ quiet: true, force: false });
         });
         for (const pathInputId of [
             "storage-cfg-vg",
@@ -11917,6 +12500,29 @@
         dom["btn-storage-open-create-raid"].addEventListener("click", () => {
             openStorageCreateRaidModal("", []);
         });
+        if (dom["btn-storage-health-refresh"]) {
+            dom["btn-storage-health-refresh"].addEventListener("click", () => {
+                loadStorageHealth({ quiet: false, force: true });
+            });
+        }
+        if (dom["btn-storage-io-toggle"]) {
+            dom["btn-storage-io-toggle"].addEventListener("click", () => {
+                state.storageIoPaused = !state.storageIoPaused;
+                if (state.storageIoPaused) {
+                    stopStorageIoStream();
+                } else {
+                    startStorageIoStream();
+                }
+            });
+        }
+        if (dom["storage-io-vg-select"]) {
+            dom["storage-io-vg-select"].addEventListener("change", () => {
+                state.storageIoVgFilter = dom["storage-io-vg-select"].value || "";
+                if (!state.storageIoPaused && state.activeTab === "storage") {
+                    startStorageIoStream();
+                }
+            });
+        }
         dom["btn-storage-md-create-open"].addEventListener("click", () => {
             openStorageCreateRaidModal("mdraid", []);
         });
@@ -12041,11 +12647,18 @@
                     window.clearTimeout(state.pollTimer);
                     state.pollTimer = null;
                 }
+                stopStorageIoStream();
             } else {
                 refreshStatus({ quiet: true });
+                if (state.activeTab === "storage" && !state.storageIoPaused) {
+                    startStorageIoStream();
+                }
             }
         });
-        window.addEventListener("beforeunload", stopJournalStream);
+        window.addEventListener("beforeunload", () => {
+            stopJournalStream();
+            stopStorageIoStream();
+        });
     }
 
     // -----------------------------------------------------------------------

@@ -2148,6 +2148,122 @@
         return _mountsOverlapGamePaths(md.mounts, cfg);
     }
 
+    function formatThroughput(bytesPerSec) {
+        const num = Number(bytesPerSec);
+        if (!Number.isFinite(num) || num <= 0) {
+            return "0 B/s";
+        }
+        const units = ["B/s", "KB/s", "MB/s", "GB/s", "TB/s"];
+        let val = num;
+        let idx = 0;
+        while (val >= 1024 && idx < units.length - 1) {
+            val /= 1024;
+            idx += 1;
+        }
+        const decimals = idx === 0 ? 0 : val >= 100 ? 0 : val >= 10 ? 1 : 2;
+        return `${val.toFixed(decimals)} ${units[idx]}`;
+    }
+
+    function formatIops(iops) {
+        const num = Number(iops);
+        if (!Number.isFinite(num) || num <= 0) {
+            return "0";
+        }
+        if (num >= 10000) {
+            return `${(num / 1000).toFixed(1)}k`;
+        }
+        if (num >= 100) {
+            return Math.round(num).toLocaleString("en-US");
+        }
+        return num >= 10 ? num.toFixed(0) : num.toFixed(1);
+    }
+
+    function classifyRaidHealthPillVariant(status) {
+        const s = String(status || "").toLowerCase();
+        if (s === "healthy") {
+            return "ok";
+        }
+        if (s === "rebuilding" || s === "warning") {
+            return "warn";
+        }
+        if (s === "degraded" || s === "failed" || s === "inactive") {
+            return "danger";
+        }
+        return "neutral";
+    }
+
+    function classifySmartHealthPillVariant(status) {
+        const s = String(status || "").toLowerCase();
+        if (s === "healthy") {
+            return "ok";
+        }
+        if (s === "warning") {
+            return "warn";
+        }
+        if (s === "failing") {
+            return "danger";
+        }
+        return "neutral";
+    }
+
+    function formatSmartCacheSummary(cacheInfo) {
+        if (!cacheInfo || typeof cacheInfo !== "object") {
+            return "SMART health not checked yet";
+        }
+        if (cacheInfo.smartctl_available === false) {
+            return "smartctl not installed (install smartmontools for predictive disk health)";
+        }
+        const ageSec = Math.max(0, Number(cacheInfo.age_sec) || 0);
+        const nextSec = Math.max(0, Number(cacheInfo.next_check_in_sec) || 0);
+        const ageLabel =
+            ageSec < 60
+                ? "just now"
+                : `${Math.floor(ageSec / 60)}m ago`;
+        const nextLabel =
+            nextSec <= 0
+                ? "due now"
+                : nextSec < 60
+                  ? `${nextSec}s`
+                  : `${Math.ceil(nextSec / 60)}m`;
+        const origin = cacheInfo.cached
+            ? `Cached (${ageLabel})`
+            : cacheInfo.boot_fresh
+              ? "Checked after boot"
+              : "Checked just now";
+        return `${origin} · Auto-polls every 30m (next in ${nextLabel})`;
+    }
+
+    function formatSmartIndicatorsSummary(diskHealth) {
+        const ind = (diskHealth && diskHealth.indicators) || {};
+        if (!ind || typeof ind !== "object" || Object.keys(ind).length === 0) {
+            return "-";
+        }
+        if (
+            ind.percentage_used !== undefined ||
+            ind.available_spare !== undefined ||
+            ind.media_errors !== undefined
+        ) {
+            const parts = [];
+            if (ind.percentage_used !== undefined) {
+                parts.push(`Wear ${ind.percentage_used}%`);
+            }
+            if (ind.available_spare !== undefined) {
+                parts.push(`Spare ${ind.available_spare}%`);
+            }
+            if (ind.media_errors !== undefined) {
+                parts.push(`Media Err ${ind.media_errors}`);
+            }
+            return parts.join(" · ") || "-";
+        }
+        const parts = [
+            `Pending ${ind.current_pending_sectors ?? 0}`,
+            `Realloc ${ind.reallocated_sectors ?? 0}`,
+            `Uncorr ${ind.offline_uncorrectable ?? 0}`,
+            `CRC ${ind.udma_crc_errors ?? 0}`,
+        ];
+        return parts.join(" · ");
+    }
+
     return {
         WATCHER_SLIDER_MIN_SEC,
         WATCHER_SLIDER_MAX_SEC,
@@ -2218,5 +2334,11 @@
         isStorageLvLockedByGameJob,
         isStorageDiskLockedByGameJob,
         isStorageMdLockedByGameJob,
+        formatThroughput,
+        formatIops,
+        classifyRaidHealthPillVariant,
+        classifySmartHealthPillVariant,
+        formatSmartCacheSummary,
+        formatSmartIndicatorsSummary,
     };
 }));

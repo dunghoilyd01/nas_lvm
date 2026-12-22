@@ -3324,6 +3324,98 @@ class TestCockpitApi(unittest.TestCase):
         finally:
             updater_lock.release()
 
+    def test_storage_health_and_disk_activity_endpoints(self) -> None:
+        fake_inv = {
+            "disks": [
+                {"name": "/dev/sda", "kname": "sda", "media": "hdd", "model": "WD Red", "serial": "SN1", "size_bytes": 4_000_000_000_000, "partitions": []},
+                {"name": "/dev/sdb", "kname": "sdb", "media": "hdd", "model": "WD Red", "serial": "SN2", "size_bytes": 4_000_000_000_000, "partitions": []},
+            ],
+            "md_arrays": [
+                {
+                    "name": "/dev/md0",
+                    "kname": "md0",
+                    "raid_level": "raid1",
+                    "state": "clean, degraded",
+                    "vg_name": "vg_raid0",
+                    "raid_devices": 2,
+                    "active_devices": 1,
+                    "failed_devices": 1,
+                    "spare_devices": 0,
+                    "members": [
+                        {"device": "/dev/sda", "state": "active", "is_faulty": False, "errors": 0},
+                        {"device": "/dev/sdb", "state": "faulty", "is_faulty": True, "errors": 3},
+                    ],
+                }
+            ],
+            "pvs": [{"pv_name": "/dev/md0", "vg_name": "vg_raid0"}],
+            "vgs": [{"vg_name": "vg_raid0"}],
+            "lvs": [],
+        }
+
+        smart_calls: list[str] = []
+
+        def fake_smart(dev: str) -> dict[str, Any]:
+            smart_calls.append(dev)
+            return {
+                "device": dev,
+                "model": "WD Red",
+                "serial": "SN1" if dev.endswith("a") else "SN2",
+                "protocol": "ata",
+                "smart_supported": True,
+                "smart_passed": True,
+                "temperature_c": 36,
+                "power_on_hours": 1000,
+                "health_status": "healthy",
+                "health_label": "Healthy",
+                "warnings": [],
+                "indicators": {"current_pending_sectors": 0},
+                "error": "",
+            }
+
+        cache_path = self.tmp_path / "smart_health_cache.json"
+        stats_seq = [
+            {"sda": {"reads_completed": 10, "sectors_read": 100, "writes_completed": 5, "sectors_written": 50, "io_in_progress": 0, "io_ms": 10},
+             "sdb": {"reads_completed": 20, "sectors_read": 200, "writes_completed": 10, "sectors_written": 100, "io_in_progress": 1, "io_ms": 20}},
+            {"sda": {"reads_completed": 110, "sectors_read": 2148, "writes_completed": 55, "sectors_written": 1074, "io_in_progress": 2, "io_ms": 210},
+             "sdb": {"reads_completed": 70, "sectors_read": 1224, "writes_completed": 35, "sectors_written": 612, "io_in_progress": 0, "io_ms": 120}},
+        ]
+
+        with (
+            patch.dict(os.environ, {"NAS_SMART_CACHE_FILE": str(cache_path)}),
+            patch.object(api.sm, "collect_storage_inventory", return_value=fake_inv),
+            patch.object(api.sm, "query_disk_smart", side_effect=fake_smart),
+            patch.object(api.sm.shutil, "which", return_value="/usr/sbin/smartctl"),
+            patch.object(api.sm, "parse_proc_diskstats", side_effect=stats_seq),
+            patch.object(api.time, "sleep"),
+            patch.object(api.time, "monotonic", side_effect=[100.0, 101.0]),
+        ):
+            # 1. First storage-health call polls SMART and detects degraded RAID + faulty /dev/sdb
+            rc1, p1 = self._run_cli(["--cockpit", "storage-health"])
+            self.assertEqual(rc1, 0)
+            self.assertTrue(p1["ok"])
+            self.assertEqual(p1["overall_raid_status"], "degraded")
+            self.assertIn("/dev/sdb", p1["failing_disks"])
+            self.assertFalse(p1["smart_cache"]["cached"])
+            self.assertEqual(len(smart_calls), 2)
+
+            # 2. Second storage-health call hits 30-min cache (no extra smartctl calls)
+            rc2, p2 = self._run_cli(["--cockpit", "storage-health"])
+            self.assertEqual(rc2, 0)
+            self.assertTrue(p2["smart_cache"]["cached"])
+            self.assertEqual(len(smart_calls), 2)
+
+            # 3. Single-shot storage-disk-activity returns per-disk Read, Write, and IOPS
+            rc3, p3 = self._run_cli(["--cockpit", "storage-disk-activity", "--vg", "vg_raid0", "--interval", "1.0"])
+            self.assertEqual(rc3, 0)
+            self.assertTrue(p3["ok"])
+            self.assertEqual(len(p3["disks"]), 2)
+            sda = next(d for d in p3["disks"] if d["stat_kname"] == "sda")
+            self.assertAlmostEqual(sda["read_iops"], 100.0)
+            self.assertAlmostEqual(sda["write_iops"], 50.0)
+            self.assertAlmostEqual(sda["total_iops"], 150.0)
+            self.assertGreater(sda["read_bytes_per_sec"], 0)
+            self.assertGreater(p3["totals"]["total_iops"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
