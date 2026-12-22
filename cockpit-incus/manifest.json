@@ -1,0 +1,38 @@
+{
+  "version": 0,
+  "requires": {
+    "cockpit": "215"
+  },
+  "content-security-policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-src 'self' https: http:; connect-src 'self'",
+  "menu": {
+    "index": {
+      "label": "Incus",
+      "path": "index.html",
+      "order": 66,
+      "keywords": [
+        {
+          "matches": [
+            "incus",
+            "lxc",
+            "lxd",
+            "container",
+            "containers",
+            "docker",
+            "oci",
+            "vm",
+            "vms",
+            "virtual",
+            "machine",
+            "instances",
+            "iso",
+            "console",
+            "snapshot",
+            "storage",
+            "network",
+            "profile"
+          ]
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Incus</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="incus-shell">
+    <header class="toolbar">
+      <div class="toolbar-left">
+        <h1 class="toolbar-title">Incus</h1>
+        <span id="status-badge" class="pill pill-neutral">
+          <span class="status-dot"></span>
+          <span id="status-badge-text">Checking...</span>
+        </span>
+        <div class="count-pills" aria-label="Incus resource counts">
+          <span class="pill pill-meta" title="Virtual machines">
+            VMs: <strong id="count-vms">0</strong>
+          </span>
+          <span class="pill pill-meta" title="Containers (system and OCI)">
+            Containers: <strong id="count-containers">0</strong>
+          </span>
+          <span class="pill pill-meta" title="Configured OCI / Docker image remotes">
+            OCI Remotes: <strong id="count-oci">0</strong>
+          </span>
+        </div>
+      </div>
+
+      <div class="toolbar-right">
+        <button id="btn-toggle-drawer" type="button" class="btn btn-secondary" aria-expanded="false" aria-controls="settings-drawer">
+          Settings &amp; Setup
+        </button>
+        <button id="btn-reload" type="button" class="btn btn-ghost" title="Refresh status and reload Incus Web UI">
+          Reload
+        </button>
+        <button id="btn-fullscreen" type="button" class="btn btn-ghost" title="Toggle fullscreen for the Incus Web UI">
+          Fullscreen
+        </button>
+        <a id="btn-open-tab" class="btn btn-primary" href="#" target="_blank" rel="noopener noreferrer">
+          Open in New Tab &#8599;
+        </a>
+      </div>
+    </header>
+
+    <div id="first-time-banner" class="helper-banner" hidden>
+      <div class="helper-banner-text">
+        <strong>First-time browser setup:</strong>
+        No trusted client certificates were found yet. Click <em>Open in New Tab &#8599;</em> once to accept Incus's self-signed HTTPS certificate, then open <em>Settings &amp; Setup</em> to trust your browser certificate or generate a trust token.
+      </div>
+      <div class="helper-banner-actions">
+        <button id="btn-banner-setup" type="button" class="btn btn-sm btn-secondary">Open Setup</button>
+        <button id="btn-banner-dismiss" type="button" class="btn btn-sm btn-ghost">Dismiss</button>
+      </div>
+    </div>
+
+    <div id="error-banner" class="helper-banner helper-banner-warn" hidden>
+      <div id="error-banner-text" class="helper-banner-text"></div>
+      <button id="btn-error-dismiss" type="button" class="btn btn-sm btn-ghost">Dismiss</button>
+    </div>
+
+    <div class="workspace">
+      <main id="main-stage" class="main-stage">
+        <iframe
+          id="incus-frame"
+          class="incus-frame"
+          title="Incus Web UI"
+          allow="clipboard-read; clipboard-write; fullscreen"
+          hidden
+        ></iframe>
+
+        <section id="setup-card-wrap" class="setup-card-wrap" hidden>
+          <div class="setup-card">
+            <div class="setup-card-header">
+              <span id="setup-card-pill" class="pill pill-warn">Setup Needed</span>
+              <h2 id="setup-card-title">Incus Web UI needs setup</h2>
+            </div>
+            <p id="setup-card-message" class="setup-card-message"></p>
+            <div id="setup-card-extra" class="setup-card-extra" hidden></div>
+            <div id="setup-card-actions" class="setup-card-actions"></div>
+            <p id="setup-card-note" class="setup-card-note" hidden></p>
+          </div>
+        </section>
+      </main>
+
+      <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
+
+      <aside id="settings-drawer" class="settings-drawer" aria-label="Incus Settings and Setup" hidden>
+        <div class="drawer-header">
+          <div>
+            <h2>Settings &amp; Setup</h2>
+            <p id="drawer-subtitle" class="drawer-subtitle">Configure Incus Web UI, browser mTLS, OCI remotes, and container/VM readiness.</p>
+          </div>
+          <button id="btn-close-drawer" type="button" class="btn btn-sm btn-ghost" aria-label="Close settings drawer">
+            Close
+          </button>
+        </div>
+
+        <div id="admin-notice" class="drawer-notice" hidden>
+          <strong>Read-only mode:</strong> Enable <em>Administrative Access</em> in Cockpit to modify Incus settings, certificates, remotes, or profiles.
+        </div>
+
+        <div class="drawer-body">
+          <!-- Section 1: Web UI & Connection -->
+          <section class="drawer-section">
+            <h3>1. Web UI &amp; Connection</h3>
+
+            <div class="form-group">
+              <label for="input-https-address">Incus HTTPS Listen Address (<code>core.https_address</code>)</label>
+              <div class="input-row">
+                <input id="input-https-address" type="text" placeholder=":8443" spellcheck="false">
+                <button id="btn-save-https" type="button" class="btn btn-sm btn-primary" data-admin-only="true">Save</button>
+                <button id="btn-disable-https" type="button" class="btn btn-sm btn-danger" data-admin-only="true">Disable</button>
+              </div>
+              <p class="field-hint">Use <code>:8443</code> to listen on all interfaces, or <code>IP:port</code> (e.g., <code>192.168.1.200:8443</code>).</p>
+            </div>
+
+            <div class="form-group">
+              <label>Incus Service Control</label>
+              <div class="kv-row">
+                <span><code>incus.service</code>: <strong id="svc-state-service">-</strong></span>
+                <span><code>incus.socket</code>: <strong id="svc-state-socket">-</strong></span>
+              </div>
+              <div class="btn-row">
+                <button id="btn-svc-start" type="button" class="btn btn-sm btn-secondary" data-admin-only="true">Start incus.service</button>
+                <button id="btn-svc-restart" type="button" class="btn btn-sm btn-secondary" data-admin-only="true">Restart incus.service</button>
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label for="input-custom-url">Custom Iframe URL Override (Reverse Proxy)</label>
+              <div class="input-row">
+                <input id="input-custom-url" type="url" placeholder="https://incus.nas.local/ui/" spellcheck="false">
+                <button id="btn-save-custom-url" type="button" class="btn btn-sm btn-secondary">Apply</button>
+                <button id="btn-reset-custom-url" type="button" class="btn btn-sm btn-ghost">Reset</button>
+              </div>
+              <p class="field-hint">Stored locally in this browser. Active URL: <code id="resolved-ui-url">-</code></p>
+            </div>
+          </section>
+
+          <!-- Section 2: Browser Auth (mTLS Certificates) -->
+          <section class="drawer-section">
+            <h3>2. Browser Auth (mTLS Certificates)</h3>
+
+            <div class="subtabs" role="tablist" aria-label="Certificate trust mode">
+              <button id="cert-tab-pem" type="button" class="subtab-btn is-active" role="tab" aria-selected="true" data-cert-tab="pem">
+                Trust Certificate (.crt / PEM)
+              </button>
+              <button id="cert-tab-token" type="button" class="subtab-btn" role="tab" aria-selected="false" data-cert-tab="token">
+                Generate Trust Token
+              </button>
+            </div>
+
+            <div id="cert-panel-pem" class="subtab-panel">
+              <div class="form-group">
+                <label for="input-cert-name">Client Name</label>
+                <input id="input-cert-name" type="text" placeholder="my-browser" spellcheck="false">
+              </div>
+              <div class="form-group">
+                <label for="input-cert-file">Upload <code>.crt</code> / <code>.pem</code> file</label>
+                <input id="input-cert-file" type="file" accept=".crt,.pem,.cer,text/plain">
+              </div>
+              <div class="form-group">
+                <label for="input-cert-pem">Or paste PEM certificate</label>
+                <textarea id="input-cert-pem" rows="4" placeholder="-----BEGIN CERTIFICATE-----&#10;...&#10;-----END CERTIFICATE-----" spellcheck="false"></textarea>
+              </div>
+              <button id="btn-add-cert" type="button" class="btn btn-sm btn-primary" data-admin-only="true">
+                Trust Certificate
+              </button>
+            </div>
+
+            <div id="cert-panel-token" class="subtab-panel" hidden>
+              <div class="form-group">
+                <label for="input-token-name">Client Name</label>
+                <div class="input-row">
+                  <input id="input-token-name" type="text" placeholder="my-browser" spellcheck="false">
+                  <button id="btn-gen-token" type="button" class="btn btn-sm btn-primary" data-admin-only="true">
+                    Generate Token
+                  </button>
+                </div>
+                <p class="field-hint">Paste this one-time token into the Incus Web UI auth screen.</p>
+              </div>
+              <div id="token-output-wrap" class="token-box" hidden>
+                <textarea id="token-output" rows="3" readonly spellcheck="false"></textarea>
+                <button id="btn-copy-token" type="button" class="btn btn-sm btn-secondary">Copy Token</button>
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label>Trusted Certificates (<span id="certs-count">0</span>)</label>
+              <div id="certs-list" class="item-list"></div>
+            </div>
+          </section>
+
+          <!-- Section 3: Docker / OCI & Image Remotes -->
+          <section class="drawer-section">
+            <h3>3. Docker / OCI &amp; Image Remotes</h3>
+
+            <div class="form-group">
+              <label>Quick-Add Popular OCI Registries</label>
+              <div class="btn-row">
+                <button id="btn-quick-docker" type="button" class="btn btn-sm btn-secondary" data-admin-only="true">
+                  + Docker Hub
+                </button>
+                <button id="btn-quick-ghcr" type="button" class="btn btn-sm btn-secondary" data-admin-only="true">
+                  + GHCR
+                </button>
+                <button id="btn-quick-quay" type="button" class="btn btn-sm btn-secondary" data-admin-only="true">
+                  + Quay.io
+                </button>
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label>Add Custom Remote</label>
+              <div class="grid-2">
+                <input id="input-remote-name" type="text" placeholder="alias (e.g. myreg)" spellcheck="false">
+                <select id="select-remote-protocol" aria-label="Remote protocol">
+                  <option value="oci">OCI (Docker/containers)</option>
+                  <option value="simplestreams">simplestreams (OS/VM images)</option>
+                </select>
+              </div>
+              <div class="input-row">
+                <input id="input-remote-url" type="url" placeholder="https://docker.io" spellcheck="false">
+                <button id="btn-add-remote" type="button" class="btn btn-sm btn-primary" data-admin-only="true">
+                  Add Remote
+                </button>
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label>Configured Remotes (<span id="remotes-count">0</span>)</label>
+              <div id="remotes-list" class="item-list"></div>
+            </div>
+          </section>
+
+          <!-- Section 4: VM & Container Readiness -->
+          <section class="drawer-section">
+            <h3>4. VM &amp; Container Readiness</h3>
+
+            <dl class="meta-grid">
+              <div>
+                <dt>Incus Version</dt>
+                <dd id="meta-version">-</dd>
+              </div>
+              <div>
+                <dt>Server Fingerprint</dt>
+                <dd id="meta-fingerprint" class="mono">-</dd>
+              </div>
+              <div>
+                <dt>Storage Pools</dt>
+                <dd id="meta-pools">-</dd>
+              </div>
+              <div>
+                <dt>Networks</dt>
+                <dd id="meta-networks">-</dd>
+              </div>
+              <div>
+                <dt>Profiles</dt>
+                <dd id="meta-profiles">-</dd>
+              </div>
+              <div>
+                <dt>Default Profile</dt>
+                <dd id="meta-default-profile">-</dd>
+              </div>
+            </dl>
+
+            <div class="toggle-card">
+              <div>
+                <div class="toggle-title">Container Nesting (<code>security.nesting</code>)</div>
+                <p class="field-hint">Enable on the <code>default</code> profile to run Docker or Podman inside Linux containers.</p>
+              </div>
+              <button id="btn-toggle-nesting" type="button" class="btn btn-sm btn-secondary" data-admin-only="true">
+                Enable
+              </button>
+            </div>
+          </section>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
+
+  <script src="../base1/cockpit.js"></script>
+  <script src="helpers.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
