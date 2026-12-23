@@ -1,0 +1,19 @@
+#!/sbin/openrc-run
+description="iSCSI game LUN login + mount + Windows link swap + AGL bind mounts"
+
+depend() {
+    need net iscsid
+    after dns
+}
+
+start() {
+    ebegin "Mounting /media/nas_games in background"
+    start-stop-daemon --start --background --quiet --exec /usr/local/sbin/nas-games-mount
+    eend $?
+}
+
+stop() {
+    ebegin "Unmounting /media/nas_games and restoring Windows links"
+    /usr/local/sbin/nas-games-mount --unmount
+    eend $?
+}

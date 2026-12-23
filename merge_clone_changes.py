@@ -34,6 +34,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 import fcntl
+import fnmatch
 import hashlib
 import json
 import os
@@ -80,6 +81,97 @@ DEFAULT_WHITELIST: tuple[str, ...] = (
 )
 # Backwards-compatible alias for older configs/tests.
 DEFAULT_SCAN_ROOTS: tuple[str, ...] = DEFAULT_WHITELIST
+
+# Ephemeral runtime, log, config, and hardware-bound shader cache directories
+# pruned early during automatic disconnect merges (manual whole-clone scans
+# still visit everything outside BLOCKED_TOP_LEVEL so operators can inspect).
+DEFAULT_AUTO_MERGE_EXCLUDE_DIRS: tuple[str, ...] = (
+    "logs",
+    "crashes",
+    "crashreport",
+    "crashreportclient",
+    "webcaches",
+    "webcache",
+    "cefcache",
+    "gpucache",
+    "code cache",
+    "shadercache",
+    "d3dscache",
+    "pso",
+    "localstorage",
+    "savegames",
+    "config",
+    "temp",
+    "tmp",
+    ".nas_winlinks",
+    ".nas_winlinks_client",
+    ".nas_defaults",
+    ".sophon_cache",
+)
+
+DEFAULT_AUTO_MERGE_EXCLUDE_GLOBS: tuple[str, ...] = (
+    "*.log",
+    "*.dmp",
+    "*.mdmp",
+    "*.tmp",
+    "*.part",
+    "*.downloading",
+    "*.download",
+    "*.crdownload",
+    "*.lock",
+    "*.bak",
+    "*.old",
+    "*.upipelinecache",
+    "*.ushaderprecache",
+    "*.foz",
+    "*.dxvk-cache",
+    "d3ddriverbytecodeblob*",
+    "gameusersettings.ini",
+    "drivererror.log",
+    ".nas_redirects.json",
+)
+
+INCOMPLETE_DOWNLOAD_GLOBS: tuple[str, ...] = (
+    "*.part",
+    "*.tmp",
+    "*.downloading",
+    "*.download",
+    "*.crdownload",
+    "*_tmp.*",
+    "*_tmp",
+)
+
+INCOMPLETE_DOWNLOAD_DIRS: frozenset[str] = frozenset(
+    {
+        "downloading",
+        "patchtemp",
+        "updatetemp",
+    }
+)
+
+_BINARY_CONSISTENCY_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".exe",
+        ".dll",
+        ".sys",
+        ".drv",
+        ".ocx",
+        ".msi",
+    }
+)
+
+_CONTAINER_WHITELIST_ROOTS: frozenset[str] = frozenset(
+    {
+        "hoyo",
+        "steamlibrary/steamapps/common",
+    }
+)
+
+_LANG_DIR_RE = re.compile(r"^lang_([a-z0-9_-]+)$", re.IGNORECASE)
+_MOUNT_LANG_RE = re.compile(r"^(?:mount|manifest)lang_([a-z0-9_-]+)(?:_.*)?\.txt$", re.IGNORECASE)
+_ROLE_VOICE_RE = re.compile(r"^role_lang_.*_([a-z]{2,5})(?:\.[^.]+)?$", re.IGNORECASE)
+_OPTION_PACK_RE = re.compile(r"^(?:mount)?option_pack_([a-z0-9_-]+)(?:\.txt)?$", re.IGNORECASE)
+_HOYO_AUDIO_FILE_RE = re.compile(r"^audio_([a-z0-9_-]+)_pkg_version$", re.IGNORECASE)
 
 # Legacy extension allowlist (no longer enforced; only BLOCKED_EXTENSIONS and
 # executable magic-byte headers are rejected so game patches with arbitrary data
@@ -474,6 +566,417 @@ def auto_merge_enabled(clone_lv: str, base: Path | str | None = None) -> bool:
     return get_auto_merge(clone_lv, base)["enabled"]
 
 
+# -- Master generation, scope watermarks & clone lineage --------------------
+
+
+def master_state_path(base: Path | str | None = None) -> Path:
+    return state_dir(base) / "master_state.json"
+
+
+def _normalize_master_state(raw: Mapping[str, Any] | None) -> dict[str, Any]:
+    src = raw if isinstance(raw, Mapping) else {}
+    try:
+        master_gen = max(0, int(src.get("master_gen", 0)))
+    except (TypeError, ValueError):
+        master_gen = 0
+    try:
+        global_gen = max(0, int(src.get("global_mutation_gen", 0)))
+    except (TypeError, ValueError):
+        global_gen = 0
+
+    scopes: dict[str, dict[str, Any]] = {}
+    raw_scopes = src.get("scopes")
+    if isinstance(raw_scopes, Mapping):
+        for key, val in raw_scopes.items():
+            if not isinstance(key, str) or not key.strip() or not isinstance(val, Mapping):
+                continue
+            try:
+                last_gen = max(0, int(val.get("last_gen", 0)))
+            except (TypeError, ValueError):
+                last_gen = 0
+            updated_at = val.get("last_updated_at")
+            scopes[key] = {
+                "last_gen": last_gen,
+                "last_updated_at": updated_at,
+                "last_updated_at_iso": _iso(updated_at) if isinstance(updated_at, (int, float)) else None,
+                "last_updated_by": str(val.get("last_updated_by") or ""),
+                "files": int(val.get("files") or 0),
+                "bytes": int(val.get("bytes") or 0),
+            }
+
+    prefix_gens: dict[str, dict[str, Any]] = {}
+    raw_prefixes = src.get("prefix_gens")
+    if isinstance(raw_prefixes, Mapping):
+        for key, val in raw_prefixes.items():
+            if not isinstance(key, str) or not key.strip():
+                continue
+            folded = key.casefold().strip("/")
+            if not folded:
+                continue
+            if isinstance(val, Mapping):
+                try:
+                    pgen = max(0, int(val.get("last_gen", 0)))
+                except (TypeError, ValueError):
+                    pgen = 0
+                updated_at = val.get("last_updated_at")
+                prefix_gens[folded] = {
+                    "last_gen": pgen,
+                    "last_updated_at": updated_at,
+                    "last_updated_at_iso": _iso(updated_at) if isinstance(updated_at, (int, float)) else None,
+                    "last_updated_by": str(val.get("last_updated_by") or ""),
+                }
+            else:
+                try:
+                    pgen = max(0, int(val))
+                except (TypeError, ValueError):
+                    continue
+                prefix_gens[folded] = {
+                    "last_gen": pgen,
+                    "last_updated_at": None,
+                    "last_updated_at_iso": None,
+                    "last_updated_by": "",
+                }
+
+    updated_at = src.get("updated_at")
+    return {
+        "version": 1,
+        "master_gen": master_gen,
+        "global_mutation_gen": global_gen,
+        "global_updated_by": str(src.get("global_updated_by") or ""),
+        "updated_at": updated_at,
+        "updated_at_iso": _iso(updated_at) if isinstance(updated_at, (int, float)) else None,
+        "scopes": scopes,
+        "prefix_gens": prefix_gens,
+    }
+
+
+def get_master_state(base: Path | str | None = None) -> dict[str, Any]:
+    root = state_dir(base)
+    return _normalize_master_state(_read_json(master_state_path(root)))
+
+
+def resolve_game_scope(rel_path: str) -> tuple[str, str, bool]:
+    """
+    Resolve a clone-relative path into `(game_scope, effective_scope, is_additive)`.
+
+    - Core game files map to `<game_scope>:core` (`is_additive=False`) so 2 clients
+      updating the same game use strict First-Winner deduplication.
+    - Voice packs, language packs, and option packs map to independent per-pack
+      sub-scopes (e.g. `steam:wuthering waves:lang:ja`, `hoyo:star rail games:audio:japanese`)
+      with `is_additive=True`, so PC1 adding JP audio and PC2 adding KR audio are both kept,
+      while two PCs both adding JP audio only merge once.
+    """
+    cleaned = rel_path.strip("/")
+    parts = [p for p in cleaned.split("/") if p]
+    folded = [p.casefold() for p in parts]
+
+    if len(folded) >= 4 and folded[0] == "steamlibrary" and folded[1] == "steamapps" and folded[2] == "common":
+        game_scope = f"steam:{folded[3]}"
+        sub_parts = parts[4:]
+        sub_folded = folded[4:]
+    elif len(folded) >= 2 and folded[0] == "hoyo":
+        game_scope = f"hoyo:{folded[1]}"
+        sub_parts = parts[2:]
+        sub_folded = folded[2:]
+    elif folded:
+        game_scope = f"path:{folded[0]}"
+        sub_parts = parts[1:]
+        sub_folded = folded[1:]
+    else:
+        return ("path:root", "path:root:core", False)
+
+    # Check additive sub-scope patterns (voice packs, language packs, option packs).
+    for idx, comp in enumerate(sub_parts):
+        m_lang = _LANG_DIR_RE.fullmatch(comp)
+        if m_lang:
+            tag = m_lang.group(1).casefold()
+            return (game_scope, f"{game_scope}:lang:{tag}", True)
+        m_opt = _OPTION_PACK_RE.fullmatch(comp)
+        if m_opt:
+            pack = m_opt.group(1).casefold()
+            return (game_scope, f"{game_scope}:option:{pack}", True)
+        if sub_folded[idx] == "audio" and idx + 1 < len(sub_folded):
+            nxt = sub_folded[idx + 1]
+            # HoYo Persistent/Audio/<Lang>/... or AudioAssets/<Lang>/...
+            if nxt and "." not in nxt:
+                return (game_scope, f"{game_scope}:audio:{nxt}", True)
+
+    if sub_parts:
+        fname = sub_parts[-1]
+        m_mlang = _MOUNT_LANG_RE.fullmatch(fname)
+        if m_mlang:
+            return (game_scope, f"{game_scope}:lang:{m_mlang.group(1).casefold()}", True)
+        m_rvoice = _ROLE_VOICE_RE.fullmatch(fname)
+        if m_rvoice and any(c == "rolevoice" for c in sub_folded[:-1]):
+            return (game_scope, f"{game_scope}:lang:{m_rvoice.group(1).casefold()}", True)
+        m_haudio = _HOYO_AUDIO_FILE_RE.fullmatch(fname)
+        if m_haudio:
+            return (game_scope, f"{game_scope}:audio:{m_haudio.group(1).casefold()}", True)
+
+    return (game_scope, f"{game_scope}:core", False)
+
+
+def _root_may_contain_additive_subscopes(root_rel: str) -> bool:
+    """True when a scanned root may hold disjoint additive packs (voice/option packs)."""
+    folded = root_rel.casefold().strip("/")
+    if not folded:
+        return True
+    if folded == "hoyo" or folded.startswith("hoyo/"):
+        return True
+    if "resources" in folded or "audio" in folded or "lang_" in folded or "option_pack" in folded:
+        return True
+    return False
+
+
+def scope_effective_gen(
+    master_state: Mapping[str, Any],
+    scope_id: str,
+    rel_path: str = "",
+) -> tuple[int, str]:
+    """Return `(effective_gen, updated_by)` for `scope_id` (and optional `rel_path`)."""
+    best_gen = int(master_state.get("global_mutation_gen") or 0)
+    best_by = str(master_state.get("global_updated_by") or "") if best_gen > 0 else ""
+
+    scopes = master_state.get("scopes")
+    if isinstance(scopes, Mapping):
+        entry = scopes.get(scope_id)
+        if isinstance(entry, Mapping):
+            sgen = int(entry.get("last_gen") or 0)
+            if sgen >= best_gen and sgen > 0:
+                best_gen = sgen
+                best_by = str(entry.get("last_updated_by") or best_by)
+
+    if rel_path:
+        folded = rel_path.casefold().strip("/")
+        prefix_gens = master_state.get("prefix_gens")
+        if isinstance(prefix_gens, Mapping):
+            for pref, pinfo in prefix_gens.items():
+                if not isinstance(pinfo, Mapping):
+                    continue
+                if folded == pref or folded.startswith(pref + "/"):
+                    pgen = int(pinfo.get("last_gen") or 0)
+                    if pgen > best_gen:
+                        best_gen = pgen
+                        best_by = str(pinfo.get("last_updated_by") or best_by)
+    return best_gen, best_by
+
+
+def bump_master_generation(
+    base: Path | str | None = None,
+    *,
+    updated_by: str,
+    scope_ids: Sequence[str] = (),
+    path_prefixes: Sequence[str] = (),
+    global_mutation: bool = False,
+    summary_by_scope: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Increment `master_gen` and update affected scope/prefix/global watermarks."""
+    root = state_dir(base)
+    with _state_lock(root):
+        st = _normalize_master_state(_read_json(master_state_path(root)))
+        now_ts = _now()
+        new_gen = int(st["master_gen"]) + 1
+        st["master_gen"] = new_gen
+        st["updated_at"] = now_ts
+        st["updated_at_iso"] = _iso(now_ts)
+
+        if global_mutation:
+            st["global_mutation_gen"] = new_gen
+            st["global_updated_by"] = updated_by
+
+        for raw_prefix in path_prefixes:
+            folded = str(raw_prefix).strip().strip("/").casefold()
+            if not folded:
+                continue
+            st["prefix_gens"][folded] = {
+                "last_gen": new_gen,
+                "last_updated_at": now_ts,
+                "last_updated_at_iso": _iso(now_ts),
+                "last_updated_by": updated_by,
+            }
+            # Also advance any already-tracked scopes under this prefix so UI
+            # scope tables reflect the server updater immediately.
+            for sc_key, sc_val in st["scopes"].items():
+                if (folded == "hoyo" and sc_key.startswith("hoyo:")) or (
+                    folded.startswith("steamlibrary") and sc_key.startswith("steam:")
+                ):
+                    sc_val["last_gen"] = new_gen
+                    sc_val["last_updated_at"] = now_ts
+                    sc_val["last_updated_at_iso"] = _iso(now_ts)
+                    sc_val["last_updated_by"] = updated_by
+
+        for sc_id in dict.fromkeys(str(s) for s in scope_ids if str(s).strip()):
+            stats = (summary_by_scope or {}).get(sc_id) or {}
+            st["scopes"][sc_id] = {
+                "last_gen": new_gen,
+                "last_updated_at": now_ts,
+                "last_updated_at_iso": _iso(now_ts),
+                "last_updated_by": updated_by,
+                "files": int(stats.get("files") or 0),
+                "bytes": int(stats.get("bytes") or 0),
+            }
+
+        _atomic_write_json(master_state_path(root), st)
+        return st
+
+
+def bump_master_for_paths(
+    base: Path | str | None = None,
+    *,
+    updated_by: str,
+    paths: Sequence[str] = (),
+    sizes: Mapping[str, int] | None = None,
+    path_prefixes: Sequence[str] = (),
+    global_mutation: bool = False,
+) -> dict[str, Any]:
+    """Resolve `paths` to game/additive scopes and bump `master_gen`."""
+    summary_by_scope: dict[str, dict[str, int]] = {}
+    for rel in paths:
+        _gscope, eff_scope, _add = resolve_game_scope(rel)
+        bucket = summary_by_scope.setdefault(eff_scope, {"files": 0, "bytes": 0})
+        bucket["files"] += 1
+        if sizes is not None:
+            bucket["bytes"] += int(sizes.get(rel) or 0)
+    return bump_master_generation(
+        base,
+        updated_by=updated_by,
+        scope_ids=list(summary_by_scope.keys()),
+        path_prefixes=path_prefixes,
+        global_mutation=global_mutation,
+        summary_by_scope=summary_by_scope,
+    )
+
+
+def record_clone_lineage(
+    clone_lv: str,
+    *,
+    base_gen: int | None = None,
+    clone_lv_uuid: str = "",
+    master_lv_uuid: str = "",
+    master_thin_id: int | None = None,
+    clone_thin_id: int | None = None,
+    base: Path | str | None = None,
+) -> dict[str, Any]:
+    """Persist snapshot lineage for `clone_lv` when freshly snapshotted from master."""
+    root = state_dir(base)
+    with _state_lock(root):
+        if base_gen is None:
+            base_gen = int(_normalize_master_state(_read_json(master_state_path(root)))["master_gen"])
+        now_ts = _now()
+        payload: dict[str, Any] = {
+            "version": 1,
+            "clone": clone_lv,
+            "base_gen": max(0, int(base_gen)),
+            "created_at": now_ts,
+            "created_at_iso": _iso(now_ts),
+            "clone_lv_uuid": str(clone_lv_uuid or ""),
+            "master_lv_uuid": str(master_lv_uuid or ""),
+            "master_thin_id": master_thin_id,
+            "clone_thin_id": clone_thin_id,
+            "clean_since_refresh": True,
+        }
+        _atomic_write_json(_clone_path(root, clone_lv, "lineage"), payload)
+        return payload
+
+
+def get_clone_lineage(
+    clone_lv: str,
+    base: Path | str | None = None,
+) -> dict[str, Any] | None:
+    root = state_dir(base)
+    raw = _read_json(_clone_path(root, clone_lv, "lineage"))
+    if not raw:
+        return None
+    try:
+        base_gen = max(0, int(raw.get("base_gen", 0)))
+    except (TypeError, ValueError):
+        base_gen = 0
+    created_at = raw.get("created_at")
+    return {
+        "clone": clone_lv,
+        "base_gen": base_gen,
+        "created_at": created_at,
+        "created_at_iso": _iso(created_at) if isinstance(created_at, (int, float)) else None,
+        "clone_lv_uuid": str(raw.get("clone_lv_uuid") or ""),
+        "master_lv_uuid": str(raw.get("master_lv_uuid") or ""),
+        "master_thin_id": raw.get("master_thin_id"),
+        "clone_thin_id": raw.get("clone_thin_id"),
+        "clean_since_refresh": bool(raw.get("clean_since_refresh", False)),
+    }
+
+
+def mark_clone_dirty(clone_lv: str, base: Path | str | None = None) -> None:
+    """Mark `clone_lv` as having had an active client session since its last refresh."""
+    root = state_dir(base)
+    with _state_lock(root):
+        path = _clone_path(root, clone_lv, "lineage")
+        raw = _read_json(path)
+        if not raw:
+            return
+        if raw.get("clean_since_refresh") is False:
+            return
+        raw["clean_since_refresh"] = False
+        raw["dirty_at"] = _now()
+        _atomic_write_json(path, raw)
+
+
+def is_clone_clean_since_refresh(
+    clone_lv: str,
+    *,
+    vg: str | None = None,
+    master_lv: str | None = None,
+    thinpool_lv: str | None = None,
+    base: Path | str | None = None,
+) -> bool:
+    """
+    True when `clone_lv` is provably untouched since its last snapshot refresh,
+    making it safe to refresh immediately after another clone updates master.
+    """
+    root = state_dir(base)
+    lineage = get_clone_lineage(clone_lv, root)
+    if lineage is not None:
+        if not lineage["clean_since_refresh"]:
+            return False
+        if vg:
+            lv_info = nc.get_lv_info(vg, clone_lv)
+            if lv_info is None:
+                return False
+            if lineage["clone_lv_uuid"] and lv_info.lv_uuid and lineage["clone_lv_uuid"] != lv_info.lv_uuid:
+                return False
+        return True
+    # Legacy fallback before first lineage-recorded refresh: only trust thin_delta == 0
+    # when master_gen == 0 (otherwise master writes look like <different> blocks).
+    if vg and master_lv and thinpool_lv:
+        m_state = get_master_state(root)
+        if m_state["master_gen"] == 0:
+            m_info = nc.get_lv_info(vg, master_lv)
+            c_info = nc.get_lv_info(vg, clone_lv)
+            if m_info and c_info and m_info.thin_id is not None and c_info.thin_id is not None:
+                delta = nc.query_thin_delta_changed_blocks(vg, thinpool_lv, m_info.thin_id, c_info.thin_id)
+                return delta == 0
+    return False
+
+
+def save_last_auto_merge(
+    clone_lv: str,
+    payload: Mapping[str, Any],
+    base: Path | str | None = None,
+) -> None:
+    root = state_dir(base)
+    data = dict(payload)
+    data.setdefault("clone", clone_lv)
+    data.setdefault("time", _now())
+    data["time_iso"] = _iso(data["time"]) if isinstance(data.get("time"), (int, float)) else None
+    _atomic_write_json(_clone_path(root, clone_lv, "last_auto_merge"), data)
+
+
+def get_last_auto_merge(
+    clone_lv: str,
+    base: Path | str | None = None,
+) -> dict[str, Any] | None:
+    return _read_json(_clone_path(state_dir(base), clone_lv, "last_auto_merge"))
+
+
 # -- Auto-merge whitelist ---------------------------------------------------
 
 
@@ -493,17 +996,54 @@ def normalize_whitelist(entries: Sequence[str]) -> list[str]:
     return normalized
 
 
+def default_smart_options() -> dict[str, Any]:
+    return {
+        "first_winner_enabled": True,
+        "additive_packs_enabled": True,
+        "incomplete_download_guard": True,
+        "binary_consistency_guard": True,
+        "exclude_dirs": list(DEFAULT_AUTO_MERGE_EXCLUDE_DIRS),
+        "exclude_globs": list(DEFAULT_AUTO_MERGE_EXCLUDE_GLOBS),
+    }
+
+
+def _normalize_smart_options(raw: Mapping[str, Any] | None) -> dict[str, Any]:
+    defaults = default_smart_options()
+    if not isinstance(raw, Mapping):
+        return defaults
+    out = dict(defaults)
+    for key in (
+        "first_winner_enabled",
+        "additive_packs_enabled",
+        "incomplete_download_guard",
+        "binary_consistency_guard",
+    ):
+        if key in raw:
+            out[key] = bool(raw[key])
+    for key in ("exclude_dirs", "exclude_globs"):
+        if isinstance(raw.get(key), list):
+            cleaned: list[str] = []
+            for item in raw[key]:
+                val = str(item or "").strip().casefold()
+                if val and val not in cleaned:
+                    cleaned.append(val)
+            out[key] = cleaned
+    return out
+
+
 def get_whitelist(base: Path | str | None = None) -> dict[str, Any]:
     """Return the persisted whitelist, or the built-in defaults when absent."""
     root = state_dir(base)
     raw = _read_json(whitelist_path(root)) or {}
     raw_entries = raw.get("entries")
+    smart_opts = _normalize_smart_options(raw.get("smart_options"))
     if not isinstance(raw_entries, list):
         return {
             "entries": list(DEFAULT_WHITELIST),
             "updated_at": None,
             "updated_at_iso": None,
             "source": "default",
+            "smart_options": smart_opts,
         }
     entries: list[str] = []
     for item in raw_entries:
@@ -518,6 +1058,7 @@ def get_whitelist(base: Path | str | None = None) -> dict[str, Any]:
         "updated_at": raw.get("updated_at"),
         "updated_at_iso": _iso(raw.get("updated_at")),
         "source": "custom",
+        "smart_options": smart_opts,
     }
 
 
@@ -528,13 +1069,20 @@ def whitelist_entries(base: Path | str | None = None) -> list[str]:
 def set_whitelist(
     entries: Sequence[str],
     base: Path | str | None = None,
+    *,
+    smart_options: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     root = state_dir(base)
     normalized = normalize_whitelist(entries)
     with _state_lock(root):
+        existing = _read_json(whitelist_path(root)) or {}
+        merged_opts = _normalize_smart_options(
+            smart_options if smart_options is not None else existing.get("smart_options")
+        )
         payload = {
-            "version": 1,
+            "version": 2,
             "entries": normalized,
+            "smart_options": merged_opts,
             "updated_at": _now(),
         }
         _atomic_write_json(whitelist_path(root), payload)
@@ -763,6 +1311,8 @@ def collect_states(
         auto_merge = get_auto_merge(clone_lv, root)
         hold = get_hold(clone_lv, root)
         summary = _cached_report_summary(clone_lv, root)
+        lineage = get_clone_lineage(clone_lv, root)
+        last_auto = get_last_auto_merge(clone_lv, root)
         states.append(
             {
                 "clone": clone_lv,
@@ -770,6 +1320,8 @@ def collect_states(
                 "auto_merge": auto_merge,
                 "hold": hold,
                 "report": summary,
+                "lineage": lineage,
+                "last_auto_merge": last_auto,
             }
         )
     return states
@@ -1118,9 +1670,124 @@ def _mount_cfg(base: CloneChangeConfig, lv: str, mount_path: Path) -> Any:
             "vm_name": base.vm_name,
             "run_fstrim": False,
             "dry_run": base.dry_run,
+            "swap_win_links": False,
             "master_dev_path": property(lambda _self: f"/dev/{base.vg}/{lv}"),
         },
     )()
+
+
+def _is_incomplete_download_name(filename: str) -> bool:
+    folded = filename.casefold()
+    return any(fnmatch.fnmatch(folded, pat) for pat in INCOMPLETE_DOWNLOAD_GLOBS)
+
+
+def _is_excluded_filename(filename: str, exclude_globs: Sequence[str]) -> bool:
+    if not exclude_globs:
+        return False
+    folded = filename.casefold()
+    return any(fnmatch.fnmatch(folded, pat) for pat in exclude_globs)
+
+
+def _files_identical_content(src: Path, dst: Path, size: int) -> bool:
+    """Return True iff `src` and `dst` (known equal size) have identical bytes."""
+    if size <= 0:
+        return True
+    sample_bytes = 64 * 1024
+    try:
+        with src.open("rb") as f_src, dst.open("rb") as f_dst:
+            if size > sample_bytes * 4:
+                # Fast 3-spot probe (head, middle, tail) to reject differing large
+                # .pak files in microseconds before streaming the full payload.
+                for offset in (0, max(0, (size // 2) - (sample_bytes // 2)), max(0, size - sample_bytes)):
+                    f_src.seek(offset)
+                    f_dst.seek(offset)
+                    if f_src.read(sample_bytes) != f_dst.read(sample_bytes):
+                        return False
+                f_src.seek(0)
+                f_dst.seek(0)
+            chunk_size = 1024 * 1024
+            while True:
+                b1 = f_src.read(chunk_size)
+                b2 = f_dst.read(chunk_size)
+                if b1 != b2:
+                    return False
+                if not b1:
+                    return True
+    except OSError:
+        return False
+
+
+def _detect_incomplete_steam_games(clone_root: Path) -> dict[str, str]:
+    """Return `{game_scope: reason}` for Steam apps whose ACF reports non-ready StateFlags."""
+    steamapps = clone_root / "SteamLibrary" / "steamapps"
+    if not steamapps.is_dir():
+        return {}
+    incomplete: dict[str, str] = {}
+    try:
+        entries = list(steamapps.iterdir())
+    except OSError:
+        return {}
+    installdir_re = re.compile(r'"installdir"\s+"([^"]+)"', re.IGNORECASE)
+    stateflags_re = re.compile(r'"StateFlags"\s+"([^"]+)"', re.IGNORECASE)
+    appid_re = re.compile(r"^appmanifest_(\d+)\.acf$", re.IGNORECASE)
+    for entry in entries:
+        m_id = appid_re.fullmatch(entry.name)
+        if not m_id or entry.is_symlink() or not entry.is_file():
+            continue
+        try:
+            text = entry.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        m_dir = installdir_re.search(text)
+        m_flags = stateflags_re.search(text)
+        if not m_dir or not m_flags:
+            continue
+        flags = m_flags.group(1).strip()
+        if flags and flags != "4":
+            gscope = f"steam:{m_dir.group(1).strip().casefold()}"
+            incomplete[gscope] = f"Steam app {m_id.group(1)} StateFlags={flags} (update in progress)"
+    return incomplete
+
+
+def _expand_auto_merge_roots(
+    clone_root: Path,
+    raw_roots: Sequence[str],
+    *,
+    exclude_dirs: frozenset[str] = frozenset(),
+) -> list[str]:
+    """
+    Resolve configured whitelist roots and expand multi-game container roots
+    (like `hoyo` or `SteamLibrary/steamapps/common`) into per-game child roots
+    so individual games can be gated in O(1) without blocking sibling games.
+    """
+    resolved = resolve_scan_roots(clone_root, raw_roots)
+    expanded: list[str] = []
+    for root in resolved:
+        folded = root.casefold().strip("/")
+        target = clone_root / root if root else clone_root
+        if folded in _CONTAINER_WHITELIST_ROOTS and target.is_dir() and not target.is_symlink():
+            try:
+                children = sorted(os.scandir(target), key=lambda e: e.name)
+            except OSError:
+                children = []
+            for child in children:
+                if not _is_valid_component_fast(child.name):
+                    continue
+                if child.name.casefold() in exclude_dirs:
+                    continue
+                try:
+                    if child.is_symlink():
+                        continue
+                    child_rel = f"{root}/{child.name}"
+                    if child.is_dir(follow_symlinks=False) or child.is_file(follow_symlinks=False):
+                        if child_rel not in expanded:
+                            expanded.append(child_rel)
+                except OSError:
+                    continue
+            continue
+        if root not in expanded:
+            expanded.append(root)
+    return expanded
 
 
 def _import_mount_class() -> Any:
@@ -1161,6 +1828,11 @@ def _scan_mounted_roots(
     vendor_hashes: Mapping[str, str],
     cancel_requested: Callable[[], bool],
     allow_overwrite: bool = False,
+    exclude_dirs: frozenset[str] = frozenset(),
+    exclude_globs: Sequence[str] = (),
+    dedup_identical: bool = False,
+    incomplete_markers: dict[str, list[str]] | None = None,
+    explicit_roots: Sequence[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Scan configured roots across already-mounted read-only `(clone_root, master_root)`."""
     cancel_state = {"last_check": 0.0, "cancelled": False}
@@ -1181,6 +1853,15 @@ def _scan_mounted_roots(
     seen_paths: set[str] = set()
     single_file_roots: set[str] = set()
     seen_dirs: set[str] = set()
+    folded_exclude_globs = tuple(g.casefold() for g in exclude_globs if g)
+
+    def _note_incomplete(rel_path: str, reason: str) -> None:
+        if incomplete_markers is None:
+            return
+        gscope, _escope, _add = resolve_game_scope(rel_path)
+        bucket = incomplete_markers.setdefault(gscope, [])
+        if reason not in bucket and len(bucket) < 10:
+            bucket.append(reason)
 
     def _record_changed_file(
         rel: str,
@@ -1208,6 +1889,7 @@ def _scan_mounted_roots(
             verified_hash=verified,
             allow_overwrite=(allow_overwrite or whitelisted_flag),
         )
+        gscope, escope, is_additive = resolve_game_scope(rel)
         record: dict[str, Any] = {
             "path": rel,
             "size": int(src_st.st_size),
@@ -1218,6 +1900,9 @@ def _scan_mounted_roots(
             "whitelisted": whitelisted_flag,
             "status": status,
             "reason": reason,
+            "game_scope": gscope,
+            "scope": escope,
+            "additive": is_additive,
         }
         if verified and computed_sha256:
             record["sha256"] = computed_sha256
@@ -1341,6 +2026,22 @@ def _scan_mounted_roots(
                             and int(src_st.st_mtime_ns) == int(dst_st.st_mtime_ns)
                         ):
                             continue
+                        if (
+                            dedup_identical
+                            and int(src_st.st_size) == int(dst_st.st_size)
+                            and _files_identical_content(
+                                Path(dentry.path),
+                                Path(f"{dst_dir_str}/{fname}"),
+                                int(src_st.st_size),
+                            )
+                        ):
+                            continue
+                        if (
+                            incomplete_markers is not None
+                            and int(src_st.st_size) == 0
+                            and int(dst_st.st_size) > 0
+                        ):
+                            _note_incomplete(frel, f"0-byte truncation of {frel}")
                     if _record_changed_file(
                         frel, Path(dentry.path), src_st, exists
                     ):
@@ -1369,8 +2070,27 @@ def _scan_mounted_roots(
                                 if entry.is_symlink():
                                     continue
                                 if entry.is_dir(follow_symlinks=False):
+                                    ename_folded = ename.casefold()
+                                    if incomplete_markers is not None and ename_folded in INCOMPLETE_DOWNLOAD_DIRS:
+                                        try:
+                                            with os.scandir(entry.path) as sub_it:
+                                                if any(True for _ in sub_it):
+                                                    _note_incomplete(
+                                                        child_rel,
+                                                        f"active staging directory {child_rel}",
+                                                    )
+                                        except OSError:
+                                            pass
+                                        continue
+                                    if exclude_dirs and ename_folded in exclude_dirs:
+                                        continue
                                     subdirs.append((ename, entry.path, child_rel))
                                 elif entry.is_file(follow_symlinks=False):
+                                    if incomplete_markers is not None and _is_incomplete_download_name(ename):
+                                        _note_incomplete(child_rel, f"temporary/partial file {child_rel}")
+                                        continue
+                                    if folded_exclude_globs and _is_excluded_filename(ename, folded_exclude_globs):
+                                        continue
                                     if single_file_roots and child_rel in single_file_roots:
                                         continue
                                     try:
@@ -1408,15 +2128,17 @@ def _scan_mounted_roots(
                         )
                     )
 
-    roots = resolve_scan_roots(clone_root, cfg.scan_roots)
+    roots = list(explicit_roots) if explicit_roots is not None else resolve_scan_roots(clone_root, cfg.scan_roots)
     report["roots"] = roots
     if not roots:
-        report["error"] = "None of the configured scan roots exist on this clone."
-        logger.log(f"[SCAN] {clone_lv}: {report['error']}")
-    logger.log(
-        f"[SCAN] Comparing {clone_lv} against {cfg.master_lv} "
-        f"under roots: {', '.join(r or '/' for r in roots)}"
-    )
+        if explicit_roots is None:
+            report["error"] = "None of the configured scan roots exist on this clone."
+            logger.log(f"[SCAN] {clone_lv}: {report['error']}")
+    else:
+        logger.log(
+            f"[SCAN] Comparing {clone_lv} against {cfg.master_lv} "
+            f"under roots: {', '.join(r or '/' for r in roots)}"
+        )
     use_fast_scanner = _iter_files is _DEFAULT_ITER_FILES
     for root in roots:
         if cancel_requested():
@@ -1441,6 +2163,11 @@ def _scan_mounted_roots(
             try:
                 norm_single = normalize_rel_path(root)
             except CloneChangesError:
+                continue
+            if incomplete_markers is not None and _is_incomplete_download_name(src_root.name):
+                _note_incomplete(norm_single, f"temporary/partial file {norm_single}")
+                continue
+            if folded_exclude_globs and _is_excluded_filename(src_root.name, folded_exclude_globs):
                 continue
             parent_rel = norm_single.rpartition("/")[0]
             if norm_single in single_file_roots or (
@@ -1469,6 +2196,11 @@ def _scan_mounted_roots(
             if rel in seen_paths:
                 continue
             seen_paths.add(rel)
+            if incomplete_markers is not None and _is_incomplete_download_name(source.name):
+                _note_incomplete(rel, f"temporary/partial file {rel}")
+                continue
+            if folded_exclude_globs and _is_excluded_filename(source.name, folded_exclude_globs):
+                continue
             destination = dst_root / rel_under_root if rel_under_root else dst_root
             try:
                 src_st = source.lstat()
@@ -1486,6 +2218,20 @@ def _scan_mounted_roots(
                     int(src_st.st_size) != int(dst_st.st_size)
                     or int(src_st.st_mtime_ns) != int(dst_st.st_mtime_ns)
                 )
+                if (
+                    changed
+                    and dedup_identical
+                    and int(src_st.st_size) == int(dst_st.st_size)
+                    and _files_identical_content(source, destination, int(src_st.st_size))
+                ):
+                    changed = False
+                if (
+                    changed
+                    and incomplete_markers is not None
+                    and int(src_st.st_size) == 0
+                    and int(dst_st.st_size) > 0
+                ):
+                    _note_incomplete(rel, f"0-byte truncation of {rel}")
             if not changed:
                 continue
 
@@ -2176,6 +2922,13 @@ def merge_selection(
             except OSError:
                 shutil.rmtree(directory, ignore_errors=True)
 
+    if merged:
+        bump_master_for_paths(
+            cfg.state_dir_path,
+            updated_by=f"manual:{clone_lv}",
+            paths=[str(m["path"]) for m in merged],
+            sizes={str(m["path"]): int(m.get("size") or 0) for m in merged},
+        )
     return _finalize_merge_report(cfg, clone_lv, report, merged, failed, logger)
 
 
@@ -2183,19 +2936,36 @@ _ORIG_SCAN_CLONE = scan_clone
 _ORIG_MERGE_SELECTION = merge_selection
 
 
+def _is_binary_consistency_blocker(record: Mapping[str, Any]) -> bool:
+    if record.get("status") != "blocked":
+        return False
+    rel = str(record.get("path") or "")
+    ext = _extension(rel)
+    if ext in _BINARY_CONSISTENCY_EXTENSIONS:
+        return True
+    reason = str(record.get("reason") or "").casefold()
+    return "executable" in reason
+
+
 def auto_merge_clone(
     cfg: CloneChangeConfig,
     clone_lv: str,
     logger: nc.RunLogger,
 ) -> dict[str, Any]:
-    """Scan the whitelist and merge every eligible change into the master.
+    """Smart disconnect auto-merge with lineage first-winner dedup & safety guards.
 
-    Used by the disconnect watcher. Only paths under the editable whitelist are
-    scanned or copied, so unrelated client files are never touched. Existing
-    master files may be overwritten for whitelisted assets, but the extension
-    allowlist, executable/content checks, and atomic copy path still apply.
+    Used by the disconnect watcher whenever an opted-in clone disconnects:
+      - Tier 0: Optional `thin_delta` zero-write fast exit when clone matches master gen.
+      - Tier 1: O(1) per-game/per-pack scope generation gate (First-Winner dedup so
+        if 2 clients update the same game, only the first clean client merges it,
+        while disjoint additive voice/option packs are still both kept).
+      - Tier 2: Pruned fast scan (skipping logs, configs, shader caches, temp dirs),
+        content-hash dedup, incomplete-download rejection, and blocked-binary
+        consistency checks.
     """
-    entries = whitelist_entries(cfg.state_dir_path)
+    wl_info = get_whitelist(cfg.state_dir_path)
+    entries = list(wl_info["entries"])
+    smart_opts = dict(wl_info.get("smart_options") or default_smart_options())
     if not entries:
         logger.log(
             f"[AUTO-MERGE] {clone_lv}: whitelist is empty; refusing to refresh so "
@@ -2239,6 +3009,7 @@ def auto_merge_clone(
                 "report": report,
                 "skipped": True,
                 "reason": "no eligible whitelist changes",
+                "skipped_scopes": [],
             }
 
         logger.log(
@@ -2252,6 +3023,7 @@ def auto_merge_clone(
             allow_overwrite=True,
         )
         result["skipped"] = False
+        result.setdefault("skipped_scopes", [])
         return result
 
     lv_info = nc.get_lv_info(cfg.vg, clone_lv)
@@ -2262,10 +3034,76 @@ def auto_merge_clone(
             f"Clone LV {cfg.vg}/{clone_lv} is inactive (attr={lv_info.attr})."
         )
 
+    master_state = get_master_state(cfg.state_dir_path)
+    lineage = get_clone_lineage(clone_lv, cfg.state_dir_path)
+    clone_base_gen: int | None = None
+    if lineage is not None:
+        uuid_ok = (
+            not lineage["clone_lv_uuid"]
+            or not lv_info.lv_uuid
+            or lineage["clone_lv_uuid"] == lv_info.lv_uuid
+        )
+        if uuid_ok:
+            clone_base_gen = int(lineage["base_gen"])
+        else:
+            logger.log(
+                f"[AUTO-MERGE] {clone_lv}: snapshot UUID changed since recorded lineage; "
+                "falling back to content-verified diff."
+            )
+
+    first_winner_enabled = bool(smart_opts.get("first_winner_enabled", True))
+    additive_enabled = bool(smart_opts.get("additive_packs_enabled", True))
+    incomplete_guard = bool(smart_opts.get("incomplete_download_guard", True))
+    binary_guard = bool(smart_opts.get("binary_consistency_guard", True))
+    exclude_dirs = frozenset(str(d).casefold() for d in (smart_opts.get("exclude_dirs") or ()))
+    exclude_globs = tuple(str(g).casefold() for g in (smart_opts.get("exclude_globs") or ()))
+
+    # Tier 0: Zero-mount thin_delta fast exit when clone shares master's current generation.
+    if (
+        clone_base_gen is not None
+        and clone_base_gen == int(master_state["master_gen"])
+        and lv_info.thin_id is not None
+    ):
+        master_info = nc.get_lv_info(cfg.vg, cfg.master_lv)
+        if master_info is not None and master_info.thin_id is not None:
+            changed_blocks = nc.query_thin_delta_changed_blocks(
+                cfg.vg,
+                cfg.thinpool_lv,
+                master_info.thin_id,
+                lv_info.thin_id,
+            )
+            if changed_blocks == 0:
+                logger.log(
+                    f"[AUTO-MERGE] {clone_lv}: thin_delta reports 0 changed blocks vs "
+                    f"{cfg.master_lv} (gen {clone_base_gen}); skipping mount."
+                )
+                summary_payload = {
+                    "clone": clone_lv,
+                    "merged_count": 0,
+                    "failed_count": 0,
+                    "skipped": True,
+                    "reason": "no block writes detected (thin_delta=0)",
+                    "merged_scopes": [],
+                    "skipped_scopes": [],
+                    "clone_base_gen": clone_base_gen,
+                    "master_gen_after": int(master_state["master_gen"]),
+                }
+                save_last_auto_merge(clone_lv, summary_payload, cfg.state_dir_path)
+                return {
+                    "clone": clone_lv,
+                    "merged": [],
+                    "failed": [],
+                    "report": None,
+                    "skipped": True,
+                    "reason": summary_payload["reason"],
+                    "merged_scopes": [],
+                    "skipped_scopes": [],
+                }
+
     compiled_whitelist = _compile_whitelist(entries)
     vendor_hashes = _load_vendor_hashes(cfg.state_dir_path)
     report: dict[str, Any] = {
-        "version": 1,
+        "version": 2,
         "clone": clone_lv,
         "vg": cfg.vg,
         "master_lv": cfg.master_lv,
@@ -2277,6 +3115,10 @@ def auto_merge_clone(
         "cancel_requested_at": None,
         "error": None,
         "data_percent_before": lv_info.data_percent,
+        "clone_base_gen": clone_base_gen,
+        "master_gen_before": int(master_state["master_gen"]),
+        "skipped_scopes": [],
+        "merged_scopes": [],
     }
     if lv_info.data_percent is not None and float(lv_info.data_percent) <= 0.0:
         logger.log(
@@ -2299,7 +3141,18 @@ def auto_merge_clone(
     changed_records: list[dict[str, Any]] = []
     merged: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
+    skipped_scopes: list[dict[str, Any]] = []
+    skipped_scope_keys: set[str] = set()
     did_merge = False
+
+    def _record_skipped_scope(scope_id: str, reason: str, **extra: Any) -> None:
+        if scope_id in skipped_scope_keys:
+            return
+        skipped_scope_keys.add(scope_id)
+        entry = {"scope": scope_id, "reason": reason, **extra}
+        skipped_scopes.append(entry)
+        logger.log(f"[AUTO-MERGE] {clone_lv}: skipped scope '{scope_id}' ({reason}).")
+
     try:
         with scan_run(clone_lv, cfg.state_dir_path) as token:
             def cancel_requested() -> bool:
@@ -2323,46 +3176,175 @@ def auto_merge_clone(
                         directory.mkdir(parents=True, exist_ok=True)
 
                     with MountClass(clone_cfg_mount, logger, read_only=True) as clone_root:
-                        with MountClass(scan_master_mount, logger, read_only=True) as master_ro_root:
-                            changed_records = _scan_mounted_roots(
-                                scan_cfg,
-                                clone_lv,
-                                clone_root,
-                                master_ro_root,
-                                logger,
-                                report,
-                                compiled_whitelist=compiled_whitelist,
-                                vendor_hashes=vendor_hashes,
-                                cancel_requested=cancel_requested,
-                                allow_overwrite=True,
-                            )
+                        # Tier 1: Expand container roots & apply O(1) generation gate.
+                        expanded_roots = _expand_auto_merge_roots(
+                            clone_root, entries, exclude_dirs=exclude_dirs
+                        )
+                        roots_to_scan: list[str] = []
+                        for r in expanded_roots:
+                            _gscope, core_scope, is_add_root = resolve_game_scope(f"{r}/__probe__")
+                            if first_winner_enabled and clone_base_gen is not None:
+                                eff_gen, eff_by = scope_effective_gen(master_state, core_scope, r)
+                                if eff_gen > clone_base_gen:
+                                    if additive_enabled and not is_add_root and _root_may_contain_additive_subscopes(r):
+                                        # Core is stale, but scan for disjoint additive packs (e.g. Lang_ko).
+                                        roots_to_scan.append(r)
+                                        _record_skipped_scope(
+                                            core_scope,
+                                            f"already updated on master by {eff_by or 'earlier update'} "
+                                            f"(gen {eff_gen} > clone base gen {clone_base_gen}); "
+                                            "checking additive packs only",
+                                            winner=eff_by,
+                                            master_gen=eff_gen,
+                                            clone_base_gen=clone_base_gen,
+                                        )
+                                        continue
+                                    _record_skipped_scope(
+                                        core_scope,
+                                        f"already updated on master by {eff_by or 'earlier update'} "
+                                        f"(gen {eff_gen} > clone base gen {clone_base_gen})",
+                                        winner=eff_by,
+                                        master_gen=eff_gen,
+                                        clone_base_gen=clone_base_gen,
+                                        root=r,
+                                    )
+                                    continue
+                            roots_to_scan.append(r)
+
+                        incomplete_markers: dict[str, list[str]] = {}
+                        if incomplete_guard:
+                            for gsc, reason_txt in _detect_incomplete_steam_games(clone_root).items():
+                                incomplete_markers.setdefault(gsc, []).append(reason_txt)
+
+                        if roots_to_scan:
+                            with MountClass(scan_master_mount, logger, read_only=True) as master_ro_root:
+                                changed_records = _scan_mounted_roots(
+                                    scan_cfg,
+                                    clone_lv,
+                                    clone_root,
+                                    master_ro_root,
+                                    logger,
+                                    report,
+                                    compiled_whitelist=compiled_whitelist,
+                                    vendor_hashes=vendor_hashes,
+                                    cancel_requested=cancel_requested,
+                                    allow_overwrite=True,
+                                    exclude_dirs=exclude_dirs,
+                                    exclude_globs=exclude_globs,
+                                    dedup_identical=True,
+                                    incomplete_markers=(incomplete_markers if incomplete_guard else None),
+                                    explicit_roots=roots_to_scan,
+                                )
+                        else:
+                            report["roots"] = []
 
                         changed_records.sort(key=lambda item: item["path"])
+
+                        # Group records by effective scope and apply smart guards.
+                        records_by_scope: dict[str, list[dict[str, Any]]] = {}
+                        for rec in changed_records:
+                            escope = str(rec.get("scope") or resolve_game_scope(str(rec.get("path") or ""))[1])
+                            records_by_scope.setdefault(escope, []).append(rec)
+
+                        approved_paths: list[str] = []
+                        for escope, recs in records_by_scope.items():
+                            sample_path = str(recs[0].get("path") or "")
+                            gscope = str(recs[0].get("game_scope") or resolve_game_scope(sample_path)[0])
+                            is_additive = bool(recs[0].get("additive", False))
+                            eligible_recs = [r for r in recs if r.get("status") == "eligible"]
+                            if not eligible_recs:
+                                continue
+
+                            # Guard 1: Generation gate (core and per-pack additive scopes).
+                            if first_winner_enabled:
+                                eff_gen, eff_by = scope_effective_gen(master_state, escope, sample_path)
+                                if clone_base_gen is not None and eff_gen > clone_base_gen:
+                                    _record_skipped_scope(
+                                        escope,
+                                        f"already updated on master by {eff_by or 'earlier update'} "
+                                        f"(gen {eff_gen} > clone base gen {clone_base_gen})",
+                                        winner=eff_by,
+                                        master_gen=eff_gen,
+                                        clone_base_gen=clone_base_gen,
+                                        additive=is_additive,
+                                    )
+                                    for r in eligible_recs:
+                                        r["status"] = "skipped"
+                                        r["reason"] = f"scope {escope} already merged on master by {eff_by or 'earlier update'}"
+                                    continue
+                                if clone_base_gen is None and eff_gen > 0:
+                                    # No recorded lineage yet: avoid rolling back if all files are
+                                    # strictly older than master's recorded update timestamp.
+                                    sc_meta = (master_state.get("scopes") or {}).get(escope) or {}
+                                    last_ts = sc_meta.get("last_updated_at")
+                                    if isinstance(last_ts, (int, float)) and all(
+                                        (int(r.get("mtime_ns") or 0) / 1e9) < float(last_ts)
+                                        for r in eligible_recs
+                                    ):
+                                        _record_skipped_scope(
+                                            escope,
+                                            f"older than master update by {eff_by or 'earlier update'}",
+                                            winner=eff_by,
+                                            master_gen=eff_gen,
+                                        )
+                                        for r in eligible_recs:
+                                            r["status"] = "skipped"
+                                            r["reason"] = f"older than master update ({escope})"
+                                        continue
+
+                            # Guard 2: Incomplete download markers inside this game scope.
+                            if incomplete_guard and gscope in incomplete_markers:
+                                detail = "; ".join(incomplete_markers[gscope][:3])
+                                _record_skipped_scope(
+                                    escope,
+                                    f"incomplete download detected ({detail})",
+                                    incomplete=True,
+                                )
+                                for r in eligible_recs:
+                                    r["status"] = "skipped"
+                                    r["reason"] = f"incomplete download in {gscope}: {detail}"
+                                continue
+
+                            # Guard 3: Blocked binary (.exe/.dll) alongside data files.
+                            if binary_guard:
+                                binary_blockers = [r for r in recs if _is_binary_consistency_blocker(r)]
+                                if binary_blockers:
+                                    sample_bin = str(binary_blockers[0].get("path") or "")
+                                    _record_skipped_scope(
+                                        escope,
+                                        f"binary update detected ({sample_bin}) alongside data changes; "
+                                        "run server updater or review manually",
+                                        binary_update=True,
+                                    )
+                                    for r in eligible_recs:
+                                        r["status"] = "skipped"
+                                        r["reason"] = f"deferred: binary file {sample_bin} also changed in {escope}"
+                                    continue
+
+                            for r in eligible_recs:
+                                if r.get("path"):
+                                    approved_paths.append(str(r["path"]))
+
                         report["files"] = changed_records
+                        report["skipped_scopes"] = skipped_scopes
                         report["scanned_at"] = _now()
                         after_info = nc.get_lv_info(cfg.vg, clone_lv)
                         report["data_percent_after"] = (
                             after_info.data_percent if after_info else None
                         )
-                        eligible_count = sum(
-                            1 for item in changed_records if item["status"] == "eligible"
-                        )
-                        blocked_count = len(changed_records) - eligible_count
+                        eligible_count = len(approved_paths)
+                        blocked_count = sum(1 for item in changed_records if item["status"] == "blocked")
+                        skipped_count = sum(1 for item in changed_records if item["status"] == "skipped")
                         logger.log(
                             f"[SCAN] {clone_lv}: {len(changed_records)} changed file(s), "
-                            f"{eligible_count} mergeable, {blocked_count} blocked"
+                            f"{eligible_count} mergeable, {blocked_count} blocked, {skipped_count} skipped"
                             + (" (scan stopped early)." if report["cancelled"] else ".")
                         )
 
-                        eligible_paths = [
-                            str(item.get("path"))
-                            for item in changed_records
-                            if item.get("status") == "eligible" and item.get("path")
-                        ]
-                        if not report.get("cancelled") and eligible_paths:
+                        if not report.get("cancelled") and approved_paths:
                             did_merge = True
                             save_report(clone_lv, report, cfg.state_dir_path)
-                            chosen = _expand_selection(report, eligible_paths)
+                            chosen = _expand_selection(report, approved_paths)
                             logger.log(
                                 f"[AUTO-MERGE] {clone_lv}: merging {len(chosen)} whitelisted change(s)."
                             )
@@ -2396,24 +3378,82 @@ def auto_merge_clone(
             "auto-merge scan was stopped; holding the clone for review"
         )
 
+    merged_scopes: list[str] = []
+    master_gen_after = int(master_state["master_gen"])
+    if merged:
+        new_master_state = bump_master_for_paths(
+            cfg.state_dir_path,
+            updated_by=clone_lv,
+            paths=[str(m["path"]) for m in merged],
+            sizes={str(m["path"]): int(m.get("size") or 0) for m in merged},
+        )
+        master_gen_after = int(new_master_state["master_gen"])
+        merged_scopes = sorted(
+            {resolve_game_scope(str(m["path"]))[1] for m in merged}
+        )
+        report["merged_scopes"] = merged_scopes
+        report["master_gen_after"] = master_gen_after
+        logger.log(
+            f"[AUTO-MERGE] {clone_lv}: advanced master generation to gen {master_gen_after} "
+            f"for scope(s): {', '.join(merged_scopes)}."
+        )
+
     if not did_merge:
+        reason = (
+            f"skipped {len(skipped_scopes)} scope(s) ({skipped_scopes[0]['reason']})"
+            if skipped_scopes
+            else "no eligible whitelist changes"
+        )
+        report["master_gen_after"] = master_gen_after
         save_report(clone_lv, report, cfg.state_dir_path)
+        save_last_auto_merge(
+            clone_lv,
+            {
+                "clone": clone_lv,
+                "merged_count": 0,
+                "failed_count": 0,
+                "skipped": True,
+                "reason": reason,
+                "merged_scopes": [],
+                "skipped_scopes": skipped_scopes,
+                "clone_base_gen": clone_base_gen,
+                "master_gen_after": master_gen_after,
+            },
+            cfg.state_dir_path,
+        )
         if protection_enabled(clone_lv, cfg.state_dir_path):
             extend_hold(clone_lv, cfg.hold_seconds, base=cfg.state_dir_path)
-        logger.log(
-            f"[AUTO-MERGE] {clone_lv}: no eligible whitelist changes to merge."
-        )
+        logger.log(f"[AUTO-MERGE] {clone_lv}: {reason}.")
         return {
             "clone": clone_lv,
             "merged": [],
             "failed": [],
             "report": report,
             "skipped": True,
-            "reason": "no eligible whitelist changes",
+            "reason": reason,
+            "merged_scopes": [],
+            "skipped_scopes": skipped_scopes,
         }
 
     result = _finalize_merge_report(cfg, clone_lv, report, merged, failed, logger)
+    save_last_auto_merge(
+        clone_lv,
+        {
+            "clone": clone_lv,
+            "merged_count": len(merged),
+            "failed_count": len(failed),
+            "skipped": False,
+            "reason": "",
+            "merged_scopes": merged_scopes,
+            "skipped_scopes": skipped_scopes,
+            "clone_base_gen": clone_base_gen,
+            "master_gen_after": master_gen_after,
+        },
+        cfg.state_dir_path,
+    )
     result["skipped"] = False
+    result["merged_scopes"] = merged_scopes
+    result["skipped_scopes"] = skipped_scopes
     return result
 
 
@@ -2575,6 +3615,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     p_clear = sub.add_parser("clear-hold", help="Clear the review hold")
     p_clear.add_argument("--clone", required=True)
+
+    sub.add_parser("master-state", help="Print master generation and per-scope watermarks as JSON")
     return parser
 
 
@@ -2583,6 +3625,17 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     cfg = _build_config(args)
 
+    if args.command == "master-state":
+        print(
+            json.dumps(
+                {
+                    "ok": True,
+                    "master_state": get_master_state(cfg.state_dir_path),
+                },
+                indent=2,
+            )
+        )
+        return 0
     if args.command == "state":
         print(
             json.dumps(

@@ -904,6 +904,20 @@ def mount_target(
             _atomic_write_json(state_path, state)
             _prepare_mount_dir(mount_dir)
             _mount_ntfs(cfg, device, mount_dir, logger)
+            if not cfg.read_only:
+                try:
+                    import win_redirects as wr
+
+                    wr.swap_in_mounted(
+                        mount_dir,
+                        base=getattr(cfg, "clone_state_dir", None),
+                        run_as_user=cfg.run_as_user,
+                        logger=logger,
+                        write_manifest=(kind == MASTER_TARGET),
+                        track_host_sentinel=(kind == MASTER_TARGET),
+                    )
+                except Exception as exc:
+                    logger.log(f"[MAINT] Windows link swap skipped/failed: {exc}")
             state["phase"] = "mounted"
             state["mounted_at"] = time.time()
             _atomic_write_json(state_path, state)
@@ -967,6 +981,19 @@ def _teardown_state(
     read_only = bool(state.get("read_only", cfg.read_only))
     mapped_dev = str(state.get("device") or "") or None
 
+    if not read_only and nc.is_mountpoint(mount_dir):
+        try:
+            import win_redirects as wr
+
+            wr.restore_out_mounted(
+                mount_dir,
+                base=getattr(cfg, "clone_state_dir", None),
+                logger=logger,
+                track_host_sentinel=(str(state.get("kind") or "") == MASTER_TARGET),
+            )
+        except Exception as exc:
+            logger.log(f"[MAINT] Windows link restore warning before unmount: {exc}")
+
     _umount(cfg, mount_dir, read_only, logger, device=mapped_dev)
     _detach_mapped_device(cfg, f"/dev/{cfg.vg}/{lv}", state, logger)
 
@@ -980,6 +1007,17 @@ def _teardown_state(
 
     if restore_exports:
         _restore_exports(state, logger)
+    if not read_only and str(state.get("kind") or "") == MASTER_TARGET:
+        try:
+            import merge_clone_changes as mcc
+
+            mcc.bump_master_generation(
+                getattr(cfg, "clone_state_dir", None),
+                updated_by="maintenance_mount",
+                global_mutation=True,
+            )
+        except Exception as exc:
+            logger.log(f"[MAINT] Could not bump master gen after RW maintenance unmount: {exc}")
     _state_path(target, cfg).unlink(missing_ok=True)
     suffix = " without restoring exports" if not restore_exports else ""
     logger.log(f"[MAINT] Maintenance mount for {cfg.vg}/{lv} is fully released{suffix}.")

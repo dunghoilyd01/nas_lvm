@@ -1,0 +1,438 @@
+#!/bin/sh
+# Linux client iSCSI mount + Windows mklink/J <-> Linux symlink swapper + AGL HoYo bind-mounter.
+#
+# Based on the Anime Games Launcher OpenRC setup for pc1 (/media/nas_games):
+#   1. Connects iSCSI target (192.168.1.200:3260) and mounts /media/nas_games.
+#   2. Reads /media/nas_games/.nas_redirects.json (with built-in defaults) and
+#      rename-stashes each Windows mklink/J junction into .nas_winlinks_client/<id>,
+#      placing a Linux symlink to $LOCAL_DATA_ROOT/<id> on this PC's local SSD so
+#      per-PC game configs and GPU shader caches stay local and persistent.
+#   3. Auto-discovers installed Anime Games Launcher HoYo directories and bind-mounts
+#      each NAS HoYo game folder onto global_game_files so bwrap sees it read-write.
+#   4. On `--unmount` (called by /etc/init.d/nas-games stop): unmounts AGL bind mounts,
+#      removes the temporary Linux symlinks, moves the exact original Windows junctions
+#      back into place, unmounts /media/nas_games, and logs out iSCSI cleanly so the
+#      NAS disconnect watcher can run Smart Auto-Merge.
+#
+# Usage:
+#   nas-games-mount            # mount + swap links + bind AGL HoYo games
+#   nas-games-mount --unmount  # unbind AGL + restore Windows links + umount + iSCSI logout
+#   nas-games-mount --status   # print current mount, swapped links, and AGL bind mounts
+set -u
+
+NAS="${NAS:-192.168.1.200}"
+PORTAL="${PORTAL:-$NAS:3260}"
+TARGET="${TARGET:-iqn.2026-01.lan.nas:game-pc1}"
+DEV="${DEV:-/dev/disk/by-path/ip-$PORTAL-iscsi-$TARGET-lun-0-part1}"
+MNT="${MNT:-/media/nas_games}"
+CLIENT_USER="${CLIENT_USER:-huynguyen}"
+CLIENT_HOME="${CLIENT_HOME:-/home/$CLIENT_USER}"
+OWNER="${OWNER:-1000:1000}"
+AGL_PERSIST="${AGL_PERSIST:-$CLIENT_HOME/.local/share/anime-games-launcher/packages/persistent}"
+LOCAL_DATA_ROOT="${LOCAL_DATA_ROOT:-$CLIENT_HOME/.local/share/nas-game-data}"
+STASH_DIR_NAME=".nas_winlinks_client"
+
+log() {
+    if command -v logger >/dev/null 2>&1; then
+        logger -t nas-games "$*"
+    fi
+    printf '[nas-games] %s\n' "$*" >&2
+}
+
+swap_win_links() {
+    python3 - "$MNT" "$LOCAL_DATA_ROOT" "$OWNER" "$STASH_DIR_NAME" <<'PYEOF'
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import sys
+import time
+
+mnt = Path(sys.argv[1])
+local_root = Path(sys.argv[2])
+owner_spec = sys.argv[3]
+stash_name = sys.argv[4]
+
+uid = gid = -1
+if ":" in owner_spec:
+    try:
+        u_s, g_s = owner_spec.split(":", 1)
+        uid, gid = int(u_s), int(g_s)
+    except ValueError:
+        uid = gid = -1
+
+DEFAULT_REDIRECTS = [
+    {
+        "id": "wuwa_config",
+        "kind": "config",
+        "master_rel_path": "SteamLibrary/steamapps/common/Wuthering Waves/Client/Saved/Config",
+        "seed_defaults": True,
+    },
+    {
+        "id": "wuwa_pso",
+        "kind": "shader_cache",
+        "master_rel_path": "SteamLibrary/steamapps/common/Wuthering Waves/Client/Saved/PSO",
+        "seed_defaults": False,
+    },
+    {
+        "id": "wuwa_localstorage",
+        "kind": "config",
+        "master_rel_path": "SteamLibrary/steamapps/common/Wuthering Waves/Client/Saved/LocalStorage",
+        "seed_defaults": False,
+    },
+    {
+        "id": "steam_shadercache",
+        "kind": "shader_cache",
+        "master_rel_path": "SteamLibrary/steamapps/shadercache",
+        "seed_defaults": False,
+    },
+]
+
+def chown_best_effort(path: Path, *, follow: bool = True) -> None:
+    if os.geteuid() != 0 or uid < 0 or gid < 0:
+        return
+    try:
+        if follow:
+            os.chown(path, uid, gid)
+        else:
+            os.lchown(path, uid, gid)
+    except OSError:
+        pass
+
+def resolve_ci(base: Path, rel: str) -> Path:
+    direct = base / rel
+    if os.path.lexists(direct):
+        return direct
+    cur = base
+    parts = [p for p in rel.split("/") if p]
+    for idx, part in enumerate(parts):
+        cand = cur / part
+        if os.path.lexists(cand):
+            cur = cand
+            continue
+        matched = None
+        if cur.is_dir() and not cur.is_symlink():
+            want = part.casefold()
+            try:
+                for ent in os.scandir(cur):
+                    if ent.name.casefold() == want:
+                        matched = Path(ent.path)
+                        break
+            except OSError:
+                pass
+        if matched is None:
+            return cur.joinpath(*parts[idx:])
+        cur = matched
+    return cur
+
+def load_redirects() -> list[dict]:
+    manifest = mnt / ".nas_redirects.json"
+    if manifest.is_file():
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict) and isinstance(data.get("redirects"), list):
+                return [r for r in data["redirects"] if isinstance(r, dict)]
+        except (OSError, ValueError):
+            pass
+    return list(DEFAULT_REDIRECTS)
+
+def seed_if_empty(entry_id: str, target_dir: Path) -> None:
+    def_dir = mnt / ".nas_defaults" / entry_id
+    if not def_dir.is_dir():
+        return
+    try:
+        if any(target_dir.iterdir()):
+            return
+    except OSError:
+        return
+    for root_s, dirs, files in os.walk(def_dir):
+        rel = Path(root_s).relative_to(def_dir)
+        dst_sub = target_dir / rel
+        dst_sub.mkdir(parents=True, exist_ok=True)
+        chown_best_effort(dst_sub)
+        for fname in files:
+            src_f = Path(root_s) / fname
+            dst_f = dst_sub / fname
+            if src_f.is_symlink() or not src_f.is_file():
+                continue
+            try:
+                shutil.copy2(src_f, dst_f)
+                chown_best_effort(dst_f)
+            except OSError:
+                pass
+
+stash_dir = mnt / stash_name
+state_file = stash_dir / "state.json"
+existing_state = {}
+if state_file.is_file():
+    try:
+        parsed = json.loads(state_file.read_text(encoding="utf-8"))
+        if isinstance(parsed, dict) and isinstance(parsed.get("entries"), dict):
+            existing_state = parsed["entries"]
+    except (OSError, ValueError):
+        existing_state = {}
+
+local_root.mkdir(parents=True, exist_ok=True)
+chown_best_effort(local_root)
+
+redirects = load_redirects()
+redirects.sort(key=lambda r: len(str(r.get("master_rel_path", "")).split("/")))
+
+for entry in redirects:
+    entry_id = str(entry.get("id") or "").strip()
+    rel_path = str(entry.get("master_rel_path") or "").strip().strip("/")
+    if not entry_id or not rel_path or ".." in rel_path.split("/"):
+        continue
+    local_dir = local_root / entry_id
+    local_dir.mkdir(parents=True, exist_ok=True)
+    chown_best_effort(local_dir)
+    if entry.get("seed_defaults"):
+        seed_if_empty(entry_id, local_dir)
+
+    link_path = resolve_ci(mnt, rel_path)
+    if not os.path.lexists(link_path) or not os.path.islink(link_path):
+        continue
+    try:
+        cur_target = os.readlink(link_path)
+    except OSError:
+        continue
+    if cur_target == str(local_dir):
+        continue
+
+    actual_rel = str(link_path.relative_to(mnt).as_posix())
+    stash_dir.mkdir(parents=True, exist_ok=True)
+    stash_path = stash_dir / entry_id
+    if os.path.lexists(stash_path):
+        continue
+
+    existing_state[entry_id] = {
+        "id": entry_id,
+        "master_rel_path": actual_rel,
+        "local_target": str(local_dir),
+        "original_readlink": cur_target,
+        "swapped_at": time.time(),
+    }
+    tmp_state = stash_dir / ".state.json.tmp"
+    tmp_state.write_text(json.dumps({"version": 1, "entries": existing_state}, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_state, state_file)
+
+    os.rename(link_path, stash_path)
+    os.symlink(str(local_dir), link_path)
+    chown_best_effort(link_path, follow=False)
+    print(f"[nas-games] swapped {actual_rel} -> {local_dir}", file=sys.stderr)
+PYEOF
+}
+
+restore_win_links() {
+    python3 - "$MNT" "$STASH_DIR_NAME" <<'PYEOF'
+import json
+import os
+from pathlib import Path
+import shutil
+import sys
+
+mnt = Path(sys.argv[1])
+stash_name = sys.argv[2]
+stash_dir = mnt / stash_name
+state_file = stash_dir / "state.json"
+
+if not state_file.is_file():
+    sys.exit(0)
+
+try:
+    state = json.loads(state_file.read_text(encoding="utf-8"))
+except (OSError, ValueError):
+    sys.exit(0)
+
+entries = state.get("entries") if isinstance(state, dict) else None
+if not isinstance(entries, dict):
+    sys.exit(0)
+
+ordered = sorted(
+    entries.values(),
+    key=lambda e: len(str(e.get("master_rel_path", "")).split("/")),
+    reverse=True,
+)
+remaining = {}
+
+for rec in ordered:
+    entry_id = str(rec.get("id") or "")
+    rel_path = str(rec.get("master_rel_path") or "")
+    local_target = str(rec.get("local_target") or "")
+    if not entry_id or not rel_path:
+        continue
+    link_path = mnt / rel_path
+    stash_path = stash_dir / entry_id
+    try:
+        if os.path.islink(link_path):
+            cur = os.readlink(link_path)
+            if os.path.lexists(stash_path) or cur == local_target:
+                os.unlink(link_path)
+        elif os.path.lexists(link_path) and os.path.lexists(stash_path):
+            if link_path.is_dir():
+                shutil.rmtree(link_path)
+            else:
+                link_path.unlink()
+
+        if os.path.lexists(stash_path):
+            if link_path.parent.is_dir():
+                os.rename(stash_path, link_path)
+                print(f"[nas-games] restored Windows link {rel_path}", file=sys.stderr)
+            else:
+                if os.path.islink(stash_path) or stash_path.is_file():
+                    stash_path.unlink(missing_ok=True)
+                else:
+                    shutil.rmtree(stash_path, ignore_errors=True)
+    except Exception as exc:
+        print(f"[nas-games] WARN failed to restore {rel_path}: {exc}", file=sys.stderr)
+        remaining[entry_id] = rec
+
+if remaining:
+    state_file.write_text(json.dumps({"version": 1, "entries": remaining}, indent=2) + "\n", encoding="utf-8")
+else:
+    state_file.unlink(missing_ok=True)
+    try:
+        if stash_dir.is_dir() and not any(stash_dir.iterdir()):
+            stash_dir.rmdir()
+    except OSError:
+        pass
+PYEOF
+}
+
+bind_one() {
+    nas_dir="$1"
+    agl_name="$2"
+    subdir="${3:-global_game_files}"
+    src="$MNT/hoyo/$nas_dir"
+    [ -d "$src" ] || return 0
+
+    for game_dir in "$AGL_PERSIST"/*-"$agl_name"; do
+        [ -d "$game_dir" ] || continue
+        dst="$game_dir/$subdir"
+        mountpoint -q "$dst" && continue
+        if [ -L "$dst" ]; then
+            log "skipping symlink $dst (remove it to use bind mount)"
+            continue
+        fi
+        if [ -d "$dst" ] && [ -n "$(ls -A "$dst" 2>/dev/null)" ]; then
+            log "skipping non-empty dir $dst"
+            continue
+        fi
+        if [ ! -e "$dst" ]; then
+            mkdir -p "$dst" && chown "$OWNER" "$dst"
+        fi
+        mount --bind "$src" "$dst" || log "bind mount failed: $dst"
+    done
+}
+
+bind_games() {
+    #         NAS folder (/media/nas_games/hoyo/...)  AGL game name        AGL subfolder
+    bind_one "Star Rail Games"        "honkai_star_rail"  "global_game_files"
+    bind_one "Genshin Impact game"    "genshin_impact"    "global_game_files"
+    bind_one "ZenlessZoneZero Game"   "zenless_zone_zero" "global_game_files"
+    bind_one "Petit Planet Game"      "petit_planet"      "global_game_files"
+    bind_one "Honkai Impact 3rd game" "honkai_impact_3rd" "global_game_files"
+    # CN editions (uncomment if needed):
+    # bind_one "Star Rail Game"         "honkai_star_rail"  "china_game_files"
+    # bind_one "Genshin Impact Game"    "genshin_impact"    "china_game_files"
+}
+
+unbind_games() {
+    for d in "$AGL_PERSIST"/*/*_game_files; do
+        [ -d "$d" ] && mountpoint -q "$d" && umount "$d"
+    done
+}
+
+do_mount() {
+    if mountpoint -q "$MNT"; then
+        swap_win_links || log "win link swap failed"
+        bind_games
+        exit 0
+    fi
+
+    # Wait for NAS (max 120s)
+    n=0
+    until ping -c1 -W1 "$NAS" >/dev/null 2>&1; do
+        n=$((n + 1))
+        [ "$n" -ge 120 ] && { log "NAS unreachable"; exit 1; }
+        sleep 1
+    done
+
+    # Login (rc 15 = session already exists)
+    timeout 60 iscsiadm -m node -T "$TARGET" -p "$PORTAL" --login >/dev/null 2>&1
+    rc=$?
+    [ "$rc" -eq 0 ] || [ "$rc" -eq 15 ] || { log "login failed ($rc)"; exit 1; }
+
+    # Wait for the partition node (max 30s)
+    n=0
+    until [ -b "$DEV" ]; do
+        n=$((n + 1))
+        [ "$n" -ge 30 ] && { log "device node timeout"; exit 1; }
+        sleep 1
+    done
+    udevadm settle -t 10
+
+    if timeout 60 mount "$MNT"; then
+        swap_win_links || log "win link swap failed"
+        bind_games
+    else
+        log "mount failed"
+        exit 1
+    fi
+}
+
+do_unmount() {
+    unbind_games
+    if mountpoint -q "$MNT"; then
+        restore_win_links || log "win link restore warning"
+        sync -f "$MNT" 2>/dev/null || sync
+        umount "$MNT" || log "umount $MNT failed"
+    fi
+    iscsiadm -m node -T "$TARGET" -p "$PORTAL" --logout >/dev/null 2>&1 || true
+}
+
+do_status() {
+    if mountpoint -q "$MNT"; then
+        printf 'Mount:         MOUNTED (%s)\n' "$MNT"
+        if [ -f "$MNT/$STASH_DIR_NAME/state.json" ]; then
+            printf 'Swapped links:\n'
+            cat "$MNT/$STASH_DIR_NAME/state.json"
+        else
+            printf 'Swapped links: none\n'
+        fi
+    else
+        printf 'Mount:         NOT MOUNTED (%s)\n' "$MNT"
+    fi
+    printf 'AGL binds:\n'
+    found=0
+    for d in "$AGL_PERSIST"/*/*_game_files; do
+        if [ -d "$d" ] && mountpoint -q "$d"; then
+            printf '  %s\n' "$d"
+            found=1
+        fi
+    done
+    [ "$found" -eq 0 ] && printf '  (none)\n'
+}
+
+case "${1:-mount}" in
+    --unmount|unmount|stop)
+        do_unmount
+        ;;
+    --status|status)
+        do_status
+        ;;
+    --swap-only)
+        swap_win_links
+        ;;
+    --restore-only)
+        restore_win_links
+        ;;
+    --mount|mount|start|"")
+        do_mount
+        ;;
+    *)
+        printf 'Usage: %s [mount|--unmount|--status|--swap-only|--restore-only]\n' "$0" >&2
+        exit 2
+        ;;
+esac

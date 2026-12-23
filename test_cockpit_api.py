@@ -972,6 +972,44 @@ class TestCockpitApi(unittest.TestCase):
         self.assertEqual(
             payload["clone_changes"]["whitelist"]["entries"], ["Data/Mods", "hoyo"]
         )
+        self.assertIn("master_state", payload["clone_changes"])
+        self.assertIn("win_redirects", payload["clone_changes"])
+
+        # Smart auto-merge master-state & Windows redirect API endpoints.
+        rc, ms_payload = self._run_cli(["clone-master-state"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(ms_payload["master_state"]["master_gen"], 0)
+
+        rc, wr_payload = self._run_cli(["win-redirects"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(wr_payload["redirects"]["source"], "default")
+
+        custom_redirects = json.dumps(
+            [
+                {
+                    "id": "wuwa_pso",
+                    "kind": "shader_cache",
+                    "master_rel_path": "SteamLibrary/steamapps/common/Wuthering Waves/Client/Saved/PSO",
+                    "windows_target": r"C:\GameData\WuWa\PSO",
+                    "seed_defaults": False,
+                }
+            ]
+        )
+        with patch.object(api.sys, "stdin", io.StringIO(custom_redirects)):
+            rc, set_wr = self._run_cli(["set-win-redirects", "--entries-stdin"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(set_wr["redirects"]["source"], "custom")
+        self.assertEqual(len(set_wr["redirects"]["entries"]), 1)
+
+        rc, scripts_payload = self._run_cli(["win-redirect-scripts", "--drive", "D:"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(scripts_payload["drive"], "D:")
+        self.assertIn("mklink /J", scripts_payload["master_setup_ps1"])
+        self.assertIn(".nas_redirects.json", scripts_payload["client_bootstrap_ps1"])
+
+        rc, reset_wr = self._run_cli(["set-win-redirects", "--reset"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(reset_wr["redirects"]["source"], "default")
 
     def test_logs_and_journal_security_and_behavior(self) -> None:
         log1 = self.log_dir / "update-2026-12-09-040000.log"

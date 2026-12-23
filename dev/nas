@@ -36,6 +36,7 @@ DEFAULT_TEST_MODULES=(
   test_watch_clones
   test_merge_clone_changes
   test_maintenance_mount
+  test_win_redirects
   steamcmd.test_update_steam_library
   steamcmd.test_steam_store
   hoyo_sophon.test_hoyo_nas_updater

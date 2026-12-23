@@ -181,6 +181,13 @@
             "clone-whitelist-list", "clone-whitelist-source", "clone-whitelist-input",
             "btn-clone-whitelist-add", "btn-clone-whitelist-save",
             "btn-clone-whitelist-reset", "clone-whitelist-msg",
+            "clone-master-gen-pill", "clone-master-scopes-list",
+            "win-redirects-source", "win-redirects-swapped-warn", "win-redirects-list",
+            "win-redirect-id", "win-redirect-kind", "win-redirect-master-path",
+            "win-redirect-win-target", "win-redirect-seed-defaults",
+            "btn-win-redirect-add", "btn-win-redirects-save", "btn-win-redirects-reset",
+            "win-redirect-drive", "btn-win-script-master", "btn-win-script-client",
+            "win-redirects-msg", "win-redirect-script-preview",
             "steam-master-badge", "steam-iscsi-badge", "steam-toggle-master-expose",
             "steam-last-scanned", "steam-refresh-clones",
             "btn-steam-scan", "btn-steam-update-all", "steam-status-notice",
@@ -1697,6 +1704,238 @@
         return state.cloneChangesSelected[clone];
     }
 
+    function renderCloneMasterState(masterState) {
+        const pill = dom["clone-master-gen-pill"];
+        const list = dom["clone-master-scopes-list"];
+        const gen = masterState && Number.isFinite(Number(masterState.master_gen))
+            ? Number(masterState.master_gen)
+            : 0;
+        if (pill) {
+            pill.textContent = `master gen ${gen}`;
+            pill.className = `pill ${gen > 0 ? "pill-info" : "pill-neutral"}`;
+        }
+        if (!list) {
+            return;
+        }
+        const scopes = (masterState && masterState.scopes) || {};
+        const keys = Object.keys(scopes).sort((a, b) => {
+            const ga = Number(scopes[a].last_gen || 0);
+            const gb = Number(scopes[b].last_gen || 0);
+            return gb - ga || a.localeCompare(b);
+        });
+        if (!keys.length) {
+            list.replaceChildren();
+            return;
+        }
+        const chips = keys.slice(0, 12).map((key) => {
+            const s = scopes[key] || {};
+            const chip = document.createElement("span");
+            chip.className = "pill pill-neutral clone-scope-chip";
+            const by = s.last_updated_by ? ` by ${s.last_updated_by}` : "";
+            chip.textContent = `${key} · gen ${s.last_gen || 0}${by}`;
+            chip.title = s.last_updated_at_iso
+                ? `Updated ${s.last_updated_at_iso} (${s.files || 0} file(s), ${H.formatBytes(s.bytes || 0)})`
+                : key;
+            return chip;
+        });
+        list.replaceChildren(...chips);
+    }
+
+    function setWinRedirectsMessage(message, kind) {
+        const el = dom["win-redirects-msg"];
+        if (!el) {
+            return;
+        }
+        el.textContent = message || "";
+        el.className =
+            kind === "error"
+                ? "validation-msg is-error"
+                : kind === "ok"
+                  ? "validation-msg is-ok"
+                  : "helper-text";
+    }
+
+    function renderWinRedirectsList() {
+        const list = dom["win-redirects-list"];
+        if (!list) {
+            return;
+        }
+        const canEdit = hasAdminAccess();
+        const entries = state.winRedirectsDraft || [];
+        const rows = entries.map((entry) => {
+            const row = document.createElement("div");
+            row.className = "clone-whitelist-entry win-redirect-entry";
+            const info = document.createElement("div");
+            info.className = "win-redirect-entry-info";
+            const badge = createPill(
+                entry.kind === "shader_cache" ? "shader" : "config",
+                entry.kind === "shader_cache" ? "warn" : "info"
+            );
+            const idEl = document.createElement("strong");
+            idEl.textContent = entry.id || "";
+            const pathCode = document.createElement("code");
+            pathCode.textContent = `${entry.master_rel_path || ""}  ->  ${entry.windows_target || ""}`;
+            pathCode.title = pathCode.textContent;
+            info.append(badge, idEl, pathCode);
+            if (entry.seed_defaults) {
+                info.appendChild(createPill("seed defaults", "neutral"));
+            }
+            const remove = document.createElement("button");
+            remove.type = "button";
+            remove.className = "btn btn-sm btn-ghost";
+            remove.textContent = "Remove";
+            remove.disabled = !canEdit;
+            remove.addEventListener("click", () => {
+                state.winRedirectsDraft = entries.filter((item) => item.id !== entry.id);
+                renderWinRedirectsList();
+            });
+            row.append(info, remove);
+            return row;
+        });
+        if (!entries.length) {
+            const empty = document.createElement("p");
+            empty.className = "muted";
+            empty.textContent = "No Windows redirects configured.";
+            rows.push(empty);
+        }
+        list.replaceChildren(...rows);
+
+        const src = dom["win-redirects-source"];
+        if (src) {
+            const custom = state.winRedirectsSource === "custom";
+            src.textContent = custom ? "custom" : "defaults";
+            src.className = `pill ${custom ? "pill-info" : "pill-neutral"}`;
+        }
+        const warn = dom["win-redirects-swapped-warn"];
+        if (warn) {
+            warn.hidden = !state.winRedirectsSwapped;
+        }
+        for (const id of [
+            "win-redirect-id",
+            "win-redirect-kind",
+            "win-redirect-master-path",
+            "win-redirect-win-target",
+            "win-redirect-seed-defaults",
+            "btn-win-redirect-add",
+            "btn-win-redirects-save",
+            "btn-win-redirects-reset",
+        ]) {
+            if (dom[id]) {
+                dom[id].disabled = !canEdit;
+            }
+        }
+    }
+
+    function syncWinRedirects(serverRedirects) {
+        if (!serverRedirects) {
+            return;
+        }
+        const stamp = serverRedirects.updated_at || null;
+        state.winRedirectsSwapped = Boolean(serverRedirects.swapped);
+        if (!state.winRedirectsLoaded || stamp !== state.winRedirectsStamp) {
+            state.winRedirectsDraft = Array.isArray(serverRedirects.entries)
+                ? serverRedirects.entries.map((e) => ({ ...e }))
+                : [];
+            state.winRedirectsStamp = stamp;
+            state.winRedirectsSource = serverRedirects.source || "default";
+            state.winRedirectsLoaded = true;
+        }
+        renderWinRedirectsList();
+    }
+
+    function addWinRedirectEntry() {
+        const idVal = String((dom["win-redirect-id"] && dom["win-redirect-id"].value) || "").trim();
+        const kindVal = String((dom["win-redirect-kind"] && dom["win-redirect-kind"].value) || "config");
+        const masterVal = String(
+            (dom["win-redirect-master-path"] && dom["win-redirect-master-path"].value) || ""
+        ).trim();
+        const winVal = String(
+            (dom["win-redirect-win-target"] && dom["win-redirect-win-target"].value) || ""
+        ).trim();
+        const seedVal = Boolean(dom["win-redirect-seed-defaults"] && dom["win-redirect-seed-defaults"].checked);
+        if (!idVal || !masterVal || !winVal) {
+            setWinRedirectsMessage("Fill in ID, Master path, and Windows target first.", "error");
+            return;
+        }
+        const cur = (state.winRedirectsDraft || []).filter(
+            (item) => String(item.id || "").toLowerCase() !== idVal.toLowerCase()
+        );
+        cur.push({
+            id: idVal,
+            kind: kindVal,
+            master_rel_path: masterVal,
+            windows_target: winVal,
+            seed_defaults: seedVal,
+            enabled: true,
+        });
+        state.winRedirectsDraft = cur;
+        if (dom["win-redirect-id"]) dom["win-redirect-id"].value = "";
+        if (dom["win-redirect-master-path"]) dom["win-redirect-master-path"].value = "";
+        if (dom["win-redirect-win-target"]) dom["win-redirect-win-target"].value = "";
+        setWinRedirectsMessage("Added to draft — click Save Redirects to apply.", "");
+        renderWinRedirectsList();
+    }
+
+    async function saveWinRedirects() {
+        try {
+            const payload = await runApi(["set-win-redirects", "--entries-stdin"], {
+                requireAdmin: true,
+                stdin: JSON.stringify(state.winRedirectsDraft || []),
+            });
+            state.winRedirectsLoaded = false;
+            syncWinRedirects(payload.redirects);
+            setWinRedirectsMessage(payload.message || "Redirects saved.", "ok");
+            showToast(payload.message || "Redirects saved.", "ok");
+        } catch (err) {
+            setWinRedirectsMessage(`Save failed: ${H.formatCockpitError(err)}`, "error");
+        }
+    }
+
+    async function resetWinRedirects() {
+        try {
+            const payload = await runApi(["set-win-redirects", "--reset"], { requireAdmin: true });
+            state.winRedirectsLoaded = false;
+            syncWinRedirects(payload.redirects);
+            setWinRedirectsMessage(payload.message || "Redirects reset.", "ok");
+            showToast(payload.message || "Redirects reset.", "ok");
+        } catch (err) {
+            setWinRedirectsMessage(`Reset failed: ${H.formatCockpitError(err)}`, "error");
+        }
+    }
+
+    async function loadWinRedirectScript(which) {
+        const drive = String((dom["win-redirect-drive"] && dom["win-redirect-drive"].value) || "E:").trim() || "E:";
+        try {
+            const payload = await runApi(["win-redirect-scripts", "--drive", drive]);
+            const text =
+                which === "master"
+                    ? payload.master_setup_ps1 || ""
+                    : payload.client_bootstrap_ps1 || "";
+            const preview = dom["win-redirect-script-preview"];
+            if (preview) {
+                preview.textContent = text;
+                preview.hidden = !text;
+            }
+            if (navigator.clipboard && navigator.clipboard.writeText && text) {
+                try {
+                    await navigator.clipboard.writeText(text);
+                    showToast(
+                        which === "master"
+                            ? "Master mklink /J PowerShell script copied & shown below."
+                            : "Windows client C:\\GameData script copied & shown below.",
+                        "ok"
+                    );
+                    return;
+                } catch (_clipErr) {
+                    // Clipboard may require HTTPS/user gesture; preview is shown below.
+                }
+            }
+            showToast("PowerShell script generated below.", "ok");
+        } catch (err) {
+            setWinRedirectsMessage(`Script generation failed: ${H.formatCockpitError(err)}`, "error");
+        }
+    }
+
     function onCloneChangesTabActivated() {
         for (const item of state.cloneChangesStates || []) {
             maybeFetchCloneChangesReport(item);
@@ -1705,6 +1944,10 @@
             const cc = state.status.clone_changes || {};
             if (cc.whitelist) {
                 syncCloneWhitelist(cc.whitelist);
+            }
+            renderCloneMasterState(cc.master_state);
+            if (cc.win_redirects) {
+                syncWinRedirects(cc.win_redirects);
             }
             renderTabCloneChanges(state.status);
         }
@@ -1939,6 +2182,8 @@
         const protection = item.protection || {};
         const autoMerge = item.auto_merge || {};
         const hold = item.hold || {};
+        const lineage = item.lineage || null;
+        const lastAuto = item.last_auto_merge || null;
         if (report && Array.isArray(report.files)) {
             const mergeable = new Set(
                 report.files
@@ -1986,6 +2231,14 @@
         pills.className = "pill-group";
         pills.appendChild(createPill(protection.enabled ? "review ON" : "review OFF", protection.enabled ? "ok" : "neutral"));
         pills.appendChild(createPill(autoMerge.enabled ? "auto-merge ON" : "auto-merge OFF", autoMerge.enabled ? "info" : "neutral"));
+        if (lineage) {
+            pills.appendChild(
+                createPill(
+                    `base gen ${lineage.base_gen || 0} (${lineage.clean_since_refresh ? "clean" : "dirty"})`,
+                    lineage.clean_since_refresh ? "ok" : "neutral"
+                )
+            );
+        }
         if (hold.active) {
             pills.appendChild(createPill(`HOLD ${formatHoldRemaining(item)}`, "warn"));
         }
@@ -2207,6 +2460,30 @@
         toolbar.appendChild(buttonRow);
         body.appendChild(toolbar);
 
+        if (lastAuto) {
+            const autoBanner = document.createElement("div");
+            autoBanner.className = "clone-auto-merge-banner helper-text";
+            const parts = [];
+            if (lastAuto.merged_count > 0) {
+                const sc = Array.isArray(lastAuto.merged_scopes) && lastAuto.merged_scopes.length
+                    ? ` [${lastAuto.merged_scopes.join(", ")}]`
+                    : "";
+                parts.push(`Merged ${lastAuto.merged_count} file(s)${sc}`);
+            } else if (lastAuto.reason) {
+                parts.push(String(lastAuto.reason));
+            }
+            if (Array.isArray(lastAuto.skipped_scopes) && lastAuto.skipped_scopes.length) {
+                const skText = lastAuto.skipped_scopes
+                    .slice(0, 3)
+                    .map((s) => `${s.scope}: ${s.reason}`)
+                    .join(" | ");
+                parts.push(`Skipped: ${skText}`);
+            }
+            const stamp = lastAuto.time_iso ? ` (${lastAuto.time_iso})` : "";
+            autoBanner.textContent = `Last smart auto-merge${stamp}: ${parts.join(" · ") || "no changes"}`;
+            body.appendChild(autoBanner);
+        }
+
         if (summary && summary.error) {
             const err = document.createElement("div");
             err.className = "alert alert-warning";
@@ -2275,6 +2552,8 @@
         state.cloneChangesStates = cc.clones || [];
         state.cloneChangesBusy = Boolean(cc.busy);
         syncCloneWhitelist(cc.whitelist);
+        renderCloneMasterState(cc.master_state);
+        syncWinRedirects(cc.win_redirects);
 
         const container = dom["clone-changes-sections"];
         const canEdit = hasAdminAccess();
@@ -11868,6 +12147,7 @@
             state.cloneChangesReports = Object.create(null);
             state.cloneChangesFetching = Object.create(null);
             state.cloneWhitelistLoaded = false;
+            state.winRedirectsLoaded = false;
             await refreshStatus({ quiet: false });
             onCloneChangesTabActivated();
         });
@@ -11892,6 +12172,31 @@
         if (dom["btn-clone-whitelist-reset"]) {
             dom["btn-clone-whitelist-reset"].addEventListener("click", () => {
                 resetCloneWhitelist();
+            });
+        }
+        if (dom["btn-win-redirect-add"]) {
+            dom["btn-win-redirect-add"].addEventListener("click", () => {
+                addWinRedirectEntry();
+            });
+        }
+        if (dom["btn-win-redirects-save"]) {
+            dom["btn-win-redirects-save"].addEventListener("click", () => {
+                saveWinRedirects();
+            });
+        }
+        if (dom["btn-win-redirects-reset"]) {
+            dom["btn-win-redirects-reset"].addEventListener("click", () => {
+                resetWinRedirects();
+            });
+        }
+        if (dom["btn-win-script-master"]) {
+            dom["btn-win-script-master"].addEventListener("click", () => {
+                loadWinRedirectScript("master");
+            });
+        }
+        if (dom["btn-win-script-client"]) {
+            dom["btn-win-script-client"].addEventListener("click", () => {
+                loadWinRedirectScript("client");
             });
         }
         dom["btn-cancel-active-job"].addEventListener("click", () => {

@@ -1,0 +1,1133 @@
+#!/usr/bin/env python3
+r"""
+Windows Junction (`mklink /J`) <-> Linux Symlink Swapper (`win_redirects.py`)
+=============================================================================
+Manages per-PC config and shader-cache directory redirects on `lv_game_master`
+so heterogeneous gaming PCs keep hardware-specific shader caches and user game
+configs on their own local SSD (`C:\GameData\...` on Windows, local SSD on
+Linux clients) without polluting `lv_game_master` or triggering clone merges.
+
+CRITICAL NTFS SAFETY DESIGN (Rename-Stash, Never Delete & Recreate):
+  Linux kernel `ntfs3` cannot reliably reconstruct a Windows directory junction
+  (`IO_REPARSE_TAG_MOUNT_POINT` + `FILE_ATTRIBUTE_DIRECTORY`) via `os.symlink`.
+  Instead, on Linux RW mount (`update_all_games.py`, `manage_games.py`,
+  `maintenance_mount.py`):
+    1. Same-volume `os.rename()` moves each original Windows junction inode
+       into `<mount>/.nas_winlinks/<id>`, leaving its MFT record and raw
+       UTF-16LE reparse payload 100% untouched, bit-for-bit intact.
+    2. A temporary Linux symlink pointing to an ext4 directory on the NAS host
+       is placed at the original path so SteamCMD / HoYo updaters see a normal
+       writable directory.
+    3. On unmount (in `finally:`), the temporary Linux symlink is removed and
+       `os.rename()` atomically restores the exact original Windows junction.
+  Crash recovery:
+    A host sentinel `<state_dir>/win_links_swapped.json` plus on-volume
+    `<mount>/.nas_winlinks/state.json` allow automatic recovery before serving
+    clones, refreshing snapshots, or booting the Windows VM if power was lost
+    mid-mount.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Mapping, Sequence
+from datetime import datetime
+import fcntl
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import stat
+import sys
+import tempfile
+import time
+from typing import Any
+
+if os.geteuid() == 0:
+    sys.dont_write_bytecode = True
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import nas_common as nc
+
+DEFAULT_STATE_DIR = Path("/var/lib/nas-game-updater")
+REDIRECTS_FILENAME = "win_redirects.json"
+HOST_SENTINEL_FILENAME = "win_links_swapped.json"
+LINUX_REDIRECTS_SUBDIR = "linux_redirects"
+STASH_DIR_NAME = ".nas_winlinks"
+STASH_STATE_NAME = "state.json"
+MASTER_MANIFEST_NAME = ".nas_redirects.json"
+DEFAULTS_DIR_NAME = ".nas_defaults"
+
+_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_WIN_PATH_RE = re.compile(r"^[A-Za-z]:\\[^<>\"|?*\x00-\x1f]+$")
+_FORBIDDEN_REL_RE = re.compile(r"[\x00-\x1f\x7f\\:]")
+_VALID_KINDS = frozenset({"config", "shader_cache"})
+_RESERVED_WINDOWS_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+_BLOCKED_TOP_LEVEL = frozenset(
+    {
+        "windows",
+        "program files",
+        "program files (x86)",
+        "programdata",
+        "$recycle.bin",
+        "system volume information",
+        "boot",
+        "efi",
+        "recovery",
+        ".git",
+        STASH_DIR_NAME,
+        DEFAULTS_DIR_NAME,
+    }
+)
+
+# Seeded default redirects for common per-PC configs & shader caches on NTFS.
+# Swap-in ONLY touches paths that are already Windows symlinks/junctions on
+# `lv_game_master`, so having defaults registered never mutates regular dirs.
+DEFAULT_WIN_REDIRECTS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "wuwa_config",
+        "kind": "config",
+        "master_rel_path": "SteamLibrary/steamapps/common/Wuthering Waves/Client/Saved/Config",
+        "windows_target": r"C:\GameData\WuWa\Config",
+        "seed_defaults": True,
+        "enabled": True,
+    },
+    {
+        "id": "wuwa_pso",
+        "kind": "shader_cache",
+        "master_rel_path": "SteamLibrary/steamapps/common/Wuthering Waves/Client/Saved/PSO",
+        "windows_target": r"C:\GameData\WuWa\PSO",
+        "seed_defaults": False,
+        "enabled": True,
+    },
+    {
+        "id": "wuwa_localstorage",
+        "kind": "config",
+        "master_rel_path": "SteamLibrary/steamapps/common/Wuthering Waves/Client/Saved/LocalStorage",
+        "windows_target": r"C:\GameData\WuWa\LocalStorage",
+        "seed_defaults": False,
+        "enabled": True,
+    },
+    {
+        "id": "steam_shadercache",
+        "kind": "shader_cache",
+        "master_rel_path": "SteamLibrary/steamapps/shadercache",
+        "windows_target": r"C:\GameData\Steam\shadercache",
+        "seed_defaults": False,
+        "enabled": True,
+    },
+)
+
+
+class WinRedirectError(RuntimeError):
+    """Raised for invalid redirect definitions or unsafe link swap states."""
+
+
+def state_dir(explicit: Path | str | None = None) -> Path:
+    if explicit is not None:
+        return Path(explicit)
+    raw = nc.resolve_env_value("NAS_CLONE_STATE_DIR", str(DEFAULT_STATE_DIR))
+    return Path(raw).expanduser()
+
+
+def redirects_path(base: Path | str | None = None) -> Path:
+    return state_dir(base) / REDIRECTS_FILENAME
+
+
+def host_sentinel_path(base: Path | str | None = None) -> Path:
+    return state_dir(base) / HOST_SENTINEL_FILENAME
+
+
+def default_linux_target(entry_id: str, base: Path | str | None = None) -> str:
+    return str(state_dir(base) / LINUX_REDIRECTS_SUBDIR / entry_id)
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _iso(epoch: float | None) -> str | None:
+    if epoch is None:
+        return None
+    return datetime.fromtimestamp(float(epoch)).astimezone().isoformat(timespec="seconds")
+
+
+def _read_json(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _atomic_write_json(path: Path, payload: Mapping[str, Any], mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            json.dump(payload, fp, indent=2, sort_keys=False)
+            fp.write("\n")
+            fp.flush()
+            try:
+                os.fsync(fp.fileno())
+            except OSError:
+                pass
+        try:
+            os.chmod(tmp_path, mode)
+        except OSError:
+            pass
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _state_lock_fd(base: Path) -> Any | None:
+    lock_path = base / ".win-redirects.lock"
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fp = lock_path.open("a+")
+        fcntl.flock(fp.fileno(), fcntl.LOCK_EX)
+        return fp
+    except OSError:
+        return None
+
+
+def _release_lock(fp: Any | None) -> None:
+    if fp is None:
+        return
+    try:
+        fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+    finally:
+        fp.close()
+
+
+# ---------------------------------------------------------------------------
+# Validation & Registry Persistence
+# ---------------------------------------------------------------------------
+
+
+def normalize_master_rel_path(raw: str) -> str:
+    if not isinstance(raw, str):
+        raise WinRedirectError("master_rel_path must be a string")
+    text = raw.strip()
+    if not text:
+        raise WinRedirectError("master_rel_path is empty")
+    if text.startswith("/") or "\\" in text or ":" in text:
+        raise WinRedirectError(
+            f"master_rel_path must be a relative POSIX path without backslashes/drive letters: {raw!r}"
+        )
+    if _FORBIDDEN_REL_RE.search(text):
+        raise WinRedirectError(f"master_rel_path contains forbidden characters: {raw!r}")
+    parts: list[str] = []
+    for part in text.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            raise WinRedirectError("parent-directory traversal is not allowed in master_rel_path")
+        if part != part.strip() or part.endswith((".", " ")):
+            raise WinRedirectError(f"invalid Windows path component {part!r}")
+        if part.split(".", 1)[0].upper() in _RESERVED_WINDOWS_NAMES:
+            raise WinRedirectError(f"reserved Windows device name {part!r}")
+        parts.append(part)
+    if not parts:
+        raise WinRedirectError("master_rel_path has no components")
+    if parts[0].casefold() in _BLOCKED_TOP_LEVEL:
+        raise WinRedirectError(f"system/reserved path {parts[0]!r} cannot be redirected")
+    return "/".join(parts)
+
+
+def normalize_windows_target(raw: str) -> str:
+    if not isinstance(raw, str):
+        raise WinRedirectError("windows_target must be a string")
+    text = raw.strip().replace("/", "\\")
+    while text.endswith("\\") and len(text) > 3:
+        text = text[:-1]
+    if not _WIN_PATH_RE.fullmatch(text):
+        raise WinRedirectError(
+            f"windows_target must be a valid Windows drive path like C:\\GameData\\...: {raw!r}"
+        )
+    # Disallow traversal components or shell metacharacters.
+    for seg in text[3:].split("\\"):
+        if not seg or seg in (".", ".."):
+            raise WinRedirectError(f"invalid segment {seg!r} in windows_target {raw!r}")
+        if any(ch in seg for ch in ("`", "$", ";", "&", "'", "\r", "\n")):
+            raise WinRedirectError(f"forbidden character in windows_target {raw!r}")
+    return text[0].upper() + text[1:]
+
+
+def normalize_linux_target(raw: str | None, entry_id: str, base: Path) -> str:
+    if raw is None or not str(raw).strip():
+        return default_linux_target(entry_id, base)
+    text = str(raw).strip()
+    if not text.startswith("/"):
+        raise WinRedirectError(f"linux_target must be an absolute POSIX path: {raw!r}")
+    p = PurePosixPath(text)
+    if ".." in p.parts or len(p.parts) < 2:
+        raise WinRedirectError(f"unsafe linux_target path: {raw!r}")
+    return str(p)
+
+
+def normalize_redirect_entry(raw: Mapping[str, Any], base: Path) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise WinRedirectError("redirect entry must be an object")
+    entry_id = str(raw.get("id") or "").strip()
+    if not _ID_RE.fullmatch(entry_id):
+        raise WinRedirectError(
+            f"invalid redirect id {entry_id!r} (use 1-64 alphanumeric/._- characters)"
+        )
+    kind = str(raw.get("kind") or "config").strip().lower()
+    if kind not in _VALID_KINDS:
+        raise WinRedirectError(f"invalid redirect kind {kind!r} (expected 'config' or 'shader_cache')")
+    master_rel = normalize_master_rel_path(str(raw.get("master_rel_path") or ""))
+    win_target = normalize_windows_target(str(raw.get("windows_target") or ""))
+    linux_target = normalize_linux_target(raw.get("linux_target"), entry_id, base)
+    return {
+        "id": entry_id,
+        "kind": kind,
+        "master_rel_path": master_rel,
+        "windows_target": win_target,
+        "linux_target": linux_target,
+        "seed_defaults": bool(raw.get("seed_defaults", kind == "config")),
+        "enabled": bool(raw.get("enabled", True)),
+    }
+
+
+def normalize_redirects(entries: Sequence[Mapping[str, Any]], base: Path) -> list[dict[str, Any]]:
+    seen_ids: set[str] = set()
+    seen_paths: list[str] = []
+    out: list[dict[str, Any]] = []
+    for raw in entries:
+        entry = normalize_redirect_entry(raw, base)
+        id_fold = entry["id"].casefold()
+        if id_fold in seen_ids:
+            raise WinRedirectError(f"duplicate redirect id {entry['id']!r}")
+        seen_ids.add(id_fold)
+
+        rel_fold = entry["master_rel_path"].casefold()
+        for prev in seen_paths:
+            if rel_fold == prev:
+                raise WinRedirectError(
+                    f"duplicate master_rel_path {entry['master_rel_path']!r}"
+                )
+            if rel_fold.startswith(prev + "/") or prev.startswith(rel_fold + "/"):
+                raise WinRedirectError(
+                    f"nested redirects are not allowed: {entry['master_rel_path']!r} conflicts with {prev!r}"
+                )
+        seen_paths.append(rel_fold)
+        out.append(entry)
+    return out
+
+
+def get_redirects(base: Path | str | None = None) -> dict[str, Any]:
+    root = state_dir(base)
+    raw = _read_json(redirects_path(root))
+    if not raw or not isinstance(raw.get("entries"), list):
+        entries = normalize_redirects(DEFAULT_WIN_REDIRECTS, root)
+        return {
+            "entries": entries,
+            "updated_at": None,
+            "updated_at_iso": None,
+            "source": "default",
+            "swapped": get_swap_sentinel(root),
+        }
+    entries: list[dict[str, Any]] = []
+    for item in raw["entries"]:
+        try:
+            entries.append(normalize_redirect_entry(item, root))
+        except WinRedirectError:
+            continue
+    return {
+        "entries": entries,
+        "updated_at": raw.get("updated_at"),
+        "updated_at_iso": _iso(raw.get("updated_at")),
+        "source": "custom",
+        "swapped": get_swap_sentinel(root),
+    }
+
+
+def set_redirects(
+    entries: Sequence[Mapping[str, Any]],
+    base: Path | str | None = None,
+) -> dict[str, Any]:
+    root = state_dir(base)
+    normalized = normalize_redirects(entries, root)
+    fp = _state_lock_fd(root)
+    try:
+        payload = {
+            "version": 1,
+            "entries": normalized,
+            "updated_at": _now(),
+        }
+        _atomic_write_json(redirects_path(root), payload)
+    finally:
+        _release_lock(fp)
+    return get_redirects(root)
+
+
+def reset_redirects(base: Path | str | None = None) -> dict[str, Any]:
+    root = state_dir(base)
+    fp = _state_lock_fd(root)
+    try:
+        redirects_path(root).unlink(missing_ok=True)
+    finally:
+        _release_lock(fp)
+    return get_redirects(root)
+
+
+def get_swap_sentinel(base: Path | str | None = None) -> dict[str, Any] | None:
+    return _read_json(host_sentinel_path(state_dir(base)))
+
+
+def needs_recovery(base: Path | str | None = None) -> bool:
+    return host_sentinel_path(state_dir(base)).is_file()
+
+
+# ---------------------------------------------------------------------------
+# Rename-Stash Swapper (Mount / Unmount / Crash Recovery)
+# ---------------------------------------------------------------------------
+
+
+def _log(logger: Any, msg: str) -> None:
+    if logger is None:
+        return
+    fn = getattr(logger, "log", None)
+    if callable(fn):
+        fn(msg)
+
+
+def _resolve_existing_ci(mount_root: Path, rel_path: str) -> Path:
+    """Resolve `mount_root / rel_path`, falling back to case-insensitive lookup on Linux."""
+    direct = mount_root / rel_path
+    if os.path.lexists(direct):
+        return direct
+    current = mount_root
+    parts = [p for p in rel_path.split("/") if p]
+    for idx, part in enumerate(parts):
+        cand = current / part
+        if os.path.lexists(cand):
+            current = cand
+            continue
+        matched = None
+        if current.is_dir() and not current.is_symlink():
+            want = part.casefold()
+            try:
+                for entry in os.scandir(current):
+                    if entry.name.casefold() == want:
+                        matched = Path(entry.path)
+                        break
+            except OSError:
+                pass
+        if matched is None:
+            return current.joinpath(*parts[idx:])
+        current = matched
+    return current
+
+
+def _is_seedable_default_file(name: str) -> bool:
+    folded = name.casefold()
+    if folded.endswith((".log", ".tmp", ".dmp", ".part", ".lock", ".bak", ".old")):
+        return False
+    return True
+
+
+def _copy_defaults_best_effort(src_dir: Path, dst_dir: Path, logger: Any) -> int:
+    """Copy non-ephemeral files from `src_dir` into `dst_dir` for first-boot Windows seeding."""
+    if not src_dir.is_dir() or src_dir.is_symlink():
+        return 0
+    copied = 0
+    try:
+        for root_str, dirs, files in os.walk(src_dir):
+            dirs[:] = [
+                d
+                for d in dirs
+                if d.casefold() not in {"logs", "crashes", "temp", "tmp", "cache", "webcache"}
+                and not (Path(root_str) / d).is_symlink()
+            ]
+            rel_root = Path(root_str).relative_to(src_dir)
+            for fname in files:
+                if not _is_seedable_default_file(fname):
+                    continue
+                src_file = Path(root_str) / fname
+                if src_file.is_symlink():
+                    continue
+                try:
+                    st = src_file.lstat()
+                    if not stat.S_ISREG(st.st_mode) or st.st_size > 32 * 1024 * 1024:
+                        continue
+                except OSError:
+                    continue
+                target_file = dst_dir / rel_root / fname
+                try:
+                    if target_file.is_file():
+                        dst_st = target_file.lstat()
+                        if dst_st.st_size == st.st_size and dst_st.st_mtime_ns == st.st_mtime_ns:
+                            continue
+                    target_file.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_file, target_file)
+                    copied += 1
+                except OSError:
+                    continue
+    except OSError as exc:
+        _log(logger, f"[WINLINK] Could not archive seed defaults from {src_dir}: {exc}")
+    return copied
+
+
+def sync_master_manifest(
+    mount_root: Path,
+    entries: Sequence[Mapping[str, Any]],
+    logger: Any = None,
+) -> bool:
+    """Mirror active redirects onto `lv_game_master` as `/.nas_redirects.json`."""
+    enabled = [
+        {
+            "id": e["id"],
+            "kind": e["kind"],
+            "master_rel_path": e["master_rel_path"],
+            "windows_target": e["windows_target"],
+            "seed_defaults": bool(e.get("seed_defaults", False)),
+        }
+        for e in entries
+        if e.get("enabled", True)
+    ]
+    manifest_path = mount_root / MASTER_MANIFEST_NAME
+    existing = _read_json(manifest_path)
+    if existing and existing.get("redirects") == enabled:
+        return False
+    payload = {
+        "version": 1,
+        "redirects": enabled,
+    }
+    try:
+        _atomic_write_json(manifest_path, payload)
+        _log(logger, f"[WINLINK] Synced {manifest_path} ({len(enabled)} redirect(s)).")
+        return True
+    except OSError as exc:
+        _log(logger, f"[WINLINK] Could not write {manifest_path}: {exc}")
+        return False
+
+
+def _ensure_linux_target_dir(target_dir: Path, run_as_user: str) -> None:
+    target_dir.mkdir(parents=True, exist_ok=True)
+    if os.geteuid() == 0 and run_as_user and run_as_user != "root":
+        try:
+            uid, gid, _home = nc.lookup_user_info(run_as_user)
+            os.chown(target_dir, uid, gid)
+        except (KeyError, OSError):
+            pass
+
+
+def swap_in_mounted(
+    mount_root: Path,
+    *,
+    base: Path | str | None = None,
+    run_as_user: str = "",
+    logger: Any = None,
+    write_manifest: bool = True,
+    track_host_sentinel: bool = True,
+) -> dict[str, Any]:
+    """
+    Stash Windows `mklink` junctions on RW-mounted `mount_root` into
+    `<mount_root>/.nas_winlinks/<id>` via same-volume `os.rename()` and place
+    temporary Linux symlinks pointing to local host ext4 directories.
+    """
+    root = state_dir(base)
+    stash_dir = mount_root / STASH_DIR_NAME
+    stash_state_file = stash_dir / STASH_STATE_NAME
+
+    # If a prior RW mount crashed before restore_out, restore cleanly first.
+    if stash_state_file.is_file():
+        _log(logger, f"[WINLINK] Found leftover swap state at {stash_state_file}; restoring first...")
+        restore_out_mounted(mount_root, base=root, logger=logger)
+
+    reg = get_redirects(root)
+    entries = [e for e in reg["entries"] if e.get("enabled", True)]
+
+    # Sort shallowest-first.
+    ordered = sorted(entries, key=lambda e: (len(e["master_rel_path"].split("/")), e["id"]))
+    swapped: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+
+    has_game_content = any(
+        _resolve_existing_ci(mount_root, top).is_dir()
+        for top in ("SteamLibrary", "hoyo")
+    )
+    if write_manifest and entries and has_game_content:
+        sync_master_manifest(mount_root, entries, logger=logger)
+
+    stash_state: dict[str, Any] = {
+        "version": 1,
+        "mount_root": str(mount_root),
+        "swapped_at": _now(),
+        "entries": {},
+    }
+
+    try:
+        for entry in ordered:
+            entry_id = entry["id"]
+            rel_path = entry["master_rel_path"]
+            linux_target = Path(entry["linux_target"])
+            link_path = _resolve_existing_ci(mount_root, rel_path)
+            actual_rel = str(link_path.relative_to(mount_root).as_posix())
+
+            if not os.path.lexists(link_path):
+                skipped.append({"id": entry_id, "path": actual_rel, "reason": "missing"})
+                continue
+            if not os.path.islink(link_path):
+                _log(
+                    logger,
+                    f"[WINLINK] {actual_rel} is a regular directory/file (not a Windows link yet); leaving untouched.",
+                )
+                skipped.append({"id": entry_id, "path": actual_rel, "reason": "not a symlink"})
+                continue
+
+            try:
+                existing_target = os.readlink(link_path)
+            except OSError:
+                existing_target = ""
+            if existing_target == str(linux_target):
+                skipped.append({"id": entry_id, "path": actual_rel, "reason": "already Linux symlink"})
+                continue
+
+            _ensure_linux_target_dir(linux_target, run_as_user)
+            stash_dir.mkdir(parents=True, exist_ok=True)
+            stash_path = stash_dir / entry_id
+            if os.path.lexists(stash_path):
+                raise WinRedirectError(
+                    f"Refusing to overwrite existing stashed Windows link {stash_path}"
+                )
+
+            rec = {
+                "id": entry_id,
+                "kind": entry["kind"],
+                "master_rel_path": actual_rel,
+                "windows_target": entry["windows_target"],
+                "linux_target": str(linux_target),
+                "seed_defaults": bool(entry.get("seed_defaults", False)),
+                "original_readlink": existing_target,
+                "status": "stashing",
+            }
+            stash_state["entries"][entry_id] = rec
+            # Write-ahead journal on BOTH NTFS volume and host state dir before rename.
+            _atomic_write_json(stash_state_file, stash_state)
+            if track_host_sentinel:
+                _atomic_write_json(host_sentinel_path(root), stash_state)
+
+            os.rename(link_path, stash_path)
+            os.symlink(str(linux_target), link_path)
+
+            rec["status"] = "swapped"
+            _atomic_write_json(stash_state_file, stash_state)
+            if track_host_sentinel:
+                _atomic_write_json(host_sentinel_path(root), stash_state)
+
+            swapped.append(rec)
+            _log(
+                logger,
+                f"[WINLINK] Swapped Windows link '{actual_rel}' -> Linux '{linux_target}' "
+                f"(stashed original in {STASH_DIR_NAME}/{entry_id}).",
+            )
+    except BaseException:
+        if stash_state["entries"]:
+            try:
+                restore_out_mounted(mount_root, base=root, logger=logger)
+            except Exception as exc:
+                _log(logger, f"[WINLINK] Rollback restore failed: {exc}")
+        raise
+
+    return {
+        "swapped": swapped,
+        "skipped": skipped,
+    }
+
+
+def restore_out_mounted(
+    mount_root: Path,
+    *,
+    base: Path | str | None = None,
+    logger: Any = None,
+    track_host_sentinel: bool = True,
+) -> dict[str, Any]:
+    """
+    Remove temporary Linux symlinks and atomically `os.rename()` the stashed
+    original Windows `mklink` inodes back into place before unmount.
+    """
+    root = state_dir(base)
+    stash_dir = mount_root / STASH_DIR_NAME
+    stash_state_file = stash_dir / STASH_STATE_NAME
+    state = _read_json(stash_state_file)
+    if not state or not isinstance(state.get("entries"), Mapping):
+        # Clear stale host sentinel if stash is already gone.
+        if track_host_sentinel:
+            sentinel = get_swap_sentinel(root)
+            if sentinel and not stash_state_file.exists():
+                host_sentinel_path(root).unlink(missing_ok=True)
+        return {"restored": [], "cleaned": [], "errors": []}
+
+    entries = list(state["entries"].values())
+    # Restore deepest-first.
+    entries.sort(key=lambda e: (len(str(e.get("master_rel_path", "")).split("/")), str(e.get("id", ""))), reverse=True)
+
+    restored: list[str] = []
+    cleaned: list[str] = []
+    errors: list[str] = []
+    remaining: dict[str, Any] = {}
+
+    for rec in entries:
+        entry_id = str(rec.get("id") or "")
+        rel_path = str(rec.get("master_rel_path") or "")
+        linux_target = Path(str(rec.get("linux_target") or ""))
+        seed_defaults = bool(rec.get("seed_defaults", False))
+        if not entry_id or not rel_path:
+            continue
+
+        link_path = mount_root / rel_path
+        stash_path = stash_dir / entry_id
+        defaults_dst = mount_root / DEFAULTS_DIR_NAME / entry_id
+
+        try:
+            # 1. Remove temporary Linux symlink or updater-recreated dir/file.
+            if os.path.islink(link_path):
+                link_dest = ""
+                try:
+                    link_dest = os.readlink(link_path)
+                except OSError:
+                    pass
+                # Only archive defaults from linux_target if it's still our Linux symlink.
+                if seed_defaults and link_dest == str(linux_target) and linux_target.is_dir():
+                    _copy_defaults_best_effort(linux_target, defaults_dst, logger)
+                # Guard: if crash happened BEFORE rename (status=="stashing" and stash absent),
+                # link_path IS still the original Windows link — do not unlink it!
+                if os.path.lexists(stash_path):
+                    os.unlink(link_path)
+                elif link_dest == str(linux_target):
+                    os.unlink(link_path)
+            elif os.path.lexists(link_path):
+                # Updater (e.g. SteamCMD validate) replaced symlink with real dir/file.
+                if os.path.lexists(stash_path):
+                    if seed_defaults and link_path.is_dir():
+                        _copy_defaults_best_effort(link_path, defaults_dst, logger)
+                    if link_path.is_dir():
+                        shutil.rmtree(link_path)
+                    else:
+                        link_path.unlink()
+
+            # 2. Restore original Windows junction inode from stash.
+            if os.path.lexists(stash_path):
+                if link_path.parent.is_dir() and not link_path.parent.is_symlink():
+                    os.rename(stash_path, link_path)
+                    restored.append(rel_path)
+                    _log(logger, f"[WINLINK] Restored original Windows link '{rel_path}'.")
+                else:
+                    # Game folder was uninstalled while mounted; clean up orphaned stash.
+                    if os.path.islink(stash_path) or stash_path.is_file():
+                        stash_path.unlink(missing_ok=True)
+                    else:
+                        shutil.rmtree(stash_path, ignore_errors=True)
+                    cleaned.append(entry_id)
+                    _log(
+                        logger,
+                        f"[WINLINK] Parent missing for '{rel_path}' (game uninstalled); "
+                        f"removed orphaned stash '{entry_id}'.",
+                    )
+            else:
+                cleaned.append(entry_id)
+        except Exception as exc:
+            errors.append(f"{entry_id} ({rel_path}): {exc}")
+            remaining[entry_id] = rec
+            _log(logger, f"[WINLINK] ERROR restoring '{rel_path}': {exc}")
+
+    if remaining:
+        state["entries"] = remaining
+        try:
+            _atomic_write_json(stash_state_file, state)
+            if track_host_sentinel:
+                _atomic_write_json(host_sentinel_path(root), state)
+        except OSError:
+            pass
+    else:
+        stash_state_file.unlink(missing_ok=True)
+        try:
+            if stash_dir.is_dir() and not any(stash_dir.iterdir()):
+                stash_dir.rmdir()
+        except OSError:
+            pass
+        if track_host_sentinel:
+            host_sentinel_path(root).unlink(missing_ok=True)
+
+    return {"restored": restored, "cleaned": cleaned, "errors": errors}
+
+
+def recover_swapped_links_if_needed(
+    cfg: Any,
+    logger: Any,
+    *,
+    base: Path | str | None = None,
+) -> bool:
+    """
+    If a previous RW mount crashed while Windows links were swapped, briefly
+    mount `lv_game_master` RW (with swapping disabled) and restore them before
+    clones are refreshed, master is exposed, or `tiny10` boots.
+    """
+    root = state_dir(base)
+    if not needs_recovery(root):
+        return False
+    if bool(getattr(cfg, "dry_run", False)):
+        _log(logger, "[DRY-RUN] Would recover un-restored Windows link swap on master LV.")
+        return True
+
+    _log(
+        logger,
+        "[WINLINK] Un-restored Windows link swap detected (prior crash/power loss); "
+        "mounting master briefly to restore original Windows junctions...",
+    )
+    import update_all_games as uag
+
+    mount_cfg = type(
+        "RecoverMountCfg",
+        (),
+        {
+            "vg": cfg.vg,
+            "master_lv": cfg.master_lv,
+            "mount_dir": Path(getattr(cfg, "mount_dir", nc.DEFAULT_MOUNT_DIR)),
+            "run_as_user": getattr(cfg, "run_as_user", nc.resolve_default_run_as()),
+            "vm_name": getattr(cfg, "vm_name", nc.DEFAULT_VM_NAME),
+            "run_fstrim": False,
+            "dry_run": False,
+            "swap_win_links": False,
+            "master_dev_path": property(lambda _self: f"/dev/{cfg.vg}/{cfg.master_lv}"),
+        },
+    )()
+    with uag.MasterVolumeMount(mount_cfg, logger, read_only=False) as mnt:
+        result = restore_out_mounted(mnt, base=root, logger=logger)
+        if result["errors"]:
+            raise WinRedirectError(
+                "Windows link crash recovery had error(s): " + "; ".join(result["errors"])
+            )
+    _log(logger, "[WINLINK] Windows link crash recovery completed cleanly.")
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Windows Helper Script Generators
+# ---------------------------------------------------------------------------
+
+
+def _ps_quote(value: str) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def generate_windows_master_setup_ps1(
+    entries: Sequence[Mapping[str, Any]],
+    *,
+    drive_letter: str = "E:",
+) -> str:
+    """
+    Generate an idempotent PowerShell script to run ONCE on `tiny10` (or an
+    admin Windows PC with `lv_game_master` attached) to convert configured
+    config/shader folders into Windows NTFS junctions (`mklink /J`) pointing to
+    `C:\\GameData\\...`.
+    """
+    drv = drive_letter.strip().rstrip("\\").rstrip(":") + ":"
+    enabled = [e for e in entries if e.get("enabled", True)]
+    lines = [
+        "#Requires -Version 5.1",
+        "<#",
+        "  NAS Game Master — One-Time Windows Junction Setup (mklink /J)",
+        "  Run ONCE on tiny10 (or an admin Windows PC with lv_game_master mounted)",
+        f"  Target game drive: {drv}",
+        "#>",
+        "param(",
+        f"    [string]$GameDrive = {_ps_quote(drv)}",
+        ")",
+        "$ErrorActionPreference = 'Stop'",
+        "$GameDrive = $GameDrive.TrimEnd('\\')",
+        "if (-not (Test-Path \"$GameDrive\\\")) {",
+        "    throw \"Game drive $GameDrive not found. Pass -GameDrive D: (or mount master first).\"",
+        "}",
+        "",
+        "$Redirects = @(",
+    ]
+    for e in enabled:
+        win_rel = str(e["master_rel_path"]).replace("/", "\\")
+        lines.append(
+            "    @{ "
+            f"Id = {_ps_quote(e['id'])}; "
+            f"Kind = {_ps_quote(e['kind'])}; "
+            f"RelPath = {_ps_quote(win_rel)}; "
+            f"Target = {_ps_quote(e['windows_target'])}; "
+            f"SeedDefaults = ${'true' if e.get('seed_defaults') else 'false'} "
+            "}"
+        )
+    lines.extend(
+        [
+            ")",
+            "",
+            "foreach ($r in $Redirects) {",
+            "    $linkPath = Join-Path $GameDrive $r.RelPath",
+            "    $parentDir = Split-Path -Parent $linkPath",
+            "    $targetDir = $r.Target",
+            "    New-Item -ItemType Directory -Force -Path $targetDir | Out-Null",
+            "    if (-not (Test-Path $parentDir)) {",
+            "        Write-Host \"[SKIP] Parent missing (game not installed yet): $parentDir\" -ForegroundColor Yellow",
+            "        continue",
+            "    }",
+            "    if (Test-Path -LiteralPath $linkPath) {",
+            "        $item = Get-Item -LiteralPath $linkPath -Force",
+            "        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {",
+            "            Write-Host \"[OK]   Already a Windows link: $linkPath\" -ForegroundColor Green",
+            "            continue",
+            "        }",
+            "        if ($r.SeedDefaults) {",
+            f"            $defDir = Join-Path $GameDrive '{DEFAULTS_DIR_NAME}'",
+            "            $defDir = Join-Path $defDir $r.Id",
+            "            New-Item -ItemType Directory -Force -Path $defDir | Out-Null",
+            "            Copy-Item -Path (Join-Path $linkPath '*') -Destination $defDir -Recurse -Force -ErrorAction SilentlyContinue",
+            "        }",
+            "        if (-not (Get-ChildItem -LiteralPath $targetDir -Force -ErrorAction SilentlyContinue)) {",
+            "            Copy-Item -Path (Join-Path $linkPath '*') -Destination $targetDir -Recurse -Force -ErrorAction SilentlyContinue",
+            "        }",
+            "        Remove-Item -LiteralPath $linkPath -Recurse -Force",
+            "    }",
+            "    Write-Host \"[LINK] $linkPath -> $targetDir (NTFS Junction / mklink /J)\" -ForegroundColor Cyan",
+            "    New-Item -ItemType Junction -Path $linkPath -Target $targetDir | Out-Null",
+            "}",
+            "",
+            "# Write BOM-less UTF-8 .nas_redirects.json on the master drive for Windows & Linux clients.",
+            "$manifest = @{",
+            "    version = 1",
+            "    redirects = @($Redirects | ForEach-Object {",
+            "        @{",
+            "            id = $_.Id",
+            "            kind = $_.Kind",
+            "            master_rel_path = ($_.RelPath -replace '\\\\', '/')",
+            "            windows_target = $_.Target",
+            "            seed_defaults = $_.SeedDefaults",
+            "        }",
+            "    })",
+            "}",
+            f"$manifestPath = Join-Path $GameDrive '{MASTER_MANIFEST_NAME}'",
+            "$utf8NoBom = New-Object System.Text.UTF8Encoding($false)",
+            "[System.IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 5) + \"`n\", $utf8NoBom)",
+            "Write-Host \"Done. Manifest written to $manifestPath\" -ForegroundColor Green",
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+def generate_windows_client_bootstrap_ps1(
+    entries: Sequence[Mapping[str, Any]],
+    *,
+    drive_letter: str = "E:",
+) -> str:
+    """
+    Generate a lightweight PowerShell script for Windows clients (`pc2`, `pc3`,
+    and `tiny10`) that ensures every `C:\\GameData\\...` folder exists and
+    seeds empty config folders from `<GameDrive>\\.nas_defaults\\<id>`.
+    """
+    drv = drive_letter.strip().rstrip("\\").rstrip(":") + ":"
+    enabled = [e for e in entries if e.get("enabled", True)]
+    lines = [
+        "#Requires -Version 5.1",
+        "<#",
+        "  NAS Game Client — Local C:\\GameData Bootstrap (Windows PC2 / PC3 / tiny10)",
+        "  Ensures every local config & shader-cache folder targeted by master junctions",
+        "  exists on C: and seeds empty config folders from E:\\.nas_defaults\\<id>.",
+        "  Optional: pass -InstallTask once (Admin) to run automatically on every logon.",
+        "#>",
+        "param(",
+        f"    [string]$GameDrive = {_ps_quote(drv)},",
+        "    [switch]$InstallTask",
+        ")",
+        "$ErrorActionPreference = 'Stop'",
+        "$GameDrive = $GameDrive.TrimEnd('\\')",
+        "",
+        "if ($InstallTask) {",
+        "    $scriptPath = 'C:\\GameData\\sync-nas-gamedata.ps1'",
+        "    New-Item -ItemType Directory -Force -Path 'C:\\GameData' | Out-Null",
+        "    if ($PSCommandPath -and ([IO.Path]::GetFullPath($PSCommandPath) -ne [IO.Path]::GetFullPath($scriptPath))) {",
+        "        Copy-Item -LiteralPath $PSCommandPath -Destination $scriptPath -Force",
+        "    }",
+        "    $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument \"-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `\"$scriptPath`\" -GameDrive $GameDrive\"",
+        "    $trigger = New-ScheduledTaskTrigger -AtLogOn",
+        "    Register-ScheduledTask -TaskName 'NAS-GameData-Bootstrap' -Action $action -Trigger $trigger -Force | Out-Null",
+        "    Write-Host 'Installed logon Scheduled Task: NAS-GameData-Bootstrap' -ForegroundColor Green",
+        "}",
+        "",
+        "$Fallback = @(",
+    ]
+    for e in enabled:
+        lines.append(
+            "    @{ "
+            f"id = {_ps_quote(e['id'])}; "
+            f"windows_target = {_ps_quote(e['windows_target'])}; "
+            f"seed_defaults = ${'true' if e.get('seed_defaults') else 'false'} "
+            "}"
+        )
+    lines.extend(
+        [
+            ")",
+            "",
+            "$Items = $Fallback",
+            f"$manifestPath = Join-Path $GameDrive '{MASTER_MANIFEST_NAME}'",
+            "if (Test-Path -LiteralPath $manifestPath) {",
+            "    try {",
+            "        $parsed = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json",
+            "        if ($parsed.redirects) { $Items = @($parsed.redirects) }",
+            "    } catch {",
+            "        Write-Warning \"Could not parse $manifestPath; using embedded redirect list.\"",
+            "    }",
+            "}",
+            "",
+            "foreach ($r in $Items) {",
+            "    $target = [string]$r.windows_target",
+            "    if (-not $target) { continue }",
+            "    if (-not (Test-Path -LiteralPath $target)) {",
+            "        New-Item -ItemType Directory -Force -Path $target | Out-Null",
+            "        Write-Host \"[MKDIR] $target\" -ForegroundColor Cyan",
+            "    }",
+            "    if ($r.seed_defaults) {",
+            f"        $defDir = Join-Path (Join-Path $GameDrive '{DEFAULTS_DIR_NAME}') ([string]$r.id)",
+            "        $hasFiles = Get-ChildItem -LiteralPath $target -Force -ErrorAction SilentlyContinue",
+            "        if ((-not $hasFiles) -and (Test-Path -LiteralPath $defDir)) {",
+            "            Copy-Item -Path (Join-Path $defDir '*') -Destination $target -Recurse -Force -ErrorAction SilentlyContinue",
+            "            Write-Host \"[SEED]  $defDir -> $target\" -ForegroundColor Green",
+            "        }",
+            "    }",
+            "}",
+            "Write-Host 'C:\\GameData is ready.' -ForegroundColor Green",
+        ]
+    )
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Manage Windows mklink /J config & shader-cache redirects on lv_game_master."
+    )
+    parser.add_argument("--state-dir", default=str(state_dir()))
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("list", help="Show configured Windows redirects as JSON")
+
+    p_add = sub.add_parser("add", help="Add or update one redirect entry")
+    p_add.add_argument("--id", required=True)
+    p_add.add_argument("--kind", choices=["config", "shader_cache"], default="config")
+    p_add.add_argument("--master-path", required=True)
+    p_add.add_argument("--windows-target", required=True)
+    p_add.add_argument("--linux-target", default=None)
+    p_add.add_argument("--seed-defaults", default="auto")
+    p_add.add_argument("--enabled", default="true")
+
+    p_rm = sub.add_parser("remove", help="Remove one redirect entry by id")
+    p_rm.add_argument("--id", required=True)
+
+    sub.add_parser("reset", help="Reset redirects to built-in defaults")
+
+    p_ws = sub.add_parser("windows-setup-script", help="Print PowerShell mklink /J master setup script")
+    p_ws.add_argument("--drive", default="E:")
+
+    p_wc = sub.add_parser("windows-client-script", help="Print PowerShell client C:\\GameData bootstrap script")
+    p_wc.add_argument("--drive", default="E:")
+
+    p_rec = sub.add_parser("recover", help="Recover un-restored Windows link swap after crash")
+    p_rec.add_argument("--vg", default=nc.resolve_default_vg())
+    p_rec.add_argument("--master-lv", default=nc.resolve_default_master_lv())
+    p_rec.add_argument("--mount-dir", default=nc.resolve_default_mount_dir())
+    p_rec.add_argument("--vm-name", default=nc.resolve_default_vm_name())
+    p_rec.add_argument("--run-as", default=nc.resolve_default_run_as())
+    p_rec.add_argument("--dry-run", action="store_true")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+    base = Path(args.state_dir)
+
+    try:
+        if args.command == "list":
+            print(json.dumps({"ok": True, "redirects": get_redirects(base)}, indent=2))
+            return 0
+        if args.command == "reset":
+            print(json.dumps({"ok": True, "redirects": reset_redirects(base)}, indent=2))
+            return 0
+        if args.command == "add":
+            cur = [e for e in get_redirects(base)["entries"] if e["id"].casefold() != args.id.strip().casefold()]
+            seed = (
+                args.kind == "config"
+                if str(args.seed_defaults).strip().lower() == "auto"
+                else nc.parse_bool_flag(args.seed_defaults, name="seed-defaults")
+            )
+            enabled = nc.parse_bool_flag(args.enabled, name="enabled")
+            cur.append(
+                {
+                    "id": args.id,
+                    "kind": args.kind,
+                    "master_rel_path": args.master_path,
+                    "windows_target": args.windows_target,
+                    "linux_target": args.linux_target,
+                    "seed_defaults": seed,
+                    "enabled": enabled,
+                }
+            )
+            print(json.dumps({"ok": True, "redirects": set_redirects(cur, base)}, indent=2))
+            return 0
+        if args.command == "remove":
+            cur = [e for e in get_redirects(base)["entries"] if e["id"].casefold() != args.id.strip().casefold()]
+            print(json.dumps({"ok": True, "redirects": set_redirects(cur, base)}, indent=2))
+            return 0
+        if args.command == "windows-setup-script":
+            reg = get_redirects(base)
+            sys.stdout.write(generate_windows_master_setup_ps1(reg["entries"], drive_letter=args.drive))
+            return 0
+        if args.command == "windows-client-script":
+            reg = get_redirects(base)
+            sys.stdout.write(generate_windows_client_bootstrap_ps1(reg["entries"], drive_letter=args.drive))
+            return 0
+        if args.command == "recover":
+            logger = nc.RunLogger(SCRIPT_DIR / "logs", file_prefix="winlink-recover")
+            cfg = type(
+                "RecoverCfg",
+                (),
+                {
+                    "vg": args.vg,
+                    "master_lv": args.master_lv,
+                    "mount_dir": Path(args.mount_dir),
+                    "vm_name": args.vm_name,
+                    "run_as_user": args.run_as,
+                    "dry_run": args.dry_run,
+                },
+            )()
+            recovered = recover_swapped_links_if_needed(cfg, logger, base=base)
+            print(json.dumps({"ok": True, "recovered": recovered}, indent=2))
+            return 0
+    except (WinRedirectError, ValueError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

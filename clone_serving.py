@@ -2144,6 +2144,14 @@ def expose_master_lio(
         expected_vg=cfg.vg,
         expected_lv=cfg.master_lv,
     )
+    try:
+        import win_redirects as wr
+
+        wr.recover_swapped_links_if_needed(
+            cfg, logger, base=getattr(cfg, "clone_state_dir", None)
+        )
+    except Exception as exc:
+        logger.log(f"[WARN] Pre-expose Windows link recovery check failed: {exc}")
     if not saved_specs:
         raise nc.SafetyAbortError(
             f"No saved LIO target backup found at {backup_file}. "

@@ -43,6 +43,7 @@ import clone_serving as cs
 import maintenance_mount as mm
 import merge_clone_changes as mcc
 import nas_common as nc
+import win_redirects as wr
 
 _UNSET_RTSLIB: Any = object()
 
@@ -230,6 +231,7 @@ def refresh_all_clones(
         detail = "Master maintenance mount active; unmount it before refreshing clones"
         logger.log(f"[CLONE] SKIP all clones: {detail}.")
         return [nc.StepResult(clone_lv, "SKIPPED", detail) for clone_lv in cfg.clones]
+    wr.recover_swapped_links_if_needed(cfg, logger, base=state_base)
     cs.verify_master_quiescent(cfg, allow_dry_run_lio_open=allow_dry_run_lio_open)
 
     force = bool(getattr(cfg, "force", False))
@@ -285,9 +287,22 @@ def refresh_all_clones(
         if result.status in {"OK", "DRY_RUN"} and not is_dry_run:
             # A successful refresh (including explicit force-refresh) replaces
             # the clone snapshot, so any pending review hold and stale change
-            # report are obsolete.
+            # report are obsolete. Record fresh clone lineage for smart auto-merge.
             mcc.clear_hold(clone_lv, state_base)
             mcc.clear_report(clone_lv, state_base)
+            try:
+                clone_info = nc.get_lv_info(cfg.vg, clone_lv)
+                master_info = nc.get_lv_info(cfg.vg, cfg.master_lv)
+                mcc.record_clone_lineage(
+                    clone_lv,
+                    clone_lv_uuid=(clone_info.lv_uuid if clone_info else ""),
+                    master_lv_uuid=(master_info.lv_uuid if master_info else ""),
+                    master_thin_id=(master_info.thin_id if master_info else None),
+                    clone_thin_id=(clone_info.thin_id if clone_info else None),
+                    base=state_base,
+                )
+            except Exception as exc:
+                logger.log(f"[WARN] Could not record clone lineage for {clone_lv}: {exc}")
     return results
 
 

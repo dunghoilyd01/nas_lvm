@@ -436,15 +436,20 @@
 
             <div class="clone-whitelist-panel">
               <div class="clone-whitelist-header">
-                <h3>Auto-merge whitelist</h3>
-                <span id="clone-whitelist-source" class="pill pill-neutral">defaults</span>
+                <h3>Smart Auto-Merge Whitelist</h3>
+                <div class="pill-group">
+                  <span id="clone-master-gen-pill" class="pill pill-neutral">master gen 0</span>
+                  <span id="clone-whitelist-source" class="pill pill-neutral">defaults</span>
+                </div>
               </div>
               <p class="helper-text">
-                A clone with <strong>Auto-merge whitelist changes</strong> enabled merges only
-                files under these clone-relative paths right after a client disconnects.
-                <code>.exe</code> and other executables, scripts, and symlinks are always
-                blocked. Manual scans still cover the whole clone.
+                A clone with <strong>Auto-merge whitelist changes</strong> enabled runs a smart
+                quick-scan on disconnect: if 2 clients update the same game, only the first clean
+                client merges while disjoint voice packs (<code>Lang_ja</code>/<code>Lang_ko</code>)
+                are both kept. Logs, configs, shader caches, incomplete downloads, and executables
+                are excluded automatically.
               </p>
+              <div id="clone-master-scopes-list" class="clone-master-scopes"></div>
               <div id="clone-whitelist-list" class="clone-whitelist-list"></div>
               <div class="inline-input-row clone-whitelist-add">
                 <input
@@ -465,6 +470,83 @@
                 </button>
               </div>
               <p id="clone-whitelist-msg" class="helper-text"></p>
+            </div>
+
+            <div class="clone-whitelist-panel win-redirects-panel">
+              <div class="clone-whitelist-header">
+                <h3>Windows Config &amp; Shader Cache Redirects (<code>mklink /J</code>)</h3>
+                <div class="pill-group">
+                  <span id="win-redirects-swapped-warn" class="pill pill-warn" hidden>recovery pending</span>
+                  <span id="win-redirects-source" class="pill pill-neutral">defaults</span>
+                </div>
+              </div>
+              <p class="helper-text">
+                Keep per-PC configs and hardware-specific shader caches on each PC's local SSD
+                (<code>C:\GameData\...</code> on Windows, local SSD on Linux). When Linux mounts
+                <code>lv_game_master</code> RW, Windows junctions are rename-stashed to
+                <code>.nas_winlinks/</code>, swapped to temporary Linux symlinks, and restored
+                bit-for-bit on unmount.
+              </p>
+              <div id="win-redirects-list" class="clone-whitelist-list"></div>
+              <div class="win-redirect-form">
+                <input
+                  id="win-redirect-id"
+                  type="text"
+                  class="form-control form-control-sm"
+                  placeholder="ID (e.g. wuwa_pso)"
+                  aria-label="Redirect ID"
+                >
+                <select id="win-redirect-kind" class="form-control form-control-sm" aria-label="Redirect type">
+                  <option value="config">config</option>
+                  <option value="shader_cache">shader_cache</option>
+                </select>
+                <input
+                  id="win-redirect-master-path"
+                  type="text"
+                  class="form-control form-control-sm"
+                  placeholder="Master path (e.g. SteamLibrary/steamapps/shadercache)"
+                  aria-label="Master relative path"
+                >
+                <input
+                  id="win-redirect-win-target"
+                  type="text"
+                  class="form-control form-control-sm"
+                  placeholder="Windows target (e.g. C:\GameData\Steam\shadercache)"
+                  aria-label="Windows target path"
+                >
+                <label class="check-label">
+                  <input id="win-redirect-seed-defaults" type="checkbox">
+                  <span>Seed defaults</span>
+                </label>
+                <button id="btn-win-redirect-add" type="button" class="btn btn-sm btn-secondary">
+                  Add
+                </button>
+              </div>
+              <div class="inline-input-row win-redirect-actions">
+                <button id="btn-win-redirects-save" type="button" class="btn btn-sm btn-primary">
+                  Save Redirects
+                </button>
+                <button id="btn-win-redirects-reset" type="button" class="btn btn-sm btn-ghost">
+                  Reset Defaults
+                </button>
+                <span class="muted">Drive:</span>
+                <input
+                  id="win-redirect-drive"
+                  type="text"
+                  class="form-control form-control-sm win-drive-input"
+                  value="E:"
+                  maxlength="2"
+                  aria-label="Windows game drive letter"
+                >
+                <button id="btn-win-script-master" type="button" class="btn btn-sm btn-secondary">
+                  Master <code>mklink /J</code> Script
+                </button>
+                <button id="btn-win-script-client" type="button" class="btn btn-sm btn-secondary">
+                  Client <code>C:\GameData</code> Script
+                </button>
+              </div>
+              <p id="win-redirects-msg" class="helper-text"></p>
+              <pre id="win-redirect-script-preview" class="code-preview" hidden></pre>
             </div>
           </div>
         </article>

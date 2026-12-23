@@ -50,6 +50,7 @@ import steam_store
 import storage_manager as sm
 import update_all_games as uag
 import update_steam_library as usl
+import win_redirects as wr
 
 SCHEDULE_TARGETS = ("vm", "steam", "hoyo")
 TARGET_TIMER_UNITS = {t: f"nas-game-updater-{t}.timer" for t in SCHEDULE_TARGETS}
@@ -1333,6 +1334,8 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
             ),
             "unit": units[CLONE_CHANGES_MANUAL_UNIT],
             "whitelist": mcc.get_whitelist(paths.clone_state_dir),
+            "master_state": mcc.get_master_state(paths.clone_state_dir),
+            "win_redirects": wr.get_redirects(paths.clone_state_dir),
             "clones": mcc.collect_states(clones, paths.clone_state_dir),
         },
         "schedule": {
@@ -2097,12 +2100,25 @@ def cmd_clone_whitelist(paths: ApiPaths, args: argparse.Namespace) -> dict[str, 
 
 def cmd_set_clone_whitelist(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
     require_privileged("change the clone auto-merge whitelist")
+    smart_options: dict[str, Any] | None = None
+    raw_smart = getattr(args, "smart_options_json", None)
+    if raw_smart is not None:
+        try:
+            parsed_smart = json.loads(raw_smart)
+        except json.JSONDecodeError as exc:
+            raise ApiError("VALIDATION_ERROR", f"Invalid smart-options JSON: {exc}", exit_code=2) from exc
+        if not isinstance(parsed_smart, dict):
+            raise ApiError("VALIDATION_ERROR", "smart-options must be a JSON object.", exit_code=2)
+        smart_options = parsed_smart
     if getattr(args, "reset", False):
         entries = list(mcc.DEFAULT_WHITELIST)
+        smart_options = mcc.default_smart_options()
     else:
         entries = list(getattr(args, "entry", None) or [])
     try:
-        whitelist = mcc.set_whitelist(entries, paths.clone_state_dir)
+        whitelist = mcc.set_whitelist(
+            entries, paths.clone_state_dir, smart_options=smart_options
+        )
     except mcc.CloneChangesError as exc:
         raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
     return {
@@ -2113,6 +2129,74 @@ def cmd_set_clone_whitelist(paths: ApiPaths, args: argparse.Namespace) -> dict[s
             f"Auto-merge whitelist updated ({len(whitelist['entries'])} entries)."
             if not getattr(args, "reset", False)
             else "Auto-merge whitelist reset to the built-in defaults."
+        ),
+    }
+
+
+def cmd_clone_master_state(paths: ApiPaths, _args: argparse.Namespace) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "master_state": mcc.get_master_state(paths.clone_state_dir),
+    }
+
+
+def cmd_win_redirects(paths: ApiPaths, _args: argparse.Namespace) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "redirects": wr.get_redirects(paths.clone_state_dir),
+        "defaults": list(wr.DEFAULT_WIN_REDIRECTS),
+    }
+
+
+def cmd_set_win_redirects(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    require_privileged("change Windows config/shader redirects")
+    if getattr(args, "reset", False):
+        redirects = wr.reset_redirects(paths.clone_state_dir)
+        return {
+            "ok": True,
+            "redirects": redirects,
+            "message": "Windows redirects reset to built-in defaults.",
+        }
+    if not getattr(args, "entries_stdin", False):
+        raise ApiError(
+            "VALIDATION_ERROR",
+            "Pass --entries-stdin with a JSON array of redirect objects, or --reset.",
+            exit_code=2,
+        )
+    raw = sys.stdin.read(4 * 1024 * 1024 + 1)
+    if len(raw) > 4 * 1024 * 1024:
+        raise ApiError("VALIDATION_ERROR", "Redirect payload exceeds maximum size.", exit_code=2)
+    try:
+        parsed = json.loads(raw.strip() or "[]")
+    except json.JSONDecodeError as exc:
+        raise ApiError("VALIDATION_ERROR", f"Invalid redirects JSON: {exc}", exit_code=2) from exc
+    if not isinstance(parsed, list):
+        raise ApiError("VALIDATION_ERROR", "Expected a JSON array of redirect entries.", exit_code=2)
+    try:
+        redirects = wr.set_redirects(parsed, paths.clone_state_dir)
+    except wr.WinRedirectError as exc:
+        raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+    return {
+        "ok": True,
+        "redirects": redirects,
+        "message": f"Saved {len(redirects['entries'])} Windows config/shader redirect(s).",
+    }
+
+
+def cmd_win_redirect_scripts(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    drive = str(getattr(args, "drive", "E:") or "E:").strip()
+    if not re.fullmatch(r"[A-Za-z]:?", drive):
+        raise ApiError("VALIDATION_ERROR", f"Invalid Windows drive letter: {drive!r}", exit_code=2)
+    drive_norm = drive[0].upper() + ":"
+    reg = wr.get_redirects(paths.clone_state_dir)
+    return {
+        "ok": True,
+        "drive": drive_norm,
+        "master_setup_ps1": wr.generate_windows_master_setup_ps1(
+            reg["entries"], drive_letter=drive_norm
+        ),
+        "client_bootstrap_ps1": wr.generate_windows_client_bootstrap_ps1(
+            reg["entries"], drive_letter=drive_norm
         ),
     }
 
@@ -6986,6 +7070,46 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Reset the whitelist to the built-in defaults",
     )
+    p_cc_wl_set.add_argument(
+        "--smart-options-json",
+        default=None,
+        help="Optional JSON object overriding smart auto-merge policy flags/exclusions",
+    )
+
+    subparsers.add_parser(
+        "clone-master-state",
+        help="Read master generation and per-game scope merge watermarks",
+    )
+
+    subparsers.add_parser(
+        "win-redirects",
+        help="Read configured Windows mklink /J config & shader-cache redirects",
+    )
+
+    p_wr_set = subparsers.add_parser(
+        "set-win-redirects",
+        help="Replace or reset Windows config & shader-cache redirects",
+    )
+    p_wr_set.add_argument(
+        "--entries-stdin",
+        action="store_true",
+        help="Read JSON array of redirect objects from stdin",
+    )
+    p_wr_set.add_argument(
+        "--reset",
+        action="store_true",
+        help="Reset redirects to built-in defaults",
+    )
+
+    p_wr_scripts = subparsers.add_parser(
+        "win-redirect-scripts",
+        help="Generate Windows master mklink /J and client C:\\GameData bootstrap scripts",
+    )
+    p_wr_scripts.add_argument(
+        "--drive",
+        default="E:",
+        help="Windows game drive letter (default: E:)",
+    )
 
     p_cc_scan = subparsers.add_parser(
         "scan-clone-changes", help="Scan a clone read-only for changed game assets"
@@ -7660,6 +7784,14 @@ def dispatch(args: argparse.Namespace, paths: ApiPaths) -> dict[str, Any]:
         return cmd_clone_whitelist(paths, args)
     if cmd == "set-clone-whitelist":
         return cmd_set_clone_whitelist(paths, args)
+    if cmd == "clone-master-state":
+        return cmd_clone_master_state(paths, args)
+    if cmd == "win-redirects":
+        return cmd_win_redirects(paths, args)
+    if cmd == "set-win-redirects":
+        return cmd_set_win_redirects(paths, args)
+    if cmd == "win-redirect-scripts":
+        return cmd_win_redirect_scripts(paths, args)
     if cmd == "scan-clone-changes":
         return cmd_scan_clone_changes(paths, args)
     if cmd == "cancel-scan-clone-changes":

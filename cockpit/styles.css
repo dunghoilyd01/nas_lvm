@@ -1495,6 +1495,61 @@ select:focus-visible {
   min-width: 180px;
 }
 
+.clone-master-scopes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 8px 0;
+}
+
+.clone-scope-chip {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+}
+
+.clone-auto-merge-banner {
+  padding: 6px 10px;
+  margin-bottom: 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-color);
+  background-color: var(--bg-subtle);
+}
+
+.win-redirect-entry-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.win-redirect-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.win-redirect-form .form-control {
+  flex: 1 1 180px;
+  min-width: 120px;
+}
+
+.win-redirect-actions {
+  margin-top: 8px;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.win-drive-input {
+  width: 56px;
+  flex: 0 0 56px !important;
+  min-width: 56px !important;
+  text-align: center;
+}
+
 .clone-change-card .card-header {
   align-items: flex-start;
   gap: 12px;

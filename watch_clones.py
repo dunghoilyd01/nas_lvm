@@ -387,6 +387,51 @@ class CloneDisconnectWatcher:
         st.next_retry_at = None
         st.last_sessions = ()
 
+    def _refresh_clean_idle_siblings(
+        self,
+        source_clone: str,
+        new_master_gen: int,
+        now: float,
+        outcomes: list[tuple[str, str]],
+    ) -> None:
+        """
+        After `source_clone` merges updates into master, refresh any sibling clone
+        that is currently IDLE, unheld, not maintenance-mounted, and provably has
+        no local changes so it inherits the latest master before its next boot.
+        """
+        hold_now = self._hold_now(now)
+        for other_lv in self.cfg.clones:
+            if other_lv == source_clone:
+                continue
+            other_st = self.states.get(other_lv)
+            if other_st is None or other_st.state != cs.CLONE_STATE_IDLE:
+                continue
+            if self._maintenance_target(other_lv) is not None:
+                continue
+            hold = mcc.get_hold(other_lv, self.cfg.clone_state_dir, now=hold_now)
+            if hold.get("active"):
+                continue
+            lineage = mcc.get_clone_lineage(other_lv, self.cfg.clone_state_dir)
+            if lineage is not None and int(lineage.get("base_gen", 0)) >= new_master_gen:
+                continue
+            if not mcc.is_clone_clean_since_refresh(
+                other_lv,
+                vg=self.cfg.vg,
+                master_lv=self.cfg.master_lv,
+                thinpool_lv=self.cfg.thinpool_lv,
+                base=self.cfg.clone_state_dir,
+            ):
+                self.log(
+                    f"[WATCH] Keeping idle clone {other_lv} untouched after {source_clone} merge "
+                    "(clone is not verified clean since last refresh)."
+                )
+                continue
+            self.log(
+                f"[WATCH] Master updated to gen {new_master_gen} by {source_clone}; "
+                f"refreshing clean idle clone {other_lv}."
+            )
+            self._attempt_refresh(other_lv, other_st, now, outcomes)
+
     def _attempt_auto_merge(
         self,
         clone_lv: str,
@@ -397,6 +442,10 @@ class CloneDisconnectWatcher:
         """Merge whitelisted clone changes, then hold or refresh per the switch."""
         if self._defer_for_maintenance(clone_lv, st, now, "auto-merge"):
             return
+        prev_master_gen = int(mcc.get_master_state(self.cfg.clone_state_dir)["master_gen"])
+        prev_last = mcc.get_last_auto_merge(clone_lv, self.cfg.clone_state_dir)
+        prev_last_time = prev_last.get("time") if prev_last else None
+
         outcome = self.auto_merge_fn(self.cfg, clone_lv)
         outcomes.append((clone_lv, f"AUTO_MERGE_{outcome}"))
         if outcome == "LOCK_BUSY":
@@ -431,6 +480,14 @@ class CloneDisconnectWatcher:
             )
             return
 
+        new_master_gen = int(mcc.get_master_state(self.cfg.clone_state_dir)["master_gen"])
+        new_last = mcc.get_last_auto_merge(clone_lv, self.cfg.clone_state_dir)
+        master_updated = new_master_gen > prev_master_gen or (
+            new_last is not None
+            and new_last.get("time") != prev_last_time
+            and int(new_last.get("merged_count") or 0) > 0
+        )
+
         if mcc.protection_enabled(clone_lv, self.cfg.clone_state_dir):
             hold = mcc.ensure_hold(
                 clone_lv,
@@ -446,9 +503,13 @@ class CloneDisconnectWatcher:
                 f"[WATCH] {clone_lv} auto-merge complete; holding until {until} "
                 "for review before refresh."
             )
+            if master_updated:
+                self._refresh_clean_idle_siblings(clone_lv, new_master_gen, now, outcomes)
             return
 
         self._attempt_refresh(clone_lv, st, now, outcomes)
+        if master_updated:
+            self._refresh_clean_idle_siblings(clone_lv, new_master_gen, now, outcomes)
 
     def step(self) -> list[tuple[str, str]]:
         """
@@ -470,6 +531,7 @@ class CloneDisconnectWatcher:
                     st.state = cs.CLONE_STATE_ACTIVE
                     st.last_sessions = active
                     mcc.clear_hold(clone_lv, self.cfg.clone_state_dir)
+                    mcc.mark_clone_dirty(clone_lv, self.cfg.clone_state_dir)
                     self.log(f"[WATCH] Initial state: {clone_lv} is ACTIVE ({'; '.join(active)})")
                 else:
                     hold = mcc.get_hold(clone_lv, self.cfg.clone_state_dir, now=hold_now)
@@ -507,6 +569,7 @@ class CloneDisconnectWatcher:
                 elif st.state == cs.CLONE_STATE_IDLE:
                     self.log(f"[WATCH] {clone_lv} connected ({'; '.join(active)}).")
 
+                mcc.mark_clone_dirty(clone_lv, self.cfg.clone_state_dir)
                 st.state = cs.CLONE_STATE_ACTIVE
                 st.disconnected_at = None
                 st.next_retry_at = None

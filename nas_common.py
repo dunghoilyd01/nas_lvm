@@ -87,6 +87,8 @@ class LvInfo:
     pool_lv: str = ""
     data_percent: float | None = None
     metadata_percent: float | None = None
+    lv_uuid: str = ""
+    thin_id: int | None = None
 
     @property
     def is_active(self) -> bool:
@@ -1801,6 +1803,16 @@ def _parse_optional_float(raw: str) -> float | None:
         return None
 
 
+def _parse_optional_int(raw: str) -> int | None:
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    try:
+        return int(cleaned)
+    except ValueError:
+        return None
+
+
 def _parse_lv_info_lines(stdout: str) -> dict[tuple[str, str], LvInfo]:
     """Parse `lvs --noheadings --nosuffix --separator '|'` lines keyed by `(vg, lv)`."""
     parsed: dict[tuple[str, str], LvInfo] = {}
@@ -1819,6 +1831,8 @@ def _parse_lv_info_lines(stdout: str) -> dict[tuple[str, str], LvInfo]:
             pool_lv=parts[4],
             data_percent=_parse_optional_float(parts[5]),
             metadata_percent=_parse_optional_float(parts[6]),
+            lv_uuid=parts[7] if len(parts) >= 8 else "",
+            thin_id=_parse_optional_int(parts[8]) if len(parts) >= 9 else None,
         )
         parsed[(info.vg, info.lv)] = info
     return parsed
@@ -1834,7 +1848,7 @@ def get_lv_info(vg: str, lv: str) -> LvInfo | None:
             "--separator",
             "|",
             "-o",
-            "lv_name,vg_name,lv_attr,origin,pool_lv,data_percent,metadata_percent",
+            "lv_name,vg_name,lv_attr,origin,pool_lv,data_percent,metadata_percent,lv_uuid,thin_id",
             f"{vg}/{lv}",
         ],
         timeout=30,
@@ -1870,7 +1884,7 @@ def get_lvs_info(vg: str, lvs: Sequence[str]) -> dict[str, LvInfo | None]:
             "--separator",
             "|",
             "-o",
-            "lv_name,vg_name,lv_attr,origin,pool_lv,data_percent,metadata_percent",
+            "lv_name,vg_name,lv_attr,origin,pool_lv,data_percent,metadata_percent,lv_uuid,thin_id",
             *(f"{vg}/{lv}" for lv in unique_lvs),
         ],
         timeout=30,
@@ -1879,6 +1893,95 @@ def get_lvs_info(vg: str, lvs: Sequence[str]) -> dict[str, LvInfo | None]:
     if res.returncode == 0 or parsed:
         return {lv: parsed.get((vg, lv)) for lv in unique_lvs}
     return {lv: get_lv_info(vg, lv) for lv in unique_lvs}
+
+
+def parse_thin_delta_changed_blocks(xml_text: str) -> int | None:
+    """Count total differing/unique thin chunks reported by `thin_delta` XML output."""
+    if not xml_text or not xml_text.strip():
+        return None
+    import xml.etree.ElementTree as ET
+
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return None
+    diff_el = root.find(".//diff")
+    if diff_el is None and root.tag == "diff":
+        diff_el = root
+    if diff_el is None:
+        return None
+    changed = 0
+    for child in diff_el:
+        if child.tag in {"different", "left_only", "right_only"}:
+            raw_len = child.attrib.get("length", "0")
+            try:
+                changed += max(0, int(raw_len))
+            except ValueError:
+                return None
+    return changed
+
+
+def query_thin_delta_changed_blocks(
+    vg: str,
+    thinpool_lv: str,
+    snap1_thin_id: int | None,
+    snap2_thin_id: int | None,
+) -> int | None:
+    """
+    Query exact changed thin-pool chunk count between two thin volumes via
+    `thin_delta` + live metadata snapshot.
+
+    Returns an integer count (`0` means provably zero block differences), or
+    `None` whenever `thin_delta`/`dmsetup` is unavailable, lacks privileges, or
+    fails so callers can fall back safely to filesystem scanning.
+    """
+    if snap1_thin_id is None or snap2_thin_id is None:
+        return None
+    if snap1_thin_id == snap2_thin_id:
+        return 0
+    if not shutil.which("thin_delta") or not shutil.which("dmsetup"):
+        return None
+
+    vg_esc = vg.replace("-", "--")
+    pool_esc = thinpool_lv.replace("-", "--")
+    tpool_dev = f"/dev/mapper/{vg_esc}-{pool_esc}-tpool"
+    tmeta_dev = f"/dev/mapper/{vg_esc}-{pool_esc}_tmeta"
+    if not (os.path.exists(tpool_dev) and os.path.exists(tmeta_dev)):
+        return None
+
+    reserved = False
+    try:
+        res_reserve = run_capture(
+            ["dmsetup", "message", tpool_dev, "0", "reserve_metadata_snap"],
+            timeout=15,
+        )
+        if res_reserve.returncode != 0:
+            return None
+        reserved = True
+        res_delta = run_capture(
+            [
+                "thin_delta",
+                "-m",
+                f"--snap1={int(snap1_thin_id)}",
+                f"--snap2={int(snap2_thin_id)}",
+                tmeta_dev,
+            ],
+            timeout=30,
+        )
+        if res_delta.returncode != 0:
+            return None
+        return parse_thin_delta_changed_blocks(res_delta.stdout)
+    except Exception:
+        return None
+    finally:
+        if reserved:
+            try:
+                run_capture(
+                    ["dmsetup", "message", tpool_dev, "0", "release_metadata_snap"],
+                    timeout=15,
+                )
+            except Exception:
+                pass
 
 
 def lv_mapper_path(vg: str, lv: str) -> str:

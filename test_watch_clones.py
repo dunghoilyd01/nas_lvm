@@ -1074,5 +1074,81 @@ class SessionQueryAndLockTests(unittest.TestCase):
                 self.assertIn("restart nas-clone-watcher.service", sys_log.read_text(encoding="utf-8"))
 
 
+class SmartAutoMergeFanoutTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name) / "clone-state"
+        self.maint_dir = Path(self.tmp.name) / "maint-state"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_auto_merge_refreshes_clean_idle_siblings_only(self) -> None:
+        clock = FakeClock()
+        cfg = wc.WatcherConfig(
+            clones=("lv_game_pc1", "lv_game_pc2", "lv_game_pc3", "lv_game_pc4"),
+            poll_interval=2.0,
+            debounce_sec=5.0,
+            lock_retry_sec=15.0,
+            clone_state_dir=self.state_dir,
+            maintenance_state_dir=self.maint_dir,
+        )
+        # Only pc1 has auto-merge enabled.
+        mcc.set_auto_merge("lv_game_pc1", True, self.state_dir)
+        # pc3 is IDLE and clean since last refresh (base_gen=0).
+        mcc.record_clone_lineage("lv_game_pc3", base_gen=0, clone_lv_uuid="u-pc3", base=self.state_dir)
+        # pc4 is IDLE but dirty (had writes / not clean).
+        mcc.record_clone_lineage("lv_game_pc4", base_gen=0, clone_lv_uuid="u-pc4", base=self.state_dir)
+        mcc.mark_clone_dirty("lv_game_pc4", self.state_dir)
+
+        sessions = {
+            "lv_game_pc1": ["iqn:pc1"],
+            "lv_game_pc2": ["iqn:pc2"],
+            "lv_game_pc3": [],
+            "lv_game_pc4": [],
+        }
+        refreshed: list[str] = []
+
+        def fake_auto_merge(_cfg, clone_lv: str) -> str:
+            # Simulate a real merge bumping master_gen from 0 -> 1.
+            mcc.bump_master_generation(
+                self.state_dir,
+                updated_by=clone_lv,
+                scope_ids=("steam:wuthering waves:core",),
+            )
+            return "OK"
+
+        def fake_refresh(_cfg, clone_lv: str) -> str:
+            refreshed.append(clone_lv)
+            return "OK"
+
+        watcher = wc.CloneDisconnectWatcher(
+            cfg,
+            query_fn=lambda _c: dict(sessions),
+            refresh_fn=fake_refresh,
+            auto_merge_fn=fake_auto_merge,
+            clock_fn=clock,
+            logger_fn=lambda _m: None,
+        )
+
+        # Initial poll: pc1 & pc2 ACTIVE, pc3 & pc4 IDLE.
+        watcher.step()
+        # pc1 disconnects.
+        sessions["lv_game_pc1"] = []
+        clock.advance(2.0)
+        watcher.step()
+        clock.advance(5.0)
+        with mock.patch.object(
+            mcc.nc,
+            "get_lv_info",
+            return_value=nc.LvInfo("vg_raid0", "lv_game_pc3", "Vwi-a-tz--", lv_uuid="u-pc3"),
+        ):
+            outcomes = watcher.step()
+
+        self.assertIn(("lv_game_pc1", "AUTO_MERGE_OK"), outcomes)
+        # pc1 refreshed + clean idle pc3 refreshed; ACTIVE pc2 and dirty pc4 untouched!
+        self.assertEqual(refreshed, ["lv_game_pc1", "lv_game_pc3"])
+
+
 if __name__ == "__main__":
     unittest.main()

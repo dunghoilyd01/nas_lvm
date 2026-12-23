@@ -1720,6 +1720,18 @@ def _run_queue_worker(
                 except nc.SafetyAbortError as exc:
                     raise RuntimeError(f"Master volume did not quiesce cleanly: {exc}") from exc
 
+                if session_changed:
+                    try:
+                        import merge_clone_changes as mcc
+
+                        mcc.bump_master_for_paths(
+                            getattr(cfg, "clone_state_dir", None),
+                            updated_by="manage_games:queue",
+                            path_prefixes=(cfg.hoyo_subdir, cfg.steam_subdir),
+                        )
+                    except Exception as exc:
+                        logger.log(f"[WARN] Could not bump master gen after queue updates: {exc}")
+
                 if session_refresh and session_changed:
                     if master_iscsi.has_detached:
                         results = rc_mod.refresh_all_clones(cfg, logger, defer_lio_save=True)
@@ -2072,6 +2084,18 @@ def run_manager(
                 logger.log(f"[SAFE] Verified {cfg.master_dev_path} is unmounted and closed.")
             except nc.SafetyAbortError as exc:
                 raise RuntimeError(f"Master volume did not quiesce cleanly: {exc}") from exc
+
+            if changed:
+                try:
+                    import merge_clone_changes as mcc
+
+                    mcc.bump_master_for_paths(
+                        getattr(cfg, "clone_state_dir", None),
+                        updated_by="manage_games",
+                        path_prefixes=(cfg.hoyo_subdir, cfg.steam_subdir),
+                    )
+                except Exception as exc:
+                    logger.log(f"[WARN] Could not bump master gen after manage_games: {exc}")
 
             # Optionally refresh idle PC clones now that lv_game_master is closed
             should_refresh = False

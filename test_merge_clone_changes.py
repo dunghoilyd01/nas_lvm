@@ -1391,5 +1391,271 @@ class CliTests(unittest.TestCase):
             self.assertEqual(len(expanded), 5000)
 
 
+class SmartAutoMergeTests(unittest.TestCase):
+    """End-to-end tests for Smart Disconnect Auto-Merge (multi-client dedup, voice packs, guards)."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self.tmp.name)
+        self.state = self.base / "state"
+        self.logger = _SilentLogger(self.base / "logs")
+        self.master_root = self.base / "master"
+        self.pc1_root = self.base / "pc1"
+        self.pc2_root = self.base / "pc2"
+        self.pc3_root = self.base / "pc3"
+        for d in (self.master_root, self.pc1_root, self.pc2_root, self.pc3_root):
+            d.mkdir(parents=True)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _run_auto_merge(
+        self,
+        clone_lv: str,
+        clone_root: Path,
+        *,
+        lv_uuid: str = "uuid-1",
+        thin_id: int | None = None,
+        master_thin_id: int | None = None,
+        thin_delta_val: int | None = None,
+    ) -> dict:
+        master_root = self.master_root
+
+        class FakeMount:
+            def __init__(self, mcfg, _logger, read_only=False) -> None:
+                self.mcfg = mcfg
+
+            def __enter__(self) -> Path:
+                return clone_root if self.mcfg.master_lv == clone_lv else master_root
+
+            def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                return None
+
+        class NullCtx:
+            has_detached = False
+            skipped_reason = None
+
+            def __init__(self, *args, **kwargs) -> None:
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                return None
+
+            def mark_lio_save_needed(self) -> None:
+                pass
+
+        cfg = mcc.CloneChangeConfig(
+            vg="vg_raid0",
+            master_lv="lv_game_master",
+            thinpool_lv="thinpool_game",
+            state_dir_path=self.state,
+            scan_work_dir=self.base / f"work-scan-{clone_lv}",
+            merge_work_dir=self.base / f"work-merge-{clone_lv}",
+        )
+        clone_info = nc.LvInfo(
+            vg="vg_raid0",
+            lv=clone_lv,
+            attr="Vwi-a-tz--",
+            origin="lv_game_master",
+            pool_lv="thinpool_game",
+            data_percent=1.0,
+            lv_uuid=lv_uuid,
+            thin_id=thin_id,
+        )
+        master_info = nc.LvInfo(
+            vg="vg_raid0",
+            lv="lv_game_master",
+            attr="Vwi-a-tz--",
+            origin="",
+            pool_lv="thinpool_game",
+            data_percent=30.0,
+            lv_uuid="uuid-master",
+            thin_id=master_thin_id,
+        )
+
+        def fake_get_lv(_vg: str, lv: str):
+            return clone_info if lv == clone_lv else master_info
+
+        with (
+            mock.patch.object(mcc, "_assert_not_maintenance_mounted"),
+            mock.patch.object(mcc.nc, "get_lv_info", side_effect=fake_get_lv),
+            mock.patch.object(
+                mcc.nc, "query_thin_delta_changed_blocks", return_value=thin_delta_val
+            ),
+            mock.patch.object(mcc.cs, "verify_master_quiescent"),
+            mock.patch.object(mcc.cs, "MasterIscsiQuiesce", NullCtx),
+            mock.patch.object(mcc.cs, "CloneServingQuiesce", NullCtx),
+            mock.patch.object(mcc.cs, "_import_rtslib", return_value=object()),
+            mock.patch.object(mcc, "_import_mount_class", return_value=FakeMount),
+        ):
+            return mcc.auto_merge_clone(cfg, clone_lv, self.logger)
+
+    def test_two_clients_update_same_game_only_first_merges_and_other_game_still_merges(self) -> None:
+        # Both PC1 and PC2 start at master base_gen=0.
+        mcc.record_clone_lineage("lv_game_pc1", base_gen=0, clone_lv_uuid="u-pc1", base=self.state)
+        mcc.record_clone_lineage("lv_game_pc2", base_gen=0, clone_lv_uuid="u-pc2", base=self.state)
+
+        wuwa_rel = "SteamLibrary/steamapps/common/Wuthering Waves/Client/Content/patch.pak"
+        hsr_rel = "hoyo/Star Rail Games/StarRail_Data/Persistent/hotfix.bin"
+        # Master starts at v1.0 for WuWa.
+        (self.master_root / wuwa_rel).parent.mkdir(parents=True, exist_ok=True)
+        (self.master_root / wuwa_rel).write_bytes(b"wuwa-v1.0")
+        os.utime(self.master_root / wuwa_rel, (1000, 1000))
+
+        # PC1 updates WuWa to v1.1 (plus writes log/config/PSO noise that must be ignored).
+        (self.pc1_root / wuwa_rel).parent.mkdir(parents=True, exist_ok=True)
+        (self.pc1_root / wuwa_rel).write_bytes(b"wuwa-v1.1-from-pc1")
+        os.utime(self.pc1_root / wuwa_rel, (2000, 2000))
+        (self.pc1_root / "hoyo/Star Rail Games").mkdir(parents=True, exist_ok=True)
+        (self.pc1_root / "hoyo/Star Rail Games/driverError.log").write_text("noise\n", encoding="utf-8")
+
+        # PC2 ALSO updates WuWa (different bytes & mtime!) AND updates Star Rail.
+        (self.pc2_root / wuwa_rel).parent.mkdir(parents=True, exist_ok=True)
+        (self.pc2_root / wuwa_rel).write_bytes(b"wuwa-v1.1-from-pc2-later")
+        os.utime(self.pc2_root / wuwa_rel, (3000, 3000))
+        (self.pc2_root / hsr_rel).parent.mkdir(parents=True, exist_ok=True)
+        (self.pc2_root / hsr_rel).write_bytes(b"hsr-hotfix-from-pc2")
+
+        # 1. PC1 disconnects first -> merges WuWa, ignores driverError.log.
+        res1 = self._run_auto_merge("lv_game_pc1", self.pc1_root, lv_uuid="u-pc1")
+        self.assertFalse(res1["skipped"])
+        self.assertEqual([m["path"] for m in res1["merged"]], [wuwa_rel])
+        self.assertEqual((self.master_root / wuwa_rel).read_bytes(), b"wuwa-v1.1-from-pc1")
+        self.assertFalse((self.master_root / "hoyo/Star Rail Games/driverError.log").exists())
+        m_state = mcc.get_master_state(self.state)
+        self.assertEqual(m_state["master_gen"], 1)
+        self.assertIn("steam:wuthering waves:core", m_state["scopes"])
+
+        # 2. PC2 disconnects later -> SKIPS WuWa (already merged by pc1!), MERGES Star Rail!
+        res2 = self._run_auto_merge("lv_game_pc2", self.pc2_root, lv_uuid="u-pc2")
+        self.assertFalse(res2["skipped"])
+        self.assertEqual([m["path"] for m in res2["merged"]], [hsr_rel])
+        # Master WuWa MUST still have PC1's version (never overwritten by PC2).
+        self.assertEqual((self.master_root / wuwa_rel).read_bytes(), b"wuwa-v1.1-from-pc1")
+        # Master Star Rail has PC2's hotfix.
+        self.assertEqual((self.master_root / hsr_rel).read_bytes(), b"hsr-hotfix-from-pc2")
+        self.assertTrue(
+            any(s["scope"] == "steam:wuthering waves:core" for s in res2["skipped_scopes"])
+        )
+
+    def test_stale_clone_never_rolls_back_master_update(self) -> None:
+        mcc.record_clone_lineage("lv_game_pc1", base_gen=0, clone_lv_uuid="u-pc1", base=self.state)
+        mcc.record_clone_lineage("lv_game_pc2", base_gen=0, clone_lv_uuid="u-pc2", base=self.state)
+        wuwa_rel = "SteamLibrary/steamapps/common/Wuthering Waves/Client/Content/data.pak"
+
+        # Master already moved to v1.1 (e.g. via PC1 or Steam updater).
+        (self.master_root / wuwa_rel).parent.mkdir(parents=True, exist_ok=True)
+        (self.master_root / wuwa_rel).write_bytes(b"v1.1-new")
+        os.utime(self.master_root / wuwa_rel, (5000, 5000))
+        mcc.bump_master_for_paths(self.state, updated_by="updater:steam", path_prefixes=("SteamLibrary",))
+
+        # PC2 untouched at v1.0 disconnects -> must NOT roll master back to v1.0.
+        (self.pc2_root / wuwa_rel).parent.mkdir(parents=True, exist_ok=True)
+        (self.pc2_root / wuwa_rel).write_bytes(b"v1.0-old")
+        os.utime(self.pc2_root / wuwa_rel, (1000, 1000))
+
+        res2 = self._run_auto_merge("lv_game_pc2", self.pc2_root, lv_uuid="u-pc2")
+        self.assertTrue(res2["skipped"])
+        self.assertEqual((self.master_root / wuwa_rel).read_bytes(), b"v1.1-new")
+
+    def test_disjoint_voice_packs_both_kept_while_duplicate_pack_skipped(self) -> None:
+        mcc.record_clone_lineage("lv_game_pc1", base_gen=0, clone_lv_uuid="u-pc1", base=self.state)
+        mcc.record_clone_lineage("lv_game_pc2", base_gen=0, clone_lv_uuid="u-pc2", base=self.state)
+        mcc.record_clone_lineage("lv_game_pc3", base_gen=0, clone_lv_uuid="u-pc3", base=self.state)
+
+        ja_pak = "SteamLibrary/steamapps/common/Wuthering Waves/Client/Saved/Resources/3.8.0/Lang_ja/pak11.pak"
+        ja_mnt = "SteamLibrary/steamapps/common/Wuthering Waves/Client/Saved/Resources/3.8.0/Mount/MountLang_ja.txt"
+        ko_pak = "SteamLibrary/steamapps/common/Wuthering Waves/Client/Saved/Resources/3.8.0/Lang_ko/pak12.pak"
+        ko_mnt = "SteamLibrary/steamapps/common/Wuthering Waves/Client/Saved/Resources/3.8.0/Mount/MountLang_ko.txt"
+
+        # PC1 downloads JP voice pack.
+        for p, data in ((ja_pak, b"ja-audio-pc1"), (ja_mnt, b"::Mount::\nLang_ja\n")):
+            (self.pc1_root / p).parent.mkdir(parents=True, exist_ok=True)
+            (self.pc1_root / p).write_bytes(data)
+
+        # PC2 downloads KR voice pack (disjoint from JP!).
+        for p, data in ((ko_pak, b"ko-audio-pc2"), (ko_mnt, b"::Mount::\nLang_ko\n")):
+            (self.pc2_root / p).parent.mkdir(parents=True, exist_ok=True)
+            (self.pc2_root / p).write_bytes(data)
+
+        # PC3 also downloads JP voice pack (duplicate of PC1!).
+        for p, data in ((ja_pak, b"ja-audio-pc3-dup"), (ja_mnt, b"::Mount::\nLang_ja\n")):
+            (self.pc3_root / p).parent.mkdir(parents=True, exist_ok=True)
+            (self.pc3_root / p).write_bytes(data)
+
+        r1 = self._run_auto_merge("lv_game_pc1", self.pc1_root, lv_uuid="u-pc1")
+        r2 = self._run_auto_merge("lv_game_pc2", self.pc2_root, lv_uuid="u-pc2")
+        r3 = self._run_auto_merge("lv_game_pc3", self.pc3_root, lv_uuid="u-pc3")
+
+        self.assertFalse(r1["skipped"])
+        self.assertFalse(r2["skipped"])
+        self.assertTrue(r3["skipped"])
+        # Both JP (from PC1) and KR (from PC2) are on Master; PC3's duplicate JP did NOT overwrite PC1.
+        self.assertEqual((self.master_root / ja_pak).read_bytes(), b"ja-audio-pc1")
+        self.assertEqual((self.master_root / ko_pak).read_bytes(), b"ko-audio-pc2")
+
+    def test_incomplete_download_and_binary_update_guards_do_not_consume_winner_slot(self) -> None:
+        mcc.record_clone_lineage("lv_game_pc1", base_gen=0, clone_lv_uuid="u-pc1", base=self.state)
+        mcc.record_clone_lineage("lv_game_pc2", base_gen=0, clone_lv_uuid="u-pc2", base=self.state)
+
+        rel = "SteamLibrary/steamapps/common/Wuthering Waves/Client/Content/patch.pak"
+        # PC1 has a leftover .part file (incomplete download!).
+        (self.pc1_root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (self.pc1_root / rel).write_bytes(b"half-downloaded")
+        (self.pc1_root / rel).with_suffix(".pak.part").write_bytes(b"in-progress")
+
+        r1 = self._run_auto_merge("lv_game_pc1", self.pc1_root, lv_uuid="u-pc1")
+        self.assertTrue(r1["skipped"])
+        self.assertEqual(mcc.get_master_state(self.state)["master_gen"], 0)
+        self.assertFalse((self.master_root / rel).exists())
+
+        # PC2 finishes cleanly and wins!
+        (self.pc2_root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (self.pc2_root / rel).write_bytes(b"clean-complete-patch")
+        r2 = self._run_auto_merge("lv_game_pc2", self.pc2_root, lv_uuid="u-pc2")
+        self.assertFalse(r2["skipped"])
+        self.assertEqual((self.master_root / rel).read_bytes(), b"clean-complete-patch")
+
+        # Binary consistency guard: modified .exe alongside .pak in another game defers scope.
+        mcc.record_clone_lineage("lv_game_pc3", base_gen=1, clone_lv_uuid="u-pc3", base=self.state)
+        hsr_dir = self.pc3_root / "hoyo" / "Star Rail Games"
+        hsr_dir.mkdir(parents=True, exist_ok=True)
+        (hsr_dir / "StarRail.exe").write_bytes(b"MZ\x90\x00binary")
+        (hsr_dir / "data.pak").write_bytes(b"paired-data")
+        r3 = self._run_auto_merge("lv_game_pc3", self.pc3_root, lv_uuid="u-pc3")
+        self.assertTrue(r3["skipped"])
+        self.assertFalse((self.master_root / "hoyo/Star Rail Games/data.pak").exists())
+
+    def test_tier0_thin_delta_zero_skips_mount_completely(self) -> None:
+        mcc.record_clone_lineage("lv_game_pc1", base_gen=0, clone_lv_uuid="u-pc1", base=self.state)
+        res = self._run_auto_merge(
+            "lv_game_pc1",
+            self.pc1_root,
+            lv_uuid="u-pc1",
+            thin_id=12,
+            master_thin_id=1,
+            thin_delta_val=0,
+        )
+        self.assertTrue(res["skipped"])
+        self.assertIn("thin_delta=0", res["reason"])
+
+    def test_content_hash_dedup_skips_identical_bytes_with_different_mtime(self) -> None:
+        rel = "SteamLibrary/steamapps/common/Wuthering Waves/Client/Content/same.pak"
+        (self.master_root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (self.master_root / rel).write_bytes(b"identical-bytes-payload")
+        os.utime(self.master_root / rel, (1000, 1000))
+
+        (self.pc1_root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (self.pc1_root / rel).write_bytes(b"identical-bytes-payload")
+        os.utime(self.pc1_root / rel, (9999, 9999))
+
+        res = self._run_auto_merge("lv_game_pc1", self.pc1_root, lv_uuid="u-pc1")
+        self.assertTrue(res["skipped"])
+        self.assertEqual(mcc.get_master_state(self.state)["master_gen"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -513,6 +513,29 @@ veth123: 1 1 0 0 0 0 0 0 1 1 0 0 0 0 0 0
         self.assertEqual(info_map["lv_game_pc1"].origin, "lv_game_master")  # type: ignore[union-attr]
         self.assertIsNone(info_map["lv_missing"])
 
+        # 9-column output including lv_uuid and thin_id parses cleanly too.
+        lvs_v2 = (
+            "  lv_game_master|vg_raid0|Vwi-a-tz--||thinpool_game|50.62||abc-uuid-1|1\n"
+            "  lv_game_pc1|vg_raid0|Vwi-a-tz--|lv_game_master|thinpool_game|0.12||def-uuid-2|7\n"
+        )
+        parsed_v2 = nc._parse_lv_info_lines(lvs_v2)
+        self.assertEqual(parsed_v2[("vg_raid0", "lv_game_master")].lv_uuid, "abc-uuid-1")
+        self.assertEqual(parsed_v2[("vg_raid0", "lv_game_master")].thin_id, 1)
+        self.assertEqual(parsed_v2[("vg_raid0", "lv_game_pc1")].thin_id, 7)
+
+        # thin_delta XML parsing
+        xml_zero = '<superblock><diff left="1" right="7"><same begin="0" length="100"/></diff></superblock>'
+        xml_diff = (
+            '<superblock><diff left="1" right="7">'
+            '<same begin="0" length="100"/>'
+            '<different begin="100" length="4"/>'
+            '<right_only begin="200" length="2"/>'
+            "</diff></superblock>"
+        )
+        self.assertEqual(nc.parse_thin_delta_changed_blocks(xml_zero), 0)
+        self.assertEqual(nc.parse_thin_delta_changed_blocks(xml_diff), 6)
+        self.assertIsNone(nc.parse_thin_delta_changed_blocks("not-xml"))
+
         # Patched get_lv_info must still be honored seamlessly.
         fake_lv = nc.LvInfo("vg_raid0", "lv_game_pc1", "Vwi-a-tz--")
         with patch.object(nc, "get_lv_info", return_value=fake_lv) as mock_single:

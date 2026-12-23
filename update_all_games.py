@@ -49,8 +49,10 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import clone_serving as cs
+import merge_clone_changes as mcc
 import nas_common as nc
 import refresh_clones as rc_mod
+import win_redirects as wr
 
 DEFAULT_VG = nc.DEFAULT_VG
 DEFAULT_MASTER_LV = nc.DEFAULT_MASTER_LV
@@ -333,6 +335,7 @@ class MasterVolumeMount:
         logger: nc.RunLogger,
         *,
         read_only: bool = False,
+        swap_win_links: bool | None = None,
     ) -> None:
         self.cfg = cfg
         self.logger = logger
@@ -342,6 +345,11 @@ class MasterVolumeMount:
         self.loop_dev: str | None = None
         self.target_dev: str | None = None
         self.skip_fstrim_reason: str | None = None
+        if swap_win_links is None:
+            self.swap_win_links = (not read_only) and bool(getattr(cfg, "swap_win_links", True))
+        else:
+            self.swap_win_links = (not read_only) and bool(swap_win_links)
+        self._win_links_active = False
 
     def __enter__(self) -> Path:
         master_dev = self.cfg.master_dev_path
@@ -430,6 +438,14 @@ class MasterVolumeMount:
                     "and `chkdsk /f` on the game drive, then shut down cleanly."
                 )
             self.mounted = True
+            if self.swap_win_links:
+                wr.swap_in_mounted(
+                    self.cfg.mount_dir,
+                    base=getattr(self.cfg, "clone_state_dir", None),
+                    run_as_user=self.cfg.run_as_user,
+                    logger=self.logger,
+                )
+                self._win_links_active = True
             return self.cfg.mount_dir
         except BaseException:
             self._teardown(do_fstrim=False)
@@ -507,6 +523,21 @@ class MasterVolumeMount:
 
         if self.mounted:
             if not self.read_only:
+                if self._win_links_active:
+                    try:
+                        restore_res = wr.restore_out_mounted(
+                            self.cfg.mount_dir,
+                            base=getattr(self.cfg, "clone_state_dir", None),
+                            logger=self.logger,
+                        )
+                        if restore_res.get("errors"):
+                            errors.append(
+                                "Windows link restore failed: " + "; ".join(restore_res["errors"])
+                            )
+                    except Exception as exc:
+                        errors.append(f"Windows link restore error: {exc}")
+                    finally:
+                        self._win_links_active = False
                 if do_fstrim and self.cfg.run_fstrim and shutil.which("fstrim"):
                     if self.skip_fstrim_reason:
                         self.logger.log(
@@ -1094,9 +1125,29 @@ def _orchestrate_inner(cfg: OrchestratorConfig, logger: nc.RunLogger, start_ts: 
                             mount_mgr = MasterVolumeMount(cfg, logger)
                             with mount_mgr as mnt:
                                 if cfg.run_hoyo:
-                                    update_results.append(run_hoyo_update(cfg, mnt, logger))
+                                    hoyo_res = run_hoyo_update(cfg, mnt, logger)
+                                    update_results.append(hoyo_res)
+                                    if hoyo_res.status == "UPDATED":
+                                        try:
+                                            mcc.bump_master_for_paths(
+                                                getattr(cfg, "clone_state_dir", None),
+                                                updated_by="updater:hoyo",
+                                                path_prefixes=(cfg.hoyo_subdir,),
+                                            )
+                                        except Exception as exc:
+                                            logger.log(f"[WARN] Could not bump master gen for HoYo: {exc}")
                                 if cfg.run_steam:
-                                    update_results.append(run_steam_update(cfg, mnt, logger))
+                                    steam_res = run_steam_update(cfg, mnt, logger)
+                                    update_results.append(steam_res)
+                                    if steam_res.status == "UPDATED":
+                                        try:
+                                            mcc.bump_master_for_paths(
+                                                getattr(cfg, "clone_state_dir", None),
+                                                updated_by="updater:steam",
+                                                path_prefixes=(cfg.steam_subdir,),
+                                            )
+                                        except Exception as exc:
+                                            logger.log(f"[WARN] Could not bump master gen for Steam: {exc}")
                                 if (
                                     update_results
                                     and not any(
@@ -1125,7 +1176,21 @@ def _orchestrate_inner(cfg: OrchestratorConfig, logger: nc.RunLogger, start_ts: 
                         update_results.append(nc.StepResult("FCO", "DRY_RUN", f"VM {cfg.vm_name}"))
                     else:
                         try:
-                            update_results.append(run_fco_update(cfg, logger))
+                            wr.recover_swapped_links_if_needed(
+                                cfg, logger, base=getattr(cfg, "clone_state_dir", None)
+                            )
+                            fco_res = run_fco_update(cfg, logger)
+                            update_results.append(fco_res)
+                            if fco_res.status in {"OK", "UPDATED"}:
+                                try:
+                                    mcc.bump_master_generation(
+                                        getattr(cfg, "clone_state_dir", None),
+                                        updated_by="updater:fco",
+                                        scope_ids=("fco:core",),
+                                        path_prefixes=("fco",),
+                                    )
+                                except Exception as exc:
+                                    logger.log(f"[WARN] Could not bump master gen for FCO: {exc}")
                         except Exception as exc:
                             had_fatal_error = True
                             logger.log(f"[ERROR] Phase 2 (FCO) aborted: {exc}")
