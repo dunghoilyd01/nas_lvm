@@ -121,7 +121,7 @@
         cloneChangesReports: Object.create(null),
         cloneChangesFetching: Object.create(null),
         cloneChangesSelected: Object.create(null),
-        cloneChangesCollapsed: Object.create(null),
+        cloneChangesExpanded: Object.create(null),
         cloneChangesStates: [],
         cloneChangesBusy: false,
         cloneWhitelistDraft: [],
@@ -1873,19 +1873,23 @@
         const details = document.createElement("details");
         details.className = "clone-change-group";
         const key = `${clone}:${dir}`;
-        details.open = state.cloneChangesCollapsed[key] !== true;
+        details.open = state.cloneChangesExpanded[key] === true;
         details.addEventListener("toggle", () => {
-            state.cloneChangesCollapsed[key] = !details.open;
+            state.cloneChangesExpanded[key] = details.open;
         });
 
         const summary = document.createElement("summary");
         const eligiblePaths = items
             .filter((item) => item.status === "eligible")
             .map((item) => String(item.path || ""));
-        const folderLabel = document.createElement("label");
+        const folderLabel = document.createElement("span");
         folderLabel.className = "check-label check-label-sm clone-change-folder-label";
         const folderCheck = document.createElement("input");
         folderCheck.type = "checkbox";
+        folderCheck.setAttribute(
+            "aria-label",
+            `Select all mergeable files in ${dir || "(volume root)"}`
+        );
         folderCheck.disabled = !canEdit || busy || eligiblePaths.length === 0;
         const selected = cloneChangeSelection(clone);
         folderCheck.checked =
@@ -2144,7 +2148,7 @@
             }
             openConfirmModal(
                 `Merge ${selected.length} File(s) From ${clone}?`,
-                "Only policy-approved game data is copied. Whitelisted paths may overwrite existing master files; other existing files are never overwritten unless a trusted vendor hash matches. No files are deleted.",
+                "Executables, scripts, and symlinks are always blocked. Whitelisted paths may overwrite existing master files; other existing files are never overwritten unless a trusted vendor hash matches. No files are deleted.",
                 "Merge Safely",
                 () => {
                     const args = ["merge-clone-changes", "--clone", clone];

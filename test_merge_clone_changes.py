@@ -396,11 +396,28 @@ class PathAndPolicyTests(unittest.TestCase):
             status, _ = mcc.classify_candidate("Data/module.dll", blocked_ext, exists_in_master=False)
             self.assertEqual(status, "blocked")
 
-            unknown_ext = root / "thing.xyz"
-            unknown_ext.write_bytes(b"data")
-            status, reason = mcc.classify_candidate("Data/thing.xyz", unknown_ext, exists_in_master=False)
+            # Non-executable data extensions (e.g. .block, .hash, extensionless) are eligible.
+            block_asset = root / "16ffd81c.block"
+            block_asset.write_bytes(b"unity asset bundle data")
+            status, reason = mcc.classify_candidate("Data/16ffd81c.block", block_asset, exists_in_master=False)
+            self.assertEqual((status, reason), ("eligible", ""))
+
+            hash_marker = root / "patch.hash"
+            hash_marker.write_bytes(b"")
+            status, reason = mcc.classify_candidate("Data/patch.hash", hash_marker, exists_in_master=False)
+            self.assertEqual((status, reason), ("eligible", ""))
+
+            no_ext = root / ".version"
+            no_ext.write_bytes(b"4.8.0")
+            status, reason = mcc.classify_candidate("Data/.version", no_ext, exists_in_master=False)
+            self.assertEqual((status, reason), ("eligible", ""))
+
+            # Even unknown/custom extensions with executable magic bytes remain blocked.
+            disguised_exe = root / "sneaky.block"
+            disguised_exe.write_bytes(b"MZ\x90\x00disguised")
+            status, reason = mcc.classify_candidate("Data/sneaky.block", disguised_exe, exists_in_master=False)
             self.assertEqual(status, "blocked")
-            self.assertIn("not an approved", reason)
+            self.assertIn("executable", reason)
 
             target = root / "target.pak"
             target.write_bytes(b"data")

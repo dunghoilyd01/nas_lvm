@@ -81,43 +81,10 @@ DEFAULT_WHITELIST: tuple[str, ...] = (
 # Backwards-compatible alias for older configs/tests.
 DEFAULT_SCAN_ROOTS: tuple[str, ...] = DEFAULT_WHITELIST
 
-# Extensions that are game data. Anything not listed is untouchable.
-ASSET_EXTENSIONS: frozenset[str] = frozenset(
-    {
-        ".pak",
-        ".pck",
-        ".bnk",
-        ".wem",
-        ".usm",
-        ".mp4",
-        ".bk2",
-        ".dat",
-        ".res",
-        ".resources",
-        ".resource",
-        ".assets",
-        ".bundle",
-        ".s",
-        ".bytes",
-        ".json",
-        ".xml",
-        ".txt",
-        ".ini",
-        ".cfg",
-        ".csv",
-        ".yaml",
-        ".yml",
-        ".bin",
-        ".blob",
-        ".uasset",
-        ".uexp",
-        ".ubulk",
-        ".umap",
-        ".locres",
-        ".locmeta",
-        ".sig",
-    }
-)
+# Legacy extension allowlist (no longer enforced; only BLOCKED_EXTENSIONS and
+# executable magic-byte headers are rejected so game patches with arbitrary data
+# extensions like .block, .hash, .blk, or extensionless files remain mergeable).
+ASSET_EXTENSIONS: frozenset[str] = frozenset()
 
 # Explicitly forbidden even if a future allowlist entry is broadened.
 BLOCKED_EXTENSIONS: frozenset[str] = frozenset(
@@ -927,8 +894,6 @@ def _validate_candidate_meta_and_stat(
     ext = _extension(rel)
     if ext in BLOCKED_EXTENSIONS:
         return "blocked", f"blocked file type {ext}"
-    if ext not in ASSET_EXTENSIONS:
-        return "blocked", f"extension {ext or '(none)'} is not an approved game asset"
     if exists_in_master and not allow_overwrite and not verified_hash:
         return "blocked", "unverified file would overwrite an existing master file (add-only policy)"
 
@@ -958,8 +923,6 @@ def classify_candidate(
     ext = _extension(rel)
     if ext in BLOCKED_EXTENSIONS:
         return "blocked", f"blocked file type {ext}"
-    if ext not in ASSET_EXTENSIONS:
-        return "blocked", f"extension {ext or '(none)'} is not an approved game asset"
     if not exists_in_master:
         # New files are allowed even when unverified, but still must be data.
         pass
