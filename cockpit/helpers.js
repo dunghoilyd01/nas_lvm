@@ -2274,7 +2274,7 @@
         const limit =
             Number.isInteger(maxChunkChars) && maxChunkChars >= 2
                 ? maxChunkChars
-                : 24576;
+                : 16384;
         if (!str.length) {
             return [];
         }
@@ -2296,6 +2296,75 @@
             offset = end;
         }
         return chunks;
+    }
+
+    /**
+     * Collapse full-subtree selections into their topmost fully-selected directory
+     * paths (matching merge_clone_changes._expand_selection semantics) so folder
+     * merges transmit a handful of directory prefixes instead of thousands of files.
+     */
+    function compressCloneSelectionPaths(reportFiles, selectedPaths) {
+        const list = Array.from(selectedPaths || []).filter(
+            (p) => typeof p === "string" && p.length > 0
+        );
+        if (!Array.isArray(reportFiles) || !reportFiles.length || list.length <= 1) {
+            return Array.from(new Set(list));
+        }
+
+        const selectedSet = new Set(list);
+        const allPathsSet = new Set();
+        const eligibleSet = new Set();
+        const totalEligibleByDir = new Map();
+        const selectedEligibleByDir = new Map();
+
+        for (const item of reportFiles) {
+            if (!item || typeof item.path !== "string" || !item.path) {
+                continue;
+            }
+            const rel = item.path;
+            allPathsSet.add(rel);
+            if (item.status !== "eligible") {
+                continue;
+            }
+            eligibleSet.add(rel);
+            const isSel = selectedSet.has(rel);
+            let slash = rel.indexOf("/");
+            while (slash > 0) {
+                const dir = rel.slice(0, slash);
+                totalEligibleByDir.set(dir, (totalEligibleByDir.get(dir) || 0) + 1);
+                if (isSel) {
+                    selectedEligibleByDir.set(
+                        dir,
+                        (selectedEligibleByDir.get(dir) || 0) + 1
+                    );
+                }
+                slash = rel.indexOf("/", slash + 1);
+            }
+        }
+
+        const out = [];
+        const seenOut = new Set();
+        for (const rel of selectedSet) {
+            let emitted = rel;
+            if (eligibleSet.has(rel)) {
+                let slash = rel.indexOf("/");
+                while (slash > 0) {
+                    const dir = rel.slice(0, slash);
+                    const total = totalEligibleByDir.get(dir) || 0;
+                    const selCount = selectedEligibleByDir.get(dir) || 0;
+                    if (total >= 2 && total === selCount && !allPathsSet.has(dir)) {
+                        emitted = dir;
+                        break;
+                    }
+                    slash = rel.indexOf("/", slash + 1);
+                }
+            }
+            if (!seenOut.has(emitted)) {
+                seenOut.add(emitted);
+                out.push(emitted);
+            }
+        }
+        return out;
     }
 
     return {
@@ -2375,5 +2444,6 @@
         formatSmartCacheSummary,
         formatSmartIndicatorsSummary,
         chunkStringForCockpit,
+        compressCloneSelectionPaths,
     };
 }));

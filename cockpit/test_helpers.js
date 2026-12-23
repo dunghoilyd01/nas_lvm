@@ -841,8 +841,8 @@ test("chunkStringForCockpit splits large payloads below Cockpit 128KiB frame lim
     assert.deepEqual(H.chunkStringForCockpit("abc", 10), ["abc"]);
     const big = "x".repeat(60000);
     const chunks = H.chunkStringForCockpit(big);
-    assert.equal(chunks.length, 3);
-    assert.ok(chunks.every((c) => c.length <= 24576));
+    assert.equal(chunks.length, 4);
+    assert.ok(chunks.every((c) => c.length <= 16384));
     assert.equal(chunks.join(""), big);
 
     // Surrogate pair boundary check: '😀' is 2 UTF-16 code units (0xD83D 0xDE00)
@@ -850,4 +850,39 @@ test("chunkStringForCockpit splits large payloads below Cockpit 128KiB frame lim
     const splitAtSurrogate = H.chunkStringForCockpit(emojiStr, 4);
     assert.deepEqual(splitAtSurrogate, ["abc", "😀de", "f"]);
     assert.equal(splitAtSurrogate.join(""), emojiStr);
+});
+
+test("compressCloneSelectionPaths collapses fully-selected subtrees safely", () => {
+    const reportFiles = [
+        { path: "Games/PGR/CrashSightLog/a.log", status: "eligible" },
+        { path: "Games/PGR/PGR_Data/Bin/game.exe", status: "blocked" },
+        { path: "Games/PGR/PGR_Data/StreamingAssets/doc/1.ab", status: "eligible" },
+        { path: "Games/PGR/PGR_Data/StreamingAssets/doc/2.ab", status: "eligible" },
+        { path: "Games/PGR/PGR_Data/StreamingAssets/matrix/m1.ab", status: "eligible" },
+        { path: "Games/PGR/PGR_Data/StreamingAssets/matrix/m2.ab", status: "eligible" },
+        { path: "Games/PGR/PGR_Data/StreamingAssets/matrix/m3.ab", status: "eligible" },
+    ];
+    // Select all PGR_Data eligible files, leave CrashSightLog unselected
+    const selected = [
+        "Games/PGR/PGR_Data/StreamingAssets/doc/1.ab",
+        "Games/PGR/PGR_Data/StreamingAssets/doc/2.ab",
+        "Games/PGR/PGR_Data/StreamingAssets/matrix/m1.ab",
+        "Games/PGR/PGR_Data/StreamingAssets/matrix/m2.ab",
+        "Games/PGR/PGR_Data/StreamingAssets/matrix/m3.ab",
+    ];
+    assert.deepEqual(H.compressCloneSelectionPaths(reportFiles, selected), [
+        "Games/PGR/PGR_Data",
+    ]);
+
+    // Partial selection inside doc prevents PGR_Data/StreamingAssets collapse, but matrix still collapses
+    const partial = [
+        "Games/PGR/PGR_Data/StreamingAssets/doc/1.ab",
+        "Games/PGR/PGR_Data/StreamingAssets/matrix/m1.ab",
+        "Games/PGR/PGR_Data/StreamingAssets/matrix/m2.ab",
+        "Games/PGR/PGR_Data/StreamingAssets/matrix/m3.ab",
+    ];
+    assert.deepEqual(H.compressCloneSelectionPaths(reportFiles, partial), [
+        "Games/PGR/PGR_Data/StreamingAssets/doc/1.ab",
+        "Games/PGR/PGR_Data/StreamingAssets/matrix",
+    ]);
 });

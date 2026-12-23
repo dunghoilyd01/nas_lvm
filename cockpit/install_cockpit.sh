@@ -196,5 +196,17 @@ else
   echo "[+] Installed Cockpit plugin to ${DEST_DIR}"
 fi
 
+# Cockpit loads ~/.local/share/cockpit/<pkg> ahead of /usr/share/cockpit/<pkg>.
+# When installing system-wide via sudo, clean up any user-local copy for SUDO_USER
+# so it cannot shadow the newly installed system-wide plugin.
+if [[ "$SCOPE" == "system" && -z "$EXPLICIT_DEST_DIR" && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+  SUDO_HOME="$(getent passwd "$SUDO_USER" | cut -d: -f6 || true)"
+  USER_SHADOW_DIR="${SUDO_HOME}/.local/share/cockpit/${PACKAGE_NAME}"
+  if [[ -n "$SUDO_HOME" && ( -d "$USER_SHADOW_DIR" || -L "$USER_SHADOW_DIR" ) ]]; then
+    rm -rf "$USER_SHADOW_DIR"
+    echo "[*] Removed user-local override ${USER_SHADOW_DIR} so system install takes effect."
+  fi
+fi
+
 echo "[*] Reload Cockpit in your browser and select 'NAS Game Updater' in the sidebar."
 echo "[*] Enable Administrative Access in Cockpit to perform updates, refreshes, or timing changes."

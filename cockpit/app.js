@@ -2158,6 +2158,10 @@
                 "Executables, scripts, and symlinks are always blocked. Whitelisted paths may overwrite existing master files; other existing files are never overwritten unless a trusted vendor hash matches. No files are deleted.",
                 "Merge Safely",
                 () => {
+                    const compressed = H.compressCloneSelectionPaths(
+                        (report && report.files) || [],
+                        selected
+                    );
                     const args = ["merge-clone-changes", "--clone", clone, "--paths-stdin"];
                     runMutatingAction(
                         "Merge clone changes",
@@ -2167,7 +2171,7 @@
                             showToast(payload.message || `Merge started for ${clone}.`, "ok");
                             window.setTimeout(refreshCloneChangesSoon, 400);
                         },
-                        { stdinText: JSON.stringify(selected) }
+                        { stdinText: JSON.stringify(compressed) }
                     );
                 },
                 false
