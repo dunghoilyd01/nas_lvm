@@ -875,7 +875,7 @@ class TestCockpitApi(unittest.TestCase):
                 )
             )
 
-        # Async merge unit re-validates and forwards each path.
+        # Async merge unit re-validates and forwards paths via --paths-file (never huge argv).
         recorded.clear()
         with (
             patch.object(api.shutil, "which", return_value="/usr/bin/systemd-run"),
@@ -893,11 +893,40 @@ class TestCockpitApi(unittest.TestCase):
                 ]
             )
         self.assertEqual(rc, 0)
+        self.assertEqual(payload["path_count"], 2)
         run_cmd = next(c for c in recorded if c[0] == "systemd-run")
         self.assertIn("merge", run_cmd)
-        self.assertEqual(run_cmd.count("--path"), 2)
-        self.assertIn("Data/a.pak", run_cmd)
-        self.assertIn("Data/sub", run_cmd)
+        self.assertNotIn("--path", run_cmd)
+        self.assertIn("--paths-file", run_cmd)
+        paths_file_idx = run_cmd.index("--paths-file") + 1
+        written_paths = json.loads(Path(run_cmd[paths_file_idx]).read_text(encoding="utf-8"))
+        self.assertEqual(written_paths, ["Data/a.pak", "Data/sub"])
+
+        # --paths-stdin supports large selections (e.g. 6000+ game update files) without argv bloat.
+        recorded.clear()
+        many_paths = [f"Games/PGR/asset_{i:05d}.ab" for i in range(6000)]
+        with (
+            patch.object(api.shutil, "which", return_value="/usr/bin/systemd-run"),
+            patch.object(nc, "run_capture", side_effect=fake_run),
+            patch.object(api.sys, "stdin", io.StringIO(json.dumps(many_paths))),
+        ):
+            rc, payload = self._run_cli(
+                [
+                    "merge-clone-changes",
+                    "--clone",
+                    "lv_game_pc1",
+                    "--paths-stdin",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(payload["path_count"], 6000)
+        self.assertEqual(payload["paths"], [])
+        run_cmd = next(c for c in recorded if c[0] == "systemd-run")
+        self.assertIn("--paths-file", run_cmd)
+        self.assertNotIn("--path", run_cmd)
+        paths_file_idx = run_cmd.index("--paths-file") + 1
+        written_many = json.loads(Path(run_cmd[paths_file_idx]).read_text(encoding="utf-8"))
+        self.assertEqual(written_many, many_paths)
 
         # Traversal is rejected before anything is launched.
         recorded.clear()

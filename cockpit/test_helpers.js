@@ -835,3 +835,19 @@ test("disk activity throughput/IOPS and RAID/SMART health formatters work correc
         "Wear 5% · Spare 100% · Media Err 0"
     );
 });
+
+test("chunkStringForCockpit splits large payloads below Cockpit 128KiB frame limit", () => {
+    assert.deepEqual(H.chunkStringForCockpit(""), []);
+    assert.deepEqual(H.chunkStringForCockpit("abc", 10), ["abc"]);
+    const big = "x".repeat(60000);
+    const chunks = H.chunkStringForCockpit(big);
+    assert.equal(chunks.length, 3);
+    assert.ok(chunks.every((c) => c.length <= 24576));
+    assert.equal(chunks.join(""), big);
+
+    // Surrogate pair boundary check: '😀' is 2 UTF-16 code units (0xD83D 0xDE00)
+    const emojiStr = "abc😀def";
+    const splitAtSurrogate = H.chunkStringForCockpit(emojiStr, 4);
+    assert.deepEqual(splitAtSurrogate, ["abc", "😀de", "f"]);
+    assert.equal(splitAtSurrogate.join(""), emojiStr);
+});

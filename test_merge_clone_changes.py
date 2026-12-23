@@ -1369,6 +1369,27 @@ class CliTests(unittest.TestCase):
             self.assertEqual(ok_dst.read_bytes(), b"OKDATA" * 16)
             mock_fsync2.assert_not_called()
 
+    def test_load_selection_paths_and_large_expand_selection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            json_file = base / "paths.json"
+            json_file.write_text(json.dumps(["a/1.ab", "a/2.ab"]), encoding="utf-8")
+            self.assertEqual(mcc.load_selection_paths(json_file), ["a/1.ab", "a/2.ab"])
+
+            txt_file = base / "paths.txt"
+            txt_file.write_text("a/1.ab\n\na/2.ab\n", encoding="utf-8")
+            self.assertEqual(mcc.load_selection_paths(txt_file), ["a/1.ab", "a/2.ab"])
+
+            # Verify fast indexed _expand_selection with 5000 files
+            files = [
+                {"path": f"PGR/Data/asset_{i:05d}.ab", "status": "eligible", "size": 10}
+                for i in range(5000)
+            ]
+            report = {"files": files}
+            selection = [f["path"] for f in files]
+            expanded = mcc._expand_selection(report, selection)
+            self.assertEqual(len(expanded), 5000)
+
 
 if __name__ == "__main__":
     unittest.main()

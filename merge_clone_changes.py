@@ -1839,6 +1839,28 @@ def _copy_to_master(
             tmp_path.unlink(missing_ok=True)
 
 
+def load_selection_paths(paths_file: str | Path) -> list[str]:
+    file_path = Path(paths_file)
+    try:
+        raw = file_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise CloneChangesError(f"Unable to read paths file {file_path}: {exc}") from exc
+    stripped = raw.strip()
+    if not stripped:
+        return []
+    if stripped.startswith("["):
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise CloneChangesError(f"Invalid JSON in paths file {file_path}: {exc}") from exc
+        if not isinstance(parsed, list) or not all(isinstance(item, str) for item in parsed):
+            raise CloneChangesError(
+                f"Expected a JSON array of path strings in {file_path}."
+            )
+        return parsed
+    return [line for line in raw.splitlines() if line.strip()]
+
+
 def _expand_selection(
     report: Mapping[str, Any],
     selection: Sequence[str],
@@ -1853,31 +1875,34 @@ def _expand_selection(
             raise CloneChangesError(f"Invalid selection {raw!r}: {exc}") from exc
         wanted.append(rel)
 
-    files = report.get("files") or []
+    files = [item for item in (report.get("files") or []) if isinstance(item, Mapping)]
+    by_path: dict[str, Mapping[str, Any]] = {}
+    for item in files:
+        path = str(item.get("path") or "")
+        if path:
+            by_path[path] = item
+
     chosen: dict[str, dict[str, Any]] = {}
     for rel in wanted:
-        exact = False
+        exact_item = by_path.get(rel)
+        if exact_item is not None:
+            if exact_item.get("status") not in {"eligible", "merged"}:
+                raise CloneChangesError(
+                    f"{rel} is not mergeable: {exact_item.get('reason') or exact_item.get('status')}"
+                )
+            chosen[rel] = dict(exact_item)
+            continue
+
         prefix = rel.rstrip("/") + "/"
+        matched_any_child = False
         for item in files:
-            if not isinstance(item, Mapping):
-                continue
             path = str(item.get("path") or "")
-            if path == rel:
-                exact = True
-                if item.get("status") not in {"eligible", "merged"}:
-                    raise CloneChangesError(
-                        f"{path} is not mergeable: {item.get('reason') or item.get('status')}"
-                    )
-                chosen[path] = dict(item)
-            elif path.startswith(prefix) and item.get("status") == "eligible":
-                chosen[path] = dict(item)
-        if not exact and not any(item.get("path", "").startswith(prefix) for item in chosen.values()):
-            # A directory may legitimately contain only blocked files.
-            has_children = any(
-                str(item.get("path") or "").startswith(prefix) for item in files
-            )
-            if not has_children:
-                raise CloneChangesError(f"Selected path {rel!r} was not part of the last scan.")
+            if path.startswith(prefix):
+                matched_any_child = True
+                if item.get("status") == "eligible":
+                    chosen[path] = dict(item)
+        if not matched_any_child:
+            raise CloneChangesError(f"Selected path {rel!r} was not part of the last scan.")
     if not chosen:
         raise CloneChangesError("Selection contains no eligible files.")
     folded: dict[str, str] = {}
@@ -2530,6 +2555,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_merge = sub.add_parser("merge", help="Merge selected paths from the last scan")
     p_merge.add_argument("--clone", required=True)
     p_merge.add_argument("--path", action="append", default=[], dest="paths")
+    p_merge.add_argument(
+        "--paths-file",
+        default=None,
+        help="JSON array or newline-delimited file of selected paths to merge",
+    )
 
     p_auto = sub.add_parser(
         "auto-merge",
@@ -2622,7 +2652,10 @@ def main(argv: list[str] | None = None) -> int:
             report = scan_clone(cfg, args.clone, logger)
             return report is not None
         if args.command == "merge":
-            result = merge_selection(cfg, args.clone, args.paths, logger)
+            selected_paths = list(args.paths or [])
+            if args.paths_file:
+                selected_paths.extend(load_selection_paths(args.paths_file))
+            result = merge_selection(cfg, args.clone, selected_paths, logger)
             return bool(result["merged"]) or bool(result.get("dry_run"))
         if args.command == "auto-merge":
             result = auto_merge_clone(cfg, args.clone, logger)

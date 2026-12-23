@@ -583,8 +583,15 @@
             environ: ["PYTHONDONTWRITEBYTECODE=1"],
         };
         const proc = cockpit.spawn(cmd, spawnOpts);
-        if (typeof opts.stdinText === "string" && opts.stdinText.length > 0) {
-            proc.input(opts.stdinText, false);
+        if (typeof opts.stdinText === "string") {
+            const chunks = H.chunkStringForCockpit(opts.stdinText);
+            if (chunks.length === 0) {
+                proc.input("", false);
+            } else {
+                for (let i = 0; i < chunks.length; i += 1) {
+                    proc.input(chunks[i], i < chunks.length - 1);
+                }
+            }
         }
         const stdout = await proc;
         let payload;
@@ -2151,15 +2158,17 @@
                 "Executables, scripts, and symlinks are always blocked. Whitelisted paths may overwrite existing master files; other existing files are never overwritten unless a trusted vendor hash matches. No files are deleted.",
                 "Merge Safely",
                 () => {
-                    const args = ["merge-clone-changes", "--clone", clone];
-                    for (const rel of selected) {
-                        args.push("--path", rel);
-                    }
-                    runMutatingAction("Merge clone changes", args, (payload) => {
-                        cloneChangeSelection(clone).clear();
-                        showToast(payload.message || `Merge started for ${clone}.`, "ok");
-                        window.setTimeout(refreshCloneChangesSoon, 400);
-                    });
+                    const args = ["merge-clone-changes", "--clone", clone, "--paths-stdin"];
+                    runMutatingAction(
+                        "Merge clone changes",
+                        args,
+                        (payload) => {
+                            cloneChangeSelection(clone).clear();
+                            showToast(payload.message || `Merge started for ${clone}.`, "ok");
+                            window.setTimeout(refreshCloneChangesSoon, 400);
+                        },
+                        { stdinText: JSON.stringify(selected) }
+                    );
                 },
                 false
             );

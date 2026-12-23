@@ -2134,6 +2134,48 @@ def cmd_cancel_scan_clone_changes(paths: ApiPaths, args: argparse.Namespace) -> 
     }
 
 
+def _read_merge_paths_from_stdin(max_bytes: int = 64 * 1024 * 1024) -> list[str]:
+    raw = sys.stdin.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ApiError(
+            "VALIDATION_ERROR",
+            "Selected path list exceeds maximum supported size.",
+            exit_code=2,
+        )
+    stripped = raw.strip()
+    if not stripped:
+        return []
+    if stripped.startswith("["):
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError as exc:
+            raise ApiError(
+                "VALIDATION_ERROR",
+                f"Invalid JSON path list on stdin: {exc}",
+                exit_code=2,
+            ) from exc
+        if not isinstance(parsed, list) or not all(isinstance(item, str) for item in parsed):
+            raise ApiError(
+                "VALIDATION_ERROR",
+                "Expected a JSON array of path strings on stdin.",
+                exit_code=2,
+            )
+        return parsed
+    return [line for line in raw.splitlines() if line.strip()]
+
+
+def _write_merge_selection_file(
+    clone_state_dir: Path, clone_lv: str, paths_list: Sequence[str]
+) -> Path:
+    clone_state_dir.mkdir(parents=True, exist_ok=True)
+    target = clone_state_dir / f"{clone_lv}.merge-selection.json"
+    tmp = clone_state_dir / f".{clone_lv}.merge-selection.{os.getpid()}.tmp"
+    payload = json.dumps(list(paths_list), ensure_ascii=False)
+    tmp.write_text(payload, encoding="utf-8")
+    os.replace(tmp, target)
+    return target
+
+
 def _launch_clone_changes_unit(
     paths: ApiPaths,
     *,
@@ -2146,12 +2188,14 @@ def _launch_clone_changes_unit(
 
     if action == "merge":
         cleaned: list[str] = []
+        seen: set[str] = set()
         for raw in paths_list or []:
             try:
                 rel = mcc.normalize_rel_path(raw)
             except mcc.CloneChangesError as exc:
                 raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
-            if rel not in cleaned:
+            if rel not in seen:
+                seen.add(rel)
                 cleaned.append(rel)
         if not cleaned:
             raise ApiError(
@@ -2159,10 +2203,10 @@ def _launch_clone_changes_unit(
                 "Select at least one changed file or folder to merge.",
                 exit_code=2,
             )
-        if len(cleaned) > 5000:
+        if len(cleaned) > 100000:
             raise ApiError(
                 "VALIDATION_ERROR",
-                "Too many selected paths (maximum 5000).",
+                "Too many selected paths (maximum 100000).",
                 exit_code=2,
             )
         paths_list = cleaned
@@ -2222,8 +2266,10 @@ def _launch_clone_changes_unit(
     if action == "scan" and roots:
         cmd.extend(["--roots", roots])
     if action == "merge":
-        for rel in paths_list or []:
-            cmd.extend(["--path", rel])
+        selection_file = _write_merge_selection_file(
+            paths.clone_state_dir, clone_lv, paths_list or []
+        )
+        cmd.extend(["--paths-file", str(selection_file)])
 
     _seed_initial_progress(
         paths,
@@ -2235,12 +2281,14 @@ def _launch_clone_changes_unit(
         message=f"Starting {action} for {clone_lv}...",
     )
     _run_helper_command(cmd, env=nc.build_base_env({"PYTHONDONTWRITEBYTECODE": "1"}))
+    selected_count = len(paths_list or [])
     return {
         "ok": True,
         "unit": CLONE_CHANGES_MANUAL_UNIT,
         "action": action,
         "clone": clone_lv,
-        "paths": list(paths_list or []),
+        "path_count": selected_count,
+        "paths": list(paths_list or []) if selected_count <= 200 else [],
         "message": f"Started {action} for {clone_lv} asynchronously.",
     }
 
@@ -2257,11 +2305,14 @@ def cmd_scan_clone_changes(paths: ApiPaths, args: argparse.Namespace) -> dict[st
 
 def cmd_merge_clone_changes(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
     clone_lv = _single_clone(args.clone)
+    selected_paths = list(args.paths or [])
+    if getattr(args, "paths_stdin", False):
+        selected_paths.extend(_read_merge_paths_from_stdin())
     return _launch_clone_changes_unit(
         paths,
         action="merge",
         clone_lv=clone_lv,
-        paths_list=args.paths,
+        paths_list=selected_paths,
     )
 
 
@@ -6957,6 +7008,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=[],
         dest="paths",
         help="Selected file or folder path (repeatable)",
+    )
+    p_cc_merge.add_argument(
+        "--paths-stdin",
+        action="store_true",
+        help="Read selected file/folder paths from stdin (JSON array or newline-delimited)",
     )
 
     p_cc_discard = subparsers.add_parser(

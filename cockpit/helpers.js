@@ -2264,6 +2264,40 @@
         return parts.join(" · ");
     }
 
+    /**
+     * Split a string into chunks guaranteed to stay well under Cockpit's 128 KiB
+     * WebSocket frame limit (even for multi-byte UTF-8 characters), without
+     * splitting UTF-16 surrogate pairs across chunk boundaries.
+     */
+    function chunkStringForCockpit(text, maxChunkChars) {
+        const str = String(text == null ? "" : text);
+        const limit =
+            Number.isInteger(maxChunkChars) && maxChunkChars >= 2
+                ? maxChunkChars
+                : 24576;
+        if (!str.length) {
+            return [];
+        }
+        if (str.length <= limit) {
+            return [str];
+        }
+        const chunks = [];
+        let offset = 0;
+        while (offset < str.length) {
+            let end = Math.min(offset + limit, str.length);
+            if (end < str.length) {
+                const code = str.charCodeAt(end - 1);
+                // Avoid splitting a high surrogate (0xD800..0xDBFF) from its low surrogate.
+                if (code >= 0xd800 && code <= 0xdbff) {
+                    end -= 1;
+                }
+            }
+            chunks.push(str.slice(offset, end));
+            offset = end;
+        }
+        return chunks;
+    }
+
     return {
         WATCHER_SLIDER_MIN_SEC,
         WATCHER_SLIDER_MAX_SEC,
@@ -2340,5 +2374,6 @@
         classifySmartHealthPillVariant,
         formatSmartCacheSummary,
         formatSmartIndicatorsSummary,
+        chunkStringForCockpit,
     };
 }));
