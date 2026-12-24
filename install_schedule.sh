@@ -70,13 +70,25 @@ ALL_TARGETS=("vm" "steam" "hoyo")
 if [[ -z "${RUN_AS_USER:-}" ]]; then
   RUN_AS_USER="$("$PYTHON_BIN" "$COMMON" --default-run-as)"
 fi
+if [[ ! "$RUN_AS_USER" =~ ^[A-Za-z_][A-Za-z0-9_.-]*\$?$ ]]; then
+  echo "Error: Invalid RUN_AS_USER '${RUN_AS_USER}'." >&2
+  exit 1
+fi
 EXTRA_ARGS="${EXTRA_ARGS:-}"
+if [[ "$EXTRA_ARGS" == *$'\n'* || "$EXTRA_ARGS" == *$'\r'* ]]; then
+  echo "Error: EXTRA_ARGS must not contain newline characters." >&2
+  exit 1
+fi
 
 ENV_VM_UPDATE_TIMES="${VM_UPDATE_TIMES:-${UPDATE_TIMES:-}}"
 ENV_STEAM_INTERVAL_MIN="${STEAM_UPDATE_INTERVAL_MIN:-}"
 ENV_HOYO_INTERVAL_MIN="${HOYO_UPDATE_INTERVAL_MIN:-}"
 ENV_ON_CALENDAR="${ON_CALENDAR:-}"
 ENV_CRON_SCHEDULE="${CRON_SCHEDULE:-}"
+if [[ "$ENV_ON_CALENDAR" == *$'\n'* || "$ENV_ON_CALENDAR" == *$'\r'* || "$ENV_CRON_SCHEDULE" == *$'\n'* || "$ENV_CRON_SCHEDULE" == *$'\r'* ]]; then
+  echo "Error: ON_CALENDAR and CRON_SCHEDULE must not contain newline characters." >&2
+  exit 1
+fi
 
 normalize_bool() {
   local raw="$1"
@@ -996,8 +1008,14 @@ if [[ "$BACKEND" == "systemd" ]]; then
 
     for t in "${installed_targets[@]}"; do
       tmr="$(timer_path_for "$t")"
-      render_timer "$t" > "$tmr"
-      chmod 0644 "$tmr"
+      tmp_tmr="$(mktemp "$(dirname "$tmr")/.$(basename "$tmr").XXXXXX")"
+      if ! render_timer "$t" > "$tmp_tmr"; then
+        rm -f "$tmp_tmr"
+        echo "Error: Failed to write ${tmr}" >&2
+        exit 1
+      fi
+      chmod 0644 "$tmp_tmr"
+      mv -f "$tmp_tmr" "$tmr"
     done
     systemctl daemon-reload
 
@@ -1033,9 +1051,16 @@ if [[ "$BACKEND" == "systemd" ]]; then
     fi
     svc="$(service_path_for "$t")"
     tmr="$(timer_path_for "$t")"
-    render_service "$t" > "$svc"
-    render_timer "$t" > "$tmr"
-    chmod 0644 "$svc" "$tmr"
+    tmp_svc="$(mktemp "$(dirname "$svc")/.$(basename "$svc").XXXXXX")"
+    tmp_tmr="$(mktemp "$(dirname "$tmr")/.$(basename "$tmr").XXXXXX")"
+    if ! render_service "$t" > "$tmp_svc" || ! render_timer "$t" > "$tmp_tmr"; then
+      rm -f "$tmp_svc" "$tmp_tmr"
+      echo "Error: Failed to write systemd unit files for target '${t}'" >&2
+      exit 1
+    fi
+    chmod 0644 "$tmp_svc" "$tmp_tmr"
+    mv -f "$tmp_svc" "$svc"
+    mv -f "$tmp_tmr" "$tmr"
   done
 
   systemctl daemon-reload

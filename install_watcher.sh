@@ -42,7 +42,15 @@ CONFIG_PATH="${CONFIG_PATH:-/etc/default/${UNIT_NAME}}"
 if [[ -z "${RUN_AS_USER:-}" ]]; then
   RUN_AS_USER="$("$PYTHON_BIN" "$COMMON" --default-run-as)"
 fi
+if [[ ! "$RUN_AS_USER" =~ ^[A-Za-z_][A-Za-z0-9_.-]*\$?$ ]]; then
+  echo "Error: Invalid RUN_AS_USER '${RUN_AS_USER}'." >&2
+  exit 1
+fi
 EXTRA_ARGS="${EXTRA_ARGS:-}"
+if [[ "$EXTRA_ARGS" == *$'\n'* || "$EXTRA_ARGS" == *$'\r'* ]]; then
+  echo "Error: EXTRA_ARGS must not contain newline characters." >&2
+  exit 1
+fi
 
 validate_number() {
   local raw="$1"
@@ -73,12 +81,25 @@ PY
 
 validate_clones_csv() {
   local raw="$1"
+  if [[ "$raw" == *$'\n'* || "$raw" == *$'\r'* ]]; then
+    echo "Error: --clones / WATCH_CLONES must not contain newlines." >&2
+    exit 1
+  fi
   local cleaned
-  cleaned="$(printf '%s' "$raw" | tr -d '[:space:]')"
+  cleaned="$(printf '%s' "$raw" | tr -d ' \t')"
   if [[ -z "${cleaned//,/}" ]]; then
     echo "Error: --clones / WATCH_CLONES must specify at least one LV name." >&2
     exit 1
   fi
+  local IFS=','
+  local item
+  for item in $cleaned; do
+    [[ -n "$item" ]] || continue
+    if [[ ! "$item" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]; then
+      echo "Error: Invalid clone LV name '${item}' in WATCH_CLONES." >&2
+      exit 1
+    fi
+  done
 }
 
 DISCONNECT_DELAY_EXPLICIT="false"
@@ -401,6 +422,8 @@ Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/
 EnvironmentFile=-${SCRIPT_DIR}/.env
 EnvironmentFile=-${CONFIG_PATH}
 ExecStart=${PYTHON_BIN} ${WATCHER} --run-as ${RUN_AS_USER}${EXTRA_SUFFIX}
+KillMode=mixed
+TimeoutStopSec=120
 Restart=on-failure
 RestartSec=5
 StandardOutput=journal
@@ -481,8 +504,14 @@ ensure_path_writable "$SERVICE_PATH"
 make_executable_if_writable "$WATCHER" "$REFRESHER" "$SERVING" "$COMMON"
 sync_config_file
 mkdir -p "$(dirname "$SERVICE_PATH")"
-render_service > "$SERVICE_PATH"
-chmod 0644 "$SERVICE_PATH"
+tmp_svc="$(mktemp "$(dirname "$SERVICE_PATH")/.${UNIT_NAME}.service.XXXXXX")"
+if ! render_service > "$tmp_svc"; then
+  rm -f "$tmp_svc"
+  echo "Error: Failed to write ${SERVICE_PATH}" >&2
+  exit 1
+fi
+chmod 0644 "$tmp_svc"
+mv -f "$tmp_svc" "$SERVICE_PATH"
 
 systemctl daemon-reload
 

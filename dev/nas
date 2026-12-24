@@ -31,12 +31,15 @@ DEFAULT_TEST_MODULES=(
   test_update_all_games
   test_manage_games
   test_cockpit_api
+  test_incus_cockpit_api
+  test_storage_manager
   test_clone_serving
   test_refresh_clones
   test_watch_clones
   test_merge_clone_changes
   test_maintenance_mount
   test_win_redirects
+  test_security_and_regressions
   steamcmd.test_update_steam_library
   steamcmd.test_steam_store
   hoyo_sophon.test_hoyo_nas_updater
@@ -87,17 +90,23 @@ cmd_test() {
   if ((${#mods[@]} == 0)); then
     mods=("${DEFAULT_TEST_MODULES[@]}")
   fi
+  local q_mods="" m
+  for m in "${mods[@]}"; do
+    [[ "$m" =~ ^[A-Za-z0-9._]+$ ]] || die "invalid test module name: '$m'"
+    q_mods+=" $(printf '%q' "$m")"
+  done
   require_reachable
   sync_code
   log "Running ${#mods[@]} test module(s) on $NAS_HOST"
-  remote "cd '$NAS_DEV_DIR' && PYTHONDONTWRITEBYTECODE=1 $NAS_PYTHON -m unittest ${mods[*]}"
+  remote "cd $(printf '%q' "$NAS_DEV_DIR") && PYTHONDONTWRITEBYTECODE=1 $(printf '%q' "$NAS_PYTHON") -m unittest${q_mods}"
 }
 
 cmd_appinfo() {
   local appid="${1:-4125930}"
+  [[ "$appid" =~ ^[0-9]+$ ]] || die "invalid numeric appid: '$appid'"
   require_reachable
   log "Fetching appinfo for $appid in isolated SteamCMD home"
-  remote "HOME='$NAS_TEST_HOME' timeout 120 steamcmd +login '$NAS_STEAM_USER' +app_info_print '$appid' +quit 2>&1 | grep -aE 'Logging in|FAILED|Steam Guard|buildid|Depot|depot|ERROR' | head -40"
+  remote "HOME=$(printf '%q' "$NAS_TEST_HOME") timeout 120 steamcmd +login $(printf '%q' "$NAS_STEAM_USER") +app_info_print $(printf '%q' "$appid") +quit 2>&1 | grep -aE 'Logging in|FAILED|Steam Guard|buildid|Depot|depot|ERROR' | head -40"
 }
 
 cmd_repro() {
@@ -145,6 +154,10 @@ DEV="$1"; TEST_HOME="$2"; TEST_LIB="$3"; PYTHON="$4"; SECONDS_TO_RUN="$5"; RESET
 shift 6
 
 if [[ "$RESET" == "1" ]]; then
+  if [[ -z "$TEST_LIB" || "$TEST_LIB" == "/" || "$TEST_LIB" == "$HOME" ]]; then
+    echo "error: refusing unsafe TEST_LIB path '$TEST_LIB'" >&2
+    exit 1
+  fi
   echo "==> Removing old test library: $TEST_LIB"
   rm -rf "$TEST_LIB"
 fi
