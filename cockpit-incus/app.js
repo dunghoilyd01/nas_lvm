@@ -895,7 +895,18 @@
 
     async function init() {
         bindElements();
-        state.customUrl = readLocalStorage(STORAGE_KEY_CUSTOM_URL);
+        const storedCustomUrl = readLocalStorage(STORAGE_KEY_CUSTOM_URL);
+        if (storedCustomUrl) {
+            const check = H.validateCustomUrl(storedCustomUrl);
+            if (check && check.valid) {
+                state.customUrl = check.value || storedCustomUrl;
+            } else {
+                state.customUrl = "";
+                writeLocalStorage(STORAGE_KEY_CUSTOM_URL, "");
+            }
+        } else {
+            state.customUrl = "";
+        }
         state.bannerDismissed = readLocalStorage(STORAGE_KEY_BANNER_DISMISSED) === "1";
         els["input-custom-url"].value = state.customUrl;
 

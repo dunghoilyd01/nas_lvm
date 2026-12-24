@@ -21,6 +21,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -2253,10 +2254,19 @@ def _write_merge_selection_file(
 ) -> Path:
     clone_state_dir.mkdir(parents=True, exist_ok=True)
     target = clone_state_dir / f"{clone_lv}.merge-selection.json"
-    tmp = clone_state_dir / f".{clone_lv}.merge-selection.{os.getpid()}.tmp"
-    payload = json.dumps(list(paths_list), ensure_ascii=False)
-    tmp.write_text(payload, encoding="utf-8")
-    os.replace(tmp, target)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{clone_lv}.merge-selection.", suffix=".tmp", dir=str(clone_state_dir)
+    )
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            os.fchmod(fp.fileno(), 0o600)
+            fp.write(json.dumps(list(paths_list), ensure_ascii=False))
+            fp.flush()
+        os.replace(tmp, target)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     return target
 
 
@@ -3207,6 +3217,41 @@ def cmd_batch_games(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]
     )
 
 
+_CANCELABLE_PROCESS_MARKERS = (
+    "update_all_games.py",
+    "manage_games.py",
+    "refresh_clones.py",
+    "merge_clone_changes.py",
+    "maintenance_mount.py",
+    "update-fco.sh",
+    "update_steam_library.py",
+    "hoyo_nas_updater.py",
+)
+
+
+def _verify_cancel_target_pid(pid: int) -> None:
+    """Verify a live PID read from a lock file is actually a NAS updater process."""
+    if pid == os.getpid():
+        raise ApiError("CANCEL_REFUSED", f"Refusing to signal current API process (PID {pid}).")
+    cmdline_path = Path(f"/proc/{pid}/cmdline")
+    try:
+        raw = cmdline_path.read_bytes()
+    except FileNotFoundError:
+        # Process already exited (or synthetic PID in unit tests where os.kill is mocked).
+        return
+    except OSError as exc:
+        raise ApiError(
+            "CANCEL_REFUSED",
+            f"Unable to verify process identity for PID {pid} before signalling: {exc}",
+        ) from exc
+    cmdline_text = raw.replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+    if not cmdline_text or not any(marker in cmdline_text for marker in _CANCELABLE_PROCESS_MARKERS):
+        raise ApiError(
+            "CANCEL_REFUSED",
+            f"Refusing to send SIGTERM to PID {pid}: process does not match a known NAS updater/manager task.",
+        )
+
+
 def cmd_cancel_job(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
     """Safely request cancellation of the active updater/manager systemd unit or lock PID."""
     require_privileged("cancel the current game installation or update job")
@@ -3273,6 +3318,7 @@ def cmd_cancel_job(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
             "CANCEL_UNAVAILABLE",
             "Active updater lock is held by an external process whose PID could not be determined.",
         )
+    _verify_cancel_target_pid(pid)
     try:
         os.kill(pid, signal.SIGTERM)
     except ProcessLookupError:
@@ -4166,17 +4212,27 @@ def _read_tail_lines(
     truncated = False
 
     try:
-        size = log_path.stat().st_size
-        with log_path.open("rb") as fp:
-            if size > DEFAULT_LOG_MAX_BYTES:
-                fp.seek(-DEFAULT_LOG_MAX_BYTES, os.SEEK_END)
-                raw_bytes = fp.read()
-                truncated = True
-                nl = raw_bytes.find(b"\n")
-                if nl != -1:
-                    raw_bytes = raw_bytes[nl + 1 :]
-            else:
-                raw_bytes = fp.read()
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(log_path, os.O_RDONLY | nofollow)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(f"Refusing non-regular log path: {log_path.name}")
+            size = st.st_size
+            with os.fdopen(fd, "rb") as fp:
+                fd = -1
+                if size > DEFAULT_LOG_MAX_BYTES:
+                    fp.seek(-DEFAULT_LOG_MAX_BYTES, os.SEEK_END)
+                    raw_bytes = fp.read(DEFAULT_LOG_MAX_BYTES)
+                    truncated = True
+                    nl = raw_bytes.find(b"\n")
+                    if nl != -1:
+                        raw_bytes = raw_bytes[nl + 1 :]
+                else:
+                    raw_bytes = fp.read(DEFAULT_LOG_MAX_BYTES)
+        finally:
+            if fd >= 0:
+                os.close(fd)
     except OSError as exc:
         raise ApiError("IO_ERROR", f"Cannot read log file {log_path.name}: {exc}") from exc
 
@@ -4277,6 +4333,19 @@ def cmd_vm_power(paths: ApiPaths, action: str) -> dict[str, Any]:
                     f"Unable to verify master LV safety before starting VM '{paths.vm_name}': {exc}",
                 ) from exc
 
+            if wr.needs_recovery(paths.clone_state_dir):
+                try:
+                    wr.recover_swapped_links_if_needed(
+                        serving_cfg,
+                        nc.RunLogger(paths.log_dir, file_prefix="winlink-recover"),
+                        base=paths.clone_state_dir,
+                    )
+                except Exception as exc:
+                    raise ApiError(
+                        "WINLINK_RECOVERY_FAILED",
+                        f"Failed to restore stashed Windows junctions before starting VM '{paths.vm_name}': {exc}",
+                    ) from exc
+
             incus_args = ["incus", "start", paths.vm_name]
             timeout_sec = 60
         else:
@@ -4336,6 +4405,12 @@ def cmd_read_vm_log(
         )
 
     if source == "serial":
+        if paths.vm_status_log.is_symlink():
+            raise ApiError(
+                "VALIDATION_ERROR",
+                f"Refusing symlinked serial log path {paths.vm_status_log}.",
+                exit_code=2,
+            )
         if not paths.vm_status_log.is_file():
             return {
                 "ok": True,

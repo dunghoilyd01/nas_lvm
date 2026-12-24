@@ -38,6 +38,9 @@ ALLOWED_PROTOCOLS = ("oci", "simplestreams")
 ALLOWED_SERVICE_ACTIONS = ("start", "restart")
 DEFAULT_TIMEOUT_SEC = 10
 PROBE_TIMEOUT_SEC = 2.0
+ENRICHED_PATH = (
+    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/snap/bin"
+)
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
@@ -49,6 +52,18 @@ class ApiError(RuntimeError):
     """Expected validation or command error surfaced cleanly as JSON."""
 
 
+def _build_env() -> dict[str, str]:
+    env = dict(os.environ)
+    existing = env.get("PATH", "")
+    parts = [p for p in ENRICHED_PATH.split(":") if p]
+    for p in existing.split(":"):
+        if p and p not in parts:
+            parts.append(p)
+    env["PATH"] = ":".join(parts)
+    env["LC_ALL"] = "C"
+    return env
+
+
 def _run_cmd(args: list[str], timeout: int = DEFAULT_TIMEOUT_SEC) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         args,
@@ -57,7 +72,7 @@ def _run_cmd(args: list[str], timeout: int = DEFAULT_TIMEOUT_SEC) -> subprocess.
         text=True,
         timeout=timeout,
         shell=False,
-        env={**os.environ, "LC_ALL": "C"},
+        env=_build_env(),
     )
 
 
@@ -236,8 +251,17 @@ def _incus_query(path: str, timeout: int = DEFAULT_TIMEOUT_SEC) -> tuple[Any | N
         return None, f"Invalid JSON from incus query {path}: {exc}"
 
 
-def _probe_ui_https(port: int) -> dict[str, Any]:
-    url = f"https://127.0.0.1:{port}/ui/"
+def _probe_ui_https(port: int, host: str = "") -> dict[str, Any]:
+    cleaned_host = (host or "").strip()
+    if not cleaned_host or cleaned_host == "0.0.0.0":
+        probe_host = "127.0.0.1"
+    elif cleaned_host == "::":
+        probe_host = "[::1]"
+    elif ":" in cleaned_host and not cleaned_host.startswith("["):
+        probe_host = f"[{cleaned_host}]"
+    else:
+        probe_host = cleaned_host
+    url = f"https://{probe_host}:{port}/ui/"
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
@@ -309,7 +333,7 @@ def _extract_names(items: Any) -> list[str]:
 
 
 def cmd_status(_args: argparse.Namespace) -> int:
-    incus_bin = shutil.which("incus")
+    incus_bin = shutil.which("incus", path=_build_env()["PATH"])
     installed = incus_bin is not None
     service_state = _systemctl_state("incus.service")
     socket_state = _systemctl_state("incus.socket")
@@ -380,7 +404,7 @@ def cmd_status(_args: argparse.Namespace) -> int:
         if parsed_addr["valid"]:
             payload["https_host"] = parsed_addr["host"]
             payload["https_port"] = parsed_addr["port"]
-            probe = _probe_ui_https(int(parsed_addr["port"]))
+            probe = _probe_ui_https(int(parsed_addr["port"]), str(parsed_addr["host"] or ""))
             payload.update(probe)
         else:
             payload["ui_error"] = f"Configured core.https_address '{https_addr}' could not be parsed."
@@ -503,7 +527,7 @@ def cmd_trust_add_token(args: argparse.Namespace) -> int:
 
 def cmd_trust_add_cert(args: argparse.Namespace) -> int:
     name = validate_client_name(args.name)
-    pem_input = sys.stdin.read()
+    pem_input = sys.stdin.read(65537)
     pem = validate_pem_certificate(pem_input)
 
     tmp_path: str | None = None

@@ -2124,9 +2124,6 @@
         details.className = "clone-change-group";
         const key = `${clone}:${dir}`;
         details.open = state.cloneChangesExpanded[key] === true;
-        details.addEventListener("toggle", () => {
-            state.cloneChangesExpanded[key] = details.open;
-        });
 
         const summary = document.createElement("summary");
         const eligiblePaths = items
@@ -2168,9 +2165,27 @@
 
         const body = document.createElement("div");
         body.className = "clone-change-group-body";
-        for (const item of items) {
-            body.appendChild(buildCloneChangeRow(clone, item, canEdit, busy));
+        let rendered = false;
+        function ensureRowsRendered() {
+            if (rendered) {
+                return;
+            }
+            rendered = true;
+            const frag = document.createDocumentFragment();
+            for (const item of items) {
+                frag.appendChild(buildCloneChangeRow(clone, item, canEdit, busy));
+            }
+            body.appendChild(frag);
         }
+        if (details.open) {
+            ensureRowsRendered();
+        }
+        details.addEventListener("toggle", () => {
+            state.cloneChangesExpanded[key] = details.open;
+            if (details.open) {
+                ensureRowsRendered();
+            }
+        });
         details.appendChild(body);
         return details;
     }
@@ -7205,6 +7220,9 @@
                 return;
             }
             state.storageIoBuffer += chunk;
+            if (state.storageIoBuffer.length > 262144) {
+                state.storageIoBuffer = state.storageIoBuffer.slice(-65536);
+            }
             let nlIdx = state.storageIoBuffer.indexOf("\n");
             while (nlIdx !== -1) {
                 const line = state.storageIoBuffer.slice(0, nlIdx).trim();
