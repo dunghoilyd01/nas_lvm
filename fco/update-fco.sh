@@ -17,6 +17,10 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VM_NAME="${VM_NAME:-tiny10}"
+if [[ ! "$VM_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]]; then
+  echo "ERROR: Invalid VM_NAME '${VM_NAME}'." >&2
+  exit 1
+fi
 STATUS_FILE="/tmp/fco_vm_status.log"
 LOCK_FILE="/tmp/update-fco.lock"
 MOUNT_DIR="${MOUNT_DIR:-/mnt/game_master}"
@@ -24,9 +28,11 @@ MASTER_LV_PATH="${MASTER_LV_PATH:-}"   # Optional explicit LV/partition device p
 MAX_WAIT_ITERATIONS=600   # 600 * 10s = 100 minutes max wait
 
 LOG_FILE=""
-VM_LOG_LINES=0
+VM_LOG_OFFSET=0
+VM_LOG_PARTIAL=""
 STALE_STATUS_SIG=""
 WARNED_UNREADABLE=0
+VM_STARTED_BY_US=0
 
 log() {
   local msg="[$(date '+%Y-%m-%d %H:%M:%S')] $*"
@@ -48,6 +54,10 @@ run_logged() {
 }
 
 status_file_ready() {
+  if [[ -L "$STATUS_FILE" ]]; then
+    log "ERROR: Refusing symlinked serial log path '$STATUS_FILE'."
+    return 1
+  fi
   [[ -f "$STATUS_FILE" ]] || return 1
   if [[ ! -r "$STATUS_FILE" ]]; then
     if (( WARNED_UNREADABLE == 0 )); then
@@ -67,47 +77,91 @@ status_file_ready() {
   return 0
 }
 
-# Read any new complete lines emitted by the VM over COM1 (/tmp/fco_vm_status.log).
+sanitize_com_stream() {
+  # Strip NUL, CR, ANSI ESC, and non-tab/non-LF control bytes from untrusted guest COM1 output.
+  LC_ALL=C tr -d '\000-\010\013-\037\177'
+}
+
+# Read only newly appended bytes from COM1 (/tmp/fco_vm_status.log) in O(delta) time.
 # Pass "1" after VM shutdown (or timeout) to flush any trailing line without a newline.
 flush_vm_com_log() {
   local include_partial="${1:-0}"
   status_file_ready || return 0
 
-  local cleaned complete_lines
-  cleaned=$( { tr -d '\r\0' < "$STATUS_FILE"; } 2>/dev/null || true )
-  [[ -n "$cleaned" ]] || return 0
-
-  complete_lines=$( { tr -d '\r\0' < "$STATUS_FILE"; } 2>/dev/null | wc -l || echo 0 )
-  if (( complete_lines < VM_LOG_LINES )); then
-    VM_LOG_LINES=0
+  local file_size
+  file_size="$(stat -c '%s' "$STATUS_FILE" 2>/dev/null || echo 0)"
+  if (( file_size < VM_LOG_OFFSET )); then
+    VM_LOG_OFFSET=0
+    VM_LOG_PARTIAL=""
   fi
 
-  if (( complete_lines > VM_LOG_LINES )); then
-    local new_lines
-    new_lines=$( { tr -d '\r\0' < "$STATUS_FILE"; } 2>/dev/null | sed -n "$((VM_LOG_LINES + 1)),${complete_lines}p" || true )
-    if [[ -n "$new_lines" ]]; then
-      while IFS= read -r line; do
-        [[ -n "$line" ]] && log "[VM] $line"
-      done <<< "$new_lines"
-    fi
-    VM_LOG_LINES=$complete_lines
-  fi
-
-  if (( include_partial == 1 )); then
-    local total_lines
-    total_lines=$(awk 'END { print NR }' <<< "$cleaned")
-    if (( total_lines > VM_LOG_LINES )); then
-      local tail_lines
-      tail_lines=$(awk -v start="$((VM_LOG_LINES + 1))" 'NR >= start { print }' <<< "$cleaned")
-      if [[ -n "$tail_lines" ]]; then
-        while IFS= read -r line; do
-          [[ -n "$line" ]] && log "[VM] $line"
-        done <<< "$tail_lines"
+  if (( file_size > VM_LOG_OFFSET )); then
+    local chunk combined ends_nl=0
+    chunk="$(tail -c +"$((VM_LOG_OFFSET + 1))" "$STATUS_FILE" 2>/dev/null | sanitize_com_stream || true)"
+    VM_LOG_OFFSET=$file_size
+    if [[ -n "$chunk" ]]; then
+      combined="${VM_LOG_PARTIAL}${chunk}"
+      if [[ "$chunk" == *$'\n' ]]; then
+        ends_nl=1
       fi
-      VM_LOG_LINES=$total_lines
+      local -a lines=()
+      local line
+      while IFS= read -r line; do
+        lines+=("$line")
+      done <<< "$combined"
+      local count=${#lines[@]}
+      local limit=$count
+      if (( ends_nl == 0 && count > 0 )); then
+        limit=$((count - 1))
+        VM_LOG_PARTIAL="${lines[$limit]}"
+      else
+        VM_LOG_PARTIAL=""
+      fi
+      local i
+      for (( i = 0; i < limit; i++ )); do
+        [[ -n "${lines[$i]}" ]] && log "[VM] ${lines[$i]}"
+      done
     fi
+  fi
+
+  if (( include_partial == 1 )) && [[ -n "$VM_LOG_PARTIAL" ]]; then
+    log "[VM] ${VM_LOG_PARTIAL}"
+    VM_LOG_PARTIAL=""
   fi
 }
+
+stop_vm_safely() {
+  local reason="${1:-cleanup}"
+  if (( VM_STARTED_BY_US == 0 )); then
+    return 0
+  fi
+  local cur_state
+  cur_state="$(get_incus_vm_state)"
+  if [[ "$cur_state" == "STOPPED" ]]; then
+    VM_STARTED_BY_US=0
+    return 0
+  fi
+  log "WARN: Stopping VM '$VM_NAME' (${reason}; current state: '${cur_state}') so raw master LV is released safely..."
+  run_logged incus stop "$VM_NAME" --timeout 60 || run_logged incus stop --force "$VM_NAME" || true
+  local w
+  for w in $(seq 1 30); do
+    cur_state="$(get_incus_vm_state)"
+    if [[ "$cur_state" == "STOPPED" ]]; then
+      VM_STARTED_BY_US=0
+      log "VM '$VM_NAME' stopped cleanly during ${reason}."
+      return 0
+    fi
+    sleep 2
+  done
+  log "ERROR: VM '$VM_NAME' is still in state '${cur_state}' after forced stop attempt!"
+}
+
+on_signal_abort() {
+  log "WARN: update-fco.sh interrupted by signal; shutting down VM '$VM_NAME' before exiting..."
+  stop_vm_safely "signal"
+  exit 143
+}
+trap on_signal_abort INT TERM HUP
 
 # Return the Incus instance state ("STOPPED", "RUNNING", etc., or "UNKNOWN").
 get_incus_vm_state() {
@@ -131,7 +185,10 @@ ensure_host_unmounted() {
   fi
 
   local incus_cfg=""
-  incus_cfg=$(LC_ALL=C incus config show "$VM_NAME" --expanded 2>/dev/null || true)
+  if ! incus_cfg=$(LC_ALL=C incus config show "$VM_NAME" --expanded 2>/dev/null); then
+    log "ERROR: Failed to inspect Incus config for '$VM_NAME'; refusing to start VM without verifying host unmount safety."
+    exit 1
+  fi
   if [[ -n "$incus_cfg" ]]; then
     # Extract both `source: /dev/...` disk entries and any `/dev/...` paths referenced in raw.qemu
     while IFS= read -r dev; do
@@ -177,6 +234,10 @@ ensure_host_unmounted() {
 # Prevent overlapping runs from clobbering status logs or colliding on VM ops.
 # Open existing lock read-only when present so root/user runs in sticky /tmp never
 # trigger EACCES or fs.protected_regular=2 failures.
+if [[ -L "$LOCK_FILE" ]]; then
+  log "ERROR: Refusing symlinked lock path '$LOCK_FILE'. Aborting."
+  exit 1
+fi
 { exec 9<"$LOCK_FILE"; } 2>/dev/null || exec 9>"$LOCK_FILE"
 if ! flock -n 9; then
   log "ERROR: Another instance of update-fco.sh is already running ($LOCK_FILE). Aborting."
@@ -209,8 +270,13 @@ if [[ -e "$STATUS_FILE" ]]; then
     STALE_STATUS_SIG="$(stat -c '%y|%z|%s' "$STATUS_FILE" 2>/dev/null || stat -c '%Y:%Z:%s' "$STATUS_FILE" 2>/dev/null || true)"
   fi
 fi
+if [[ -L "$STATUS_FILE" ]]; then
+  log "ERROR: Refusing symlinked serial status file '$STATUS_FILE'. Aborting."
+  exit 1
+fi
 log "Starting Windows Updater VM '$VM_NAME'..."
 run_logged incus start "$VM_NAME"
+VM_STARTED_BY_US=1
 
 # 2. Wait for the VM to shut down cleanly while streaming COM1 logs
 STATE="RUNNING"
@@ -218,6 +284,7 @@ for _ in $(seq 1 "$MAX_WAIT_ITERATIONS"); do
   flush_vm_com_log 0
   STATE=$(get_incus_vm_state)
   if [[ "$STATE" == "STOPPED" ]]; then
+    VM_STARTED_BY_US=0
     break
   fi
   sleep 10
@@ -228,14 +295,15 @@ flush_vm_com_log 1
 
 if [[ "$STATE" != "STOPPED" ]]; then
   log "ERROR: VM '$VM_NAME' is still in state '$STATE' after timeout."
+  stop_vm_safely "timeout"
   exit 1
 fi
 
 # 3. Inspect updating result reported by the VM over COM1 serial port
-# Strip NUL/CR bytes that SeaBIOS/Windows serial init can emit on COM1
+# Strip NUL/CR/control bytes that SeaBIOS/Windows serial init can emit on COM1
 CLEAN_STATUS=""
 if status_file_ready; then
-  CLEAN_STATUS=$( { tr -d '\r\0' < "$STATUS_FILE"; } 2>/dev/null || true )
+  CLEAN_STATUS=$( { sanitize_com_stream < "$STATUS_FILE"; } 2>/dev/null || true )
 elif [[ -f "$STATUS_FILE" && ! -r "$STATUS_FILE" ]]; then
   log "ERROR: Serial log '$STATUS_FILE' is unreadable by $(id -un) (QEMU likely created it with mode 0600 root:root). Run via 'sudo $(dirname "$SCRIPT_DIR")/update_all_games.py --only fco' so permissions are pre-configured."
   exit 1

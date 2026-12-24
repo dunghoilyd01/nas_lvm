@@ -168,15 +168,16 @@ class _SerialTeeStream:
         res = self._wrapped.write(data)
         if not data:
             return res
-        for ch in data:
-            if ch == "\n":
-                self._send_line(self._buf + "\n")
+        parts = data.split("\n")
+        for idx, segment in enumerate(parts):
+            if "\r" in segment:
+                segment = segment.rsplit("\r", 1)[-1]
                 self._buf = ""
-            elif ch == "\r":
-                # Drop carriage-return in-place console overwrites (e.g. shutdown countdown)
+            if idx < len(parts) - 1:
+                self._send_line(self._buf + segment + "\n")
                 self._buf = ""
             else:
-                self._buf += ch
+                self._buf += segment
         return res
 
     def _send_line(self, line: str) -> None:
@@ -483,7 +484,8 @@ def _click_title_bar(hwnd, scale: tuple[float, float]) -> None:
         return
     x = left + (right - left) // 3   # away from the minimize/maximize/close buttons
     y = top + TITLE_BAR_CLICK_OFFSET
-    pyautogui.click(int(x * scale[0]), int(y * scale[1]))
+    # GetWindowRect() coordinates are already in click/pointer space; never double-scale.
+    pyautogui.click(int(x), int(y))
     time.sleep(0.5)
 
 
@@ -822,8 +824,18 @@ def sync_garena_metadata() -> None:
     if drive and not os.path.exists(drive + "\\"):
         print(f"[!] Warning: Game drive '{drive}\\' does not exist. Skipping ProgramData sync.")
         return
-    if not os.path.exists(GARENA_PDATA_SRC):
+    if not os.path.isdir(GARENA_PDATA_SRC):
         print(f"[!] Warning: Source metadata folder '{GARENA_PDATA_SRC}' does not exist. Skipping ProgramData sync.")
+        return
+    try:
+        if not any(os.scandir(GARENA_PDATA_SRC)):
+            print(
+                f"[!] Warning: Source metadata folder '{GARENA_PDATA_SRC}' is empty. "
+                "Skipping robocopy /MIR to avoid wiping master metadata."
+            )
+            return
+    except OSError as exc:
+        print(f"[!] Warning: Cannot inspect '{GARENA_PDATA_SRC}' ({exc}). Skipping ProgramData sync.")
         return
 
     print(f"[*] Syncing Garena metadata '{GARENA_PDATA_SRC}' -> '{GAME_PDATA_SYNC_DIR}'...")
@@ -862,8 +874,9 @@ def sync_garena_metadata() -> None:
 # Main Execution Flow
 # ==============================================================================
 
-def main() -> None:
+def main() -> int:
     proc = None
+    exit_code = 0
     serial_writer, orig_stdout, orig_stderr = _start_serial_logging()
     try:
         missing_templates = check_templates()
@@ -891,6 +904,7 @@ def main() -> None:
         # Step 1: Poll for up to UI_DETECT_TIMEOUT seconds to detect initial updater state
         print(f"[*] Checking FC Online update status (timeout: {UI_DETECT_TIMEOUT}s)...")
         action = None
+        exited_early = False
         start_check = time.monotonic()
         while time.monotonic() - start_check < UI_DETECT_TIMEOUT:
             if find_center("no_update.png"):
@@ -898,6 +912,9 @@ def main() -> None:
                 break
             if find_center("btn_update.png"):
                 action = "UPDATING"
+                break
+            if proc is not None and isinstance(proc.poll(), int):
+                exited_early = True
                 break
             time.sleep(2)
 
@@ -924,9 +941,17 @@ def main() -> None:
             deadline = time.monotonic() + UPDATE_TIMEOUT
             next_reclick = time.monotonic() + CLICK_RETRY_INTERVAL
             updated_ok = False
+            updater_exited = False
             while time.monotonic() < deadline:
                 if find_center("msg_congrats.png"):
                     updated_ok = True
+                    break
+                if proc is not None and isinstance(proc.poll(), int):
+                    # Re-check congrats once in case the window closed just after finishing
+                    if find_center("msg_congrats.png"):
+                        updated_ok = True
+                    else:
+                        updater_exited = True
                     break
                 if not clicked and time.monotonic() >= next_reclick:
                     next_reclick = time.monotonic() + CLICK_RETRY_INTERVAL
@@ -948,23 +973,40 @@ def main() -> None:
                 sync_garena_metadata()
                 report_to_nas("STATUS=UPDATED")
             else:
-                print("[-] Error: Update timed out before completion screen appeared.")
+                exit_code = 1
+                if updater_exited:
+                    print(
+                        f"[-] Error: gxxupdate.exe exited prematurely (code={proc.returncode}) "
+                        "before completion screen appeared."
+                    )
+                else:
+                    print("[-] Error: Update timed out before completion screen appeared.")
                 if not clicked:
                     print("[!] The 'Update app selected' button never registered a click.")
                 # Capture screenshot BEFORE terminating gxxupdate.exe so the UI state is visible
                 save_debug_screenshot("last_error.png")
                 terminate_updater(proc)
-                report_to_nas("STATUS=ERROR_CLICK_FAILED" if not clicked else "STATUS=ERROR_TIMEOUT")
+                if not clicked:
+                    report_to_nas("STATUS=ERROR_CLICK_FAILED")
+                elif updater_exited:
+                    report_to_nas("STATUS=ERROR_UPDATER_EXITED")
+                else:
+                    report_to_nas("STATUS=ERROR_TIMEOUT")
 
         else:
-            print(
-                f"[-] Error: Could not recognize Garena Update UI within {UI_DETECT_TIMEOUT}s."
-            )
+            exit_code = 1
+            if exited_early and proc is not None:
+                print(f"[-] Error: gxxupdate.exe exited prematurely (code={proc.returncode}) during UI detection.")
+            else:
+                print(
+                    f"[-] Error: Could not recognize Garena Update UI within {UI_DETECT_TIMEOUT}s."
+                )
             save_debug_screenshot("last_unknown.png")
             terminate_updater(proc)
             report_to_nas("STATUS=ERROR_UI_NOT_FOUND")
 
     except Exception as exc:
+        exit_code = 1
         print(f"[!] Unexpected error: {exc}")
         save_debug_screenshot("last_crash.png")
         report_to_nas("STATUS=ERROR_CRASH")
@@ -988,7 +1030,8 @@ def main() -> None:
                     print("\n[*] Auto-shutdown canceled for manual VM maintenance.")
         finally:
             _stop_serial_logging(serial_writer, orig_stdout, orig_stderr)
+    return exit_code
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
