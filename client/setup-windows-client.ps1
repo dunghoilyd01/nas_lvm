@@ -1,4 +1,4 @@
-﻿#Requires -Version 5.1
+#Requires -Version 5.1
 <#
   NAS Game Client — Local C:\GameData Bootstrap (Windows PC2 / PC3 / tiny10)
   Ensures every local config & shader-cache folder targeted by master junctions
@@ -17,14 +17,17 @@ if ($GameDrive -notmatch '^[A-Za-z]:$') {
 
 if ($InstallTask) {
     $scriptPath = 'C:\GameData\sync-nas-gamedata.ps1'
+    $vbsPath = 'C:\GameData\sync-nas-gamedata.vbs'
     New-Item -ItemType Directory -Force -Path 'C:\GameData' | Out-Null
     if ($PSCommandPath -and ([IO.Path]::GetFullPath($PSCommandPath) -ne [IO.Path]::GetFullPath($scriptPath))) {
         Copy-Item -LiteralPath $PSCommandPath -Destination $scriptPath -Force
     }
-    $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$scriptPath`" -GameDrive $GameDrive"
+    $vbsContent = 'CreateObject("WScript.Shell").Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -File ""' + $scriptPath + '"" -GameDrive ""' + $GameDrive + '""", 0, False'
+    Set-Content -LiteralPath $vbsPath -Value $vbsContent -Encoding ASCII
+    $action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument "//B //Nologo `"$vbsPath`""
     $trigger = New-ScheduledTaskTrigger -AtLogOn
     Register-ScheduledTask -TaskName 'NAS-GameData-Bootstrap' -Action $action -Trigger $trigger -Force | Out-Null
-    Write-Host 'Installed logon Scheduled Task: NAS-GameData-Bootstrap' -ForegroundColor Green
+    Write-Host 'Installed silent logon Scheduled Task: NAS-GameData-Bootstrap (wscript.exe)' -ForegroundColor Green
 }
 
 $Fallback = @(
