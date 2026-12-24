@@ -10,14 +10,48 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
+import stat
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from typing import Callable
 
 from .api import REGIONS, BranchInfo, RemoteGameCatalogEntry, default_core_packages
 
 LogCallback = Callable[[str], None]
+
+_ACTIVE_PROCS_LOCK = threading.Lock()
+_ACTIVE_PROCS: set[subprocess.Popen[bytes]] = set()
+
+
+def terminate_active_subprocesses() -> None:
+    """Best-effort terminate all active Sophon child process groups (e.g. on TUI Ctrl+C)."""
+    with _ACTIVE_PROCS_LOCK:
+        procs = list(_ACTIVE_PROCS)
+    for proc in procs:
+        if proc.poll() is not None:
+            continue
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+    for proc in procs:
+        try:
+            proc.wait(timeout=3)
+        except (subprocess.TimeoutExpired, OSError):
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
 
 
 class BackendError(RuntimeError):
@@ -158,10 +192,13 @@ def run_streaming_command(
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             bufsize=0,
+            start_new_session=True,
         )
     except OSError as exc:
         raise BackendError(f"Failed to launch {cmd[0]}: {exc}") from exc
 
+    with _ACTIVE_PROCS_LOCK:
+        _ACTIVE_PROCS.add(proc)
     try:
         assert proc.stdout is not None
         decoder_tail = b""
@@ -202,15 +239,27 @@ def run_streaming_command(
     except BaseException:
         if proc.poll() is None:
             try:
-                proc.terminate()
+                os.killpg(proc.pid, signal.SIGTERM)
                 proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
-                proc.kill()
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    proc.kill()
                 proc.wait()
             except OSError:
-                pass
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=3)
+                except (subprocess.TimeoutExpired, OSError):
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
         raise
     finally:
+        with _ACTIVE_PROCS_LOCK:
+            _ACTIVE_PROCS.discard(proc)
         if proc.stdout is not None:
             proc.stdout.close()
 
@@ -233,9 +282,17 @@ def _fadvise_dontneed(fd: int) -> None:
 
 
 def _copy_file_cross_fs(src_file: Path, dst_tmp: Path) -> None:
-    """Copy a regular file across filesystems using a 4 MiB buffer and FADV_DONTNEED."""
+    """Copy a regular file across filesystems without following symlinks, using a 4 MiB buffer."""
     total_written = 0
-    with src_file.open("rb") as src_fp:
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    src_fd = os.open(src_file, os.O_RDONLY | nofollow)
+    try:
+        if not stat.S_ISREG(os.fstat(src_fd).st_mode):
+            raise BackendError(f"Refusing non-regular staged file: {src_file}")
+    except BaseException:
+        os.close(src_fd)
+        raise
+    with os.fdopen(src_fd, "rb") as src_fp:
         fadvise = getattr(os, "posix_fadvise", None)
         fadv_seq = getattr(os, "POSIX_FADV_SEQUENTIAL", None)
         if callable(fadvise) and fadv_seq is not None:
@@ -255,38 +312,68 @@ def _copy_file_cross_fs(src_file: Path, dst_tmp: Path) -> None:
                 _fadvise_dontneed(dst_fp.fileno())
         if total_written >= _EXDEV_DONTNEED_MIN_BYTES:
             _fadvise_dontneed(src_fp.fileno())
-    shutil.copystat(src_file, dst_tmp)
+    shutil.copystat(src_file, dst_tmp, follow_symlinks=False)
+
+
+def _ensure_safe_target_dir(dst_resolved: Path, dst_dir: Path, rel_root: Path) -> Path:
+    """Create `dst_dir / rel_root` component-by-component, refusing symlink escapes."""
+    current = dst_dir
+    for part in rel_root.parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            raise BackendError(f"Refusing traversal path during overlay: {rel_root}")
+        current = current / part
+        if current.is_symlink():
+            raise BackendError(f"Refusing symlinked destination directory during overlay: {current}")
+        current.mkdir(exist_ok=True)
+    resolved = current.resolve()
+    if resolved != dst_resolved and dst_resolved not in resolved.parents:
+        raise BackendError(f"Overlay target {current} escapes {dst_dir}")
+    return current
 
 
 def overlay_directory_atomic(src_dir: Path, dst_dir: Path, log_cb: LogCallback) -> None:
-    """Move/overlay all staged files from src_dir into dst_dir, using os.replace when possible."""
-    for root, dirs, files in os.walk(src_dir):
+    """Move/overlay all staged files from src_dir into dst_dir, refusing symlinks and escapes."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    dst_resolved = dst_dir.resolve()
+    for root, dirs, files in os.walk(src_dir, followlinks=False):
+        # Prune symlinked subdirectories in staged payload
+        dirs[:] = [d for d in dirs if not (Path(root) / d).is_symlink()]
         rel_root = Path(root).relative_to(src_dir)
-        target_root = dst_dir / rel_root
-        target_root.mkdir(parents=True, exist_ok=True)
-        for d in dirs:
-            (target_root / d).mkdir(parents=True, exist_ok=True)
+        target_root = _ensure_safe_target_dir(dst_resolved, dst_dir, rel_root)
         # Sort files in ascending inode order to minimize HDD seeks during overlay/copy.
         ordered_files: list[tuple[int, str]] = []
         for fname in files:
             if rel_root == Path(".") and fname in ("deletefiles.txt", "hdifffiles.txt"):
                 continue
+            src_candidate = Path(root) / fname
             try:
-                ino = os.lstat(os.path.join(root, fname)).st_ino
+                st = os.lstat(src_candidate)
             except OSError:
-                ino = 0
-            ordered_files.append((ino, fname))
+                continue
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                continue
+            ordered_files.append((st.st_ino, fname))
         ordered_files.sort(key=lambda item: item[0])
         for _ino, fname in ordered_files:
             src_file = Path(root) / fname
             dst_file = target_root / fname
+            if dst_file.is_symlink():
+                raise BackendError(f"Refusing to overwrite symlink destination: {dst_file}")
+            if not _is_within_dir(dst_resolved, dst_file):
+                raise BackendError(f"Overlay destination escapes game directory: {dst_file}")
             try:
                 os.replace(src_file, dst_file)
             except OSError as exc:
                 if exc.errno != errno.EXDEV:
                     raise
-                # Cross-filesystem atomic fallback via sibling temp file
-                dst_tmp = dst_file.with_name(f".{dst_file.name}.nas_tmp")
+                # Cross-filesystem atomic fallback via exclusive sibling temp file
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix=f".{dst_file.name}.", suffix=".nas_tmp", dir=str(target_root)
+                )
+                os.close(fd)
+                dst_tmp = Path(tmp_name)
                 try:
                     _copy_file_cross_fs(src_file, dst_tmp)
                     os.replace(dst_tmp, dst_file)
@@ -351,7 +438,13 @@ def apply_deletefiles_and_hdiff(
                     raise BackendError(
                         f"Found binary diff {hdiff_file.name} but 'hpatchz' is not installed."
                     )
-                patched_tmp = target_file.with_name(f"{target_file.name}.patched_tmp")
+                fd, patched_name = tempfile.mkstemp(
+                    prefix=f".{target_file.name}.",
+                    suffix=".patched_tmp",
+                    dir=str(target_file.parent),
+                )
+                os.close(fd)
+                patched_tmp = Path(patched_name)
                 try:
                     run_streaming_command(
                         [patcher, "-f", str(target_file), str(hdiff_file), str(patched_tmp)],

@@ -7,9 +7,32 @@ import json
 import os
 from pathlib import Path
 import re
+import tempfile
 from typing import Any, Iterable
 
-from .api import KNOWN_GAME_DEFAULTS, RemoteGameCatalogEntry
+from .api import KNOWN_GAME_DEFAULTS, SAFE_HOYO_ID_RE, SAFE_HOYO_TAG_RE, RemoteGameCatalogEntry
+
+
+def _is_within_dir(base_resolved: Path, candidate: Path) -> bool:
+    try:
+        resolved = candidate.resolve()
+    except OSError:
+        return False
+    return base_resolved in resolved.parents
+
+
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fp:
+            fp.write(data)
+            fp.flush()
+        os.replace(tmp_path, target)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 DEFAULT_AUDIO_LANG = "ja-jp"
 
@@ -172,13 +195,9 @@ def write_or_update_config_ini(
             "sub_channel=0\r\n"
         )
 
-    tmp_path = game_dir / "config.ini.tmp"
-    try:
-        tmp_path.write_bytes(content.encode("utf-8"))
-        os.replace(tmp_path, cfg_path)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    if not SAFE_HOYO_TAG_RE.fullmatch(str(game_version or "").strip()):
+        raise ValueError(f"Invalid game_version for config.ini: {game_version!r}")
+    _atomic_write_bytes(cfg_path, content.encode("utf-8"))
 
 
 def read_game_meta(game_dir: Path) -> dict[str, Any]:
@@ -211,20 +230,14 @@ def write_game_meta(
         "audio_langs": normalized_langs,
         "install_status": install_status,
     }
-    tmp_path = game_dir / f"{GAME_META_FILENAME}.tmp"
-    try:
-        tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp_path, meta_path)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    _atomic_write_bytes(meta_path, (json.dumps(payload, indent=2) + "\n").encode("utf-8"))
 
     # Also ensure Audio_*_pkg_version marker files exist for selected voice packs
     for lang in normalized_langs:
         marker = AUDIO_CODE_TO_MARKER.get(lang)
         if marker:
             marker_path = game_dir / marker
-            if not marker_path.exists():
+            if not marker_path.exists() and not marker_path.is_symlink():
                 marker_path.touch()
 
     # Sync HoYoPlay Persistent audio record file (e.g. audio_lang_14 / audio_lang_launcher / audio_lang)
@@ -238,15 +251,17 @@ def write_game_meta(
         )
         if rel_scan and is_persistent_record_file and ".." not in Path(rel_scan).parts:
             rec_path = game_dir / rel_scan
-            if not rec_path.is_dir():
+            game_resolved = game_dir.resolve()
+            if (
+                not rec_path.is_dir()
+                and not rec_path.is_symlink()
+                and _is_within_dir(game_resolved, rec_path.parent)
+            ):
                 rec_lines = [AUDIO_CODE_TO_RECORD_LINE.get(lang, lang) for lang in normalized_langs]
-                rec_path.parent.mkdir(parents=True, exist_ok=True)
-                rec_tmp = rec_path.parent / f".{rec_path.name}.tmp"
                 try:
-                    rec_tmp.write_bytes(("\r\n".join(rec_lines) + "\r\n").encode("utf-8"))
-                    os.replace(rec_tmp, rec_path)
+                    _atomic_write_bytes(rec_path, ("\r\n".join(rec_lines) + "\r\n").encode("utf-8"))
                 except OSError:
-                    rec_tmp.unlink(missing_ok=True)
+                    pass
 
 
 def _read_audio_record_file(rec_path: Path, found: set[str]) -> None:
@@ -345,19 +360,29 @@ def detect_audio_packs(game_dir: Path, catalog_entry: RemoteGameCatalogEntry | N
 
 
 def load_predownload_state(games_root: Path, biz: str) -> PredownloadState | None:
-    state_file = games_root / CACHE_DIRNAME / biz / "predownload_state.json"
-    if not state_file.is_file():
+    if not SAFE_HOYO_ID_RE.fullmatch(str(biz or "").strip()):
+        return None
+    cache_root = games_root / CACHE_DIRNAME
+    state_file = cache_root / biz / "predownload_state.json"
+    if state_file.is_symlink() or not state_file.is_file():
         return None
     try:
         raw = json.loads(state_file.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             return None
-        target_ver = str(raw["target_version"])
-        default_cache_dir = games_root / CACHE_DIRNAME / biz / target_ver
+        target_ver = str(raw["target_version"]).strip()
+        if not SAFE_HOYO_TAG_RE.fullmatch(target_ver):
+            return None
+        cache_root_resolved = cache_root.resolve()
+        default_cache_dir = cache_root / biz / target_ver
         stored_cache_dir = Path(raw["cache_dir"]) if raw.get("cache_dir") else default_cache_dir
-        if stored_cache_dir.exists():
+        if (
+            stored_cache_dir.exists()
+            and not stored_cache_dir.is_symlink()
+            and _is_within_dir(cache_root_resolved, stored_cache_dir)
+        ):
             cache_dir = stored_cache_dir
-        elif default_cache_dir.exists():
+        elif default_cache_dir.exists() and not default_cache_dir.is_symlink():
             # Tolerate NAS mount point relocation between predownload and extraction
             cache_dir = default_cache_dir
         else:
@@ -377,6 +402,8 @@ def load_predownload_state(games_root: Path, biz: str) -> PredownloadState | Non
 
 
 def save_predownload_state(games_root: Path, state: PredownloadState) -> None:
+    if not SAFE_HOYO_ID_RE.fullmatch(str(state.biz or "").strip()):
+        raise ValueError(f"Invalid biz identifier for predownload state: {state.biz!r}")
     biz_cache = games_root / CACHE_DIRNAME / state.biz
     biz_cache.mkdir(parents=True, exist_ok=True)
     state_file = biz_cache / "predownload_state.json"
@@ -390,22 +417,21 @@ def save_predownload_state(games_root: Path, state: PredownloadState) -> None:
         "status": state.status,
         "cache_dir": str(state.cache_dir),
     }
-    tmp = biz_cache / "predownload_state.json.tmp"
-    try:
-        tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-        os.replace(tmp, state_file)
-    except Exception:
-        tmp.unlink(missing_ok=True)
-        raise
+    _atomic_write_bytes(state_file, (json.dumps(payload, indent=2) + "\n").encode("utf-8"))
     refresh_armed_marker(games_root)
 
 
 def clear_predownload_state(games_root: Path, biz: str) -> None:
     import shutil
 
-    biz_cache = games_root / CACHE_DIRNAME / biz
-    if biz_cache.exists():
-        shutil.rmtree(biz_cache, ignore_errors=True)
+    cleaned_biz = str(biz or "").strip()
+    if not SAFE_HOYO_ID_RE.fullmatch(cleaned_biz):
+        return
+    cache_root = games_root / CACHE_DIRNAME
+    biz_cache = cache_root / cleaned_biz
+    if biz_cache.exists() and not biz_cache.is_symlink():
+        if _is_within_dir(cache_root.resolve(), biz_cache):
+            shutil.rmtree(biz_cache, ignore_errors=True)
     refresh_armed_marker(games_root)
 
 

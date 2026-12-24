@@ -27,13 +27,72 @@ import re
 import select
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 import urllib.error
 import urllib.request
+import zlib
 from typing import Any, Iterable
+
+_MAX_VDF_DEPTH = 64
+_MAX_STEAM_API_RAW_BYTES = 16 * 1024 * 1024
+_MAX_STEAM_API_DECOMPRESSED_BYTES = 64 * 1024 * 1024
+_SAFE_STEAM_BRANCH_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_SAFE_STEAM_USER_RE = re.compile(r"^[A-Za-z0-9._@-]{1,64}$")
+_STEAMCMD_INTERACTIVE_PROMPT_MARKERS = (
+    "Steam Guard code:",
+    "Two-factor code:",
+    "Enter the current code from your Steam Guard",
+)
+
+
+def _is_safe_installdir(installdir: str) -> bool:
+    cleaned = str(installdir or "").strip()
+    if not cleaned:
+        return True
+    if (
+        "/" in cleaned
+        or "\\" in cleaned
+        or ":" in cleaned
+        or cleaned in {".", ".."}
+        or ".." in Path(cleaned).parts
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned)
+    ):
+        return False
+    return True
+
+
+def _decompress_gzip_bounded(
+    raw_bytes: bytes, max_bytes: int = _MAX_STEAM_API_DECOMPRESSED_BYTES
+) -> bytes:
+    decomp = zlib.decompressobj(zlib.MAX_WBITS | 16)
+    out = decomp.decompress(raw_bytes, max_bytes + 1)
+    if len(out) > max_bytes or decomp.unconsumed_tail:
+        raise ValueError(f"Gzip payload exceeds {max_bytes} bytes")
+    tail = decomp.flush(max_bytes - len(out) + 1)
+    if len(out) + len(tail) > max_bytes:
+        raise ValueError(f"Gzip payload exceeds {max_bytes} bytes")
+    return out + tail
+
+
+def _atomic_write_bytes_secure(target: Path, payload: bytes) -> None:
+    if target.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlinked file: {target}")
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent)
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fp:
+            fp.write(payload)
+            fp.flush()
+        os.replace(tmp_path, target)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 # Exit codes
 EXIT_OK_NO_UPDATES = 0
@@ -383,8 +442,10 @@ def parse_vdf(text: str) -> dict[str, Any]:
     pos = 0
     total = len(tokens)
 
-    def parse_mapping(stop_on_brace: bool) -> dict[str, Any]:
+    def parse_mapping(stop_on_brace: bool, depth: int = 0) -> dict[str, Any]:
         nonlocal pos
+        if depth > _MAX_VDF_DEPTH:
+            raise ValueError(f"VDF nesting exceeds maximum safe depth ({_MAX_VDF_DEPTH})")
         result: dict[str, Any] = {}
         while pos < total:
             kind, key = tokens[pos]
@@ -396,7 +457,7 @@ def parse_vdf(text: str) -> dict[str, Any]:
             if kind == "LBRACE":
                 # Unexpected anonymous block; consume safely
                 pos += 1
-                parse_mapping(stop_on_brace=True)
+                parse_mapping(stop_on_brace=True, depth=depth + 1)
                 continue
 
             pos += 1
@@ -406,7 +467,7 @@ def parse_vdf(text: str) -> dict[str, Any]:
             nxt_kind, nxt_val = tokens[pos]
             if nxt_kind == "LBRACE":
                 pos += 1
-                sub = parse_mapping(stop_on_brace=True)
+                sub = parse_mapping(stop_on_brace=True, depth=depth + 1)
                 if isinstance(result.get(key), dict):
                     _deep_merge_dicts(result[key], sub)
                 else:
@@ -419,7 +480,7 @@ def parse_vdf(text: str) -> dict[str, Any]:
                 pos += 1
         return result
 
-    return parse_mapping(stop_on_brace=False)
+    return parse_mapping(stop_on_brace=False, depth=0)
 
 
 def get_ci(mapping: dict[str, Any] | None, key: str, default: Any = None) -> Any:
@@ -668,6 +729,8 @@ def scan_installed_apps(
 
 def _find_child_ci(parent: Path, name: str) -> Path | None:
     """Locate a direct child of `parent` matching `name` (exact first, then case-insensitive)."""
+    if not _is_safe_installdir(name):
+        return None
     direct = parent / name
     if direct.exists() or direct.is_symlink():
         return direct
@@ -1041,9 +1104,27 @@ def _terminate_process_group(proc: subprocess.Popen[bytes]) -> None:
 
 def _validate_runscript_arg(value: str, field_name: str) -> str:
     """Reject control/newline characters that would inject extra commands into a SteamCMD runscript."""
-    if any(ch in value for ch in ("\n", "\r", "\x00")):
-        raise ValueError(f"Invalid {field_name}: contains newline or NUL character")
+    if any(ch in value for ch in ("\n", "\r", "\x00", "\t")):
+        raise ValueError(f"Invalid {field_name}: contains forbidden control character")
     return value
+
+
+def _validate_steam_branch_token(branch: str, field_name: str = "branch") -> str:
+    cleaned = _validate_runscript_arg(str(branch or "").strip(), field_name)
+    if not _SAFE_STEAM_BRANCH_RE.fullmatch(cleaned):
+        raise ValueError(
+            f"Invalid {field_name} {branch!r}: must match [A-Za-z0-9._-] (1-64 chars)"
+        )
+    return cleaned
+
+
+def _validate_steam_user_token(steam_user: str) -> str:
+    cleaned = _validate_runscript_arg(str(steam_user or "").strip(), "steam_user")
+    if not _SAFE_STEAM_USER_RE.fullmatch(cleaned):
+        raise ValueError(
+            f"Invalid Steam username {steam_user!r}: contains disallowed characters"
+        )
+    return cleaned
 
 
 STEAMCMD_LOGIN_ERROR_MARKERS = (
@@ -1175,6 +1256,8 @@ def run_steamcmd_pty(
     stream_output: bool = False,
     timeout_sec: int | None = None,
     redact_patterns: tuple[str, ...] | list[str] = (),
+    idle_timeout_sec: float | None = None,
+    compact_progress: bool = False,
 ) -> tuple[int, str]:
     """
     Execute SteamCMD inside a pseudo-terminal (PTY) using `+runscript`.
@@ -1190,10 +1273,23 @@ def run_steamcmd_pty(
     master_fd, slave_fd = pty.openpty()
     cmd = [str(steamcmd_bin), "+runscript", str(script_path)]
     chunks: list[bytes] = []
+    retained_lines: list[str] = []
+    compact_tail = ""
     start_time = time.monotonic()
+    last_activity = start_time
     proc: subprocess.Popen[bytes] | None = None
-    use_line_relay = bool(stream_output and not sys.stdout.isatty())
+    # Always line-buffer when redacting secrets so passwords split across PTY reads never leak.
+    use_line_relay = bool(stream_output and (not sys.stdout.isatty() or redact_patterns))
     relay = _PtyStreamLineRelay(redact_patterns) if use_line_relay else None
+    prompt_window = ""
+
+    def _keep_compact_line(raw_line: str) -> None:
+        cleaned_ln = strip_ansi(raw_line).strip()
+        if not cleaned_ln:
+            return
+        if _STEAMCMD_PROGRESS_LINE_RE.search(cleaned_ln) or _STEAMCMD_SELF_UPDATE_LINE_RE.search(cleaned_ln):
+            return
+        retained_lines.append(raw_line)
 
     try:
         proc = subprocess.Popen(
@@ -1207,21 +1303,25 @@ def run_steamcmd_pty(
         os.close(slave_fd)
         slave_fd = -1
 
-        decoder = (
-            codecs.getincrementaldecoder("utf-8")(errors="replace")
-            if stream_output
-            else None
-        )
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
 
         while True:
+            now_mono = time.monotonic()
+            wait_timeout = 1.0
             if timeout_sec is not None:
-                remaining = timeout_sec - (time.monotonic() - start_time)
+                remaining = timeout_sec - (now_mono - start_time)
                 if remaining <= 0:
                     _terminate_process_group(proc)
                     raise TimeoutError(f"SteamCMD timed out after {timeout_sec}s")
-                wait_timeout = min(1.0, remaining)
-            else:
-                wait_timeout = 1.0
+                wait_timeout = min(wait_timeout, remaining)
+            if idle_timeout_sec is not None:
+                idle_remaining = idle_timeout_sec - (now_mono - last_activity)
+                if idle_remaining <= 0:
+                    _terminate_process_group(proc)
+                    raise TimeoutError(
+                        f"SteamCMD produced no output for {int(idle_timeout_sec)}s (possible network or login stall)"
+                    )
+                wait_timeout = min(wait_timeout, idle_remaining)
 
             try:
                 ready, _, _ = select.select([master_fd], [], [], wait_timeout)
@@ -1245,33 +1345,45 @@ def run_steamcmd_pty(
                 data = os.read(master_fd, 8192)
                 if not data:
                     break
-                chunks.append(data)
-                if decoder is not None:
-                    text = decoder.decode(data, final=False)
-                    if text:
+                last_activity = time.monotonic()
+                text = decoder.decode(data, final=False)
+                if compact_progress:
+                    combined_compact = compact_tail + text.replace("\r\n", "\n").replace("\r", "\n")
+                    parts = combined_compact.split("\n")
+                    compact_tail = parts.pop()
+                    for ln in parts:
+                        _keep_compact_line(ln)
+                else:
+                    chunks.append(data)
+
+                if text:
+                    prompt_window = (prompt_window + strip_ansi(text))[-512:]
+                    if stream_output:
                         if relay is not None:
                             relay.feed(text)
                         else:
-                            if redact_patterns:
-                                text = _redact_text(text, redact_patterns)
                             sys.stdout.write(text)
                             sys.stdout.flush()
+                    if any(marker in prompt_window for marker in _STEAMCMD_INTERACTIVE_PROMPT_MARKERS):
+                        _terminate_process_group(proc)
+                        break
             except OSError as exc:
                 if exc.errno == errno.EINTR:
                     continue
                 # Linux raises EIO on PTY master EOF when child closes slave fd
                 break
 
-        if decoder is not None:
-            tail = decoder.decode(b"", final=True)
-            if tail:
-                if relay is not None:
-                    relay.feed(tail)
-                else:
-                    if redact_patterns:
-                        tail = _redact_text(tail, redact_patterns)
-                    sys.stdout.write(tail)
-                    sys.stdout.flush()
+        tail = decoder.decode(b"", final=True)
+        if compact_progress:
+            combined_compact = compact_tail + tail.replace("\r\n", "\n").replace("\r", "\n")
+            for ln in combined_compact.split("\n"):
+                _keep_compact_line(ln)
+        if tail and stream_output:
+            if relay is not None:
+                relay.feed(tail)
+            else:
+                sys.stdout.write(tail)
+                sys.stdout.flush()
         if relay is not None:
             relay.flush()
 
@@ -1290,7 +1402,7 @@ def run_steamcmd_pty(
             pass
         script_path.unlink(missing_ok=True)
 
-    output = b"".join(chunks).decode("utf-8", errors="replace")
+    output = "\n".join(retained_lines) if compact_progress else b"".join(chunks).decode("utf-8", errors="replace")
     if redact_patterns:
         output = _redact_text(output, redact_patterns)
     return ret, output
@@ -1390,7 +1502,7 @@ def extract_dlc_depots_from_appinfo(
                 if target_os not in os_tokens:
                     continue
             osarch = str(get_ci(cfg, "osarch", "") or "").strip()
-            if osarch and osarch not in ("64",):
+            if osarch and osarch not in ("64", "32"):
                 continue
             lang = str(get_ci(cfg, "language", "") or "").strip().lower()
             if lang and lang != "english":
@@ -1592,11 +1704,12 @@ def fetch_appinfo_via_steamcmd(
     _validate_runscript_arg(steam_user, "steam_user")
     _validate_runscript_arg(platform, "platform")
 
+    safe_user = _validate_steam_user_token(steam_user)
     lines = [
         "@ShutdownOnFailedCommand 0",
         "@NoPromptForPassword 1",
         f"@sSteamCmdForcePlatformType {platform}",
-        f"login {steam_user}",
+        f"login {safe_user}",
         "app_info_update 1",
     ]
     # Request all app infos first, then print twice so async cold-cache fetches settle
@@ -1695,13 +1808,18 @@ def fetch_appinfo_via_webapi(
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-            raw_bytes = resp.read()
+            try:
+                raw_bytes = resp.read(_MAX_STEAM_API_RAW_BYTES + 1)
+            except TypeError:
+                raw_bytes = resp.read()
+            if len(raw_bytes) > _MAX_STEAM_API_RAW_BYTES:
+                return None
             headers = getattr(resp, "headers", None)
             enc = str(headers.get("Content-Encoding", "") if headers else "").lower()
             if enc == "gzip" or raw_bytes[:2] == b"\x1f\x8b":
-                raw_bytes = gzip.decompress(raw_bytes)
+                raw_bytes = _decompress_gzip_bounded(raw_bytes)
             payload = json.loads(raw_bytes.decode("utf-8", errors="replace"))
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, EOFError):
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, EOFError, ValueError, zlib.error):
         return None
 
     if not isinstance(payload, dict):
@@ -2714,8 +2832,10 @@ def snapshot_optional_file(path: Path) -> bytes | None:
 
 def restore_optional_file(path: Path, original_bytes: bytes | None) -> None:
     """Restore original file bytes, or remove a newly created Linux file if none existed."""
+    if path.is_symlink():
+        return
     if original_bytes is not None:
-        path.write_bytes(original_bytes)
+        _atomic_write_bytes_secure(path, original_bytes)
     elif path.is_file():
         path.unlink()
 
@@ -2725,18 +2845,12 @@ def strip_injected_platform_override(acf_path: Path) -> None:
     Remove `platform_override_dest` / `platform_override_source` lines injected by Linux
     SteamCMD so Windows Steam clients on the cloned LUNs see a clean Windows manifest.
     """
-    if not acf_path.is_file():
+    if acf_path.is_symlink() or not acf_path.is_file():
         return
     raw = acf_path.read_bytes().decode("utf-8", errors="replace")
     cleaned = PLATFORM_OVERRIDE_LINE_RE.sub("", raw)
     if cleaned != raw:
-        tmp_path = acf_path.with_name(f".{acf_path.name}.tmp")
-        try:
-            tmp_path.write_bytes(cleaned.encode("utf-8"))
-            os.replace(tmp_path, acf_path)
-        except Exception:
-            tmp_path.unlink(missing_ok=True)
-            raise
+        _atomic_write_bytes_secure(acf_path, cleaned.encode("utf-8"))
 
 
 def _find_vdf_section_braces(
@@ -2933,13 +3047,7 @@ def patch_manifest_user_config(acf_path: Path, updates: dict[str, str | None]) -
         elif actual:
             raise ValueError(f"Failed to verify cleared UserConfig.{key} in {acf_path}")
 
-    tmp_path = acf_path.with_name(f".{acf_path.name}.tmp")
-    try:
-        tmp_path.write_bytes(new_text.encode("utf-8"))
-        os.replace(tmp_path, acf_path)
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    _atomic_write_bytes_secure(acf_path, new_text.encode("utf-8"))
     return True
 
 
@@ -2996,15 +3104,17 @@ def _build_item_runscript_lines(
     )
     cmd_parts = ["app_update", item.app.appid]
     if item.app.branch and (item.app.branch.lower() != "public" or branch_changed):
-        _validate_runscript_arg(item.app.branch, f"branch for AppID {item.app.appid}")
-        cmd_parts.extend(["-beta", item.app.branch])
-        if item.app.beta_password and item.app.branch.lower() != "public":
+        safe_branch = _validate_steam_branch_token(
+            item.app.branch, f"branch for AppID {item.app.appid}"
+        )
+        cmd_parts.extend(["-beta", safe_branch])
+        if item.app.beta_password and safe_branch.lower() != "public":
             pwd = _validate_runscript_arg(
                 item.app.beta_password, f"beta password for AppID {item.app.appid}"
             )
-            if '"' in pwd:
+            if '"' in pwd or "\\" in pwd:
                 raise ValueError(
-                    f"Invalid beta password for AppID {item.app.appid}: must not contain '\"'"
+                    f"Invalid beta password for AppID {item.app.appid}: must not contain '\"' or '\\'"
                 )
             quoted_pwd = f'"{pwd}"' if any(ch in pwd for ch in (" ", "\t")) else pwd
             cmd_parts.extend(["-betapassword", quoted_pwd])
@@ -3059,12 +3169,20 @@ def _revert_failed_dlc_user_config(
 
 def _resolve_post_update_manifest(steamapps_dir: Path, item: CheckResult) -> Path:
     """Prefer the canonical lowercase manifest path if SteamCMD created/updated it."""
-    if item.app.manifest_path.is_file():
-        return item.app.manifest_path
     canonical = steamapps_dir / f"appmanifest_{item.app.appid}.acf"
+    orig = item.app.manifest_path
     if canonical.is_file():
+        if orig != canonical and orig.is_file():
+            try:
+                if canonical.stat().st_mtime_ns >= orig.stat().st_mtime_ns:
+                    return canonical
+            except OSError:
+                return canonical
+            return orig
         return canonical
-    return item.app.manifest_path
+    if orig.is_file():
+        return orig
+    return canonical
 
 
 def _extract_app_license_states(cleaned_output: str) -> dict[str, str]:
@@ -3282,12 +3400,13 @@ def update_outdated_apps(
         return not _installdir_has_files(steamapps_dir, refreshed)
 
     def _build_session_script(items: list[CheckResult], use_validate: bool) -> list[str]:
+        safe_user = _validate_steam_user_token(steam_user)
         script = [
             "@ShutdownOnFailedCommand 0",
             "@NoPromptForPassword 1",
             f"@sSteamCmdForcePlatformType {platform}",
             "@sSteamCmdForcePlatformBitness 64",
-            f"login {steam_user}",
+            f"login {safe_user}",
             "app_info_update 1",
         ]
         # Needed to distinguish "this account owns no depot for the requested language"
@@ -3345,12 +3464,19 @@ def update_outdated_apps(
             if len(pwd) >= 3:
                 redact_patterns.append(pwd)
 
+    pre_patch_originals: dict[Path, bytes] = {}
+    steamcmd_finished_normally = False
+
     try:
         # For existing parent manifests, pre-apply UserConfig DLC/language changes and public
         # branch opt-out before SteamCMD starts so Steam detects UserConfig != MountedConfig.
         for item in outdated:
             if not item.app.manifest_path.is_file():
                 continue
+            if item.app.installdir and not _is_safe_installdir(item.app.installdir):
+                raise ValueError(
+                    f"Refusing unsafe installdir {item.app.installdir!r} in {item.app.manifest_path.name}"
+                )
             cfg_updates: dict[str, str | None] = {}
             if item.requested_dlcs:
                 cfg_updates.update(_compute_dlc_user_config_updates(item.app, item.requested_dlcs))
@@ -3367,13 +3493,17 @@ def update_outdated_apps(
             )
             if changing_lang:
                 cfg_updates["language"] = item.app.target_language
-            if cfg_updates and patch_manifest_user_config(item.app.manifest_path, cfg_updates):
-                if item.requested_dlcs:
-                    pre_patched_appids.add(item.app.appid)
-                if branch_switched_to_public and item.app.installed_branch:
-                    pre_patched_cleared_beta[item.app.appid] = item.app.installed_branch
-                if changing_lang:
-                    pre_patched_prev_lang[item.app.appid] = item.app.language or None
+            if cfg_updates:
+                orig_acf_bytes = snapshot_optional_file(item.app.manifest_path)
+                if patch_manifest_user_config(item.app.manifest_path, cfg_updates):
+                    if orig_acf_bytes is not None:
+                        pre_patch_originals[item.app.manifest_path] = orig_acf_bytes
+                    if item.requested_dlcs:
+                        pre_patched_appids.add(item.app.appid)
+                    if branch_switched_to_public and item.app.installed_branch:
+                        pre_patched_cleared_beta[item.app.appid] = item.app.installed_branch
+                    if changing_lang:
+                        pre_patched_prev_lang[item.app.appid] = item.app.language or None
 
         lines = _build_session_script(outdated, use_validate=validate)
         if outdated:
@@ -3389,6 +3519,8 @@ def update_outdated_apps(
             stream_output=True,
             timeout_sec=None,
             redact_patterns=redact_patterns,
+            idle_timeout_sec=1800.0,
+            compact_progress=True,
         )
 
         cleaned_out = strip_ansi(raw_output)
@@ -3542,6 +3674,8 @@ def update_outdated_apps(
                     stream_output=True,
                     timeout_sec=None,
                     redact_patterns=redact_patterns,
+                    idle_timeout_sec=1800.0,
+                    compact_progress=True,
                 )
                 retry_cleaned = strip_ansi(retry_raw)
                 output_lines.extend(retry_cleaned.splitlines())
@@ -3550,7 +3684,16 @@ def update_outdated_apps(
                     login_err = retry_login_err
                 license_states.update(_extract_app_license_states(retry_cleaned))
                 license_requests.update(_extract_license_request_results(retry_cleaned))
+        steamcmd_finished_normally = True
     finally:
+        # If interrupted mid-run (SIGINT/SIGTERM/timeout), restore pre-patched manifests so
+        # UserConfig does not remain permanently desynchronized on disk.
+        if not steamcmd_finished_normally and pre_patch_originals:
+            for orig_path, orig_bytes in pre_patch_originals.items():
+                try:
+                    restore_optional_file(orig_path, orig_bytes)
+                except OSError:
+                    pass
         # Preserve Windows libraryfolder(s).vdf so Linux paths never leak onto NTFS LUN
         restore_optional_file(libfolder_vdf, orig_libfolder)
         restore_optional_file(libfolders_vdf, orig_libfolders)
@@ -4225,7 +4368,19 @@ def main(argv: list[str] | None = None) -> int:
 
     lock_path = Path(args.lock_file).expanduser()
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_fp = lock_path.open("a+")
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | nofollow, 0o600)
+        if not stat.S_ISREG(os.fstat(lock_fd).st_mode):
+            os.close(lock_fd)
+            raise OSError(f"Refusing non-regular lock file {lock_path}")
+        lock_fp = os.fdopen(lock_fd, "a+")
+    except OSError:
+        lock_fd = os.open(lock_path, os.O_RDONLY | nofollow)
+        if not stat.S_ISREG(os.fstat(lock_fd).st_mode):
+            os.close(lock_fd)
+            raise OSError(f"Refusing non-regular lock file {lock_path}")
+        lock_fp = os.fdopen(lock_fd, "r")
     try:
         fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:

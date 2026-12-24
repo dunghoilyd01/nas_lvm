@@ -11,13 +11,22 @@ from pathlib import Path
 import shutil
 from typing import Callable, TextIO
 
-from .api import BranchInfo, HoyoApiClient, HoyoApiError, RemoteGameCatalogEntry, classify_sophon_manifests
+from .api import (
+    SAFE_HOYO_ID_RE,
+    SAFE_HOYO_TAG_RE,
+    BranchInfo,
+    HoyoApiClient,
+    HoyoApiError,
+    RemoteGameCatalogEntry,
+    classify_sophon_manifests,
+)
 from .backends import BackendError, SophonBackend
 from .scanner import (
     CACHE_DIRNAME,
     DEFAULT_AUDIO_LANG,
     InstalledGame,
     PredownloadState,
+    _is_within_dir,
     clear_predownload_state,
     normalize_audio_langs,
     read_game_meta,
@@ -28,6 +37,33 @@ from .scanner import (
     write_incomplete_game_meta,
     write_or_update_config_ini,
 )
+
+
+def _version_tuple(raw: str) -> tuple[int, ...] | None:
+    """Parse dotted numeric version like '5.5.0' into a comparable int tuple."""
+    cleaned = str(raw or "").strip().lstrip("vV")
+    if not cleaned:
+        return None
+    parts = cleaned.split(".")
+    if not all(p.isdigit() for p in parts):
+        return None
+    return tuple(int(p) for p in parts)
+
+
+def _is_remote_newer(remote_ver: str, local_ver: str) -> bool:
+    """Return True when remote_ver > local_ver (or differs when non-numeric), avoiding stale-CDN downgrades."""
+    if not remote_ver or remote_ver == local_ver:
+        return False
+    if not local_ver:
+        return True
+    r_tup = _version_tuple(remote_ver)
+    l_tup = _version_tuple(local_ver)
+    if r_tup is not None and l_tup is not None:
+        max_len = max(len(r_tup), len(l_tup))
+        r_pad = r_tup + (0,) * (max_len - len(r_tup))
+        l_pad = l_tup + (0,) * (max_len - len(l_tup))
+        return r_pad > l_pad
+    return remote_ver != local_ver
 
 # Exit codes (aligned with steam-library-updater conventions for NAS LVM/iSCSI wrappers)
 EXIT_OK = 0
@@ -64,13 +100,28 @@ class FileLock:
     """Non-blocking exclusive flock guard preventing overlapping cron runs."""
 
     def __init__(self, games_root: Path) -> None:
+        self.games_root = games_root
         digest = hashlib.sha1(str(games_root.resolve()).encode("utf-8")).hexdigest()[:12]
-        self.lock_path = Path(f"/tmp/hoyo_sophon_nas_{digest}.lock")
+        self._preferred_lock = games_root / ".hoyo_updater.lock"
+        self._fallback_lock = Path(f"/tmp/hoyo_sophon_nas_{digest}.lock")
+        self.lock_path = self._preferred_lock if games_root.is_dir() else self._fallback_lock
         self._fp: TextIO | None = None
 
     def __enter__(self) -> FileLock:
+        import errno
+
         flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(self.lock_path, flags, 0o600)
+        try:
+            fd = os.open(self.lock_path, flags, 0o600)
+        except OSError as exc:
+            if (
+                self.lock_path == self._preferred_lock
+                and exc.errno in (errno.EACCES, errno.EROFS, errno.EPERM)
+            ):
+                fd = os.open(self._fallback_lock, flags, 0o600)
+                self.lock_path = self._fallback_lock
+            else:
+                raise
         fp = os.fdopen(fd, "a+")
         try:
             fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -146,8 +197,8 @@ class HoyoNasEngine:
             local_ver = inst.local_version
             pre_state = inst.predownload
 
-            # Case 1: Server live version differs from local installed version!
-            if main_b.tag != local_ver:
+            # Case 1: Server live version is newer than local installed version!
+            if _is_remote_newer(main_b.tag, local_ver):
                 if (
                     pre_state is not None
                     and pre_state.status == "ready"
@@ -174,8 +225,8 @@ class HoyoNasEngine:
                     )
                 continue
 
-            # Case 2: Local version matches main.tag -> check if predownload is available!
-            if pre_b is not None and pre_b.tag and pre_b.tag != local_ver:
+            # Case 2: Local version is up-to-date (or ahead of stale CDN) -> check if predownload is available!
+            if pre_b is not None and pre_b.tag and _is_remote_newer(pre_b.tag, local_ver):
                 if (
                     pre_state is not None
                     and pre_state.status == "ready"
@@ -216,8 +267,15 @@ class HoyoNasEngine:
     def _default_target_dir_for_new_install(self, entry: RemoteGameCatalogEntry) -> Path:
         """Place new installs in <games_root>/games/<dir> if HoYoPlay layout exists, else <games_root>/<dir>."""
         if (self.games_root / "games").is_dir():
-            return self.games_root / "games" / entry.default_install_dir
-        return self.games_root / entry.default_install_dir
+            cand = self.games_root / "games" / entry.default_install_dir
+        else:
+            cand = self.games_root / entry.default_install_dir
+        root_resolved = self.games_root.resolve()
+        if not _is_within_dir(root_resolved, cand):
+            raise ValueError(
+                f"Refusing unsafe install directory {cand}: escapes {root_resolved}"
+            )
+        return cand
 
     def _resolve_manifest_packages(
         self,
@@ -225,11 +283,36 @@ class HoyoNasEngine:
         branch: BranchInfo,
     ) -> tuple[list[str], list[str]]:
         """Return (core_packages, available_voice_packages) for a game branch via Sophon getBuild."""
+        cache = getattr(self, "_manifest_pkg_cache", None)
+        if cache is None:
+            cache = {}
+            self._manifest_pkg_cache = cache
+        cache_key = (entry.region, branch.branch, branch.package_id, branch.tag)
+        if cache_key in cache:
+            return cache[cache_key]
         try:
             manifests = self.api.fetch_sophon_build(entry.region, branch)
+            result = classify_sophon_manifests(manifests, entry.biz)
+            if manifests:
+                cache[cache_key] = result
+            return result
         except HoyoApiError:
-            manifests = []
-        return classify_sophon_manifests(manifests, entry.biz)
+            return classify_sophon_manifests([], entry.biz)
+
+    @staticmethod
+    def _select_active_langs_for_installed(
+        entry: RemoteGameCatalogEntry,
+        installed_langs: list[str],
+        avail_voices: list[str],
+    ) -> list[str]:
+        """Keep installed voice packs supported by the game without dropping them on partial/fallback manifests."""
+        if not entry.supports_voice_packs:
+            return []
+        if not avail_voices:
+            return []
+        avail_set = {v.lower() for v in avail_voices}
+        matched = [l for l in installed_langs if l.lower() in avail_set]
+        return matched if matched else list(installed_langs)
 
     @staticmethod
     def _effective_audio_langs(
@@ -277,7 +360,20 @@ class HoyoNasEngine:
             assert inst.predownload is not None
             cache_dir = inst.predownload.cache_dir
             core_pkgs, avail_voices = self._resolve_manifest_packages(entry, main_b)
-            active_langs = [l for l in inst.audio_langs if l in avail_voices] if avail_voices else []
+            active_langs = self._select_active_langs_for_installed(entry, inst.audio_langs, avail_voices)
+            # Mark predownload as 'extracting' before mutating payload/game_dir so an interrupted
+            # extraction never trusts a half-consumed payload_dir on the next watcher tick.
+            extracting_state = PredownloadState(
+                biz=inst.predownload.biz,
+                from_version=inst.predownload.from_version,
+                target_version=inst.predownload.target_version,
+                branch_package_id=inst.predownload.branch_package_id,
+                audio_langs=list(inst.predownload.audio_langs),
+                backend=inst.predownload.backend,
+                status="extracting",
+                cache_dir=cache_dir,
+            )
+            save_predownload_state(self.games_root, extracting_state)
             log_cb(
                 f"==> [{entry.name}] Server maintenance detected (main={main_b.tag})! "
                 f"Extracting predownloaded update {inst.local_version} -> {main_b.tag}..."
@@ -309,7 +405,7 @@ class HoyoNasEngine:
                 clear_predownload_state(self.games_root, entry.biz)
 
             core_pkgs, avail_voices = self._resolve_manifest_packages(entry, main_b)
-            active_langs = [l for l in inst.audio_langs if l in avail_voices] if avail_voices else []
+            active_langs = self._select_active_langs_for_installed(entry, inst.audio_langs, avail_voices)
             audio_note = ", ".join(active_langs) if active_langs else "bundled"
             cache_dir = self.games_root / CACHE_DIRNAME / entry.biz / main_b.tag
             log_cb(
@@ -360,7 +456,7 @@ class HoyoNasEngine:
         elif plan.action == GameAction.PREDOWNLOAD_AVAILABLE:
             assert pre_b is not None
             core_pkgs, avail_voices = self._resolve_manifest_packages(entry, pre_b)
-            active_langs = [l for l in inst.audio_langs if l in avail_voices] if avail_voices else []
+            active_langs = self._select_active_langs_for_installed(entry, inst.audio_langs, avail_voices)
             # Clean up any stale cache directories from older target versions before downloading new one
             biz_cache = self.games_root / CACHE_DIRNAME / entry.biz
             if biz_cache.is_dir():
@@ -414,6 +510,35 @@ class HoyoNasEngine:
             return
 
         import subprocess
+        import tempfile
+
+        # Fast 0-byte reflink capability probe so NTFS/ext4 never wastes I/O starting a full-tree copy.
+        probe_src: Path | None = None
+        probe_dst: Path | None = None
+        try:
+            fd, probe_name = tempfile.mkstemp(prefix=".reflink-probe-", dir=str(game_dir.parent))
+            os.close(fd)
+            probe_src = Path(probe_name)
+            probe_dst = Path(f"{probe_name}.clone")
+            probe_res = subprocess.run(
+                ["cp", "--reflink=always", str(probe_src), str(probe_dst)],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if probe_res.returncode != 0:
+                log_cb("Filesystem does not support CoW reflinks; updating game directory in-place.")
+                work_fn(game_dir)
+                return
+        except (OSError, subprocess.SubprocessError):
+            log_cb("Could not verify CoW reflink support; updating game directory in-place.")
+            work_fn(game_dir)
+            return
+        finally:
+            if probe_dst is not None:
+                probe_dst.unlink(missing_ok=True)
+            if probe_src is not None:
+                probe_src.unlink(missing_ok=True)
 
         staging_dir = game_dir.parent / f"{game_dir.name}.staging"
         old_dir = game_dir.parent / f"{game_dir.name}.old"
@@ -461,6 +586,13 @@ class HoyoNasEngine:
             raise BackendError(f"No main Sophon branch available for {entry.name}")
 
         target_dir = custom_dir or self._default_target_dir_for_new_install(entry)
+        root_resolved = self.games_root.resolve()
+        if not _is_within_dir(root_resolved, target_dir):
+            raise ValueError(
+                f"Refusing unsafe install target {target_dir}: escapes {root_resolved}"
+            )
+        if not SAFE_HOYO_ID_RE.fullmatch(entry.biz) or not SAFE_HOYO_TAG_RE.fullmatch(main_b.tag):
+            raise ValueError(f"Unsafe catalog identifiers: biz={entry.biz!r}, tag={main_b.tag!r}")
         cache_dir = self.games_root / CACHE_DIRNAME / entry.biz / main_b.tag
         core_pkgs, avail_voices = self._resolve_manifest_packages(entry, main_b)
         langs = self._effective_audio_langs(entry, audio_langs, avail_voices, log_cb)

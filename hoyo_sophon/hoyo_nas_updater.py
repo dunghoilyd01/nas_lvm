@@ -474,10 +474,13 @@ def main(argv: list[str] | None = None) -> int:
             return EXIT_OK
 
     except (KeyboardInterrupt, SystemExit) as exc:
+        from hoyo_nas.backends import terminate_active_subprocesses
+
+        terminate_active_subprocesses()
         code = exc.code if isinstance(exc, SystemExit) and isinstance(exc.code, int) else 130
         print(f"\nInterrupted (exit={code}).", file=sys.stderr)
         return code if code else 143
-    except (HoyoApiError, BackendError, RuntimeError, ValueError) as exc:
+    except (HoyoApiError, BackendError, RuntimeError, ValueError, OSError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return EXIT_ERROR
     finally:

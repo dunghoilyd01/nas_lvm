@@ -25,6 +25,12 @@ SYNC_SCHEDULE="${SYNC_SCHEDULE:-5 */6 * * *}"
 WATCH_SCHEDULE="${WATCH_SCHEDULE:-*/2 * * * *}"
 LOG_FILE="${LOG_FILE:-${SCRIPT_DIR}/hoyo-nas.log}"
 EXTRA_ARGS="${EXTRA_ARGS:-}"
+for _chk in "$SYNC_SCHEDULE" "$WATCH_SCHEDULE" "$LOG_FILE" "$EXTRA_ARGS"; do
+  if [[ "$_chk" == *$'\n'* || "$_chk" == *$'\r'* ]]; then
+    echo "Error: Cron schedule, LOG_FILE, and EXTRA_ARGS must not contain newlines." >&2
+    exit 1
+  fi
+done
 
 MODE="install"
 GAMES_DIR=""

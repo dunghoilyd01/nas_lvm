@@ -13,9 +13,41 @@ from typing import Any
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 USER_AGENT = "HYPContainer/1.3.4.182"
 VOICE_LANG_FIELD_RE = re.compile(r"^[a-z]{2,3}-[a-z]{2,4}$")
+SAFE_HOYO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+SAFE_HOYO_TAG_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+MAX_HTTP_RAW_BYTES = 16 * 1024 * 1024
+MAX_HTTP_DECOMPRESSED_BYTES = 64 * 1024 * 1024
+
+
+def _decompress_gzip_bounded(raw_bytes: bytes, max_bytes: int = MAX_HTTP_DECOMPRESSED_BYTES) -> bytes:
+    decomp = zlib.decompressobj(zlib.MAX_WBITS | 16)
+    out = decomp.decompress(raw_bytes, max_bytes + 1)
+    if len(out) > max_bytes or decomp.unconsumed_tail:
+        raise HoyoApiError(f"API response exceeded maximum decompressed size ({max_bytes} bytes)")
+    tail = decomp.flush(max_bytes - len(out) + 1)
+    if len(out) + len(tail) > max_bytes:
+        raise HoyoApiError(f"API response exceeded maximum decompressed size ({max_bytes} bytes)")
+    return out + tail
+
+
+def sanitize_install_dir_name(raw_dir: str, fallback: str) -> str:
+    """Ensure a catalog-supplied installation directory name is a safe single relative folder name."""
+    candidate = str(raw_dir or "").strip()
+    if (
+        not candidate
+        or "/" in candidate
+        or "\\" in candidate
+        or ":" in candidate
+        or candidate in (".", "..")
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in candidate)
+    ):
+        cleaned_fb = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', "_", str(fallback or "HoYoGame")).strip(". ")
+        return cleaned_fb or "HoYoGame"
+    return candidate
 
 
 @dataclass(frozen=True)
@@ -217,6 +249,7 @@ class HoyoApiClient:
     def __init__(self, timeout: float = 20.0, retries: int = 3) -> None:
         self.timeout = timeout
         self.retries = max(1, retries)
+        self._build_cache: dict[tuple[str, str, str], list[SophonCategoryManifest]] = {}
 
     def _request_json(
         self,
@@ -239,7 +272,14 @@ class HoyoApiClient:
             req = urllib.request.Request(url, data=body, headers=headers, method=method)
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                    raw_bytes = resp.read()
+                    try:
+                        raw_bytes = resp.read(MAX_HTTP_RAW_BYTES + 1)
+                    except TypeError:
+                        raw_bytes = resp.read()
+                    if len(raw_bytes) > MAX_HTTP_RAW_BYTES:
+                        raise HoyoApiError(
+                            f"API response exceeded maximum size ({MAX_HTTP_RAW_BYTES} bytes) ({url})"
+                        )
                     resp_headers = getattr(resp, "headers", None)
                     enc = str(
                         resp_headers.get("Content-Encoding", "")
@@ -247,7 +287,7 @@ class HoyoApiClient:
                         else ""
                     ).lower()
                     if enc == "gzip" or raw_bytes[:2] == b"\x1f\x8b":
-                        raw_bytes = gzip.decompress(raw_bytes)
+                        raw_bytes = _decompress_gzip_bounded(raw_bytes)
                     raw = raw_bytes.decode("utf-8", errors="replace")
                 payload = json.loads(raw)
                 if not isinstance(payload, dict):
@@ -266,6 +306,7 @@ class HoyoApiClient:
                 TimeoutError,
                 OSError,
                 EOFError,
+                zlib.error,
                 json.JSONDecodeError,
             ) as exc:
                 last_err = exc
@@ -277,12 +318,20 @@ class HoyoApiClient:
     def _parse_branch(raw: dict[str, Any] | None, fallback_branch: str) -> BranchInfo | None:
         if not raw or not raw.get("tag"):
             return None
+        tag = str(raw["tag"]).strip()
+        if not SAFE_HOYO_TAG_RE.fullmatch(tag):
+            return None
+        diff_tags = [
+            str(t).strip()
+            for t in (raw.get("diff_tags") or [])
+            if SAFE_HOYO_TAG_RE.fullmatch(str(t).strip())
+        ]
         return BranchInfo(
             branch=str(raw.get("branch") or fallback_branch),
             package_id=str(raw.get("package_id") or ""),
             password=str(raw.get("password") or ""),
-            tag=str(raw["tag"]),
-            diff_tags=[str(t) for t in (raw.get("diff_tags") or [])],
+            tag=tag,
+            diff_tags=diff_tags,
         )
 
     def fetch_catalog(
@@ -333,9 +382,11 @@ class HoyoApiClient:
                     branches_by_id[gid] = b
 
             for g in games_data.get("games") or []:
-                gid = str(g.get("id") or "")
-                biz = str(g.get("biz") or "")
+                gid = str(g.get("id") or "").strip()
+                biz = str(g.get("biz") or "").strip()
                 if not gid or not biz:
+                    continue
+                if not SAFE_HOYO_ID_RE.fullmatch(gid) or not SAFE_HOYO_ID_RE.fullmatch(biz):
                     continue
 
                 display = g.get("display") or {}
@@ -345,11 +396,12 @@ class HoyoApiClient:
                 defaults = KNOWN_GAME_DEFAULTS.get(biz) or {}
 
                 exe_name = str(cfg.get("exe_file_name") or defaults.get("exe") or "")
-                default_dir = str(
+                raw_default_dir = str(
                     cfg.get("installation_dir")
                     or defaults.get("dir")
                     or f"{name} Game"
                 )
+                default_dir = sanitize_install_dir_name(raw_default_dir, f"{biz}_game")
                 audio_scan_dir = str(cfg.get("audio_pkg_scan_dir") or "")
 
                 b_raw = branches_by_id.get(gid) or {}

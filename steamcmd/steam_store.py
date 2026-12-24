@@ -38,6 +38,28 @@ if str(_HERE) not in sys.path:
 import update_steam_library as usl
 
 USER_AGENT = "NAS-Game-Manager/1.0"
+_MAX_STORE_RAW_BYTES = 16 * 1024 * 1024
+_MAX_STORE_DECOMPRESSED_BYTES = 64 * 1024 * 1024
+_ALLOWED_REDIRECT_HOSTS = frozenset(
+    {
+        "store.steampowered.com",
+        "api.steampowered.com",
+        "steamcommunity.com",
+        "api.steamcmd.net",
+    }
+)
+_CACHED_PROXIES: dict[str, str] | None = None
+_PROXIES_LOCK = threading.Lock()
+
+
+def _get_proxies_cached() -> dict[str, str]:
+    global _CACHED_PROXIES
+    if _CACHED_PROXIES is not None:
+        return _CACHED_PROXIES
+    with _PROXIES_LOCK:
+        if _CACHED_PROXIES is None:
+            _CACHED_PROXIES = urllib.request.getproxies()
+        return _CACHED_PROXIES
 
 STEAM_STORE_SEARCH_API_URL = "https://store.steampowered.com/api/storesearch/"
 STEAM_STORE_SEARCH_RESULTS_URL = "https://store.steampowered.com/search/results/"
@@ -350,15 +372,26 @@ _HTTP_POOL = _HttpConnectionPool()
 atexit.register(_HTTP_POOL.close_all)
 
 
+def _decompress_bounded(raw_bytes: bytes, wbits: int, max_bytes: int = _MAX_STORE_DECOMPRESSED_BYTES) -> bytes:
+    decomp = zlib.decompressobj(wbits)
+    out = decomp.decompress(raw_bytes, max_bytes + 1)
+    if len(out) > max_bytes or decomp.unconsumed_tail:
+        raise SteamStoreError(f"Steam Store response exceeded maximum decompressed size ({max_bytes} bytes).")
+    tail = decomp.flush(max_bytes - len(out) + 1)
+    if len(out) + len(tail) > max_bytes:
+        raise SteamStoreError(f"Steam Store response exceeded maximum decompressed size ({max_bytes} bytes).")
+    return out + tail
+
+
 def _decode_http_body(raw_bytes: bytes, content_encoding: str) -> str:
     enc = content_encoding.strip().lower()
     if enc == "gzip":
-        raw_bytes = zlib.decompress(raw_bytes, zlib.MAX_WBITS | 16)
+        raw_bytes = _decompress_bounded(raw_bytes, zlib.MAX_WBITS | 16)
     elif enc == "deflate":
         try:
-            raw_bytes = zlib.decompress(raw_bytes)
+            raw_bytes = _decompress_bounded(raw_bytes, zlib.MAX_WBITS)
         except zlib.error:
-            raw_bytes = zlib.decompress(raw_bytes, -zlib.MAX_WBITS)
+            raw_bytes = _decompress_bounded(raw_bytes, -zlib.MAX_WBITS)
     return raw_bytes.decode("utf-8", errors="replace")
 
 
@@ -376,7 +409,11 @@ def _http_get_json_via_urllib(url: str, timeout_sec: int) -> Any:
         with urllib.request.urlopen(
             req, timeout=timeout_sec, context=_HTTP_POOL._ssl_ctx
         ) as resp:
-            raw_bytes = resp.read()
+            raw_bytes = resp.read(_MAX_STORE_RAW_BYTES + 1)
+            if len(raw_bytes) > _MAX_STORE_RAW_BYTES:
+                raise SteamStoreError(
+                    f"Steam Store response exceeded maximum size ({_MAX_STORE_RAW_BYTES} bytes)."
+                )
             encoding = resp.headers.get("Content-Encoding", "")
     except urllib.error.HTTPError as exc:
         if exc.code == 429:
@@ -398,19 +435,31 @@ def _http_get_json_via_urllib(url: str, timeout_sec: int) -> Any:
 
 def _http_get_json(url: str, timeout_sec: int = 12) -> Any:
     current_url = url
-    proxies = urllib.request.getproxies()
+    proxies = _get_proxies_cached()
+    initial = urllib.parse.urlsplit(url)
+    origin_scheme = initial.scheme.lower()
+    origin_host = (initial.hostname or "").lower()
+    origin_port = initial.port or (443 if origin_scheme == "https" else 80)
 
-    for _redirect_hop in range(5):
+    for redirect_hop in range(5):
         parsed = urllib.parse.urlsplit(current_url)
         scheme = parsed.scheme.lower()
-        host = parsed.hostname or ""
+        host = (parsed.hostname or "").lower()
+        port = parsed.port or (443 if scheme == "https" else 80)
         if scheme not in ("http", "https") or not host:
             raise SteamStoreError(f"Steam Store request failed: unsupported URL '{current_url}'")
+        if redirect_hop > 0:
+            same_origin = (scheme, host, port) == (origin_scheme, origin_host, origin_port)
+            downgraded = origin_scheme == "https" and scheme != "https"
+            allowed_external = scheme == "https" and host in _ALLOWED_REDIRECT_HOSTS
+            if downgraded or not (same_origin or allowed_external):
+                raise SteamStoreError(
+                    f"Steam Store request rejected unsafe redirect target '{current_url}'."
+                )
 
         if proxies.get(scheme) and not urllib.request.proxy_bypass(host):
             return _http_get_json_via_urllib(current_url, timeout_sec=timeout_sec)
 
-        port = parsed.port or (443 if scheme == "https" else 80)
         request_target = parsed.path or "/"
         if parsed.query:
             request_target = f"{request_target}?{parsed.query}"
@@ -436,7 +485,7 @@ def _http_get_json(url: str, timeout_sec: int = 12) -> Any:
                 if status in _REDIRECT_STATUSES:
                     loc = resp.getheader("Location")
                     if loc:
-                        resp.read()
+                        resp.read(65536)
                         if resp.will_close or (resp.getheader("Connection") or "").lower() == "close":
                             _close_quietly(conn)
                         else:
@@ -454,7 +503,12 @@ def _http_get_json(url: str, timeout_sec: int = 12) -> Any:
                         f"Steam Store returned HTTP {status} while requesting catalog data."
                     )
 
-                body_bytes = resp.read()
+                body_bytes = resp.read(_MAX_STORE_RAW_BYTES + 1)
+                if len(body_bytes) > _MAX_STORE_RAW_BYTES:
+                    _close_quietly(conn)
+                    raise SteamStoreError(
+                        f"Steam Store response exceeded maximum size ({_MAX_STORE_RAW_BYTES} bytes)."
+                    )
                 content_encoding = resp.getheader("Content-Encoding") or ""
                 if resp.will_close or (resp.getheader("Connection") or "").lower() == "close":
                     _close_quietly(conn)
@@ -1113,12 +1167,17 @@ def _resolve_dlc_batch_prices(
         with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as pool:
             results = list(pool.map(_fetch_chunk, chunks))
 
-    failed_batch = False
+    warned_batch_error = False
     for chunk, (payload, err) in zip(chunks, results):
-        if err is not None and not failed_batch:
-            warnings.append(f"DLC price batch check incomplete: {err}")
-            failed_batch = True
-        if failed_batch:
+        if err is not None:
+            if not warned_batch_error:
+                warnings.append(f"DLC price batch check incomplete: {err}")
+                warned_batch_error = True
+            for dlc_id in chunk:
+                if candidates[dlc_id]["is_free"] is None:
+                    candidates[dlc_id]["store_missing"] = True
+            continue
+        if payload is None:
             for dlc_id in chunk:
                 if candidates[dlc_id]["is_free"] is None:
                     candidates[dlc_id]["store_missing"] = True

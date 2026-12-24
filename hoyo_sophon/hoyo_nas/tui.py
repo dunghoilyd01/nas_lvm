@@ -16,7 +16,7 @@ from .api import (
     classify_sophon_manifests,
     format_bytes,
 )
-from .backends import BackendError, resolve_backend
+from .backends import BackendError, resolve_backend, terminate_active_subprocesses
 from .engine import FileLock, GameAction, GameStatusPlan, HoyoNasEngine
 from .scanner import AUDIO_CODE_TO_MARKER, DEFAULT_AUDIO_LANG, InstalledGame, directory_size_bytes
 
@@ -79,7 +79,10 @@ class HoyoNasTui:
                     self.logs.append(f"[{stamp}] {line}")
 
     def run(self) -> int:
-        return curses.wrapper(self._main_loop)
+        try:
+            return curses.wrapper(self._main_loop)
+        finally:
+            terminate_active_subprocesses()
 
     def _color(self, pair_id: int) -> int:
         return curses.color_pair(pair_id) if self._has_colors else 0
@@ -531,13 +534,23 @@ class HoyoNasTui:
             stdscr.nodelay(True)
 
     def _prompt_uninstall_modal(self, stdscr: curses.window, plan: GameStatusPlan) -> bool:
-        """Confirmation modal before deleting an installed game folder."""
+        """Confirmation modal before deleting an installed game folder (calculates size asynchronously)."""
         inst = plan.installed
         if inst is None:
             return False
 
-        size_b = directory_size_bytes(inst.install_path)
-        stdscr.nodelay(False)
+        size_holder: dict[str, int | None] = {"bytes": None}
+        stop_event = threading.Event()
+
+        def _calc_size() -> None:
+            if stop_event.is_set():
+                return
+            size_holder["bytes"] = directory_size_bytes(inst.install_path)
+
+        calc_thread = threading.Thread(target=_calc_size, daemon=True)
+        calc_thread.start()
+
+        stdscr.nodelay(True)
         try:
             while True:
                 self._draw(stdscr)
@@ -550,17 +563,19 @@ class HoyoNasTui:
                 inner_w = max(1, mw - 4)
                 win = curses.newwin(mh, mw, max(1, (h - mh) // 2), max(2, (w - mw) // 2))
                 win.keypad(True)
+                win.timeout(150)
                 win.box()
                 title = " Confirm Uninstall / Removal "[:inner_w]
                 self._safe_addstr(win, 0, max(2, (mw - len(title)) // 2), title, self._color(5) | curses.A_BOLD)
                 self._safe_addstr(win, 2, 2, f"Game : {inst.name} (v{inst.local_version})"[:inner_w], curses.A_BOLD)
                 self._safe_addstr(win, 3, 2, f"Path : {inst.install_path}"[:inner_w])
-                self._safe_addstr(
-                    win,
-                    4,
-                    2,
-                    f"Size : {format_bytes(size_b)} (will be permanently deleted)"[:inner_w],
+                cur_size = size_holder["bytes"]
+                size_label = (
+                    f"{format_bytes(cur_size)} (will be permanently deleted)"
+                    if cur_size is not None
+                    else "Calculating... (will be permanently deleted)"
                 )
+                self._safe_addstr(win, 4, 2, f"Size : {size_label}"[:inner_w])
                 self._safe_addstr(
                     win,
                     6,
@@ -570,10 +585,11 @@ class HoyoNasTui:
                 )
                 win.refresh()
                 ch = win.getch()
-                if ch == curses.KEY_RESIZE:
+                if ch == -1 or ch == curses.KEY_RESIZE:
                     continue
                 return ch in (ord("y"), ord("Y"))
         finally:
+            stop_event.set()
             stdscr.nodelay(True)
 
     def _get_selected_plan(self) -> tuple[bool, GameStatusPlan | None, list[GameStatusPlan]]:

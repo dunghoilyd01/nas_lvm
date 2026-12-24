@@ -16,9 +16,17 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MOUNT_DIR="${1:-${MOUNT_DIR:-/mnt/game_master}}"
 HOYO_SUBDIR="${2-${HOYO_SUBDIR-HoYoPlay}}"
 VM_NAME="${VM_NAME:-tiny10}"
+if [[ ! "$VM_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]]; then
+  echo "Error: Invalid VM_NAME '${VM_NAME}'." >&2
+  exit 1
+fi
 PYTHON_BIN="${PYTHON_BIN:-$(command -v python3 || echo /usr/bin/python3)}"
-LOCK_FILE="/tmp/hoyo-mount-sync-${UID:-$(id -u)}.lock"
+LOCK_FILE="${XDG_RUNTIME_DIR:-/tmp}/hoyo-mount-sync-${UID:-$(id -u)}.lock"
 
+if [[ -L "$LOCK_FILE" ]]; then
+  echo "Error: Refusing symlinked lock file '${LOCK_FILE}'." >&2
+  exit 1
+fi
 exec 9>"$LOCK_FILE"
 flock -n 9 || { echo "Another mount_and_sync.sh run is active ($LOCK_FILE). Skipping."; exit 0; }
 
