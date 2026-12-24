@@ -154,15 +154,18 @@ def _read_json(path: Path) -> dict[str, Any] | None:
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any], mode: int = 0o600) -> None:
+    import tempfile
+
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp = Path(tmp_name)
     try:
-        with tmp.open("w", encoding="utf-8") as handle:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            os.fchmod(handle.fileno(), mode)
             json.dump(payload, handle, indent=2, sort_keys=True)
             handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
-        os.chmod(tmp, mode)
         os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
@@ -904,7 +907,7 @@ def mount_target(
             _atomic_write_json(state_path, state)
             _prepare_mount_dir(mount_dir)
             _mount_ntfs(cfg, device, mount_dir, logger)
-            if not cfg.read_only:
+            if not cfg.read_only and kind == MASTER_TARGET:
                 try:
                     import win_redirects as wr
 
@@ -913,8 +916,8 @@ def mount_target(
                         base=getattr(cfg, "clone_state_dir", None),
                         run_as_user=cfg.run_as_user,
                         logger=logger,
-                        write_manifest=(kind == MASTER_TARGET),
-                        track_host_sentinel=(kind == MASTER_TARGET),
+                        write_manifest=True,
+                        track_host_sentinel=True,
                     )
                 except Exception as exc:
                     logger.log(f"[MAINT] Windows link swap skipped/failed: {exc}")
@@ -981,7 +984,7 @@ def _teardown_state(
     read_only = bool(state.get("read_only", cfg.read_only))
     mapped_dev = str(state.get("device") or "") or None
 
-    if not read_only and nc.is_mountpoint(mount_dir):
+    if not read_only and str(state.get("kind") or "") == MASTER_TARGET and nc.is_mountpoint(mount_dir):
         try:
             import win_redirects as wr
 
@@ -989,7 +992,7 @@ def _teardown_state(
                 mount_dir,
                 base=getattr(cfg, "clone_state_dir", None),
                 logger=logger,
-                track_host_sentinel=(str(state.get("kind") or "") == MASTER_TARGET),
+                track_host_sentinel=True,
             )
         except Exception as exc:
             logger.log(f"[MAINT] Windows link restore warning before unmount: {exc}")

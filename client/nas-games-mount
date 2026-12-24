@@ -44,15 +44,47 @@ swap_win_links() {
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import sys
+import tempfile
 import time
 
 mnt = Path(sys.argv[1])
 local_root = Path(sys.argv[2])
 owner_spec = sys.argv[3]
 stash_name = sys.argv[4]
+
+ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+FORBIDDEN_REL_RE = re.compile(r"[\x00-\x1f\x7f\\:]")
+BLOCKED_TOP = {
+    "windows", "program files", "program files (x86)", "programdata",
+    "$recycle.bin", "system volume information", "boot", "efi",
+    "recovery", ".git", ".nas_winlinks", ".nas_winlinks_client",
+    ".nas_defaults", ".nas_redirects.json",
+}
+
+def is_safe_id(val: str) -> bool:
+    return bool(ID_RE.fullmatch(val))
+
+def normalize_safe_rel(raw: str) -> str | None:
+    text = str(raw or "").strip()
+    if not text or text.startswith("/") or FORBIDDEN_REL_RE.search(text):
+        return None
+    parts = [p for p in text.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        return None
+    if parts[0].casefold() in BLOCKED_TOP:
+        return None
+    return "/".join(parts)
+
+def is_within(base_resolved: Path, cand: Path) -> bool:
+    try:
+        res = cand.resolve()
+    except OSError:
+        return False
+    return base_resolved in res.parents
 
 uid = gid = -1
 if ":" in owner_spec:
@@ -89,7 +121,7 @@ DEFAULT_REDIRECTS = [
     },
 ]
 
-def chown_best_effort(path: Path, *, follow: bool = True) -> None:
+def chown_best_effort(path: Path, *, follow: bool = False) -> None:
     if os.geteuid() != 0 or uid < 0 or gid < 0:
         return
     try:
@@ -100,15 +132,18 @@ def chown_best_effort(path: Path, *, follow: bool = True) -> None:
     except OSError:
         pass
 
-def resolve_ci(base: Path, rel: str) -> Path:
-    direct = base / rel
-    if os.path.lexists(direct):
-        return direct
+def resolve_ci(base: Path, rel: str) -> Path | None:
     cur = base
     parts = [p for p in rel.split("/") if p]
     for idx, part in enumerate(parts):
+        if part in (".", ".."):
+            return None
+        if idx > 0 and cur.is_symlink():
+            return None
         cand = cur / part
         if os.path.lexists(cand):
+            if idx < len(parts) - 1 and cand.is_symlink():
+                return None
             cur = cand
             continue
         matched = None
@@ -123,12 +158,14 @@ def resolve_ci(base: Path, rel: str) -> Path:
                 pass
         if matched is None:
             return cur.joinpath(*parts[idx:])
+        if idx < len(parts) - 1 and matched.is_symlink():
+            return None
         cur = matched
     return cur
 
 def load_redirects() -> list[dict]:
     manifest = mnt / ".nas_redirects.json"
-    if manifest.is_file():
+    if not manifest.is_symlink() and manifest.is_file():
         try:
             data = json.loads(manifest.read_text(encoding="utf-8-sig"))
             if isinstance(data, dict) and isinstance(data.get("redirects"), list):
@@ -138,23 +175,31 @@ def load_redirects() -> list[dict]:
     return list(DEFAULT_REDIRECTS)
 
 def seed_if_empty(entry_id: str, target_dir: Path) -> None:
-    def_dir = mnt / ".nas_defaults" / entry_id
-    if not def_dir.is_dir():
+    if not is_safe_id(entry_id):
+        return
+    def_root = mnt / ".nas_defaults"
+    def_dir = def_root / entry_id
+    if def_root.is_symlink() or def_dir.is_symlink() or not def_dir.is_dir():
+        return
+    if target_dir.is_symlink() or not target_dir.is_dir():
         return
     try:
         if any(target_dir.iterdir()):
             return
     except OSError:
         return
-    for root_s, dirs, files in os.walk(def_dir):
+    for root_s, dirs, files in os.walk(def_dir, followlinks=False):
+        dirs[:] = [d for d in dirs if not (Path(root_s) / d).is_symlink()]
         rel = Path(root_s).relative_to(def_dir)
         dst_sub = target_dir / rel
+        if dst_sub.is_symlink():
+            continue
         dst_sub.mkdir(parents=True, exist_ok=True)
         chown_best_effort(dst_sub)
         for fname in files:
             src_f = Path(root_s) / fname
             dst_f = dst_sub / fname
-            if src_f.is_symlink() or not src_f.is_file():
+            if src_f.is_symlink() or dst_f.is_symlink() or not src_f.is_file():
                 continue
             try:
                 shutil.copy2(src_f, dst_f)
@@ -164,6 +209,9 @@ def seed_if_empty(entry_id: str, target_dir: Path) -> None:
 
 stash_dir = mnt / stash_name
 state_file = stash_dir / "state.json"
+if stash_dir.is_symlink() or state_file.is_symlink():
+    print("[nas-games] ERROR refusing symlinked stash path", file=sys.stderr)
+    sys.exit(1)
 existing_state = {}
 if state_file.is_file():
     try:
@@ -173,25 +221,34 @@ if state_file.is_file():
     except (OSError, ValueError):
         existing_state = {}
 
+if local_root.is_symlink():
+    print("[nas-games] ERROR refusing symlinked LOCAL_DATA_ROOT", file=sys.stderr)
+    sys.exit(1)
 local_root.mkdir(parents=True, exist_ok=True)
 chown_best_effort(local_root)
+local_root_resolved = local_root.resolve()
 
 redirects = load_redirects()
 redirects.sort(key=lambda r: len(str(r.get("master_rel_path", "")).split("/")))
 
 for entry in redirects:
     entry_id = str(entry.get("id") or "").strip()
-    rel_path = str(entry.get("master_rel_path") or "").strip().strip("/")
-    if not entry_id or not rel_path or ".." in rel_path.split("/"):
+    rel_path = normalize_safe_rel(str(entry.get("master_rel_path") or ""))
+    if not is_safe_id(entry_id) or not rel_path:
         continue
     local_dir = local_root / entry_id
+    if local_dir.is_symlink():
+        print(f"[nas-games] WARN skipping symlinked local dir {local_dir}", file=sys.stderr)
+        continue
     local_dir.mkdir(parents=True, exist_ok=True)
+    if not is_within(local_root_resolved, local_dir):
+        continue
     chown_best_effort(local_dir)
     if entry.get("seed_defaults"):
         seed_if_empty(entry_id, local_dir)
 
     link_path = resolve_ci(mnt, rel_path)
-    if not os.path.lexists(link_path) or not os.path.islink(link_path):
+    if link_path is None or not os.path.lexists(link_path) or not os.path.islink(link_path):
         continue
     try:
         cur_target = os.readlink(link_path)
@@ -213,9 +270,16 @@ for entry in redirects:
         "original_readlink": cur_target,
         "swapped_at": time.time(),
     }
-    tmp_state = stash_dir / ".state.json.tmp"
-    tmp_state.write_text(json.dumps({"version": 1, "entries": existing_state}, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp_state, state_file)
+    fd, tmp_name = tempfile.mkstemp(prefix=".state.json.", dir=str(stash_dir))
+    tmp_state = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            fp.write(json.dumps({"version": 1, "entries": existing_state}, indent=2) + "\n")
+            fp.flush()
+        os.replace(tmp_state, state_file)
+    except BaseException:
+        tmp_state.unlink(missing_ok=True)
+        raise
 
     os.rename(link_path, stash_path)
     os.symlink(str(local_dir), link_path)
@@ -229,15 +293,48 @@ restore_win_links() {
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sys
+import tempfile
 
 mnt = Path(sys.argv[1])
 stash_name = sys.argv[2]
 stash_dir = mnt / stash_name
 state_file = stash_dir / "state.json"
 
-if not state_file.is_file():
+ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+FORBIDDEN_REL_RE = re.compile(r"[\x00-\x1f\x7f\\:]")
+BLOCKED_TOP = {
+    "windows", "program files", "program files (x86)", "programdata",
+    "$recycle.bin", "system volume information", "boot", "efi",
+    "recovery", ".git", ".nas_winlinks", ".nas_winlinks_client",
+    ".nas_defaults", ".nas_redirects.json",
+}
+
+def safe_under_mnt(raw_rel: str) -> Path | None:
+    text = str(raw_rel or "").strip()
+    if not text or text.startswith("/") or FORBIDDEN_REL_RE.search(text):
+        return None
+    parts = [p for p in text.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        return None
+    if parts[0].casefold() in BLOCKED_TOP:
+        return None
+    cur = mnt
+    for part in parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            return None
+    mnt_resolved = mnt.resolve()
+    target = mnt.joinpath(*parts)
+    if target.parent.exists():
+        pr = target.parent.resolve()
+        if pr != mnt_resolved and mnt_resolved not in pr.parents:
+            return None
+    return target
+
+if stash_dir.is_symlink() or state_file.is_symlink() or not state_file.is_file():
     sys.exit(0)
 
 try:
@@ -257,12 +354,17 @@ ordered = sorted(
 remaining = {}
 
 for rec in ordered:
-    entry_id = str(rec.get("id") or "")
-    rel_path = str(rec.get("master_rel_path") or "")
-    local_target = str(rec.get("local_target") or "")
-    if not entry_id or not rel_path:
+    if not isinstance(rec, dict):
         continue
-    link_path = mnt / rel_path
+    entry_id = str(rec.get("id") or "").strip()
+    rel_path = str(rec.get("master_rel_path") or "").strip()
+    local_target = str(rec.get("local_target") or "")
+    if not entry_id or not rel_path or not ID_RE.fullmatch(entry_id):
+        continue
+    link_path = safe_under_mnt(rel_path)
+    if link_path is None:
+        print(f"[nas-games] WARN refusing unsafe restore path {rel_path!r}", file=sys.stderr)
+        continue
     stash_path = stash_dir / entry_id
     try:
         if os.path.islink(link_path):
@@ -270,13 +372,13 @@ for rec in ordered:
             if os.path.lexists(stash_path) or cur == local_target:
                 os.unlink(link_path)
         elif os.path.lexists(link_path) and os.path.lexists(stash_path):
-            if link_path.is_dir():
+            if link_path.is_dir() and not link_path.is_symlink():
                 shutil.rmtree(link_path)
             else:
                 link_path.unlink()
 
         if os.path.lexists(stash_path):
-            if link_path.parent.is_dir():
+            if link_path.parent.is_dir() and not link_path.parent.is_symlink():
                 os.rename(stash_path, link_path)
                 print(f"[nas-games] restored Windows link {rel_path}", file=sys.stderr)
             else:
@@ -289,7 +391,16 @@ for rec in ordered:
         remaining[entry_id] = rec
 
 if remaining:
-    state_file.write_text(json.dumps({"version": 1, "entries": remaining}, indent=2) + "\n", encoding="utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=".state.json.", dir=str(stash_dir))
+    tmp_state = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            fp.write(json.dumps({"version": 1, "entries": remaining}, indent=2) + "\n")
+            fp.flush()
+        os.replace(tmp_state, state_file)
+    except BaseException:
+        tmp_state.unlink(missing_ok=True)
+        raise
 else:
     state_file.unlink(missing_ok=True)
     try:
@@ -305,10 +416,11 @@ bind_one() {
     agl_name="$2"
     subdir="${3:-global_game_files}"
     src="$MNT/hoyo/$nas_dir"
-    [ -d "$src" ] || return 0
+    [ -d "$src" ] && [ ! -L "$src" ] || return 0
+    [ ! -L "$AGL_PERSIST" ] || return 0
 
     for game_dir in "$AGL_PERSIST"/*-"$agl_name"; do
-        [ -d "$game_dir" ] || continue
+        [ -d "$game_dir" ] && [ ! -L "$game_dir" ] || continue
         dst="$game_dir/$subdir"
         mountpoint -q "$dst" && continue
         if [ -L "$dst" ]; then
@@ -320,7 +432,7 @@ bind_one() {
             continue
         fi
         if [ ! -e "$dst" ]; then
-            mkdir -p "$dst" && chown "$OWNER" "$dst"
+            mkdir -p "$dst" && [ ! -L "$dst" ] && chown -h "$OWNER" "$dst"
         fi
         mount --bind "$src" "$dst" || log "bind mount failed: $dst"
     done

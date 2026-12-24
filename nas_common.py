@@ -161,11 +161,26 @@ class RunLogger:
     def open(self) -> Path | None:
         try:
             self.log_dir.mkdir(parents=True, exist_ok=True)
+            if self.log_dir.is_symlink():
+                raise OSError(f"Refusing symlinked log directory: {self.log_dir}")
             stamp = time.strftime("%Y-%m-%d-%H%M%S")
             self.log_file = self.log_dir / f"{self.file_prefix}-{stamp}.log"
-            self._fp = self.log_file.open("a", encoding="utf-8", buffering=1)
-            self._chown_best_effort(self.log_dir)
-            self._chown_best_effort(self.log_file)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(self.log_file, flags, 0o644)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise OSError(f"Log path is not a regular file: {self.log_file}")
+                self._fchown_best_effort(fd)
+                self._fp = os.fdopen(fd, "a", encoding="utf-8", buffering=1)
+            except BaseException:
+                if self._fp is None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                raise
+            self._chown_dir_best_effort(self.log_dir)
             self._prune_old_logs()
         except OSError as exc:
             self.log_file = None
@@ -173,12 +188,41 @@ class RunLogger:
             self.log(f"[WARN] Could not open log file in {self.log_dir}: {exc}")
         return self.log_file
 
-    def _chown_best_effort(self, path: Path) -> None:
+    def _fchown_best_effort(self, fd: int) -> None:
         if os.geteuid() != 0 or not self.owner_user:
             return
         try:
             pw = pwd.getpwnam(self.owner_user)
-            os.chown(path, pw.pw_uid, pw.pw_gid)
+            os.fchown(fd, pw.pw_uid, pw.pw_gid)
+        except (KeyError, OSError):
+            pass
+
+    def _chown_dir_best_effort(self, path: Path) -> None:
+        if os.geteuid() != 0 or not self.owner_user:
+            return
+        try:
+            pw = pwd.getpwnam(self.owner_user)
+            dir_flags = (
+                os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+            )
+            dir_fd = os.open(path, dir_flags)
+            try:
+                os.fchown(dir_fd, pw.pw_uid, pw.pw_gid)
+            finally:
+                os.close(dir_fd)
+        except (KeyError, OSError):
+            pass
+
+    def _chown_best_effort(self, path: Path) -> None:
+        if os.geteuid() != 0 or not self.owner_user:
+            return
+        try:
+            if path.is_symlink():
+                return
+            pw = pwd.getpwnam(self.owner_user)
+            os.lchown(path, pw.pw_uid, pw.pw_gid)
         except (KeyError, OSError):
             pass
 
@@ -229,9 +273,12 @@ class ExclusiveLock:
 
     def acquire(self, timeout: float = 0.0, poll_interval: float = 5.0) -> bool:
         candidates = [self.requested_path]
-        fallback = Path("/tmp") / self.requested_path.name
-        if fallback != self.requested_path:
-            candidates.append(fallback)
+        # Only fall back to /tmp for unprivileged invocations (e.g. non-root --dry-run).
+        # Root must never fall back to world-writable /tmp where local users could DoS or spoof locks.
+        if os.geteuid() != 0:
+            fallback = Path("/tmp") / self.requested_path.name
+            if fallback != self.requested_path:
+                candidates.append(fallback)
 
         deadline: float | None = None
         if timeout > 0:
@@ -239,26 +286,40 @@ class ExclusiveLock:
         wait_forever = timeout < 0
         step = max(0.01, float(poll_interval))
 
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
         last_err: OSError | None = None
         for path in candidates:
             writable = True
+            fp = None
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                fp = path.open("a+")
+                fd = os.open(path, os.O_RDWR | os.O_CREAT | nofollow, 0o644)
+                try:
+                    if not stat.S_ISREG(os.fstat(fd).st_mode):
+                        raise OSError(f"Lock path is not a regular file: {path}")
+                    fp = os.fdopen(fd, "a+")
+                except BaseException:
+                    if fp is None:
+                        os.close(fd)
+                    raise
             except OSError as exc:
                 # If the lock file already exists (e.g. root-owned 0644 in /run/lock when
                 # running --dry-run as non-root, or user-owned in sticky /tmp under
-                # fs.protected_regular=2), open read-only so flock locks the SAME inode
-                # instead of silently splitting across a second fallback lock file.
-                if path.is_file():
+                # fs.protected_regular=2), open read-only without following symlinks so flock
+                # locks the SAME inode instead of silently splitting across a second fallback lock file.
+                try:
+                    fd = os.open(path, os.O_RDONLY | nofollow)
                     try:
-                        fp = path.open("r")
+                        if not stat.S_ISREG(os.fstat(fd).st_mode):
+                            raise OSError(f"Lock path is not a regular file: {path}")
+                        fp = os.fdopen(fd, "r")
                         writable = False
-                    except OSError as ro_exc:
-                        last_err = ro_exc
-                        continue
-                else:
-                    last_err = exc
+                    except BaseException:
+                        if fp is None:
+                            os.close(fd)
+                        raise
+                except OSError as ro_exc:
+                    last_err = ro_exc if path.exists() else exc
                     continue
 
             while True:
@@ -1508,8 +1569,10 @@ def upsert_env_file(
 
     existing_lines: list[str] = []
     existing_stat: os.stat_result | None = None
+    if path.is_symlink():
+        raise ValueError(f"Refusing to modify symlinked environment file: {path}")
     if path.is_file():
-        existing_stat = path.stat()
+        existing_stat = path.lstat()
         existing_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
 
     if not normalized_updates and path.is_file():
@@ -1596,19 +1659,19 @@ def upsert_env_file(
             fp.write(content)
             fp.flush()
             os.fsync(fp.fileno())
-        os.chmod(tmp_path, target_mode)
-        if os.geteuid() == 0:
-            if existing_stat is not None:
-                try:
-                    os.chown(tmp_path, existing_stat.st_uid, existing_stat.st_gid)
-                except OSError:
-                    pass
-            elif owner_user and owner_user != "root":
-                try:
-                    pw = pwd.getpwnam(owner_user)
-                    os.chown(tmp_path, pw.pw_uid, pw.pw_gid)
-                except (KeyError, OSError):
-                    pass
+            os.fchmod(fp.fileno(), target_mode)
+            if os.geteuid() == 0:
+                if existing_stat is not None:
+                    try:
+                        os.fchown(fp.fileno(), existing_stat.st_uid, existing_stat.st_gid)
+                    except OSError:
+                        pass
+                elif owner_user and owner_user != "root":
+                    try:
+                        pw = pwd.getpwnam(owner_user)
+                        os.fchown(fp.fileno(), pw.pw_uid, pw.pw_gid)
+                    except (KeyError, OSError):
+                        pass
         os.replace(tmp_path, path)
         tmp_path = None
     finally:

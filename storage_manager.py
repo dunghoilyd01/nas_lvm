@@ -30,6 +30,7 @@ commands that would be executed without modifying the host.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
 import math
@@ -39,6 +40,7 @@ import pwd
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -7157,7 +7159,8 @@ def _upsert_fstab_entry(
         else []
     )
     norm_mp = os.path.normpath(mountpoint)
-    new_line = f"{spec}\t{norm_mp}\t{fstype}\t{options}\t0\t2"
+    escaped_mp = norm_mp.replace(" ", "\\040")
+    new_line = f"{spec}\t{escaped_mp}\t{fstype}\t{options}\t0\t2"
     replaced = False
     out_lines: list[str] = []
     for raw in existing_lines:
@@ -7232,7 +7235,7 @@ def mount_host_filesystem(
                 "FILESYSTEM_MISSING",
                 f"No filesystem signature detected on {dev}; format it (e.g. ext4) before mounting.",
             )
-    if any(ch in eff_fs for ch in (" ", "\t", "\n", ",", ";")):
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,31}", eff_fs):
         raise StorageError("VALIDATION_ERROR", f"Invalid filesystem type: {fstype!r}")
 
     uuid = _probe_blkid_field(dev, "UUID")
@@ -7282,8 +7285,9 @@ def mount_host_filesystem(
 
     if chown_user and chown_user != "root" and os.geteuid() == 0:
         try:
-            pw = pwd.getpwnam(chown_user)
-            os.chown(mp, pw.pw_uid, pw.pw_gid)
+            if not mp.is_symlink() and stat.S_ISDIR(mp.lstat().st_mode):
+                pw = pwd.getpwnam(chown_user)
+                os.lchown(mp, pw.pw_uid, pw.pw_gid)
         except (KeyError, OSError):
             pass
 
@@ -8084,7 +8088,44 @@ def query_disk_smart(device: str, timeout: int = 15) -> dict[str, Any]:
             "returncode": 127,
             "error": "smartmontools (smartctl) is not installed on this host.",
         }
-    res = nc.run_capture(["smartctl", "-j", "-H", "-A", "-i", device], timeout=timeout)
+    try:
+        res = nc.run_capture(["smartctl", "-j", "-H", "-A", "-i", device], timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return {
+            "device": device,
+            "model": "",
+            "serial": "",
+            "protocol": "unknown",
+            "smart_supported": False,
+            "smart_enabled": False,
+            "smart_passed": None,
+            "temperature_c": None,
+            "power_on_hours": None,
+            "health_status": "warning",
+            "health_label": "SMART timeout",
+            "warnings": [f"smartctl timed out after {timeout}s (disk may be unresponsive or sleeping)"],
+            "indicators": {},
+            "returncode": 124,
+            "error": f"smartctl timed out after {timeout}s for {device}.",
+        }
+    except OSError as exc:
+        return {
+            "device": device,
+            "model": "",
+            "serial": "",
+            "protocol": "unknown",
+            "smart_supported": False,
+            "smart_enabled": False,
+            "smart_passed": None,
+            "temperature_c": None,
+            "power_on_hours": None,
+            "health_status": "unavailable",
+            "health_label": "SMART error",
+            "warnings": [],
+            "indicators": {},
+            "returncode": 1,
+            "error": f"smartctl invocation failed for {device}: {exc}",
+        }
     return parse_smartctl_json(res.stdout, device, returncode=res.returncode)
 
 
@@ -8094,6 +8135,7 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
         fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                os.fchmod(fh.fileno(), 0o644)
                 json.dump(payload, fh, indent=2)
                 fh.write("\n")
             os.replace(tmp_name, path)
@@ -8162,8 +8204,15 @@ def collect_smart_health_cached(
 
     runner = smart_runner or query_disk_smart
     fresh_disks: dict[str, dict[str, Any]] = {}
-    for dn in disk_names:
-        fresh_disks[dn] = runner(dn)
+    if smart_runner is None and len(disk_names) > 1:
+        max_workers = min(6, len(disk_names))
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = {dn: pool.submit(runner, dn) for dn in disk_names}
+            for dn in disk_names:
+                fresh_disks[dn] = futures[dn].result()
+    else:
+        for dn in disk_names:
+            fresh_disks[dn] = runner(dn)
 
     boot_fresh = (
         cached_data is None

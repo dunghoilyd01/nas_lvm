@@ -90,7 +90,47 @@ _BLOCKED_TOP_LEVEL = frozenset(
         ".git",
         STASH_DIR_NAME,
         DEFAULTS_DIR_NAME,
+        MASTER_MANIFEST_NAME,
     }
+)
+_FORBIDDEN_LINUX_TARGET_EXACT = frozenset(
+    {
+        "/",
+        "/etc",
+        "/root",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/lib",
+        "/lib64",
+        "/boot",
+        "/proc",
+        "/sys",
+        "/dev",
+        "/run",
+        "/var",
+        "/tmp",
+        "/home",
+        "/opt",
+        "/mnt",
+        "/media",
+        "/srv",
+    }
+)
+_FORBIDDEN_LINUX_TARGET_PREFIXES = (
+    "/etc/",
+    "/root/",
+    "/usr/",
+    "/bin/",
+    "/sbin/",
+    "/lib/",
+    "/lib64/",
+    "/boot/",
+    "/proc/",
+    "/sys/",
+    "/dev/",
+    "/run/",
+    "/var/spool/",
 )
 
 # Seeded default redirects for common per-PC configs & shader caches on NTFS.
@@ -276,12 +316,17 @@ def normalize_linux_target(raw: str | None, entry_id: str, base: Path) -> str:
     if raw is None or not str(raw).strip():
         return default_linux_target(entry_id, base)
     text = str(raw).strip()
+    if any(ch in text for ch in ("\x00", "\n", "\r")):
+        raise WinRedirectError(f"linux_target contains forbidden control characters: {raw!r}")
     if not text.startswith("/"):
         raise WinRedirectError(f"linux_target must be an absolute POSIX path: {raw!r}")
     p = PurePosixPath(text)
     if ".." in p.parts or len(p.parts) < 2:
         raise WinRedirectError(f"unsafe linux_target path: {raw!r}")
-    return str(p)
+    norm = os.path.normpath(str(p))
+    if norm in _FORBIDDEN_LINUX_TARGET_EXACT or norm.startswith(_FORBIDDEN_LINUX_TARGET_PREFIXES):
+        raise WinRedirectError(f"refusing system path as linux_target: {raw!r}")
+    return norm
 
 
 def normalize_redirect_entry(raw: Mapping[str, Any], base: Path) -> dict[str, Any]:
@@ -413,15 +458,18 @@ def _log(logger: Any, msg: str) -> None:
 
 
 def _resolve_existing_ci(mount_root: Path, rel_path: str) -> Path:
-    """Resolve `mount_root / rel_path`, falling back to case-insensitive lookup on Linux."""
-    direct = mount_root / rel_path
-    if os.path.lexists(direct):
-        return direct
+    """Resolve `mount_root / rel_path` component-by-component without following intermediate symlinks."""
     current = mount_root
     parts = [p for p in rel_path.split("/") if p]
     for idx, part in enumerate(parts):
+        if part in (".", ".."):
+            raise WinRedirectError(f"unsafe relative path component {part!r} in {rel_path!r}")
+        if idx > 0 and current.is_symlink():
+            raise WinRedirectError(f"refusing to traverse symlinked directory {current}")
         cand = current / part
         if os.path.lexists(cand):
+            if idx < len(parts) - 1 and cand.is_symlink():
+                raise WinRedirectError(f"refusing to traverse symlinked directory {cand}")
             current = cand
             continue
         matched = None
@@ -436,8 +484,28 @@ def _resolve_existing_ci(mount_root: Path, rel_path: str) -> Path:
                 pass
         if matched is None:
             return current.joinpath(*parts[idx:])
+        if idx < len(parts) - 1 and matched.is_symlink():
+            raise WinRedirectError(f"refusing to traverse symlinked directory {matched}")
         current = matched
     return current
+
+
+def _verify_safe_under_mount(mount_root: Path, rel_path: str) -> Path:
+    """Validate `rel_path` and verify no parent directory under `mount_root` is a symlink."""
+    norm_rel = normalize_master_rel_path(rel_path)
+    parts = norm_rel.split("/")
+    current = mount_root
+    for part in parts[:-1]:
+        current = current / part
+        if current.is_symlink():
+            raise WinRedirectError(f"refusing symlinked parent directory {current}")
+    mount_resolved = mount_root.resolve()
+    target = mount_root / norm_rel
+    if target.parent.exists():
+        parent_resolved = target.parent.resolve()
+        if parent_resolved != mount_resolved and mount_resolved not in parent_resolved.parents:
+            raise WinRedirectError(f"path {rel_path!r} escapes mount root {mount_root}")
+    return target
 
 
 def _is_seedable_default_file(name: str) -> bool:
@@ -524,11 +592,24 @@ def sync_master_manifest(
 
 
 def _ensure_linux_target_dir(target_dir: Path, run_as_user: str) -> None:
+    if target_dir.is_symlink():
+        raise WinRedirectError(f"refusing symlinked linux_target directory {target_dir}")
     target_dir.mkdir(parents=True, exist_ok=True)
+    if target_dir.is_symlink():
+        raise WinRedirectError(f"refusing symlinked linux_target directory {target_dir}")
     if os.geteuid() == 0 and run_as_user and run_as_user != "root":
         try:
             uid, gid, _home = nc.lookup_user_info(run_as_user)
-            os.chown(target_dir, uid, gid)
+            dir_flags = (
+                os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+            )
+            fd = os.open(target_dir, dir_flags)
+            try:
+                os.fchown(fd, uid, gid)
+            finally:
+                os.close(fd)
         except (KeyError, OSError):
             pass
 
@@ -671,6 +752,8 @@ def restore_out_mounted(
     root = state_dir(base)
     stash_dir = mount_root / STASH_DIR_NAME
     stash_state_file = stash_dir / STASH_STATE_NAME
+    if stash_dir.is_symlink() or stash_state_file.is_symlink():
+        raise WinRedirectError(f"Refusing symlinked stash directory or state file under {mount_root}")
     state = _read_json(stash_state_file)
     if not state or not isinstance(state.get("entries"), Mapping):
         # Clear stale host sentinel if stash is already gone.
@@ -679,6 +762,28 @@ def restore_out_mounted(
             if sentinel and not stash_state_file.exists():
                 host_sentinel_path(root).unlink(missing_ok=True)
         return {"restored": [], "cleaned": [], "errors": []}
+
+    # Build a host-trusted lookup of allowed linux_target directories from the host registry
+    # and host sentinel so tampered on-volume state.json cannot direct root to copy from
+    # arbitrary host paths (e.g. /root/.ssh) or delete arbitrary host directories.
+    trusted_linux_targets: dict[str, str] = {}
+    trusted_seed_flags: dict[str, bool] = {}
+    for reg_entry in get_redirects(root).get("entries", []):
+        eid = str(reg_entry.get("id") or "")
+        if _ID_RE.fullmatch(eid):
+            trusted_linux_targets[eid] = str(reg_entry.get("linux_target") or "")
+            trusted_seed_flags[eid] = bool(reg_entry.get("seed_defaults", False))
+    host_sentinel = get_swap_sentinel(root)
+    if isinstance(host_sentinel, Mapping) and isinstance(host_sentinel.get("entries"), Mapping):
+        for s_id, s_rec in host_sentinel["entries"].items():
+            if isinstance(s_rec, Mapping) and _ID_RE.fullmatch(str(s_id)):
+                raw_lt = str(s_rec.get("linux_target") or "")
+                try:
+                    norm_lt = normalize_linux_target(raw_lt, str(s_id), root)
+                except WinRedirectError:
+                    continue
+                trusted_linux_targets.setdefault(str(s_id), norm_lt)
+                trusted_seed_flags.setdefault(str(s_id), bool(s_rec.get("seed_defaults", False)))
 
     entries = list(state["entries"].values())
     # Restore deepest-first.
@@ -690,16 +795,33 @@ def restore_out_mounted(
     remaining: dict[str, Any] = {}
 
     for rec in entries:
-        entry_id = str(rec.get("id") or "")
-        rel_path = str(rec.get("master_rel_path") or "")
-        linux_target = Path(str(rec.get("linux_target") or ""))
-        seed_defaults = bool(rec.get("seed_defaults", False))
+        if not isinstance(rec, Mapping):
+            continue
+        entry_id = str(rec.get("id") or "").strip()
+        rel_path = str(rec.get("master_rel_path") or "").strip()
         if not entry_id or not rel_path:
             continue
+        if not _ID_RE.fullmatch(entry_id):
+            err_msg = f"Refusing unsafe stash entry id {entry_id!r}"
+            errors.append(err_msg)
+            _log(logger, f"[WINLINK] ERROR: {err_msg}")
+            continue
+        try:
+            link_path = _verify_safe_under_mount(mount_root, rel_path)
+        except WinRedirectError as exc:
+            err_msg = f"{entry_id} ({rel_path}): {exc}"
+            errors.append(err_msg)
+            _log(logger, f"[WINLINK] ERROR: {err_msg}")
+            continue
 
-        link_path = mount_root / rel_path
+        trusted_lt_str = trusted_linux_targets.get(entry_id, "")
+        linux_target = Path(trusted_lt_str) if trusted_lt_str else None
+        seed_defaults = bool(trusted_seed_flags.get(entry_id, False)) and bool(
+            rec.get("seed_defaults", False)
+        )
         stash_path = stash_dir / entry_id
-        defaults_dst = mount_root / DEFAULTS_DIR_NAME / entry_id
+        defaults_root = mount_root / DEFAULTS_DIR_NAME
+        defaults_dst = defaults_root / entry_id
 
         try:
             # 1. Remove temporary Linux symlink or updater-recreated dir/file.
@@ -709,21 +831,35 @@ def restore_out_mounted(
                     link_dest = os.readlink(link_path)
                 except OSError:
                     pass
-                # Only archive defaults from linux_target if it's still our Linux symlink.
-                if seed_defaults and link_dest == str(linux_target) and linux_target.is_dir():
+                # Only archive defaults from a host-trusted, non-symlink linux_target.
+                if (
+                    seed_defaults
+                    and linux_target is not None
+                    and link_dest == str(linux_target)
+                    and not linux_target.is_symlink()
+                    and linux_target.is_dir()
+                    and not defaults_root.is_symlink()
+                    and not defaults_dst.is_symlink()
+                ):
                     _copy_defaults_best_effort(linux_target, defaults_dst, logger)
                 # Guard: if crash happened BEFORE rename (status=="stashing" and stash absent),
                 # link_path IS still the original Windows link — do not unlink it!
                 if os.path.lexists(stash_path):
                     os.unlink(link_path)
-                elif link_dest == str(linux_target):
+                elif linux_target is not None and link_dest == str(linux_target):
                     os.unlink(link_path)
             elif os.path.lexists(link_path):
                 # Updater (e.g. SteamCMD validate) replaced symlink with real dir/file.
                 if os.path.lexists(stash_path):
-                    if seed_defaults and link_path.is_dir():
+                    if (
+                        seed_defaults
+                        and link_path.is_dir()
+                        and not link_path.is_symlink()
+                        and not defaults_root.is_symlink()
+                        and not defaults_dst.is_symlink()
+                    ):
                         _copy_defaults_best_effort(link_path, defaults_dst, logger)
-                    if link_path.is_dir():
+                    if link_path.is_dir() and not link_path.is_symlink():
                         shutil.rmtree(link_path)
                     else:
                         link_path.unlink()
@@ -858,6 +994,9 @@ def generate_windows_master_setup_ps1(
         ")",
         "$ErrorActionPreference = 'Stop'",
         "$GameDrive = $GameDrive.TrimEnd('\\')",
+        "if ($GameDrive -notmatch '^[A-Za-z]:$') {",
+        "    throw \"Invalid GameDrive '$GameDrive'. Expected a drive letter like E:.\"",
+        "}",
         "if (-not (Test-Path \"$GameDrive\\\")) {",
         "    throw \"Game drive $GameDrive not found. Pass -GameDrive D: (or mount master first).\"",
         "}",
@@ -957,6 +1096,9 @@ def generate_windows_client_bootstrap_ps1(
         ")",
         "$ErrorActionPreference = 'Stop'",
         "$GameDrive = $GameDrive.TrimEnd('\\')",
+        "if ($GameDrive -notmatch '^[A-Za-z]:$') {",
+        "    throw \"Invalid GameDrive '$GameDrive'. Expected a drive letter like E:.\"",
+        "}",
         "",
         "if ($InstallTask) {",
         "    $scriptPath = 'C:\\GameData\\sync-nas-gamedata.ps1'",
@@ -995,15 +1137,31 @@ def generate_windows_client_bootstrap_ps1(
             "    }",
             "}",
             "",
+            "$AllowedTargets = @{}",
+            "foreach ($fb in $Fallback) { $AllowedTargets[$fb.windows_target.ToLowerInvariant()] = $true }",
+            "",
             "foreach ($r in $Items) {",
-            "    $target = [string]$r.windows_target",
+            "    $entryId = [string]$r.id",
+            "    if ($entryId -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$') {",
+            "        Write-Warning \"Skipping invalid redirect id '$entryId' from manifest.\"",
+            "        continue",
+            "    }",
+            "    $target = ([string]$r.windows_target).Trim().Replace('/', '\\')",
             "    if (-not $target) { continue }",
+            "    $segments = $target.Substring([Math]::Min(3, $target.Length)).Split('\\')",
+            "    $hasBadSeg = $false",
+            "    foreach ($seg in $segments) { if ($seg -eq '..' -or $seg -eq '.') { $hasBadSeg = $true; break } }",
+            "    $isAllowed = $AllowedTargets.ContainsKey($target.ToLowerInvariant()) -or ($target -match '^[A-Za-z]:\\\\GameData\\\\[^<>:\"/|?*]+$')",
+            "    if ($hasBadSeg -or -not $isAllowed) {",
+            "        Write-Warning \"Skipping untrusted redirect target '$target' (must be under <Drive>:\\GameData\\...).\"",
+            "        continue",
+            "    }",
             "    if (-not (Test-Path -LiteralPath $target)) {",
             "        New-Item -ItemType Directory -Force -Path $target | Out-Null",
             "        Write-Host \"[MKDIR] $target\" -ForegroundColor Cyan",
             "    }",
             "    if ($r.seed_defaults) {",
-            f"        $defDir = Join-Path (Join-Path $GameDrive '{DEFAULTS_DIR_NAME}') ([string]$r.id)",
+            f"        $defDir = Join-Path (Join-Path $GameDrive '{DEFAULTS_DIR_NAME}') $entryId",
             "        $hasFiles = Get-ChildItem -LiteralPath $target -Force -ErrorAction SilentlyContinue",
             "        if ((-not $hasFiles) -and (Test-Path -LiteralPath $defDir)) {",
             "            Copy-Item -Path (Join-Path $defDir '*') -Destination $target -Recurse -Force -ErrorAction SilentlyContinue",

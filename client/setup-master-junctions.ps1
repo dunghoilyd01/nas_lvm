@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
   NAS Game Master — One-Time Windows Junction Setup (mklink /J)
   Run ONCE on tiny10 (or an admin Windows PC with lv_game_master mounted)
@@ -9,6 +9,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $GameDrive = $GameDrive.TrimEnd('\')
+if ($GameDrive -notmatch '^[A-Za-z]:$') {
+    throw "Invalid GameDrive '$GameDrive'. Expected a drive letter like E:."
+}
 if (-not (Test-Path "$GameDrive\")) {
     throw "Game drive $GameDrive not found. Pass -GameDrive D: (or mount master first)."
 }

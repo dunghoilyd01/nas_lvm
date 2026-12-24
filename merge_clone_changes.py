@@ -1689,12 +1689,21 @@ def _is_excluded_filename(filename: str, exclude_globs: Sequence[str]) -> bool:
 
 
 def _files_identical_content(src: Path, dst: Path, size: int) -> bool:
-    """Return True iff `src` and `dst` (known equal size) have identical bytes."""
+    """Return True iff `src` and `dst` (known equal size) have identical bytes without following symlinks."""
     if size <= 0:
         return True
     sample_bytes = 64 * 1024
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    src_fd = -1
+    dst_fd = -1
     try:
-        with src.open("rb") as f_src, dst.open("rb") as f_dst:
+        src_fd = os.open(src, flags)
+        dst_fd = os.open(dst, flags)
+        if not stat.S_ISREG(os.fstat(src_fd).st_mode) or not stat.S_ISREG(os.fstat(dst_fd).st_mode):
+            return False
+        with os.fdopen(src_fd, "rb") as f_src, os.fdopen(dst_fd, "rb") as f_dst:
+            src_fd = -1
+            dst_fd = -1
             if size > sample_bytes * 4:
                 # Fast 3-spot probe (head, middle, tail) to reject differing large
                 # .pak files in microseconds before streaming the full payload.
@@ -1715,12 +1724,24 @@ def _files_identical_content(src: Path, dst: Path, size: int) -> bool:
                     return True
     except OSError:
         return False
+    finally:
+        if src_fd >= 0:
+            try:
+                os.close(src_fd)
+            except OSError:
+                pass
+        if dst_fd >= 0:
+            try:
+                os.close(dst_fd)
+            except OSError:
+                pass
 
 
 def _detect_incomplete_steam_games(clone_root: Path) -> dict[str, str]:
     """Return `{game_scope: reason}` for Steam apps whose ACF reports non-ready StateFlags."""
-    steamapps = clone_root / "SteamLibrary" / "steamapps"
-    if not steamapps.is_dir():
+    steam_lib = clone_root / "SteamLibrary"
+    steamapps = steam_lib / "steamapps"
+    if steam_lib.is_symlink() or steamapps.is_symlink() or not steamapps.is_dir():
         return {}
     incomplete: dict[str, str] = {}
     try:
@@ -1730,11 +1751,15 @@ def _detect_incomplete_steam_games(clone_root: Path) -> dict[str, str]:
     installdir_re = re.compile(r'"installdir"\s+"([^"]+)"', re.IGNORECASE)
     stateflags_re = re.compile(r'"StateFlags"\s+"([^"]+)"', re.IGNORECASE)
     appid_re = re.compile(r"^appmanifest_(\d+)\.acf$", re.IGNORECASE)
+    max_acf_bytes = 2 * 1024 * 1024
     for entry in entries:
         m_id = appid_re.fullmatch(entry.name)
         if not m_id or entry.is_symlink() or not entry.is_file():
             continue
         try:
+            st = entry.lstat()
+            if not stat.S_ISREG(st.st_mode) or st.st_size > max_acf_bytes:
+                continue
             text = entry.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
@@ -1747,6 +1772,19 @@ def _detect_incomplete_steam_games(clone_root: Path) -> dict[str, str]:
             gscope = f"steam:{m_dir.group(1).strip().casefold()}"
             incomplete[gscope] = f"Steam app {m_id.group(1)} StateFlags={flags} (update in progress)"
     return incomplete
+
+
+def _cleanup_empty_mount_dirs(directories: Sequence[Path] | set[Path]) -> None:
+    """Remove temporary mountpoint directories ONLY when unmounted and empty (never rmtree!)."""
+    for directory in directories:
+        try:
+            if not directory.exists() or directory.is_symlink():
+                continue
+            if nc.is_mountpoint(directory):
+                continue
+            directory.rmdir()
+        except OSError:
+            pass
 
 
 def _expand_auto_merge_roots(
@@ -2339,11 +2377,7 @@ def _scan_clone_impl(
                 if master_iscsi.has_detached:
                     master_iscsi.mark_lio_save_needed()
     finally:
-        for directory in cleanup_dirs:
-            try:
-                directory.rmdir()
-            except OSError:
-                shutil.rmtree(directory, ignore_errors=True)
+        _cleanup_empty_mount_dirs(cleanup_dirs)
 
     changed_records.sort(key=lambda item: item["path"])
     report["files"] = changed_records
@@ -2916,11 +2950,7 @@ def merge_selection(
                 if master_iscsi.has_detached:
                     master_iscsi.mark_lio_save_needed()
     finally:
-        for directory in cleanup_dirs:
-            try:
-                directory.rmdir()
-            except OSError:
-                shutil.rmtree(directory, ignore_errors=True)
+        _cleanup_empty_mount_dirs(cleanup_dirs)
 
     if merged:
         bump_master_for_paths(
@@ -3361,11 +3391,7 @@ def auto_merge_clone(
                     if master_iscsi.has_detached:
                         master_iscsi.mark_lio_save_needed()
     finally:
-        for directory in cleanup_dirs:
-            try:
-                directory.rmdir()
-            except OSError:
-                shutil.rmtree(directory, ignore_errors=True)
+        _cleanup_empty_mount_dirs(cleanup_dirs)
 
     if report.get("cancelled"):
         save_report(clone_lv, report, cfg.state_dir_path)
@@ -3496,7 +3522,7 @@ def _run_with_lock(
     lock = nc.ExclusiveLock(cfg.lock_file)
     if not lock.acquire():
         logger.log(
-            f"[INFO] Another nas-game-updater run holds {lock.active_path}. Skipping overlapping {action}."
+            f"[INFO] Another nas-game-updater run holds {lock.active_path}. Skipping overlapping run ({action})."
         )
         return 0
 

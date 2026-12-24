@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
   NAS Game Client — Local C:\GameData Bootstrap (Windows PC2 / PC3 / tiny10)
   Ensures every local config & shader-cache folder targeted by master junctions
@@ -11,6 +11,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $GameDrive = $GameDrive.TrimEnd('\')
+if ($GameDrive -notmatch '^[A-Za-z]:$') {
+    throw "Invalid GameDrive '$GameDrive'. Expected a drive letter like E:."
+}
 
 if ($InstallTask) {
     $scriptPath = 'C:\GameData\sync-nas-gamedata.ps1'
@@ -42,15 +45,31 @@ if (Test-Path -LiteralPath $manifestPath) {
     }
 }
 
+$AllowedTargets = @{}
+foreach ($fb in $Fallback) { $AllowedTargets[$fb.windows_target.ToLowerInvariant()] = $true }
+
 foreach ($r in $Items) {
-    $target = [string]$r.windows_target
+    $entryId = [string]$r.id
+    if ($entryId -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$') {
+        Write-Warning "Skipping invalid redirect id '$entryId' from manifest."
+        continue
+    }
+    $target = ([string]$r.windows_target).Trim().Replace('/', '\')
     if (-not $target) { continue }
+    $segments = $target.Substring([Math]::Min(3, $target.Length)).Split('\')
+    $hasBadSeg = $false
+    foreach ($seg in $segments) { if ($seg -eq '..' -or $seg -eq '.') { $hasBadSeg = $true; break } }
+    $isAllowed = $AllowedTargets.ContainsKey($target.ToLowerInvariant()) -or ($target -match '^[A-Za-z]:\\GameData\\[^<>:"/|?*]+$')
+    if ($hasBadSeg -or -not $isAllowed) {
+        Write-Warning "Skipping untrusted redirect target '$target' (must be under <Drive>:\GameData\...)."
+        continue
+    }
     if (-not (Test-Path -LiteralPath $target)) {
         New-Item -ItemType Directory -Force -Path $target | Out-Null
         Write-Host "[MKDIR] $target" -ForegroundColor Cyan
     }
     if ($r.seed_defaults) {
-        $defDir = Join-Path (Join-Path $GameDrive '.nas_defaults') ([string]$r.id)
+        $defDir = Join-Path (Join-Path $GameDrive '.nas_defaults') $entryId
         $hasFiles = Get-ChildItem -LiteralPath $target -Force -ErrorAction SilentlyContinue
         if ((-not $hasFiles) -and (Test-Path -LiteralPath $defDir)) {
             Copy-Item -Path (Join-Path $defDir '*') -Destination $target -Recurse -Force -ErrorAction SilentlyContinue

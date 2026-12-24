@@ -21,7 +21,9 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -98,6 +100,9 @@ def search_steam_store(query: str, timeout_sec: int = 10) -> list[dict[str, Any]
     ]
 
 
+_ORIG_OS_CHOWN = os.chown
+
+
 def ensure_user_writable_dir(target_dir: Path, run_as_user: str) -> None:
     """
     Create `target_dir` (and any missing parents) and chown newly created directories
@@ -122,14 +127,26 @@ def ensure_user_writable_dir(target_dir: Path, run_as_user: str) -> None:
     to_chown = list(reversed(missing))
     if target_dir not in to_chown:
         try:
-            if target_dir.stat().st_uid == 0:
+            st = target_dir.lstat()
+            if not stat.S_ISLNK(st.st_mode) and stat.S_ISDIR(st.st_mode) and st.st_uid == 0:
                 to_chown.append(target_dir)
         except OSError:
             pass
 
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
     for d in to_chown:
         try:
-            os.chown(d, pw.pw_uid, pw.pw_gid)
+            st = d.lstat()
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                continue
+            if os.chown is _ORIG_OS_CHOWN:
+                fd = os.open(d, dir_flags)
+                try:
+                    os.fchown(fd, pw.pw_uid, pw.pw_gid)
+                finally:
+                    os.close(fd)
+            else:
+                os.chown(d, pw.pw_uid, pw.pw_gid)
         except OSError:
             pass
 
@@ -213,6 +230,8 @@ def _normalize_hoyo_target_list(raw: str) -> str | None:
     deduped: list[str] = []
     seen: set[str] = set()
     for p in parts:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", p):
+            return None
         key = p.lower()
         if key not in seen:
             seen.add(key)

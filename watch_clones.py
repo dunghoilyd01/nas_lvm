@@ -99,6 +99,7 @@ class CloneWatchState:
     disconnected_at: float | None = None
     next_retry_at: float | None = None
     hold_until: float | None = None
+    pending_action: str = "refresh"  # "refresh" | "auto_merge"
     last_sessions: tuple[str, ...] = ()
 
 
@@ -193,7 +194,7 @@ def trigger_clone_refresh(cfg: WatcherConfig, clone_lv: str) -> str:
         return "FAILED"
 
     combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
-    if "Skipping overlapping run" in combined:
+    if "Skipping overlapping " in combined:
         log_msg(
             f"[WATCH] Another run acquired {cfg.lock_file} concurrently; "
             f"will retry {clone_lv} shortly."
@@ -272,7 +273,7 @@ def trigger_clone_auto_merge(cfg: WatcherConfig, clone_lv: str) -> str:
         return "FAILED"
 
     combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
-    if "Skipping overlapping run" in combined:
+    if "Skipping overlapping " in combined:
         log_msg(
             f"[WATCH] Another run acquired {cfg.lock_file} concurrently; "
             f"will retry auto-merge for {clone_lv} shortly."
@@ -357,6 +358,7 @@ class CloneDisconnectWatcher:
         if target is None:
             return False
         st.state = "RETRY_WAIT"
+        st.pending_action = "auto_merge" if action == "auto-merge" else "refresh"
         st.next_retry_at = now + max(self.cfg.lock_retry_sec, 30.0)
         self.log(
             f"[WATCH] {target} is maintenance-mounted on the host; "
@@ -380,11 +382,13 @@ class CloneDisconnectWatcher:
         outcomes.append((clone_lv, outcome))
         if outcome == "LOCK_BUSY":
             st.state = "RETRY_WAIT"
+            st.pending_action = "refresh"
             st.next_retry_at = now + self.cfg.lock_retry_sec
             return
         st.state = cs.CLONE_STATE_IDLE
         st.disconnected_at = None
         st.next_retry_at = None
+        st.pending_action = "refresh"
         st.last_sessions = ()
 
     def _refresh_clean_idle_siblings(
@@ -450,6 +454,7 @@ class CloneDisconnectWatcher:
         outcomes.append((clone_lv, f"AUTO_MERGE_{outcome}"))
         if outcome == "LOCK_BUSY":
             st.state = "RETRY_WAIT"
+            st.pending_action = "auto_merge"
             st.next_retry_at = now + self.cfg.lock_retry_sec
             return
         if outcome == "FAILED":
@@ -473,6 +478,7 @@ class CloneDisconnectWatcher:
                 )
                 return
             st.state = "RETRY_WAIT"
+            st.pending_action = "auto_merge"
             st.next_retry_at = now + max(self.cfg.lock_retry_sec, 30.0)
             self.log(
                 f"[WATCH] {clone_lv} auto-merge failed; retrying before any refresh "
@@ -569,11 +575,13 @@ class CloneDisconnectWatcher:
                 elif st.state == cs.CLONE_STATE_IDLE:
                     self.log(f"[WATCH] {clone_lv} connected ({'; '.join(active)}).")
 
-                mcc.mark_clone_dirty(clone_lv, self.cfg.clone_state_dir)
+                if st.state != cs.CLONE_STATE_ACTIVE:
+                    mcc.mark_clone_dirty(clone_lv, self.cfg.clone_state_dir)
                 st.state = cs.CLONE_STATE_ACTIVE
                 st.disconnected_at = None
                 st.next_retry_at = None
                 st.hold_until = None
+                st.pending_action = "refresh"
                 st.last_sessions = active
                 continue
 
@@ -660,7 +668,7 @@ class CloneDisconnectWatcher:
                             f"[WATCH] {clone_lv} has a renewed change-review hold until "
                             f"{until}; deferring the pending refresh."
                         )
-                    elif mcc.auto_merge_enabled(clone_lv, self.cfg.clone_state_dir):
+                    elif st.pending_action == "auto_merge" and mcc.auto_merge_enabled(clone_lv, self.cfg.clone_state_dir):
                         self._attempt_auto_merge(clone_lv, st, now, outcomes)
                     else:
                         self._attempt_refresh(clone_lv, st, now, outcomes)
