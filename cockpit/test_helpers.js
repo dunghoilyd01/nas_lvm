@@ -134,6 +134,9 @@ test("classifyThinpoolPercent thresholds", () => {
     assert.equal(H.classifyThinpoolPercent(94.9, 95), "warn");
     assert.equal(H.classifyThinpoolPercent(95.0, 95), "danger");
     assert.equal(H.classifyThinpoolPercent(88.0, 85), "danger");
+    assert.equal(H.classifyThinpoolPercent(0, null), "ok");
+    assert.equal(H.classifyThinpoolPercent(0, ""), "ok");
+    assert.equal(H.classifyThinpoolPercent(96, null), "danger");
 });
 
 test("formatRelativeTime and formatBytes", () => {
