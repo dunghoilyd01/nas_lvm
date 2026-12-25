@@ -1386,6 +1386,21 @@ def _resolve_api_key(cfg: Mapping[str, Any]) -> str:
     return os.environ.get(env_name, "").strip()
 
 
+def _llm_base_url(raw_url: Any, provider: str) -> str:
+    base = str(raw_url or DEFAULT_OLLAMA_URL).strip().rstrip("/")
+    if provider == "ollama":
+        for suffix in ("/api/chat", "/api/tags", "/api", "/v1"):
+            if base.lower().endswith(suffix):
+                base = base[: -len(suffix)].rstrip("/")
+                break
+    else:
+        for suffix in ("/v1/chat/completions", "/v1/models", "/v1"):
+            if base.lower().endswith(suffix):
+                base = base[: -len(suffix)].rstrip("/")
+                break
+    return base
+
+
 def list_available_models(
     cfg: Mapping[str, Any] | None = None,
     base: Path | str | None = None,
@@ -1394,7 +1409,7 @@ def list_available_models(
 ) -> dict[str, Any]:
     active_cfg = dict(cfg or get_config(base))
     provider = active_cfg.get("provider", "ollama")
-    llm_url = str(active_cfg.get("llm_url") or DEFAULT_OLLAMA_URL).rstrip("/")
+    llm_url = _llm_base_url(active_cfg.get("llm_url"), provider)
     caller = http_json_fn or _http_json
     headers: dict[str, str] = {}
     api_key = _resolve_api_key(active_cfg)
@@ -1420,12 +1435,20 @@ def list_available_models(
             return {"ok": True, "provider": provider, "models": models, "error": None}
         data = caller(f"{llm_url}/v1/models", method="GET", headers=headers, timeout=10.0)
         models = []
-        for item in (data.get("data") or []) if isinstance(data, Mapping) else []:
+        seen_names: set[str] = set()
+        if isinstance(data, Mapping):
+            raw_list = list(data.get("data") or []) + list(data.get("models") or [])
+        elif isinstance(data, list):
+            raw_list = list(data)
+        else:
+            raw_list = []
+        for item in raw_list:
             if not isinstance(item, Mapping):
                 continue
-            name = str(item.get("id") or "").strip()
-            if name:
-                models.append({"name": name, "size_bytes": None, "modified_at": None})
+            name = str(item.get("id") or item.get("name") or item.get("model") or "").strip()
+            if name and name not in seen_names:
+                seen_names.add(name)
+                models.append({"name": name, "size_bytes": item.get("size"), "modified_at": None})
         return {"ok": True, "provider": provider, "models": models, "error": None}
     except Exception as exc:
         return {"ok": False, "provider": provider, "models": [], "error": str(exc)}
@@ -1494,7 +1517,7 @@ def query_llm_decision(
     """Query the configured dynamic LLM (Ollama or OpenAI-compatible) for a strict JSON decision."""
     provider = str(cfg.get("provider") or "ollama")
     model = str(cfg.get("model") or DEFAULT_AI_MODEL)
-    llm_url = str(cfg.get("llm_url") or DEFAULT_OLLAMA_URL).rstrip("/")
+    llm_url = _llm_base_url(cfg.get("llm_url"), provider)
     timeout = float(cfg.get("llm_timeout_sec") or DEFAULT_LLM_TIMEOUT_SEC)
     caller = http_json_fn or _http_json
     headers: dict[str, str] = {}

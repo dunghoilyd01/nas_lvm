@@ -12206,7 +12206,7 @@
                 showToast(payload.message || "AI Mode settings saved.", "ok");
             }
             await loadAiStatus({ quiet: true, forceForm: true });
-            await loadStatus({ quiet: true });
+            await refreshStatus({ quiet: true });
         } catch (err) {
             const msg = H.formatCockpitError(err);
             setValidationMessage(dom["ai-config-msg"], msg, "error");
@@ -12261,10 +12261,18 @@
             }
             state.aiAvailableModels = payload.models || [];
             updateAiModelDatalist(state.aiAvailableModels);
-            showToast(
-                `Found ${state.aiAvailableModels.length} model(s) on ${payload.provider}.`,
-                "ok"
-            );
+            if (state.aiAvailableModels.length === 0) {
+                const hint =
+                    payload.provider === "ollama"
+                        ? "Run 'ollama pull qwen3:1.7b' on the NAS to download a model."
+                        : "Make sure a model is loaded in your server (or switch Provider to Ollama).";
+                showToast(`Connected to ${payload.provider}, but 0 models found. ${hint}`, "warn");
+            } else {
+                showToast(
+                    `Found ${state.aiAvailableModels.length} model(s) on ${payload.provider}.`,
+                    "ok"
+                );
+            }
         } catch (err) {
             showToast(`Fetch models failed: ${H.formatCockpitError(err)}`, "error");
         } finally {
@@ -12360,7 +12368,7 @@
             const res = await runApi(args, { requireAdmin: true });
             showToast(res.message || "Ludusavi manifest synced.", "ok");
             await loadAiStatus({ quiet: true });
-            await loadStatus({ quiet: true });
+            await refreshStatus({ quiet: true });
         } catch (err) {
             showToast(`Ludusavi sync failed: ${H.formatCockpitError(err)}`, "error");
         } finally {
@@ -12383,7 +12391,7 @@
             const res = await runApi(args, { requireAdmin: true });
             showToast(res.message || "AI game analysis complete.", "ok");
             await loadAiStatus({ quiet: true });
-            await loadStatus({ quiet: true });
+            await refreshStatus({ quiet: true });
         } catch (err) {
             showToast(`AI game analysis failed: ${H.formatCockpitError(err)}`, "error");
         } finally {
@@ -12407,7 +12415,7 @@
             const res = await runApi(["ai-triage-scan", "--clone", clone], { requireAdmin: true });
             showToast(res.message || `AI triage complete for ${clone}.`, "ok");
             await loadAiStatus({ quiet: true });
-            await loadStatus({ quiet: true });
+            await refreshStatus({ quiet: true });
         } catch (err) {
             showToast(`AI triage failed: ${H.formatCockpitError(err)}`, "error");
         } finally {
@@ -12426,7 +12434,7 @@
             showToast(res.message || `Decision ${action}d.`, "ok");
             state.winRedirectsLoaded = false;
             await loadAiStatus({ quiet: true });
-            await loadStatus({ quiet: true });
+            await refreshStatus({ quiet: true });
         } catch (err) {
             showToast(`Action failed: ${H.formatCockpitError(err)}`, "error");
         }
@@ -12442,7 +12450,7 @@
                     const res = await runApi(["ai-clear-decisions"], { requireAdmin: true });
                     showToast(res.message || "AI decision log cleared.", "ok");
                     await loadAiStatus({ quiet: true });
-                    await loadStatus({ quiet: true });
+                    await refreshStatus({ quiet: true });
                 } catch (err) {
                     showToast(`Failed to clear log: ${H.formatCockpitError(err)}`, "error");
                 }
