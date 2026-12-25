@@ -262,7 +262,7 @@ def validate_mount_path(raw: str, label: str = "Mount point") -> Path:
             "VALIDATION_ERROR",
             f"{label} must not contain '..' traversal segments (got {raw!r}).",
         )
-    norm_str = os.path.normpath(cleaned)
+    norm_str = os.path.normpath(re.sub(r"^/+", "/", cleaned))
     if norm_str in FORBIDDEN_CUSTOM_MOUNT_PATHS:
         raise StorageError(
             "VALIDATION_ERROR",
@@ -298,7 +298,7 @@ def validate_mount_root_path(raw: str, label: str = "Maintenance mount root") ->
             "VALIDATION_ERROR",
             f"{label} must not contain '..' traversal segments (got {raw!r}).",
         )
-    norm_str = os.path.normpath(cleaned)
+    norm_str = os.path.normpath(re.sub(r"^/+", "/", cleaned))
     forbidden_roots = FORBIDDEN_CUSTOM_MOUNT_PATHS - {"/mnt", "/media", "/srv"}
     if norm_str in forbidden_roots:
         raise StorageError(
@@ -783,7 +783,9 @@ def query_lvs() -> list[dict[str, Any]]:
                 raid_segtype = sub_seg
                 raid_root = sub_name
                 raid_health = str(sub.get("lv_health_status") or "").strip() or raid_health
-                raid_sync_pct = _parse_float_safe(sub.get("copy_percent")) or raid_sync_pct
+                sub_sync_pct = _parse_float_safe(sub.get("copy_percent"))
+                if sub_sync_pct is not None:
+                    raid_sync_pct = sub_sync_pct
                 raid_sync_action = str(sub.get("raid_sync_action") or "").strip() or raid_sync_action
                 raid_mismatches = (
                     _parse_int_safe(sub.get("raid_mismatch_count"))
@@ -5122,7 +5124,12 @@ def setup_raid_lvm_stack(
     validated_staging: dict[str, Any] | None = None
     if staging_config:
         st_kind = str(staging_config.get("source_kind") or "vg_lv").strip().lower()
-        st_mp = str(staging_config.get("mount_point") or "/mnt/steam-staging").strip()
+        raw_st_mp = (
+            staging_config.get("existing_path") or staging_config.get("mount_point")
+            if st_kind == "existing_mount"
+            else staging_config.get("mount_point")
+        )
+        st_mp = str(raw_st_mp or "/mnt/steam-staging").strip()
         norm_st_mp = str(validate_mount_path(st_mp, "STEAM_DOWNLOAD_STAGING"))
         if norm_st_mp in used_mounts:
             raise StorageError("VALIDATION_ERROR", f"Duplicate mount point {norm_st_mp!r} with Steam staging.")
@@ -5239,6 +5246,8 @@ def setup_raid_lvm_stack(
             commands.extend(pool_res["commands"])
             if not dry_run:
                 created_lvs_in_stack.append(norm_pool)
+                eff_pvs = query_pvs()
+                eff_vgs = query_vgs()
                 eff_lvs = query_lvs()
             else:
                 eff_lvs = [
@@ -5270,6 +5279,8 @@ def setup_raid_lvm_stack(
             commands.extend(lv_res["commands"])
             if not dry_run:
                 created_lvs_in_stack.append(norm_lv)
+                eff_pvs = query_pvs()
+                eff_vgs = query_vgs()
                 eff_lvs = query_lvs()
             else:
                 eff_lvs = [
@@ -5306,6 +5317,8 @@ def setup_raid_lvm_stack(
             commands.extend(lv_res["commands"])
             if not dry_run:
                 created_lvs_in_stack.append(norm_lv)
+                eff_pvs = query_pvs()
+                eff_vgs = query_vgs()
                 eff_lvs = query_lvs()
             else:
                 eff_lvs = [
@@ -5341,6 +5354,8 @@ def setup_raid_lvm_stack(
             commands.extend(ex_res["commands"])
             if not dry_run:
                 created_lvs_in_stack.append(ex["lv_name"])
+                eff_pvs = query_pvs()
+                eff_vgs = query_vgs()
                 eff_lvs = query_lvs()
             else:
                 eff_lvs = [
@@ -5397,6 +5412,7 @@ def setup_raid_lvm_stack(
             commands.extend(cache_result["commands"])
             if not dry_run:
                 eff_pvs = query_pvs()
+                eff_vgs = query_vgs()
                 eff_lvs = query_lvs()
             else:
                 fast_ids = nc.canonical_dev_identities(validated_cache["fast_device"])
@@ -5432,12 +5448,13 @@ def setup_raid_lvm_stack(
                 "lvs": eff_lvs,
             }
             if st_kind == "vg_lv":
+                st_vg = validated_staging.get("vg_name") or norm_vg
                 st_pv_filter = (
                     list(validated_staging.get("pv_devices") or ())
-                    or data_pv_filter
+                    or (data_pv_filter if st_vg == norm_vg else ())
                 )
                 st_kwargs.update(
-                    vg_name=validated_staging.get("vg_name") or norm_vg,
+                    vg_name=st_vg,
                     lv_name=validated_staging["lv_name"],
                     lv_size=validated_staging["lv_size"],
                     raid_type=validated_staging["raid_type"],
@@ -5447,6 +5464,10 @@ def setup_raid_lvm_stack(
                 st_kwargs.update(
                     device=str(validated_staging.get("device") or ""),
                     format_ext4=bool(validated_staging.get("format_ext4", True)),
+                )
+            elif st_kind == "existing_mount":
+                st_kwargs.update(
+                    existing_path=validated_staging["mount_point"],
                 )
             staging_result = setup_steam_staging_volume(**st_kwargs)
             commands.extend(staging_result["commands"])
@@ -6897,6 +6918,7 @@ def delete_disk_partition_table(
     # 2. Inspect LVM PV / VG memberships on this disk or its partitions
     lvm_ops: list[dict[str, Any]] = []
     seen_pvs: set[str] = set()
+    remaining_vg_pvs: dict[str, int] = {}
     for pv in pv_list:
         pv_dev = str(pv.get("pv_name") or "")
         if not pv_dev or pv_dev in seen_pvs:
@@ -6923,9 +6945,16 @@ def delete_disk_partition_table(
                     f"Refusing to detach {disk_dev}: VG {pv_vg!r} contains OS/system mounts ({', '.join(mount_info['system_mounts'])}).",
                 )
             vg_entry = next((v for v in vg_list if v["vg_name"] == pv_vg), None)
-            vg_pv_count = int(vg_entry.get("pv_count") or 0) if vg_entry else sum(1 for item in pv_list if item.get("vg_name") == pv_vg)
+            if pv_vg not in remaining_vg_pvs:
+                remaining_vg_pvs[pv_vg] = (
+                    int(vg_entry.get("pv_count") or 0)
+                    if vg_entry
+                    else sum(1 for item in pv_list if item.get("vg_name") == pv_vg)
+                )
+            vg_pv_count = remaining_vg_pvs[pv_vg]
             pv_used = int(pv.get("pv_used_bytes") or 0)
             if pv_used == 0 and vg_pv_count > 1 and not force_stop_array:
+                remaining_vg_pvs[pv_vg] = vg_pv_count - 1
                 commands.append(format_cmd(["vgreduce", pv_vg, pv_dev]))
                 commands.append(format_cmd(["pvremove", "-y", pv_dev]))
                 lvm_ops.append({"kind": "vgreduce", "vg": pv_vg, "pv_dev": pv_dev})
@@ -7791,8 +7820,20 @@ def classify_lvm_raid_health(
     faulty_devs: list[str] = []
     for rm in raid_members:
         if rm.get("is_faulty"):
-            devs = [str(d) for d in (rm.get("devices") or []) if d]
-            faulty_devs.append(", ".join(devs) if devs else str(rm.get("sub_lv") or "unknown"))
+            cleaned_devs: list[str] = []
+            for raw_d in (rm.get("devices") or []):
+                for tok in str(raw_d or "").split(","):
+                    cleaned = re.sub(r"\([^)]*\)$", "", tok.strip()).strip()
+                    if cleaned and cleaned not in cleaned_devs:
+                        cleaned_devs.append(cleaned)
+            if cleaned_devs:
+                for cd in cleaned_devs:
+                    if cd not in faulty_devs:
+                        faulty_devs.append(cd)
+            else:
+                sub_lv_name = str(rm.get("sub_lv") or "unknown")
+                if sub_lv_name not in faulty_devs:
+                    faulty_devs.append(sub_lv_name)
 
     missing_pvs: list[str] = []
     if pvs:
@@ -8345,7 +8386,13 @@ def collect_storage_health(
     raid_faulty_by_disk: dict[str, list[str]] = {}
     for re_item in raid_entries:
         for fm in re_item.get("faulty_members") or []:
-            fm_ids = nc.canonical_dev_identities(fm)
+            fm_ids: set[str] = set()
+            for tok in str(fm or "").split(","):
+                cleaned_tok = re.sub(r"\([^)]*\)$", "", tok.strip()).strip()
+                if cleaned_tok:
+                    fm_ids |= nc.canonical_dev_identities(cleaned_tok)
+            if not fm_ids:
+                continue
             for d in disks:
                 d_name = str(d.get("name") or "")
                 d_ids = nc.canonical_dev_identities(d_name)
