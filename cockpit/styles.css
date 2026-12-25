@@ -26,6 +26,7 @@
   --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.14);
   --radius-sm: 4px;
   --radius-md: 8px;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
 }
 
 html.theme-dark,
@@ -162,6 +163,12 @@ code {
 .alert-warning {
   background-color: var(--warn-bg);
   color: var(--warn-fg);
+  border-color: transparent;
+}
+
+.alert-danger {
+  background-color: var(--danger-bg);
+  color: var(--danger-fg);
   border-color: transparent;
 }
 
@@ -1246,7 +1253,7 @@ select:focus-visible {
 .batch-action-summary {
   font-size: 0.85rem;
   font-weight: 600;
-  color: var(--text-primary);
+  color: var(--fg-primary);
 }
 
 .batch-summary-box {
@@ -1476,7 +1483,7 @@ select:focus-visible {
   padding: 4px 8px;
   border: 1px solid var(--border-color);
   border-radius: 6px;
-  background-color: var(--bg-color);
+  background-color: var(--bg-surface);
 }
 
 .clone-whitelist-entry code {

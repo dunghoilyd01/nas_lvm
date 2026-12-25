@@ -233,7 +233,7 @@ if [[ "$USE_SYMLINK" == "true" ]]; then
   fi
   ln -s "$SCRIPT_DIR" "$DEST_DIR"
   echo "[+] Linked Incus Cockpit plugin: ${DEST_DIR} -> ${SCRIPT_DIR}"
-  echo "[*] Note: Symlink mode leaves ${SCRIPT_DIR} clean; frontend falls back to ${API_SCRIPT}."
+  echo "[*] Note: Symlink mode leaves ${SCRIPT_DIR} clean; frontend resolves ~/.local/share/cockpit/${PACKAGE_NAME} or /usr/share/cockpit/${PACKAGE_NAME}."
 else
   if [[ -L "$DEST_DIR" ]]; then
     rm -f "$DEST_DIR"

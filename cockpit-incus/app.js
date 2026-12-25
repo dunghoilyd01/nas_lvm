@@ -156,22 +156,35 @@
     }
 
     async function loadPluginConfig() {
+        let loaded = false;
         try {
             const resp = await fetch("plugin-config.json", { cache: "no-store" });
-            if (!resp.ok) {
-                return;
-            }
-            const data = await resp.json();
-            if (data && typeof data === "object") {
-                if (typeof data.apiScript === "string" && data.apiScript.trim()) {
-                    state.config.apiScript = data.apiScript.trim();
-                }
-                if (typeof data.pythonBin === "string" && data.pythonBin.trim()) {
-                    state.config.pythonBin = data.pythonBin.trim();
+            if (resp.ok) {
+                const data = await resp.json();
+                if (data && typeof data === "object") {
+                    if (typeof data.apiScript === "string" && data.apiScript.trim()) {
+                        state.config.apiScript = data.apiScript.trim();
+                        loaded = true;
+                    }
+                    if (typeof data.pythonBin === "string" && data.pythonBin.trim()) {
+                        state.config.pythonBin = data.pythonBin.trim();
+                    }
                 }
             }
         } catch (_err) {
-            // Symlink dev mode or missing plugin-config.json falls back to DEFAULT_CONFIG.
+            // Symlink dev mode or missing plugin-config.json falls back below.
+        }
+        if (!loaded && typeof cockpit !== "undefined" && typeof cockpit.user === "function") {
+            try {
+                const user = await cockpit.user();
+                if (user && typeof user.home === "string" && user.home) {
+                    const userApi = `${user.home.replace(/\/+$/, "")}/.local/share/cockpit/incus-ui/incus_cockpit_api.py`;
+                    await cockpit.spawn(["test", "-f", userApi], { err: "ignore" });
+                    state.config.apiScript = userApi;
+                }
+            } catch (_err) {
+                // Keep system DEFAULT_CONFIG.apiScript
+            }
         }
     }
 
@@ -198,6 +211,10 @@
         for (const node of nodes) {
             node.disabled = !allowed || state.busy;
         }
+        if (els["btn-disable-https"]) {
+            const hasHttps = Boolean(state.status && state.status.https_address);
+            els["btn-disable-https"].disabled = !allowed || state.busy || !hasHttps;
+        }
     }
 
     function setBusy(busy) {
@@ -217,7 +234,7 @@
                 return;
             }
             if (typeof stdinText === "string") {
-                proc.input(stdinText, true);
+                proc.input(stdinText, false);
             }
             proc.then((output) => {
                 let parsed;
@@ -897,9 +914,8 @@
         bindElements();
         const storedCustomUrl = readLocalStorage(STORAGE_KEY_CUSTOM_URL);
         if (storedCustomUrl) {
-            const check = H.validateCustomUrl(storedCustomUrl);
-            if (check && check.valid) {
-                state.customUrl = check.value || storedCustomUrl;
+            if (H.validateCustomUrl(storedCustomUrl)) {
+                state.customUrl = storedCustomUrl.trim();
             } else {
                 state.customUrl = "";
                 writeLocalStorage(STORAGE_KEY_CUSTOM_URL, "");

@@ -354,7 +354,7 @@ def validate_steam_appids(
                 f"Invalid Steam AppID {part!r}: must be a positive integer.",
                 exit_code=2,
             )
-        if (single or forbid_shared_redist) and part in usl.SHARED_REDIST_APPIDS:
+        if forbid_shared_redist and part in usl.SHARED_REDIST_APPIDS:
             raise ApiError(
                 "VALIDATION_ERROR",
                 f"Refusing to uninstall Steamworks Common Redistributables (AppID {part}).",
@@ -950,11 +950,7 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
         is_deactivating = active_job.get("active_state") == "deactivating"
         if (
             raw_progress is not None
-            and (
-                raw_progress.get("state") in {"running", "cancelling", "starting"}
-                or not active_job.get("unit")
-                or raw_progress.get("unit") == active_job.get("unit")
-            )
+            and raw_progress.get("state") in {"running", "cancelling", "starting"}
         ):
             job_progress = dict(raw_progress)
             if is_deactivating:
@@ -1529,10 +1525,18 @@ def cmd_save_schedule(paths: ApiPaths, args: argparse.Namespace) -> dict[str, An
         assert target is not None
         timer_unit = TARGET_TIMER_UNITS[target]
         if (paths.systemd_dir / timer_unit).is_file():
-            output = _run_helper_command(
-                ["systemctl", "enable", "--now", timer_unit],
-                env=env,
+            setter = _setter_args()
+            outputs: list[str] = []
+            if setter:
+                upd_cmd = ["bash", str(script), "--update-schedule", "--targets", target, *setter]
+                outputs.append(_run_helper_command(upd_cmd, env=env))
+            outputs.append(
+                _run_helper_command(
+                    ["systemctl", "enable", "--now", timer_unit],
+                    env=env,
+                )
             )
+            output = "\n".join(o for o in outputs if o)
         else:
             cmd = ["bash", str(script), "--targets", target, *_setter_args()]
             output = _run_helper_command(cmd, env=env)
@@ -4646,7 +4650,7 @@ def cmd_vm_power(paths: ApiPaths, action: str) -> dict[str, Any]:
                 try:
                     wr.recover_swapped_links_if_needed(
                         serving_cfg,
-                        nc.RunLogger(paths.log_dir, file_prefix="winlink-recover"),
+                        _NullLogger(paths.log_dir),
                         base=paths.clone_state_dir,
                     )
                 except Exception as exc:
@@ -7075,7 +7079,16 @@ def cmd_storage_setup_mode(paths: ApiPaths, args: argparse.Namespace) -> dict[st
         )
 
     master_needs_unexpose = bool(master_iscsi.get("exposed"))
-    non_sys_mounts = _collect_setup_mode_non_system_mounts(paths)
+    maint_mountpoints: set[str] = set()
+    for mt in maint_targets:
+        st_m = mm._load_state(mt, maint_cfg)
+        mp_m = str((st_m or {}).get("mount_dir") or mm.target_mount_dir(mt, maint_cfg))
+        if mp_m:
+            maint_mountpoints.add(os.path.normpath(mp_m))
+    non_sys_mounts = [
+        m for m in _collect_setup_mode_non_system_mounts(paths)
+        if os.path.normpath(str(m.get("mountpoint") or "")) not in maint_mountpoints
+    ]
 
     inv_for_release: dict[str, Any] = {}
     vgs_to_deactivate: list[str] = []
@@ -7212,9 +7225,12 @@ def cmd_storage_setup_mode(paths: ApiPaths, args: argparse.Namespace) -> dict[st
                 except Exception as exc:
                     warnings.append(f"Clone {c} unexpose: {exc}")
 
-            # E. Unmount all non-system host mounts (deepest first), tracking busy failures cleanly
+            # E. Unmount all remaining non-system host mounts (deepest first),
+            #    re-reading /proc/mounts after Step C so already-unmounted
+            #    maintenance mountpoints do not fail umount or mark VGs busy.
+            remaining_non_sys_mounts = _collect_setup_mode_non_system_mounts(paths)
             busy_mount_devs: set[str] = set()
-            for m_entry in non_sys_mounts:
+            for m_entry in remaining_non_sys_mounts:
                 mp = m_entry["mountpoint"]
                 r_um = nc.run_capture(["umount", mp], timeout=60)
                 if r_um.returncode == 0:

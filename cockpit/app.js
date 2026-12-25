@@ -135,6 +135,7 @@
         storageHealthData: null,
         storageHealthLoading: false,
         storageIoStream: null,
+        storageIoStreamVg: "",
         storageIoBuffer: "",
         storageIoPaused: false,
         storageIoVgFilter: "",
@@ -542,9 +543,11 @@
         el.textContent = text;
     }
 
-    function createPill(text, variant) {
+    function createPill(text, variant, extraClass) {
         const span = document.createElement("span");
-        span.className = `pill pill-${variant || "neutral"}`;
+        span.className = extraClass
+            ? `pill pill-${variant || "neutral"} ${extraClass}`
+            : `pill pill-${variant || "neutral"}`;
         span.textContent = text;
         return span;
     }
@@ -583,12 +586,14 @@
     // -----------------------------------------------------------------------
 
     async function loadPluginConfig() {
+        let loaded = false;
         try {
             const resp = await fetch("./plugin-config.json", { cache: "no-store" });
             if (resp.ok) {
                 const parsed = await resp.json();
                 if (parsed && typeof parsed.apiScript === "string" && parsed.apiScript) {
                     state.config.apiScript = parsed.apiScript;
+                    loaded = true;
                 }
                 if (parsed && typeof parsed.pythonBin === "string" && parsed.pythonBin) {
                     state.config.pythonBin = parsed.pythonBin;
@@ -596,6 +601,18 @@
             }
         } catch (_err) {
             // Keep safe defaults
+        }
+        if (!loaded && typeof cockpit !== "undefined" && typeof cockpit.user === "function") {
+            try {
+                const user = await cockpit.user();
+                if (user && typeof user.home === "string" && user.home) {
+                    const userApi = `${user.home.replace(/\/+$/, "")}/.local/share/cockpit/nas-game-updater/nas_cockpit_api.py`;
+                    await cockpit.spawn(["test", "-f", userApi], { err: "ignore" });
+                    state.config.apiScript = userApi;
+                }
+            } catch (_err) {
+                // Keep system DEFAULT_CONFIG.apiScript
+            }
         }
     }
 
@@ -1934,7 +1951,7 @@
         try {
             const payload = await runApi(["set-win-redirects", "--entries-stdin"], {
                 requireAdmin: true,
-                stdin: JSON.stringify(state.winRedirectsDraft || []),
+                stdinText: JSON.stringify(state.winRedirectsDraft || []),
             });
             state.winRedirectsLoaded = false;
             syncWinRedirects(payload.redirects);
@@ -4602,7 +4619,12 @@
         cfg.hintEl.textContent = model.hint;
     }
 
-    function renderDirectInstallBranches() {
+    function renderDirectInstallBranches(options) {
+        const opts = options || {};
+        const keepCustom = Boolean(opts.forceCustom) || (
+            !dom["steam-install-custom-branch-row"].hidden &&
+            dom["steam-install-branch-select"].value === H.CUSTOM_STEAM_BRANCH_VALUE
+        );
         renderSteamBranchSelector({
             selectEl: dom["steam-install-branch-select"],
             inputEl: dom["steam-install-branch"],
@@ -4612,7 +4634,9 @@
             infoEl: dom["steam-install-branch-info"],
             data: state.steamInstallBranchData,
             currentBranch: "",
-            selectedBranch: dom["steam-install-branch"].value || "public",
+            selectedBranch: keepCustom
+                ? H.CUSTOM_STEAM_BRANCH_VALUE
+                : (dom["steam-install-branch"].value || "public"),
             loading: state.steamInstallBranchLoading,
             error: state.steamInstallBranchError,
             idleHint: "Enter an AppID and click \"Load Branches\" to view available branches & build IDs.",
@@ -4670,11 +4694,16 @@
         }
     }
 
-    function renderModifyModalBranches() {
+    function renderModifyModalBranches(options) {
+        const opts = options || {};
         const app = state.steamModifyApp;
         if (!app) {
             return;
         }
+        const keepCustom = Boolean(opts.forceCustom) || (
+            !dom["steam-modify-custom-branch-row"].hidden &&
+            dom["steam-modify-branch-select"].value === H.CUSTOM_STEAM_BRANCH_VALUE
+        );
         renderSteamBranchSelector({
             selectEl: dom["steam-modify-branch-select"],
             inputEl: dom["steam-modify-branch"],
@@ -4684,7 +4713,9 @@
             infoEl: dom["steam-modify-branch-info"],
             data: state.steamModifyBranchData,
             currentBranch: app.installed ? (app.branch || "public") : "",
-            selectedBranch: dom["steam-modify-branch"].value || app.branch || "public",
+            selectedBranch: keepCustom
+                ? H.CUSTOM_STEAM_BRANCH_VALUE
+                : (dom["steam-modify-branch"].value || app.branch || "public"),
             loading: state.steamModifyBranchLoading,
             error: state.steamModifyBranchError,
             idleHint: "Select branch or enter a custom branch name.",
@@ -7201,9 +7232,13 @@
             .filter(Boolean);
         const unique = Array.from(new Set(names)).sort();
 
+        let vgFilterAutoChanged = false;
         if (!state.storageIoVgInitialized && unique.length > 0) {
             state.storageIoVgInitialized = true;
             if (defaultVg && unique.includes(defaultVg)) {
+                if (state.storageIoVgFilter !== defaultVg) {
+                    vgFilterAutoChanged = true;
+                }
                 state.storageIoVgFilter = defaultVg;
             }
         }
@@ -7231,6 +7266,13 @@
             sel.replaceChildren(...opts);
         }
         sel.value = unique.includes(state.storageIoVgFilter) ? state.storageIoVgFilter : "";
+        if (
+            vgFilterAutoChanged &&
+            state.storageIoStream &&
+            state.storageIoStreamVg !== state.storageIoVgFilter
+        ) {
+            startStorageIoStream();
+        }
     }
 
     function updateStorageIoStatusBadge() {
@@ -7295,6 +7337,7 @@
             environ: ["PYTHONDONTWRITEBYTECODE=1", "PYTHONUNBUFFERED=1"],
         });
         state.storageIoStream = proc;
+        state.storageIoStreamVg = state.storageIoVgFilter || "";
         state.storageIoBuffer = "";
         updateStorageIoStatusBadge();
 
@@ -12086,7 +12129,7 @@
                 canEdit &&
                 !item.applied &&
                 ["advisory_logged", "skipped_low_confidence"].includes(String(item.status || "")) &&
-                ["merge_and_whitelist", "merge_once", "add_win_redirect", "ignore"].includes(
+                ["merge_and_whitelist", "add_win_redirect", "ignore"].includes(
                     String(item.action || "")
                 );
             const canDismiss =
@@ -12677,7 +12720,7 @@
         dom["steam-modify-branch-select"].addEventListener("change", () => {
             const val = dom["steam-modify-branch-select"].value;
             if (val === H.CUSTOM_STEAM_BRANCH_VALUE) {
-                renderModifyModalBranches();
+                renderModifyModalBranches({ forceCustom: true });
                 dom["steam-modify-branch"].focus();
                 dom["steam-modify-branch"].select();
             } else {
@@ -12748,7 +12791,7 @@
         dom["steam-install-branch-select"].addEventListener("change", () => {
             const val = dom["steam-install-branch-select"].value;
             if (val === H.CUSTOM_STEAM_BRANCH_VALUE) {
-                renderDirectInstallBranches();
+                renderDirectInstallBranches({ forceCustom: true });
                 dom["steam-install-branch"].focus();
                 dom["steam-install-branch"].select();
             } else {

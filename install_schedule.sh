@@ -1095,13 +1095,59 @@ ensure_cron_permitted
 
 if [[ "$MODE" == "remove" ]]; then
   CURRENT="$(crontab -l 2>/dev/null || true)"
-  UPDATED="$(printf '%s\n' "$CURRENT" | strip_cron_block | trim_trailing_blanks)"
+  UPDATED="$("$PYTHON_BIN" -c '
+import sys
+begin, end = sys.argv[1], sys.argv[2]
+remove_targets = set(sys.argv[3].split())
+all_targets = {"vm", "steam", "hoyo"}
+def classify(line: str) -> str | None:
+    if "--log-prefix vm-update" in line or ("--skip-hoyo" in line and "--skip-steam" in line):
+        return "vm"
+    if "--log-prefix steam-update" in line or ("--skip-hoyo" in line and "--skip-fco" in line):
+        return "steam"
+    if "--log-prefix hoyo-update" in line or ("--skip-steam" in line and "--skip-fco" in line):
+        return "hoyo"
+    return None
+lines = sys.stdin.read().splitlines()
+out = []
+inside = False
+block_lines = []
+for ln in lines:
+    if ln == begin:
+        inside = True
+        block_lines = []
+        continue
+    if ln == end and inside:
+        inside = False
+        if not all_targets.issubset(remove_targets):
+            kept = []
+            for bl in block_lines:
+                if bl.startswith("#"):
+                    kept.append(bl)
+                    continue
+                tgt = classify(bl)
+                if tgt is None or tgt not in remove_targets:
+                    kept.append(bl)
+            if any(not x.startswith("#") and x.strip() for x in kept):
+                out.append(begin)
+                out.extend(kept)
+                out.append(end)
+        continue
+    if inside:
+        block_lines.append(ln)
+    else:
+        out.append(ln)
+while out and not out[-1].strip():
+    out.pop()
+if out:
+    print("\n".join(out))
+' "$BEGIN_MARK" "$END_MARK" "${SELECTED_TARGETS[*]}" <<<"$CURRENT")"
   if [[ -z "${UPDATED//[[:space:]]/}" ]]; then
     crontab -r 2>/dev/null || true
   else
     printf '%s\n' "$UPDATED" | crontab -
   fi
-  echo "[+] Removed ${UNIT_PREFIX} entry from root crontab."
+  echo "[+] Removed ${UNIT_PREFIX} entry (${SELECTED_TARGETS[*]}) from root crontab."
   exit 0
 fi
 
@@ -1130,7 +1176,84 @@ for line in sys.stdin.read().splitlines():
 fi
 
 make_executable_if_writable "$ORCHESTRATOR" "$COMMON" "$SERVING" "$REFRESHER"
-BLOCK="$(render_cron_block)"
+NEW_BLOCK="$(render_cron_block)"
+BLOCK="$("$PYTHON_BIN" -c '
+import re, sys
+begin, end = sys.argv[1], sys.argv[2]
+mode = sys.argv[3]
+selected = set(sys.argv[4].split())
+vm_exp = sys.argv[5] == "true"
+steam_exp = sys.argv[6] == "true"
+hoyo_exp = sys.argv[7] == "true"
+auto_exp = sys.argv[8] == "true"
+auto_val = sys.argv[9]
+current_text = sys.argv[10]
+new_block_text = sys.argv[11]
+
+def classify(line: str) -> str | None:
+    if "--log-prefix vm-update" in line or ("--skip-hoyo" in line and "--skip-steam" in line):
+        return "vm"
+    if "--log-prefix steam-update" in line or ("--skip-hoyo" in line and "--skip-fco" in line):
+        return "steam"
+    if "--log-prefix hoyo-update" in line or ("--skip-steam" in line and "--skip-fco" in line):
+        return "hoyo"
+    return None
+
+def parse_block(text: str) -> tuple[dict[str, list[str]], list[str]]:
+    by_t: dict[str, list[str]] = {"vm": [], "steam": [], "hoyo": []}
+    other: list[str] = []
+    inside = False
+    for ln in text.splitlines():
+        if ln == begin:
+            inside = True
+            continue
+        if ln == end:
+            inside = False
+            continue
+        if inside:
+            if not ln.strip() or ln.startswith("#"):
+                continue
+            t = classify(ln)
+            if t:
+                by_t[t].append(ln)
+            else:
+                other.append(ln)
+    return by_t, other
+
+old_by_t, old_other = parse_block(current_text)
+new_by_t, _ = parse_block(new_block_text)
+
+explicit_map = {"vm": vm_exp, "steam": steam_exp, "hoyo": hoyo_exp}
+final_lines: list[str] = []
+for t in ("vm", "steam", "hoyo"):
+    if t in selected:
+        if mode == "update-schedule" and not explicit_map[t] and old_by_t[t]:
+            lines_t = old_by_t[t]
+            if auto_exp:
+                lines_t = [
+                    re.sub(r"AUTO_REFRESH_CLONES=(true|false)", f"AUTO_REFRESH_CLONES={auto_val}", ln)
+                    for ln in lines_t
+                ]
+            final_lines.extend(lines_t)
+        else:
+            final_lines.extend(new_by_t[t])
+    elif old_by_t[t]:
+        final_lines.extend(old_by_t[t])
+final_lines.extend(old_other)
+
+header = next(
+    (ln for ln in new_block_text.splitlines() if ln.startswith("# Split NAS updater schedules:")),
+    "# Split NAS updater schedules",
+)
+print(begin)
+print(header)
+for ln in final_lines:
+    print(ln)
+print(end)
+' "$BEGIN_MARK" "$END_MARK" "$MODE" "${SELECTED_TARGETS[*]}" \
+  "$( [[ "$VM_TIMES_EXPLICIT" == "true" || "$USE_RAW_CRON_SCHEDULE" == "true" ]] && echo true || echo false )" \
+  "$STEAM_INTERVAL_EXPLICIT" "$HOYO_INTERVAL_EXPLICIT" \
+  "$AUTO_REFRESH_EXPLICIT" "$AUTO_REFRESH_CLONES" "$CURRENT" "$NEW_BLOCK")"
 CLEANED="$(printf '%s\n' "$CURRENT" | strip_cron_block | trim_trailing_blanks)"
 if [[ -n "${CLEANED//[[:space:]]/}" ]]; then
   printf '%s\n\n%s\n' "$CLEANED" "$BLOCK" | crontab -

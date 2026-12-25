@@ -404,7 +404,11 @@
         if (!Number.isFinite(val)) {
             return "unknown";
         }
-        const limit = Number.isFinite(Number(limitPct)) ? Number(limitPct) : 95;
+        const rawLimit =
+            limitPct === null || limitPct === undefined || limitPct === ""
+                ? NaN
+                : Number(limitPct);
+        const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 95;
         if (val >= limit) {
             return "danger";
         }
