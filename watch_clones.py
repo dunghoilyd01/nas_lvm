@@ -247,12 +247,10 @@ def trigger_clone_auto_merge(cfg: WatcherConfig, clone_lv: str) -> str:
         str(cfg.clone_state_dir),
         "--hold-minutes",
         f"{cfg.hold_seconds / 60.0:g}",
-        "auto-merge",
-        "--clone",
-        clone_lv,
     ]
     if cfg.dry_run:
         cmd.append("--dry-run")
+    cmd.extend(["auto-merge", "--clone", clone_lv])
 
     log_msg(f"[WATCH] Auto-merging whitelisted changes from {cfg.vg}/{clone_lv} ...")
     try:
@@ -321,12 +319,10 @@ def trigger_clone_ai_triage(cfg: WatcherConfig, clone_lv: str) -> str:
         str(cfg.log_dir),
         "--state-dir",
         str(cfg.clone_state_dir),
-        "ai-triage",
-        "--clone",
-        clone_lv,
     ]
     if cfg.dry_run:
         cmd.append("--dry-run")
+    cmd.extend(["ai-triage", "--clone", clone_lv])
 
     log_msg(f"[WATCH] Running AI triage for disconnected clone {cfg.vg}/{clone_lv} ...")
     try:
@@ -421,13 +417,36 @@ class CloneDisconnectWatcher:
         if target is None:
             return False
         st.state = "RETRY_WAIT"
-        st.pending_action = "auto_merge" if action == "auto-merge" else "refresh"
+        if action == "auto-merge":
+            st.pending_action = "auto_merge"
+        elif action == "ai-triage":
+            st.pending_action = "ai_triage"
+        else:
+            st.pending_action = "refresh"
         st.next_retry_at = now + max(self.cfg.lock_retry_sec, 30.0)
         self.log(
             f"[WATCH] {target} is maintenance-mounted on the host; "
             f"deferring {action} for {clone_lv} until it is unmounted."
         )
         return True
+
+    def _attempt_ai_triage_then_refresh(
+        self,
+        clone_lv: str,
+        st: CloneWatchState,
+        now: float,
+        outcomes: list[tuple[str, str]],
+    ) -> None:
+        """Run disconnect AI triage (respecting maintenance mounts/locks), then refresh."""
+        if self._defer_for_maintenance(clone_lv, st, now, "ai-triage"):
+            return
+        ai_outcome = trigger_clone_ai_triage(self.cfg, clone_lv)
+        if ai_outcome == "LOCK_BUSY":
+            st.state = "RETRY_WAIT"
+            st.pending_action = "ai_triage"
+            st.next_retry_at = now + self.cfg.lock_retry_sec
+            return
+        self._attempt_refresh(clone_lv, st, now, outcomes)
 
     def _attempt_refresh(
         self,
@@ -689,14 +708,9 @@ class CloneDisconnectWatcher:
                 if (now - st.disconnected_at) >= self.cfg.debounce_sec:
                     if mcc.auto_merge_enabled(clone_lv, self.cfg.clone_state_dir):
                         self._attempt_auto_merge(clone_lv, st, now, outcomes)
+                    elif aia.should_run_disconnect_triage(self.cfg.clone_state_dir):
+                        self._attempt_ai_triage_then_refresh(clone_lv, st, now, outcomes)
                     else:
-                        if aia.should_run_disconnect_triage(self.cfg.clone_state_dir):
-                            ai_outcome = trigger_clone_ai_triage(self.cfg, clone_lv)
-                            if ai_outcome == "LOCK_BUSY":
-                                st.state = "RETRY_WAIT"
-                                st.pending_action = "refresh"
-                                st.next_retry_at = now + self.cfg.lock_retry_sec
-                                continue
                         self._attempt_refresh(clone_lv, st, now, outcomes)
             elif st.state == "HOLD_WAIT":
                 hold = mcc.get_hold(clone_lv, self.cfg.clone_state_dir, now=hold_now)
@@ -740,6 +754,8 @@ class CloneDisconnectWatcher:
                         )
                     elif st.pending_action == "auto_merge" and mcc.auto_merge_enabled(clone_lv, self.cfg.clone_state_dir):
                         self._attempt_auto_merge(clone_lv, st, now, outcomes)
+                    elif st.pending_action == "ai_triage" and aia.should_run_disconnect_triage(self.cfg.clone_state_dir):
+                        self._attempt_ai_triage_then_refresh(clone_lv, st, now, outcomes)
                     else:
                         self._attempt_refresh(clone_lv, st, now, outcomes)
 

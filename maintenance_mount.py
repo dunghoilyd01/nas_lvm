@@ -988,14 +988,21 @@ def _teardown_state(
         try:
             import win_redirects as wr
 
-            wr.restore_out_mounted(
+            restore_res = wr.restore_out_mounted(
                 mount_dir,
                 base=getattr(cfg, "clone_state_dir", None),
                 logger=logger,
                 track_host_sentinel=True,
             )
         except Exception as exc:
-            logger.log(f"[MAINT] Windows link restore warning before unmount: {exc}")
+            raise MaintenanceMountError(
+                f"Failed to restore Windows junctions before unmounting {cfg.vg}/{lv}: {exc}"
+            ) from exc
+        if isinstance(restore_res, dict) and restore_res.get("errors"):
+            joined_errs = "; ".join(str(e) for e in restore_res["errors"][:5])
+            raise MaintenanceMountError(
+                f"Failed to restore Windows junctions before unmounting {cfg.vg}/{lv}: {joined_errs}"
+            )
 
     _umount(cfg, mount_dir, read_only, logger, device=mapped_dev)
     _detach_mapped_device(cfg, f"/dev/{cfg.vg}/{lv}", state, logger)

@@ -252,7 +252,14 @@ def refresh_all_clones(
 
         if not force:
             if discard:
-                if mcc.clear_hold(clone_lv, state_base):
+                if is_dry_run:
+                    hold = mcc.get_hold(clone_lv, state_base)
+                    if hold.get("exists"):
+                        logger.log(
+                            f"[DRY-RUN] Would discard review hold for {cfg.vg}/{clone_lv} "
+                            "and refresh from master."
+                        )
+                elif mcc.clear_hold(clone_lv, state_base):
                     logger.log(
                         f"[CLONE] Discarding review hold for {cfg.vg}/{clone_lv} "
                         "and refreshing from master."

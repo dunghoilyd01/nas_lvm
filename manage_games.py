@@ -1479,9 +1479,7 @@ def _build_ops_for_queue_item(
         return [], {}, f"Unsupported queue item kind: {kind!r}"
 
     raw_branch = str(params.get("branch") or "").strip()
-    explicit_branch: str | None = (
-        raw_branch if raw_branch and raw_branch != "public" else None
-    )
+    explicit_branch: str | None = raw_branch or None
     raw_lang = str(params.get("language") or "").strip()
     raw_audio = params.get("audio")
     audio_csv = _join_list(raw_audio) if isinstance(raw_audio, list) else (str(raw_audio or "").strip() or "ja-jp")

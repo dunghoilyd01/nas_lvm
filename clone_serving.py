@@ -1241,7 +1241,7 @@ class CloneClientDisconnect:
         self.rtslib_mod = rtslib_mod
         self.configfs_root = configfs_root
         self._lio_enable_paths: list[Path] = []
-        self._tgt_deleted: list[tuple[int, int]] = []
+        self._tgt_deleted: list[tuple[int, int, int]] = []
 
     def __enter__(self) -> CloneClientDisconnect:
         # LIO: disable the TPG(s) that expose this clone.
@@ -1310,10 +1310,16 @@ class CloneClientDisconnect:
                     )
                     if conn_res.returncode != 0:
                         continue
-                    for match in re.finditer(
-                        r"^\s*Connection:\s*(\d+)", conn_res.stdout, re.MULTILINE
-                    ):
-                        sid = int(match.group(1))
+                    current_sid: int | None = None
+                    for raw_line in conn_res.stdout.splitlines():
+                        m_sess = re.match(r"^\s*Session:\s*(\d+)", raw_line)
+                        if m_sess:
+                            current_sid = int(m_sess.group(1))
+                            continue
+                        m_conn = re.match(r"^\s*Connection:\s*(\d+)", raw_line)
+                        if not m_conn or current_sid is None:
+                            continue
+                        cid = int(m_conn.group(1))
                         del_res = nc.run_capture(
                             [
                                 "tgtadm",
@@ -1326,16 +1332,19 @@ class CloneClientDisconnect:
                                 "--tid",
                                 str(spec.tid),
                                 "--sid",
-                                str(sid),
+                                str(current_sid),
+                                "--cid",
+                                str(cid),
                                 "--force",
                             ],
                             timeout=30,
                         )
                         if del_res.returncode == 0:
-                            self._tgt_deleted.append((spec.tid, sid))
+                            self._tgt_deleted.append((spec.tid, current_sid, cid))
                         else:
                             self.logger.log(
-                                f"[ISCSI] tgtadm delete connection tid={spec.tid} sid={sid} "
+                                f"[ISCSI] tgtadm delete connection tid={spec.tid} "
+                                f"sid={current_sid} cid={cid} "
                                 f"failed: {(del_res.stderr or del_res.stdout).strip()}"
                             )
 
@@ -3126,6 +3135,7 @@ def change_lv_target_iqn(
                         f"{vg}/{lv_name} has active tgt session(s) on {spec.target_iqn}. Disconnect clients first."
                     )
 
+                tid_luns = [s for s in all_luns if s.tid == spec.tid]
                 with (
                     CloneClientDisconnect(vg, lv_name, logger)
                     if (spec.active_sessions and disconnect_clients)
@@ -3169,26 +3179,64 @@ def change_lv_target_iqn(
                         raise RuntimeError(
                             f"tgtadm create target {norm_new_iqn} failed: {(new_tgt.stderr or new_tgt.stdout).strip()}"
                         )
-                    backing_dev = normalize_clone_backing_dev(spec.backing_store, vg, lv_name)
-                    nc.run_capture(
-                        [
-                            "tgtadm",
-                            "--lld",
-                            "iscsi",
-                            "--op",
-                            "new",
-                            "--mode",
-                            "logicalunit",
-                            "--tid",
-                            str(spec.tid),
-                            "--lun",
-                            str(spec.lun),
-                            "--backing-store",
-                            backing_dev,
-                        ],
-                        timeout=30,
-                    )
-                    nc.run_capture(
+                    for lun_spec in tid_luns:
+                        if target_ids & nc.canonical_dev_identities(lun_spec.backing_store):
+                            backing_dev = normalize_clone_backing_dev(lun_spec.backing_store, vg, lv_name)
+                        else:
+                            backing_dev = lun_spec.backing_store
+                        add_lun = nc.run_capture(
+                            [
+                                "tgtadm",
+                                "--lld",
+                                "iscsi",
+                                "--op",
+                                "new",
+                                "--mode",
+                                "logicalunit",
+                                "--tid",
+                                str(spec.tid),
+                                "--lun",
+                                str(lun_spec.lun),
+                                "--backing-store",
+                                backing_dev,
+                            ],
+                            timeout=30,
+                        )
+                        if add_lun.returncode != 0:
+                            raise RuntimeError(
+                                f"tgtadm add LUN tid={spec.tid} lun={lun_spec.lun} failed: "
+                                f"{(add_lun.stderr or add_lun.stdout).strip()}"
+                            )
+                        params: list[str] = []
+                        if lun_spec.scsi_id:
+                            params.append(f"scsi_id={lun_spec.scsi_id}")
+                        if lun_spec.scsi_sn:
+                            params.append(f"scsi_sn={lun_spec.scsi_sn}")
+                        if params:
+                            upd_lun = nc.run_capture(
+                                [
+                                    "tgtadm",
+                                    "--lld",
+                                    "iscsi",
+                                    "--op",
+                                    "update",
+                                    "--mode",
+                                    "logicalunit",
+                                    "--tid",
+                                    str(spec.tid),
+                                    "--lun",
+                                    str(lun_spec.lun),
+                                    "--params",
+                                    ",".join(params),
+                                ],
+                                timeout=30,
+                            )
+                            if upd_lun.returncode != 0:
+                                logger.log(
+                                    f"[WARN] tgtadm update LUN tid={spec.tid} lun={lun_spec.lun} "
+                                    f"failed: {(upd_lun.stderr or upd_lun.stdout).strip()}"
+                                )
+                    bind_res = nc.run_capture(
                         [
                             "tgtadm",
                             "--lld",
@@ -3204,6 +3252,10 @@ def change_lv_target_iqn(
                         ],
                         timeout=30,
                     )
+                    if bind_res.returncode != 0:
+                        raise RuntimeError(
+                            f"tgtadm bind target tid={spec.tid} failed: {(bind_res.stderr or bind_res.stdout).strip()}"
+                        )
                 return {
                     "changed": True,
                     "backend": "tgt",

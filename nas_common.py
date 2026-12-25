@@ -1198,7 +1198,11 @@ class ProgressTracker:
             )
             self.data["phase"] = "steam"
             self.data["target_type"] = self.data.get("target_type") or "steam"
-            if not self.data.get("target_id") or "," in str(self.data.get("target_id")):
+            if (
+                total > 1
+                or not self.data.get("target_id")
+                or "," in str(self.data.get("target_id"))
+            ):
                 self.data["target_id"] = appid
             if name:
                 self.data["target_name"] = name
