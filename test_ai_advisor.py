@@ -570,6 +570,17 @@ class CockpitAiApiTests(unittest.TestCase):
                 cleared = api.cmd_ai_clear_decisions(paths, argparse.Namespace())
                 self.assertEqual(cleared["cleared"], 1)
 
+                # Plain-text client_local_paths.txt Cockpit endpoints
+                txt_in = "shader_cache | SteamLibrary/steamapps/common/MyGame/Saved/PSO\n"
+                with mock.patch.object(sys, "stdin", io.StringIO(txt_in)):
+                    saved_txt = api.cmd_ai_save_client_paths(
+                        paths, argparse.Namespace(text_stdin=True)
+                    )
+                self.assertTrue(saved_txt["ok"])
+                self.assertEqual(len(saved_txt["client_local_paths"]["entries"]), 1)
+                fetched_txt = api.cmd_ai_client_paths(paths, argparse.Namespace())
+                self.assertIn("MyGame/Saved/PSO", fetched_txt["client_local_paths"]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2234,6 +2234,35 @@ def cmd_ai_status(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
         "ludusavi": aia.ludusavi_cache_status(paths.clone_state_dir),
         "known_games": known_games,
         "decisions": aia.get_decisions(paths.clone_state_dir, limit=limit),
+        "client_local_paths": wr.get_client_local_paths_text(paths.clone_state_dir),
+    }
+
+
+def cmd_ai_client_paths(paths: ApiPaths, _args: argparse.Namespace) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "client_local_paths": wr.get_client_local_paths_text(paths.clone_state_dir),
+    }
+
+
+def cmd_ai_save_client_paths(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    require_privileged("edit client_local_paths.txt")
+    if not getattr(args, "text_stdin", False):
+        raise ApiError("VALIDATION_ERROR", "Pass --text-stdin with the plain-text list.", exit_code=2)
+    raw = sys.stdin.read(2 * 1024 * 1024 + 1)
+    if len(raw) > 2 * 1024 * 1024:
+        raise ApiError("VALIDATION_ERROR", "client_local_paths.txt exceeds maximum size.", exit_code=2)
+    try:
+        saved = wr.set_client_local_paths_text(raw, paths.clone_state_dir)
+    except wr.WinRedirectError as exc:
+        raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+    return {
+        "ok": True,
+        "client_local_paths": saved,
+        "message": (
+            f"Saved {len(saved['entries'])} client-local path(s) to client_local_paths.txt "
+            "(clients fetch /.nas_client_local_paths.txt automatically on login/boot)."
+        ),
     }
 
 
@@ -8145,6 +8174,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_ai_games = subparsers.add_parser("ai-analyze-games", help="Scan master volume read-only for new games and run AI analysis")
     p_ai_games.add_argument("--force-all", action="store_true")
 
+    subparsers.add_parser("ai-client-paths", help="Read plain-text client_local_paths.txt list")
+    p_ai_cpaths = subparsers.add_parser("ai-save-client-paths", help="Validate and save client_local_paths.txt")
+    p_ai_cpaths.add_argument("--text-stdin", action="store_true")
+
     return parser
 
 
@@ -8314,6 +8347,10 @@ def dispatch(args: argparse.Namespace, paths: ApiPaths) -> dict[str, Any]:
         return cmd_ai_triage_scan(paths, args)
     if cmd == "ai-analyze-games":
         return cmd_ai_analyze_games(paths, args)
+    if cmd == "ai-client-paths":
+        return cmd_ai_client_paths(paths, args)
+    if cmd == "ai-save-client-paths":
+        return cmd_ai_save_client_paths(paths, args)
     raise ApiError("UNKNOWN_COMMAND", f"Unsupported command: {cmd}", exit_code=2)
 
 

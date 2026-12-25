@@ -3,10 +3,11 @@
 #
 # Based on the Anime Games Launcher OpenRC setup for pc1 (/media/nas_games):
 #   1. Connects iSCSI target (192.168.1.200:3260) and mounts /media/nas_games.
-#   2. Reads /media/nas_games/.nas_redirects.json (with built-in defaults) and
-#      rename-stashes each Windows mklink/J junction into .nas_winlinks_client/<id>,
-#      placing a Linux symlink to $LOCAL_DATA_ROOT/<id> on this PC's local SSD so
-#      per-PC game configs and GPU shader caches stay local and persistent.
+#   2. Reads /media/nas_games/.nas_client_local_paths.txt (plain-text list updated
+#      by NAS / AI Mode, falling back to .nas_redirects.json and built-in defaults)
+#      and redirects every listed config/shader-cache folder or file onto
+#      $LOCAL_DATA_ROOT/<id> on this PC's local SSD (rename-stashing existing
+#      Windows mklink/J junctions or regular directories into .nas_winlinks_client/<id>).
 #   3. Auto-discovers installed Anime Games Launcher HoYo directories and bind-mounts
 #      each NAS HoYo game folder onto global_game_files so bwrap sees it read-write.
 #   4. On `--unmount` (called by /etc/init.d/nas-games stop): unmounts AGL bind mounts,
@@ -30,6 +31,8 @@ CLIENT_HOME="${CLIENT_HOME:-/home/$CLIENT_USER}"
 OWNER="${OWNER:-1000:1000}"
 AGL_PERSIST="${AGL_PERSIST:-$CLIENT_HOME/.local/share/anime-games-launcher/packages/persistent}"
 LOCAL_DATA_ROOT="${LOCAL_DATA_ROOT:-$CLIENT_HOME/.local/share/nas-game-data}"
+STEAM_COMPAT_LOCAL="${STEAM_COMPAT_LOCAL:-$CLIENT_HOME/.local/share/Steam/steamapps/compatdata}"
+STEAM_COMPAT_NAS="${STEAM_COMPAT_NAS:-$MNT/SteamLibrary/steamapps/compatdata}"
 STASH_DIR_NAME=".nas_winlinks_client"
 
 log() {
@@ -62,7 +65,7 @@ BLOCKED_TOP = {
     "windows", "program files", "program files (x86)", "programdata",
     "$recycle.bin", "system volume information", "boot", "efi",
     "recovery", ".git", ".nas_winlinks", ".nas_winlinks_client",
-    ".nas_defaults", ".nas_redirects.json",
+    ".nas_defaults", ".nas_redirects.json", ".nas_client_local_paths.txt",
 }
 
 def is_safe_id(val: str) -> bool:
@@ -163,7 +166,50 @@ def resolve_ci(base: Path, rel: str) -> Path | None:
         cur = matched
     return cur
 
+def parse_client_local_paths_txt(path: Path) -> list[dict]:
+    out = []
+    try:
+        raw_lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except OSError:
+        return out
+    for raw in raw_lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        cols = [c.strip() for c in line.split("|")]
+        if len(cols) < 2:
+            continue
+        kind = cols[0].lower()
+        if kind not in ("config", "shader_cache", "client_only"):
+            continue
+        rel = normalize_safe_rel(cols[1].replace("\\", "/"))
+        if not rel:
+            continue
+        seed = (
+            cols[3].lower() in ("true", "1", "yes")
+            if len(cols) >= 4 and cols[3]
+            else (kind == "config")
+        )
+        eid = cols[4] if len(cols) >= 5 and cols[4] else ""
+        if not is_safe_id(eid):
+            slug = re.sub(r"[^a-z0-9]+", "-", rel.lower()).strip("-")[-48:].strip("-")
+            eid = slug if is_safe_id(slug) else "client-item"
+        out.append(
+            {
+                "id": eid,
+                "kind": kind,
+                "master_rel_path": rel,
+                "seed_defaults": seed,
+            }
+        )
+    return out
+
 def load_redirects() -> list[dict]:
+    txt_file = mnt / ".nas_client_local_paths.txt"
+    if not txt_file.is_symlink() and txt_file.is_file():
+        parsed_txt = parse_client_local_paths_txt(txt_file)
+        if parsed_txt:
+            return parsed_txt
     manifest = mnt / ".nas_redirects.json"
     if not manifest.is_symlink() and manifest.is_file():
         try:
@@ -174,12 +220,8 @@ def load_redirects() -> list[dict]:
             pass
     return list(DEFAULT_REDIRECTS)
 
-def seed_if_empty(entry_id: str, target_dir: Path) -> None:
-    if not is_safe_id(entry_id):
-        return
-    def_root = mnt / ".nas_defaults"
-    def_dir = def_root / entry_id
-    if def_root.is_symlink() or def_dir.is_symlink() or not def_dir.is_dir():
+def seed_from_dir_if_empty(src_dir: Path, target_dir: Path) -> None:
+    if src_dir.is_symlink() or not src_dir.is_dir():
         return
     if target_dir.is_symlink() or not target_dir.is_dir():
         return
@@ -188,9 +230,9 @@ def seed_if_empty(entry_id: str, target_dir: Path) -> None:
             return
     except OSError:
         return
-    for root_s, dirs, files in os.walk(def_dir, followlinks=False):
+    for root_s, dirs, files in os.walk(src_dir, followlinks=False):
         dirs[:] = [d for d in dirs if not (Path(root_s) / d).is_symlink()]
-        rel = Path(root_s).relative_to(def_dir)
+        rel = Path(root_s).relative_to(src_dir)
         dst_sub = target_dir / rel
         if dst_sub.is_symlink():
             continue
@@ -206,6 +248,15 @@ def seed_if_empty(entry_id: str, target_dir: Path) -> None:
                 chown_best_effort(dst_f)
             except OSError:
                 pass
+
+def seed_if_empty(entry_id: str, target_dir: Path) -> None:
+    if not is_safe_id(entry_id):
+        return
+    def_root = mnt / ".nas_defaults"
+    def_dir = def_root / entry_id
+    if def_root.is_symlink():
+        return
+    seed_from_dir_if_empty(def_dir, target_dir)
 
 stash_dir = mnt / stash_name
 state_file = stash_dir / "state.json"
@@ -248,26 +299,51 @@ for entry in redirects:
         seed_if_empty(entry_id, local_dir)
 
     link_path = resolve_ci(mnt, rel_path)
-    if link_path is None or not os.path.lexists(link_path) or not os.path.islink(link_path):
+    if link_path is None:
         continue
-    try:
-        cur_target = os.readlink(link_path)
-    except OSError:
+    if not link_path.parent.is_dir() or link_path.parent.is_symlink():
+        # Game/parent folder not installed yet on this volume
         continue
-    if cur_target == str(local_dir):
-        continue
+
+    exists_now = os.path.lexists(link_path)
+    is_sym = exists_now and os.path.islink(link_path)
+    is_reg_file = exists_now and not is_sym and link_path.is_file()
+    is_reg_dir = exists_now and not is_sym and link_path.is_dir()
+
+    link_target_path = local_dir
+    if is_reg_file:
+        local_file = local_dir / link_path.name
+        if not local_file.exists():
+            try:
+                shutil.copy2(link_path, local_file)
+                chown_best_effort(local_file)
+            except OSError:
+                continue
+        link_target_path = local_file
+    elif is_reg_dir and entry.get("seed_defaults"):
+        seed_from_dir_if_empty(link_path, local_dir)
+
+    cur_target = ""
+    if is_sym:
+        try:
+            cur_target = os.readlink(link_path)
+        except OSError:
+            continue
+        if cur_target == str(link_target_path):
+            continue
 
     actual_rel = str(link_path.relative_to(mnt).as_posix())
     stash_dir.mkdir(parents=True, exist_ok=True)
     stash_path = stash_dir / entry_id
-    if os.path.lexists(stash_path):
+    if exists_now and os.path.lexists(stash_path):
         continue
 
     existing_state[entry_id] = {
         "id": entry_id,
         "master_rel_path": actual_rel,
-        "local_target": str(local_dir),
+        "local_target": str(link_target_path),
         "original_readlink": cur_target,
+        "created_fresh": not exists_now,
         "swapped_at": time.time(),
     }
     fd, tmp_name = tempfile.mkstemp(prefix=".state.json.", dir=str(stash_dir))
@@ -281,10 +357,11 @@ for entry in redirects:
         tmp_state.unlink(missing_ok=True)
         raise
 
-    os.rename(link_path, stash_path)
-    os.symlink(str(local_dir), link_path)
+    if exists_now:
+        os.rename(link_path, stash_path)
+    os.symlink(str(link_target_path), link_path)
     chown_best_effort(link_path, follow=False)
-    print(f"[nas-games] swapped {actual_rel} -> {local_dir}", file=sys.stderr)
+    print(f"[nas-games] swapped {actual_rel} -> {link_target_path}", file=sys.stderr)
 PYEOF
 }
 
@@ -309,7 +386,7 @@ BLOCKED_TOP = {
     "windows", "program files", "program files (x86)", "programdata",
     "$recycle.bin", "system volume information", "boot", "efi",
     "recovery", ".git", ".nas_winlinks", ".nas_winlinks_client",
-    ".nas_defaults", ".nas_redirects.json",
+    ".nas_defaults", ".nas_redirects.json", ".nas_client_local_paths.txt",
 }
 
 def safe_under_mnt(raw_rel: str) -> Path | None:
@@ -456,11 +533,114 @@ unbind_games() {
     done
 }
 
+bind_steam_compat() {
+    [ -d "$MNT/SteamLibrary/steamapps" ] || return 0
+    if [ ! -d "$STEAM_COMPAT_LOCAL" ]; then
+        mkdir -p "$STEAM_COMPAT_LOCAL" && chown "$OWNER" "$STEAM_COMPAT_LOCAL"
+    fi
+    if [ -d "$STEAM_COMPAT_NAS" ] && [ ! -L "$STEAM_COMPAT_NAS" ]; then
+        mountpoint -q "$STEAM_COMPAT_NAS" && return 0
+        mount --bind "$STEAM_COMPAT_LOCAL" "$STEAM_COMPAT_NAS" || log "bind mount failed: $STEAM_COMPAT_NAS"
+        return 0
+    fi
+    # Symlink (including broken Windows symlink/junction) or missing:
+    # stash any existing link into .nas_winlinks_client/steam_compatdata and
+    # point compatdata -> $STEAM_COMPAT_LOCAL via Linux symlink.
+    python3 - "$MNT" "$STEAM_COMPAT_NAS" "$STEAM_COMPAT_LOCAL" "$OWNER" "$STASH_DIR_NAME" <<'PYEOF'
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+mnt = Path(sys.argv[1])
+link_path = Path(sys.argv[2])
+local_target = Path(sys.argv[3])
+owner_spec = sys.argv[4]
+stash_name = sys.argv[5]
+
+uid = gid = -1
+if ":" in owner_spec:
+    try:
+        u_s, g_s = owner_spec.split(":", 1)
+        uid, gid = int(u_s), int(g_s)
+    except ValueError:
+        uid = gid = -1
+
+if os.path.islink(link_path):
+    try:
+        if os.readlink(link_path) == str(local_target):
+            sys.exit(0)
+    except OSError:
+        pass
+
+stash_dir = mnt / stash_name
+state_file = stash_dir / "state.json"
+existing_state = {}
+if state_file.is_file():
+    try:
+        parsed = json.loads(state_file.read_text(encoding="utf-8"))
+        if isinstance(parsed, dict) and isinstance(parsed.get("entries"), dict):
+            existing_state = parsed["entries"]
+    except (OSError, ValueError):
+        existing_state = {}
+
+stash_dir.mkdir(parents=True, exist_ok=True)
+stash_path = stash_dir / "steam_compatdata"
+rel_path = str(link_path.relative_to(mnt).as_posix())
+
+orig_target = ""
+if os.path.islink(link_path):
+    try:
+        orig_target = os.readlink(link_path)
+    except OSError:
+        orig_target = ""
+    if not os.path.lexists(stash_path):
+        os.rename(link_path, stash_path)
+    else:
+        os.unlink(link_path)
+
+existing_state["steam_compatdata"] = {
+    "id": "steam_compatdata",
+    "master_rel_path": rel_path,
+    "local_target": str(local_target),
+    "original_readlink": orig_target,
+    "swapped_at": time.time(),
+}
+tmp_state = stash_dir / ".state.json.tmp"
+tmp_state.write_text(json.dumps({"version": 1, "entries": existing_state}, indent=2) + "\n", encoding="utf-8")
+os.replace(tmp_state, state_file)
+
+os.symlink(str(local_target), link_path)
+if os.geteuid() == 0 and uid >= 0 and gid >= 0:
+    try:
+        os.lchown(link_path, uid, gid)
+    except OSError:
+        pass
+print(f"[nas-games] linked {rel_path} -> {local_target}", file=sys.stderr)
+PYEOF
+}
+
+unbind_steam_compat() {
+    if [ -d "$STEAM_COMPAT_NAS" ] && [ ! -L "$STEAM_COMPAT_NAS" ] && mountpoint -q "$STEAM_COMPAT_NAS"; then
+        umount "$STEAM_COMPAT_NAS" || log "umount failed: $STEAM_COMPAT_NAS"
+    fi
+}
+
 do_mount() {
     if mountpoint -q "$MNT"; then
-        swap_win_links || log "win link swap failed"
-        bind_games
-        exit 0
+        if ls "$MNT" >/dev/null 2>&1; then
+            swap_win_links || log "win link swap failed"
+            bind_steam_compat
+            bind_games
+            exit 0
+        fi
+        log "stale mount detected at $MNT (I/O error); unmounting and reconnecting..."
+        unbind_games
+        unbind_steam_compat
+        umount "$MNT" 2>/dev/null || umount -l "$MNT" 2>/dev/null || true
+        iscsiadm -m node -T "$TARGET" -p "$PORTAL" --logout >/dev/null 2>&1 || true
+        sleep 1
     fi
 
     # Wait for NAS (max 120s)
@@ -487,6 +667,7 @@ do_mount() {
 
     if timeout 60 mount "$MNT"; then
         swap_win_links || log "win link swap failed"
+        bind_steam_compat
         bind_games
     else
         log "mount failed"
@@ -496,6 +677,7 @@ do_mount() {
 
 do_unmount() {
     unbind_games
+    unbind_steam_compat
     if mountpoint -q "$MNT"; then
         restore_win_links || log "win link restore warning"
         sync -f "$MNT" 2>/dev/null || sync
@@ -512,6 +694,13 @@ do_status() {
             cat "$MNT/$STASH_DIR_NAME/state.json"
         else
             printf 'Swapped links: none\n'
+        fi
+        if [ -L "$STEAM_COMPAT_NAS" ]; then
+            printf 'Steam compat:  SYMLINK (%s -> %s)\n' "$STEAM_COMPAT_NAS" "$(readlink "$STEAM_COMPAT_NAS" 2>/dev/null)"
+        elif [ -d "$STEAM_COMPAT_NAS" ] && mountpoint -q "$STEAM_COMPAT_NAS"; then
+            printf 'Steam compat:  BOUND (%s -> %s)\n' "$STEAM_COMPAT_LOCAL" "$STEAM_COMPAT_NAS"
+        else
+            printf 'Steam compat:  not linked/bound\n'
         fi
     else
         printf 'Mount:         NOT MOUNTED (%s)\n' "$MNT"

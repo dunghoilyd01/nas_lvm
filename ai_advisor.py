@@ -1645,7 +1645,9 @@ _SYSTEM_PROMPT = (
     "(redirect_kind='shader_cache') so each PC keeps shaders on its own local C: SSD.\n"
     "- user_config: Per-PC user graphics/keybind/profile configs or local save files stored "
     "INSIDE the game install folder (e.g. Saved/Config, UserSettings.ini, SaveGames). "
-    "Action: add_win_redirect (redirect_kind='config'). Note: paths in %APPDATA% or Documents "
+    "Action: add_win_redirect (redirect_kind='config'). Prefer redirecting the dedicated "
+    "config or shader subfolder rather than an individual file inside it, since Windows "
+    "directory junctions redirect folders cleanly. Note: paths in %APPDATA% or Documents "
     "are already on local C: and do not apply.\n"
     "- ephemeral_junk: Logs, crash dumps, temp/downloading files, browser/CEF webcaches. "
     "Action: ignore.\n"
@@ -1820,6 +1822,7 @@ def _build_win_redirect_entry(
     game_name: str,
     target_path: str,
     kind: str,
+    source: str = "ai",
 ) -> dict[str, Any]:
     game_slug = _slugify(game_name, max_len=24)
     leaf_slug = _slugify(PurePosixPath(target_path).name, max_len=20)
@@ -1827,7 +1830,7 @@ def _build_win_redirect_entry(
     rec_id = f"ai-{game_slug}-{leaf_slug}-{short_hash}"[:60].strip("-")
     win_game = re.sub(r"[^A-Za-z0-9._ -]+", "_", game_name).strip(" ._") or "Game"
     win_leaf = re.sub(r"[^A-Za-z0-9._ -]+", "_", PurePosixPath(target_path).name).strip(" ._") or kind
-    norm_kind = "shader_cache" if kind == "shader_cache" else "config"
+    norm_kind = "shader_cache" if kind == "shader_cache" else ("client_only" if kind == "client_only" else "config")
     return {
         "id": rec_id,
         "label": f"{game_name} — {PurePosixPath(target_path).name} (AI {norm_kind})",
@@ -1836,6 +1839,7 @@ def _build_win_redirect_entry(
         "windows_target": f"C:\\GameData\\{win_game}\\{win_leaf}",
         "seed_defaults": norm_kind == "config",
         "enabled": True,
+        "source": _sanitize_text(source, max_len=48) or "ai",
     }
 
 
@@ -1892,7 +1896,10 @@ def apply_decision_to_configs(
                     False,
                     f"Redirect conflict: '{norm_rel}' overlaps existing redirect '{item.get('master_rel_path')}'.",
                 )
-        new_entry = _build_win_redirect_entry(game_name=game_name, target_path=norm_rel, kind=kind)
+        src_tag = f"ai:{decision.get('model')}" if decision.get("model") else "ai"
+        new_entry = _build_win_redirect_entry(
+            game_name=game_name, target_path=norm_rel, kind=kind, source=src_tag
+        )
         existing.append(new_entry)
         try:
             wr.set_redirects(existing, root)
@@ -1900,7 +1907,7 @@ def apply_decision_to_configs(
             return (False, f"Blocked by win_redirects policy: {exc}")
         return (
             True,
-            f"Added '{norm_rel}' -> '{new_entry['windows_target']}' ({kind}) to win_redirects.json.",
+            f"Added '{norm_rel}' -> '{new_entry['windows_target']}' ({kind}) to client_local_paths.txt & win_redirects.json.",
         )
 
     if action == "ignore":
@@ -2411,6 +2418,7 @@ def _finalize_and_log_decision(
                     "redirect_kind": redirect_kind,
                     "target_path": target_path,
                     "game_name": game_name,
+                    "model": str(cfg.get("model") or DEFAULT_AI_MODEL),
                 },
                 base,
             )

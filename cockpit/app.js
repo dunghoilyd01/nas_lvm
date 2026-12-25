@@ -159,6 +159,7 @@
         aiData: null,
         aiDraftMode: "off",
         aiFormPopulatedStamp: "",
+        aiClientPathsStamp: "",
         aiAvailableModels: [],
     };
 
@@ -198,6 +199,7 @@
             "btn-ai-analyze-new", "btn-ai-analyze-all", "ai-triage-clone-select", "btn-ai-triage-clone",
             "ai-known-games-summary", "ai-known-games-tbody",
             "btn-ai-reload", "btn-ai-clear-log", "ai-stats-pills",
+            "ai-client-paths-count", "ai-client-paths-text", "btn-ai-client-paths-save", "ai-client-paths-msg",
             "ai-filter-status", "ai-filter-category", "ai-filter-search", "ai-decisions-tbody",
             "clone-whitelist-list", "clone-whitelist-source", "clone-whitelist-input",
             "btn-clone-whitelist-add", "btn-clone-whitelist-save",
@@ -12146,7 +12148,7 @@
             "btn-ai-mode-off", "btn-ai-mode-advisory", "btn-ai-mode-on",
             "btn-ai-save-config", "btn-ai-sync-ludusavi",
             "btn-ai-analyze-new", "btn-ai-analyze-all", "btn-ai-triage-clone",
-            "btn-ai-clear-log",
+            "btn-ai-clear-log", "btn-ai-client-paths-save",
         ]) {
             if (dom[id]) {
                 dom[id].disabled = !canEdit;
@@ -12181,6 +12183,51 @@
 
         renderAiKnownGamesTable(data.known_games || []);
         renderAiDecisionsTable(data.decisions || []);
+
+        const cp = data.client_local_paths || null;
+        if (cp) {
+            if (dom["ai-client-paths-count"]) {
+                const count = Array.isArray(cp.entries) ? cp.entries.length : 0;
+                setPill(dom["ai-client-paths-count"], `${count} path(s)`, count > 0 ? "info" : "neutral");
+            }
+            const cpStamp = `${cp.updated_at || cp.source || "default"}:${(cp.text || "").length}`;
+            if (dom["ai-client-paths-text"] && state.aiClientPathsStamp !== cpStamp) {
+                dom["ai-client-paths-text"].value = cp.text || "";
+                state.aiClientPathsStamp = cpStamp;
+            }
+        }
+    }
+
+    async function saveAiClientPathsText() {
+        if (!hasAdminAccess()) {
+            showToast("Enable Administrative Access in Cockpit to edit client_local_paths.txt.", "warn");
+            return;
+        }
+        const rawText = dom["ai-client-paths-text"] ? dom["ai-client-paths-text"].value : "";
+        setValidationMessage(dom["ai-client-paths-msg"], "", "");
+        const btn = dom["btn-ai-client-paths-save"];
+        if (btn) {
+            btn.disabled = true;
+        }
+        try {
+            const res = await runApi(["ai-save-client-paths", "--text-stdin"], {
+                requireAdmin: true,
+                stdinText: rawText,
+            });
+            state.aiClientPathsStamp = "";
+            state.winRedirectsLoaded = false;
+            showToast(res.message || "Saved client_local_paths.txt.", "ok");
+            await loadAiStatus({ quiet: true });
+            await refreshStatus({ quiet: true });
+        } catch (err) {
+            const msg = H.formatCockpitError(err);
+            setValidationMessage(dom["ai-client-paths-msg"], msg, "error");
+            showToast(`Failed to save client_local_paths.txt: ${msg}`, "error");
+        } finally {
+            if (btn) {
+                btn.disabled = !hasAdminAccess();
+            }
+        }
     }
 
     async function saveAiConfig(overrideUpdates, quietToast) {
@@ -12504,8 +12551,14 @@
         dom["btn-ai-analyze-new"].addEventListener("click", () => runAiAnalyzeGames(false));
         dom["btn-ai-analyze-all"].addEventListener("click", () => runAiAnalyzeGames(true));
         dom["btn-ai-triage-clone"].addEventListener("click", runAiTriageSelectedClone);
-        dom["btn-ai-reload"].addEventListener("click", () => loadAiStatus({ quiet: false, forceForm: true }));
+        dom["btn-ai-reload"].addEventListener("click", () => {
+            state.aiClientPathsStamp = "";
+            loadAiStatus({ quiet: false, forceForm: true });
+        });
         dom["btn-ai-clear-log"].addEventListener("click", handleAiClearDecisions);
+        if (dom["btn-ai-client-paths-save"]) {
+            dom["btn-ai-client-paths-save"].addEventListener("click", saveAiClientPathsText);
+        }
         for (const fltId of ["ai-filter-status", "ai-filter-category"]) {
             dom[fltId].addEventListener("change", () => {
                 if (state.aiData) {

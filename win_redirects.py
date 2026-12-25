@@ -33,6 +33,7 @@ import argparse
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -55,17 +56,20 @@ import nas_common as nc
 
 DEFAULT_STATE_DIR = Path("/var/lib/nas-game-updater")
 REDIRECTS_FILENAME = "win_redirects.json"
+CLIENT_LOCAL_PATHS_FILENAME = "client_local_paths.txt"
 HOST_SENTINEL_FILENAME = "win_links_swapped.json"
 LINUX_REDIRECTS_SUBDIR = "linux_redirects"
 STASH_DIR_NAME = ".nas_winlinks"
 STASH_STATE_NAME = "state.json"
 MASTER_MANIFEST_NAME = ".nas_redirects.json"
+MASTER_CLIENT_LOCAL_FILENAME = ".nas_client_local_paths.txt"
 DEFAULTS_DIR_NAME = ".nas_defaults"
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _WIN_PATH_RE = re.compile(r"^[A-Za-z]:\\[^<>\"|?*\x00-\x1f]+$")
 _FORBIDDEN_REL_RE = re.compile(r"[\x00-\x1f\x7f\\:]")
-_VALID_KINDS = frozenset({"config", "shader_cache"})
+_VALID_KINDS = frozenset({"config", "shader_cache", "client_only"})
+_SLUG_RE = re.compile(r"[^a-z0-9]+")
 _RESERVED_WINDOWS_NAMES = frozenset(
     {
         "CON",
@@ -91,6 +95,7 @@ _BLOCKED_TOP_LEVEL = frozenset(
         STASH_DIR_NAME,
         DEFAULTS_DIR_NAME,
         MASTER_MANIFEST_NAME,
+        MASTER_CLIENT_LOCAL_FILENAME,
     }
 )
 _FORBIDDEN_LINUX_TARGET_EXACT = frozenset(
@@ -185,6 +190,32 @@ def state_dir(explicit: Path | str | None = None) -> Path:
 
 def redirects_path(base: Path | str | None = None) -> Path:
     return state_dir(base) / REDIRECTS_FILENAME
+
+
+def client_local_paths_file(base: Path | str | None = None) -> Path:
+    return state_dir(base) / CLIENT_LOCAL_PATHS_FILENAME
+
+
+def _atomic_write_text(path: Path, text: str, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fp:
+            fp.write(text)
+            fp.flush()
+            try:
+                os.fsync(fp.fileno())
+            except OSError:
+                pass
+        try:
+            os.chmod(tmp_path, mode)
+        except OSError:
+            pass
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def host_sentinel_path(base: Path | str | None = None) -> Path:
@@ -339,11 +370,13 @@ def normalize_redirect_entry(raw: Mapping[str, Any], base: Path) -> dict[str, An
         )
     kind = str(raw.get("kind") or "config").strip().lower()
     if kind not in _VALID_KINDS:
-        raise WinRedirectError(f"invalid redirect kind {kind!r} (expected 'config' or 'shader_cache')")
+        raise WinRedirectError(
+            f"invalid redirect kind {kind!r} (expected 'config', 'shader_cache', or 'client_only')"
+        )
     master_rel = normalize_master_rel_path(str(raw.get("master_rel_path") or ""))
     win_target = normalize_windows_target(str(raw.get("windows_target") or ""))
     linux_target = normalize_linux_target(raw.get("linux_target"), entry_id, base)
-    return {
+    out = {
         "id": entry_id,
         "kind": kind,
         "master_rel_path": master_rel,
@@ -352,6 +385,10 @@ def normalize_redirect_entry(raw: Mapping[str, Any], base: Path) -> dict[str, An
         "seed_defaults": bool(raw.get("seed_defaults", kind == "config")),
         "enabled": bool(raw.get("enabled", True)),
     }
+    raw_src = str(raw.get("source") or "").strip()
+    if raw_src:
+        out["source"] = raw_src[:64]
+    return out
 
 
 def normalize_redirects(entries: Sequence[Mapping[str, Any]], base: Path) -> list[dict[str, Any]]:
@@ -407,6 +444,169 @@ def get_redirects(base: Path | str | None = None) -> dict[str, Any]:
     }
 
 
+def _derive_id_and_win_target(master_rel: str, kind: str) -> tuple[str, str]:
+    """Derive a deterministic safe redirect ID and C:\\GameData\\... path from `master_rel`."""
+    parts = [p for p in master_rel.split("/") if p]
+    folded = [p.casefold() for p in parts]
+    if len(folded) >= 4 and folded[0] == "steamlibrary" and folded[1] == "steamapps" and folded[2] == "common":
+        game_part = parts[3]
+    elif len(folded) >= 2 and folded[0] == "hoyo":
+        game_part = parts[1]
+    else:
+        game_part = parts[0]
+    leaf_part = parts[-1]
+    game_slug = _SLUG_RE.sub("-", game_part.lower()).strip("-")[:24] or "game"
+    leaf_slug = _SLUG_RE.sub("-", leaf_part.lower()).strip("-")[:20] or kind
+    short_hash = hashlib.sha1(master_rel.casefold().encode("utf-8")).hexdigest()[:6]
+    rec_id = f"{game_slug}-{leaf_slug}-{short_hash}"[:60].strip("-")
+    win_game = re.sub(r"[^A-Za-z0-9._ -]+", "_", game_part).strip(" ._") or "Game"
+    win_leaf = re.sub(r"[^A-Za-z0-9._ -]+", "_", leaf_part).strip(" ._") or kind
+    if win_game.casefold() == win_leaf.casefold():
+        win_target = f"C:\\GameData\\{win_game}"
+    else:
+        win_target = f"C:\\GameData\\{win_game}\\{win_leaf}"
+    return (rec_id, win_target)
+
+
+def format_client_local_paths_text(entries: Sequence[Mapping[str, Any]]) -> str:
+    """
+    Format active client-local paths into a human-readable plain-text file.
+
+    Clients (Windows logon task & Linux OpenRC mount) fetch this list from
+    `/.nas_client_local_paths.txt` on every login/boot and redirect every path
+    onto their own local SSD.
+    """
+    header = [
+        "# NAS Game Updater — Client-Local Paths (Config, Shader Cache, Per-PC Only)",
+        "# Lines starting with '#' and blank lines are ignored.",
+        "# Format:",
+        "#   kind | master_rel_path | windows_target | seed_defaults | id | source",
+        "#",
+        "# Kinds: config | shader_cache | client_only",
+        "# Shorthand accepted when editing manually:",
+        "#   kind | master_rel_path",
+        "#",
+        "# Client PCs read /.nas_client_local_paths.txt on every login/boot and",
+        "# redirect listed paths onto local storage. Never merged to master.",
+        "",
+    ]
+    rows: list[tuple[str, str, str, str, str, str]] = []
+    for e in entries:
+        if not e.get("enabled", True):
+            continue
+        rows.append(
+            (
+                str(e.get("kind") or "config"),
+                str(e.get("master_rel_path") or ""),
+                str(e.get("windows_target") or ""),
+                "true" if e.get("seed_defaults") else "false",
+                str(e.get("id") or ""),
+                str(e.get("source") or "default"),
+            )
+        )
+    if rows:
+        w_kind = max(len(r[0]) for r in rows)
+        w_rel = max(len(r[1]) for r in rows)
+        w_win = max(len(r[2]) for r in rows)
+        w_seed = 5
+        w_id = max(len(r[4]) for r in rows)
+        for kind, rel, win_t, seed, eid, src in rows:
+            header.append(
+                f"{kind:<{w_kind}} | {rel:<{w_rel}} | {win_t:<{w_win}} | {seed:<{w_seed}} | {eid:<{w_id}} | {src}"
+            )
+    return "\n".join(header) + "\n"
+
+
+def parse_client_local_paths_text(raw_text: str, base: Path | str | None = None) -> list[dict[str, Any]]:
+    """Parse `client_local_paths.txt` lines into validated redirect entry dicts."""
+    root = state_dir(base)
+    parsed: list[dict[str, Any]] = []
+    for lineno, raw_line in enumerate(str(raw_text or "").splitlines(), start=1):
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        cols = [c.strip() for c in line.split("|")]
+        if len(cols) < 2:
+            raise WinRedirectError(
+                f"Line {lineno}: expected 'kind | master_rel_path [| windows_target | seed_defaults | id | source]'"
+            )
+        kind = cols[0].lower()
+        if kind not in _VALID_KINDS:
+            raise WinRedirectError(
+                f"Line {lineno}: invalid kind {kind!r} (expected config, shader_cache, or client_only)"
+            )
+        rel = normalize_master_rel_path(cols[1])
+        auto_id, auto_win = _derive_id_and_win_target(rel, kind)
+        win_target = cols[2] if len(cols) >= 3 and cols[2] else auto_win
+        if len(cols) >= 4 and cols[3]:
+            seed_raw = cols[3].lower()
+            if seed_raw in ("true", "1", "yes"):
+                seed_defaults = True
+            elif seed_raw in ("false", "0", "no"):
+                seed_defaults = False
+            else:
+                raise WinRedirectError(
+                    f"Line {lineno}: invalid seed_defaults {cols[3]!r} (expected true or false)"
+                )
+        else:
+            seed_defaults = kind == "config"
+        entry_id = cols[4] if len(cols) >= 5 and cols[4] else auto_id
+        source = cols[5] if len(cols) >= 6 and cols[5] else "manual"
+        parsed.append(
+            {
+                "id": entry_id,
+                "kind": kind,
+                "master_rel_path": rel,
+                "windows_target": win_target,
+                "seed_defaults": seed_defaults,
+                "enabled": True,
+                "source": source,
+            }
+        )
+    return normalize_redirects(parsed, root)
+
+
+def get_client_local_paths_text(base: Path | str | None = None) -> dict[str, Any]:
+    """Return the plain-text client-local paths list plus its parsed entries."""
+    root = state_dir(base)
+    txt_path = client_local_paths_file(root)
+    reg = get_redirects(root)
+    if txt_path.is_file():
+        try:
+            text = txt_path.read_text(encoding="utf-8-sig")
+            return {
+                "path": str(txt_path),
+                "master_filename": MASTER_CLIENT_LOCAL_FILENAME,
+                "text": text,
+                "entries": reg["entries"],
+                "updated_at": reg.get("updated_at"),
+                "updated_at_iso": reg.get("updated_at_iso"),
+                "source": reg.get("source") or "custom",
+            }
+        except OSError:
+            pass
+    return {
+        "path": str(txt_path),
+        "master_filename": MASTER_CLIENT_LOCAL_FILENAME,
+        "text": format_client_local_paths_text(reg["entries"]),
+        "entries": reg["entries"],
+        "updated_at": reg.get("updated_at"),
+        "updated_at_iso": reg.get("updated_at_iso"),
+        "source": reg.get("source") or "default",
+    }
+
+
+def set_client_local_paths_text(
+    raw_text: str,
+    base: Path | str | None = None,
+) -> dict[str, Any]:
+    """Validate and save plain-text `client_local_paths.txt` (kept in sync with `win_redirects.json`)."""
+    root = state_dir(base)
+    entries = parse_client_local_paths_text(raw_text, root)
+    set_redirects(entries, root)
+    return get_client_local_paths_text(root)
+
+
 def set_redirects(
     entries: Sequence[Mapping[str, Any]],
     base: Path | str | None = None,
@@ -421,6 +621,7 @@ def set_redirects(
             "updated_at": _now(),
         }
         _atomic_write_json(redirects_path(root), payload)
+        _atomic_write_text(client_local_paths_file(root), format_client_local_paths_text(normalized))
     finally:
         _release_lock(fp)
     return get_redirects(root)
@@ -431,6 +632,7 @@ def reset_redirects(base: Path | str | None = None) -> dict[str, Any]:
     fp = _state_lock_fd(root)
     try:
         redirects_path(root).unlink(missing_ok=True)
+        client_local_paths_file(root).unlink(missing_ok=True)
     finally:
         _release_lock(fp)
     return get_redirects(root)
@@ -562,7 +764,14 @@ def sync_master_manifest(
     entries: Sequence[Mapping[str, Any]],
     logger: Any = None,
 ) -> bool:
-    """Mirror active redirects onto `lv_game_master` as `/.nas_redirects.json`."""
+    """
+    Mirror active client-local redirects onto `lv_game_master` as BOTH:
+      - `/.nas_redirects.json` (structured JSON manifest)
+      - `/.nas_client_local_paths.txt` (human-readable plain-text list)
+
+    Client PCs fetch `/.nas_client_local_paths.txt` on every Windows login and
+    Linux boot to keep per-PC config/shader-cache redirects updated automatically.
+    """
     enabled = [
         {
             "id": e["id"],
@@ -574,21 +783,38 @@ def sync_master_manifest(
         for e in entries
         if e.get("enabled", True)
     ]
+    changed = False
     manifest_path = mount_root / MASTER_MANIFEST_NAME
     existing = _read_json(manifest_path)
-    if existing and existing.get("redirects") == enabled:
-        return False
-    payload = {
-        "version": 1,
-        "redirects": enabled,
-    }
-    try:
-        _atomic_write_json(manifest_path, payload)
-        _log(logger, f"[WINLINK] Synced {manifest_path} ({len(enabled)} redirect(s)).")
-        return True
-    except OSError as exc:
-        _log(logger, f"[WINLINK] Could not write {manifest_path}: {exc}")
-        return False
+    if not existing or existing.get("redirects") != enabled:
+        payload = {
+            "version": 1,
+            "redirects": enabled,
+        }
+        try:
+            _atomic_write_json(manifest_path, payload)
+            _log(logger, f"[WINLINK] Synced {manifest_path} ({len(enabled)} redirect(s)).")
+            changed = True
+        except OSError as exc:
+            _log(logger, f"[WINLINK] Could not write {manifest_path}: {exc}")
+
+    txt_path = mount_root / MASTER_CLIENT_LOCAL_FILENAME
+    txt_content = format_client_local_paths_text(entries)
+    existing_txt = ""
+    if txt_path.is_file():
+        try:
+            existing_txt = txt_path.read_text(encoding="utf-8-sig")
+        except OSError:
+            existing_txt = ""
+    if existing_txt != txt_content:
+        try:
+            _atomic_write_text(txt_path, txt_content)
+            _log(logger, f"[WINLINK] Synced {txt_path} ({len(enabled)} client-local path(s)).")
+            changed = True
+        except OSError as exc:
+            _log(logger, f"[WINLINK] Could not write {txt_path}: {exc}")
+
+    return changed
 
 
 def _ensure_linux_target_dir(target_dir: Path, run_as_user: str) -> None:
@@ -1076,43 +1302,180 @@ def generate_windows_client_bootstrap_ps1(
     drive_letter: str = "E:",
 ) -> str:
     """
-    Generate a lightweight PowerShell script for Windows clients (`pc2`, `pc3`,
-    and `tiny10`) that ensures every `C:\\GameData\\...` folder exists and
-    seeds empty config folders from `<GameDrive>\\.nas_defaults\\<id>`.
+    Generate the one-time-installed PowerShell client script for Windows PCs
+    (`pc2`, `pc3`, and `tiny10`).
+
+    Supports both:
+      - Explicit non-interactive invocation (old behavior):
+          `.\\setup-windows-client.ps1 -GameDrive E: -InstallTask`
+          `.\\setup-windows-client.ps1 -GameDrive D: -InstallDir D:\\GameData -InstallTask`
+      - Interactive invocation when `-GameDrive` (or `-InstallDir` with `-InstallTask`)
+        is omitted: auto-detects the mounted NAS game drive as a suggested default
+        and prompts the user to confirm or enter a custom path.
+
+    On every Windows logon (via `NAS-GameData-Bootstrap` Scheduled Task), it:
+      1. Waits briefly for the iSCSI game drive to come online.
+      2. Fetches the live client-local list from `<GameDrive>\\.nas_client_local_paths.txt`
+         (falling back to `<GameDrive>\\.nas_redirects.json` and embedded defaults).
+      3. Creates each local GameData folder and seeds defaults if empty.
+      4. Automatically creates NTFS directory junctions (`mklink /J`) on the
+         client's thin clone for any newly listed folder (so AI-added shader
+         caches and config folders work with zero script edits!).
     """
     drv = drive_letter.strip().rstrip("\\").rstrip(":") + ":"
     enabled = [e for e in entries if e.get("enabled", True)]
     lines = [
         "#Requires -Version 5.1",
         "<#",
-        "  NAS Game Client — Local C:\\GameData Bootstrap (Windows PC2 / PC3 / tiny10)",
-        "  Ensures every local config & shader-cache folder targeted by master junctions",
-        "  exists on C: and seeds empty config folders from E:\\.nas_defaults\\<id>.",
-        "  Optional: pass -InstallTask once (Admin) to run automatically on every logon.",
+        "  NAS Game Client — Dynamic Local C:\\GameData Redirect & Junction Sync (Windows)",
+        "  Runs automatically on every logon once installed with -InstallTask.",
+        "  Reads <GameDrive>\\.nas_client_local_paths.txt (plain-text list updated by NAS / AI Mode)",
+        "  and ensures every listed config & shader-cache folder redirects to local storage",
+        "  on this PC's thin clone without ever editing this script again.",
+        "",
+        "  Usage:",
+        "    .\\setup-windows-client.ps1 -InstallTask                               # Interactive prompts",
+        "    .\\setup-windows-client.ps1 -GameDrive E: -InstallTask                 # Explicit game drive",
+        "    .\\setup-windows-client.ps1 -GameDrive D: -InstallDir D:\\GameData -InstallTask",
         "#>",
         "param(",
-        f"    [string]$GameDrive = {_ps_quote(drv)},",
+        "    [string]$GameDrive = '',",
+        "    [string]$InstallDir = '',",
+        "    [int]$WaitDriveSeconds = 20,",
         "    [switch]$InstallTask",
         ")",
         "$ErrorActionPreference = 'Stop'",
-        "$GameDrive = $GameDrive.TrimEnd('\\')",
-        "if ($GameDrive -notmatch '^[A-Za-z]:$') {",
-        "    throw \"Invalid GameDrive '$GameDrive'. Expected a drive letter like E:.\"",
+        f"$DefaultGameDrive = {_ps_quote(drv)}",
+        "$DefaultInstallDir = 'C:\\GameData'",
+        "",
+        "function Test-NasVolumeMounted([string]$RootPath) {",
+        "    if (-not (Test-Path -LiteralPath $RootPath -PathType Container)) { return $false }",
+        f"    if ((Test-Path -LiteralPath (Join-Path $RootPath '{MASTER_CLIENT_LOCAL_FILENAME}')) -or",
+        f"        (Test-Path -LiteralPath (Join-Path $RootPath '{MASTER_MANIFEST_NAME}')) -or",
+        "        (Test-Path -LiteralPath (Join-Path $RootPath 'SteamLibrary')) -or",
+        "        (Test-Path -LiteralPath (Join-Path $RootPath 'hoyo'))) {",
+        "        return $true",
+        "    }",
+        "    return $false",
+        "}",
+        "",
+        "function Find-MountedNasGameDrive {",
+        "    $candidates = @()",
+        "    try {",
+        "        $drives = Get-PSDrive -PSProvider FileSystem | Where-Object {",
+        "            $_.Name -match '^[A-Za-z]$' -and $_.Name.ToUpperInvariant() -ne 'C'",
+        "        }",
+        "        foreach ($d in $drives) {",
+        "            $candidates += \"$($d.Name.ToUpperInvariant()):\\\"",
+        "        }",
+        "    } catch {}",
+        "    # Also discover NTFS mounted folder volumes (e.g. C:\\NasGames) that have no drive letter.",
+        "    try {",
+        "        $vols = Get-CimInstance -ClassName Win32_Volume -ErrorAction SilentlyContinue | Where-Object {",
+        "            (-not $_.DriveLetter) -and $_.Name -and ($_.Name -match '^[A-Za-z]:\\\\.+')",
+        "        }",
+        "        foreach ($v in $vols) {",
+        "            $candidates += [string]$v.Name",
+        "        }",
+        "    } catch {}",
+        "    foreach ($root in $candidates) {",
+        f"        if ((Test-Path -LiteralPath (Join-Path $root '{MASTER_CLIENT_LOCAL_FILENAME}')) -or",
+        f"            (Test-Path -LiteralPath (Join-Path $root '{MASTER_MANIFEST_NAME}'))) {{",
+        "            $clean = $root.TrimEnd('\\')",
+        "            return $(if ($clean -match '^[A-Za-z]:$') { $clean } else { $clean })",
+        "        }",
+        "    }",
+        "    foreach ($root in $candidates) {",
+        "        if ((Test-Path -LiteralPath (Join-Path $root 'SteamLibrary')) -or",
+        "            (Test-Path -LiteralPath (Join-Path $root 'hoyo'))) {",
+        "            return $root.TrimEnd('\\')",
+        "        }",
+        "    }",
+        "    return $null",
+        "}",
+        "",
+        "function Test-PathsOverlap([string]$PathA, [string]$PathB) {",
+        "    $a = $PathA.TrimEnd('\\').ToLowerInvariant()",
+        "    $b = $PathB.TrimEnd('\\').ToLowerInvariant()",
+        "    return ($a -eq $b) -or $a.StartsWith(\"$b\\\") -or $b.StartsWith(\"$a\\\")",
+        "}",
+        "",
+        "function Normalize-WindowsMountPath([string]$Raw, [string]$Label) {",
+        "    $val = [string]$Raw",
+        "    $val = $val.Trim().Replace('/', '\\')",
+        "    if ($val -match '^[A-Za-z]$') { $val = \"$($val.ToUpperInvariant()):\" }",
+        "    while ($val.Length -gt 2 -and $val.EndsWith('\\')) { $val = $val.Substring(0, $val.Length - 1) }",
+        "    if ($val -match '^[A-Za-z]:$') {",
+        "        return $val.ToUpperInvariant()",
+        "    }",
+        "    if ($val -notmatch '^[A-Za-z]:\\\\[^<>:\"/|?*]+$') {",
+        "        throw \"Invalid ${Label} '$Raw'. Expected a drive letter (e.g. E:) or absolute path (e.g. C:\\GameData).\"",
+        "    }",
+        "    if ($val -match '[`$;\\&''\"\\r\\n]') {",
+        "        throw \"Invalid ${Label} '$Raw': contains forbidden characters.\"",
+        "    }",
+        "    foreach ($seg in $val.Substring(3).Split('\\')) {",
+        "        if (-not $seg -or $seg -eq '.' -or $seg -eq '..') {",
+        "            throw \"Invalid ${Label} '$Raw': path traversal is not allowed.\"",
+        "        }",
+        "    }",
+        "    return $val.Substring(0, 1).ToUpperInvariant() + $val.Substring(1)",
+        "}",
+        "",
+        "# Prompt for mounted NAS game drive/path if caller did not pass -GameDrive.",
+        "$driveWasPassed = $PSBoundParameters.ContainsKey('GameDrive') -and (-not [string]::IsNullOrWhiteSpace($GameDrive))",
+        "if (-not $driveWasPassed) {",
+        "    $detectedDrive = Find-MountedNasGameDrive",
+        "    $suggestedDrive = if ($detectedDrive) { $detectedDrive } else { $DefaultGameDrive }",
+        "    if ([Environment]::UserInteractive) {",
+        "        $hint = if ($detectedDrive) { \"auto-detected: $detectedDrive\" } else { \"default: $suggestedDrive\" }",
+        "        $entered = Read-Host \"Enter mounted NAS game drive or path [$hint] (press Enter to accept)\"",
+        "        $GameDrive = if ([string]::IsNullOrWhiteSpace($entered)) { $suggestedDrive } else { $entered }",
+        "    } else {",
+        "        $GameDrive = $suggestedDrive",
+        "    }",
+        "}",
+        "$GameDrive = Normalize-WindowsMountPath $GameDrive 'GameDrive'",
+        "$GameDriveRoot = if ($GameDrive -match '^[A-Za-z]:$') { \"$GameDrive\\\" } else { $GameDrive }",
+        "",
+        "# Prompt for local install / GameData folder during -InstallTask if -InstallDir was not passed.",
+        "$installDirWasPassed = $PSBoundParameters.ContainsKey('InstallDir') -and (-not [string]::IsNullOrWhiteSpace($InstallDir))",
+        "if (-not $installDirWasPassed) {",
+        "    if ($InstallTask -and [Environment]::UserInteractive) {",
+        "        $enteredDir = Read-Host \"Enter local install path for script & GameData [default: $DefaultInstallDir] (press Enter to accept)\"",
+        "        $InstallDir = if ([string]::IsNullOrWhiteSpace($enteredDir)) { $DefaultInstallDir } else { $enteredDir }",
+        "    } else {",
+        "        $InstallDir = $DefaultInstallDir",
+        "    }",
+        "}",
+        "$InstallDir = Normalize-WindowsMountPath $InstallDir 'InstallDir'",
+        "if ($InstallDir -match '^[A-Za-z]:$') {",
+        "    throw \"Invalid InstallDir '$InstallDir'. Expected a folder path like C:\\GameData.\"",
+        "}",
+        "if (Test-PathsOverlap $GameDriveRoot $InstallDir) {",
+        "    throw \"InstallDir ('$InstallDir') cannot be the same as or inside the mounted NAS game path ('$GameDrive'). Pick a separate local SSD folder (e.g. C:\\LocalGameData) so local configs and the logon script are not wiped when the NAS thin clone refreshes.\"",
         "}",
         "",
         "if ($InstallTask) {",
-        "    $scriptPath = 'C:\\GameData\\sync-nas-gamedata.ps1'",
-        "    $vbsPath = 'C:\\GameData\\sync-nas-gamedata.vbs'",
-        "    New-Item -ItemType Directory -Force -Path 'C:\\GameData' | Out-Null",
+        "    $scriptPath = Join-Path $InstallDir 'sync-nas-gamedata.ps1'",
+        "    $vbsPath = Join-Path $InstallDir 'sync-nas-gamedata.vbs'",
+        "    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null",
         "    if ($PSCommandPath -and ([IO.Path]::GetFullPath($PSCommandPath) -ne [IO.Path]::GetFullPath($scriptPath))) {",
         "        Copy-Item -LiteralPath $PSCommandPath -Destination $scriptPath -Force",
         "    }",
-        "    $vbsContent = 'CreateObject(\"WScript.Shell\").Run \"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"\"' + $scriptPath + '\"\" -GameDrive \"\"' + $GameDrive + '\"\"\", 0, False'",
+        "    $vbsContent = 'CreateObject(\"WScript.Shell\").Run \"powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"\"' + $scriptPath + '\"\" -GameDrive \"\"' + $GameDrive + '\"\" -InstallDir \"\"' + $InstallDir + '\"\"\", 0, False'",
         "    Set-Content -LiteralPath $vbsPath -Value $vbsContent -Encoding ASCII",
         "    $action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument \"//B //Nologo `\"$vbsPath`\"\"",
         "    $trigger = New-ScheduledTaskTrigger -AtLogOn",
         "    Register-ScheduledTask -TaskName 'NAS-GameData-Bootstrap' -Action $action -Trigger $trigger -Force | Out-Null",
-        "    Write-Host 'Installed silent logon Scheduled Task: NAS-GameData-Bootstrap (wscript.exe)' -ForegroundColor Green",
+        "    Write-Host \"Installed silent logon Scheduled Task: NAS-GameData-Bootstrap (GameDrive=$GameDrive, InstallDir=$InstallDir)\" -ForegroundColor Green",
+        "}",
+        "",
+        "# Wait briefly for iSCSI volume to finish mounting after Windows logon.",
+        "# For NTFS folder mounts (e.g. C:\\NasGames), the empty mountpoint folder already exists",
+        "# before iSCSI connects, so wait until NAS markers (SteamLibrary / hoyo / manifest) appear.",
+        "for ($w = 0; $w -lt $WaitDriveSeconds -and -not (Test-NasVolumeMounted $GameDriveRoot); $w++) {",
+        "    Start-Sleep -Seconds 1",
         "}",
         "",
         "$Fallback = @(",
@@ -1121,6 +1484,8 @@ def generate_windows_client_bootstrap_ps1(
         lines.append(
             "    @{ "
             f"id = {_ps_quote(e['id'])}; "
+            f"kind = {_ps_quote(e['kind'])}; "
+            f"master_rel_path = {_ps_quote(e['master_rel_path'])}; "
             f"windows_target = {_ps_quote(e['windows_target'])}; "
             f"seed_defaults = ${'true' if e.get('seed_defaults') else 'false'} "
             "}"
@@ -1129,9 +1494,52 @@ def generate_windows_client_bootstrap_ps1(
         [
             ")",
             "",
-            "$Items = $Fallback",
-            f"$manifestPath = Join-Path $GameDrive '{MASTER_MANIFEST_NAME}'",
-            "if (Test-Path -LiteralPath $manifestPath) {",
+            "function Parse-ClientLocalPathsFile([string]$Path, [string]$BaseLocalDir) {",
+            "    $out = @()",
+            "    if (-not (Test-Path -LiteralPath $Path)) { return $out }",
+            "    foreach ($rawLine in (Get-Content -LiteralPath $Path -Encoding UTF8)) {",
+            "        $line = [string]$rawLine",
+            "        if (-not $line) { continue }",
+            "        $trimmed = $line.Trim()",
+            "        if (-not $trimmed -or $trimmed.StartsWith('#')) { continue }",
+            "        $cols = @($trimmed.Split('|') | ForEach-Object { $_.Trim() })",
+            "        if ($cols.Count -lt 2) { continue }",
+            "        $kind = $cols[0].ToLowerInvariant()",
+            "        if ($kind -notin @('config', 'shader_cache', 'client_only')) { continue }",
+            "        $rel = ($cols[1] -replace '\\\\', '/').Trim('/')",
+            "        if (-not $rel) { continue }",
+            "        $winTarget = if ($cols.Count -ge 3 -and $cols[2]) { $cols[2] } else { '' }",
+            "        $seedDef = if ($cols.Count -ge 4 -and $cols[3]) { $cols[3].ToLowerInvariant() -in @('true', '1', 'yes') } else { $kind -eq 'config' }",
+            "        $eid = if ($cols.Count -ge 5 -and $cols[4]) { $cols[4] } else { '' }",
+            "        if (-not $eid) {",
+            "            $slug = (($rel.ToLowerInvariant()) -replace '[^a-z0-9]+', '-').Trim('-')",
+            "            if ($slug.Length -gt 48) { $slug = $slug.Substring($slug.Length - 48).Trim('-') }",
+            "            $eid = if ($slug) { $slug } else { 'client-item' }",
+            "        }",
+            "        if (-not $winTarget) { $winTarget = Join-Path $BaseLocalDir $eid }",
+            "        $out += @{",
+            "            id = $eid",
+            "            kind = $kind",
+            "            master_rel_path = $rel",
+            "            windows_target = $winTarget",
+            "            seed_defaults = $seedDef",
+            "        }",
+            "    }",
+            "    return $out",
+            "}",
+            "",
+            "$Items = @()",
+            f"$txtListPath = Join-Path $GameDriveRoot '{MASTER_CLIENT_LOCAL_FILENAME}'",
+            "if (Test-Path -LiteralPath $txtListPath) {",
+            "    try {",
+            "        $Items = @(Parse-ClientLocalPathsFile $txtListPath $InstallDir)",
+            "    } catch {",
+            "        Write-Warning \"Could not parse ${txtListPath}: $_\"",
+            "    }",
+            "}",
+            "",
+            f"$manifestPath = Join-Path $GameDriveRoot '{MASTER_MANIFEST_NAME}'",
+            "if ($Items.Count -eq 0 -and (Test-Path -LiteralPath $manifestPath)) {",
             "    try {",
             "        $parsed = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json",
             "        if ($parsed.redirects) { $Items = @($parsed.redirects) }",
@@ -1139,40 +1547,104 @@ def generate_windows_client_bootstrap_ps1(
             "        Write-Warning \"Could not parse $manifestPath; using embedded redirect list.\"",
             "    }",
             "}",
+            "if ($Items.Count -eq 0) { $Items = $Fallback }",
             "",
+            "$BlockedTop = @('windows', 'program files', 'program files (x86)', 'programdata', '$recycle.bin', 'system volume information', 'boot', 'efi', 'recovery', '.git', '.nas_winlinks', '.nas_winlinks_client', '.nas_defaults')",
             "$AllowedTargets = @{}",
             "foreach ($fb in $Fallback) { $AllowedTargets[$fb.windows_target.ToLowerInvariant()] = $true }",
+            "$InstallDirPrefix = ($InstallDir.TrimEnd('\\') + '\\').ToLowerInvariant()",
+            "$DriveReady = Test-NasVolumeMounted $GameDriveRoot",
             "",
             "foreach ($r in $Items) {",
             "    $entryId = [string]$r.id",
             "    if ($entryId -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$') {",
-            "        Write-Warning \"Skipping invalid redirect id '$entryId' from manifest.\"",
+            "        Write-Warning \"Skipping invalid redirect id '$entryId'.\"",
             "        continue",
             "    }",
             "    $target = ([string]$r.windows_target).Trim().Replace('/', '\\')",
             "    if (-not $target) { continue }",
+            "    if ($InstallDir.ToLowerInvariant() -ne $DefaultInstallDir.ToLowerInvariant() -and $target.ToLowerInvariant().StartsWith('c:\\gamedata\\')) {",
+            "        $target = Join-Path $InstallDir $target.Substring(12)",
+            "    }",
             "    $segments = $target.Substring([Math]::Min(3, $target.Length)).Split('\\')",
             "    $hasBadSeg = $false",
             "    foreach ($seg in $segments) { if ($seg -eq '..' -or $seg -eq '.') { $hasBadSeg = $true; break } }",
-            "    $isAllowed = $AllowedTargets.ContainsKey($target.ToLowerInvariant()) -or ($target -match '^[A-Za-z]:\\\\GameData\\\\[^<>:\"/|?*]+$')",
-            "    if ($hasBadSeg -or -not $isAllowed) {",
-            "        Write-Warning \"Skipping untrusted redirect target '$target' (must be under <Drive>:\\GameData\\...).\"",
+            "    $isAllowed = $AllowedTargets.ContainsKey($target.ToLowerInvariant()) -or ($target -match '^[A-Za-z]:\\\\GameData\\\\[^<>:\"/|?*]+$') -or $target.ToLowerInvariant().StartsWith($InstallDirPrefix)",
+            "    if ($hasBadSeg -or -not $isAllowed -or (Test-PathsOverlap $GameDriveRoot $target)) {",
+            "        Write-Warning \"Skipping untrusted or overlapping redirect target '$target' (must be on local SSD under $InstallDir, outside $GameDrive).\"",
             "        continue",
             "    }",
+            "",
+            "    $relPath = ([string]$r.master_rel_path).Trim().Replace('\\', '/').Trim('/')",
+            "    $relOk = $false",
+            "    if ($relPath -and ($relPath -notmatch '[:<>\"|?*]') -and ($relPath -notmatch '^/')) {",
+            "        $relParts = @($relPath.Split('/') | Where-Object { $_ -and $_ -ne '.' })",
+            "        if ($relParts.Count -gt 0 -and -not ($relParts -contains '..') -and ($BlockedTop -notcontains $relParts[0].ToLowerInvariant())) {",
+            "            $relOk = $true",
+            "            $relWin = ($relParts -join '\\')",
+            "        }",
+            "    }",
+            "",
+            "    if ($DriveReady -and $relOk) {",
+            "        $linkPath = Join-Path $GameDriveRoot $relWin",
+            "        $parentDir = Split-Path -Parent $linkPath",
+            "        if (Test-Path -LiteralPath $linkPath -PathType Leaf) {",
+            "            # Single-file client-local config: keep local copy under $InstallDir (avoid brittle file symlinks).",
+            "            $targetParent = Split-Path -Parent $target",
+            "            if ($targetParent -and -not (Test-Path -LiteralPath $targetParent)) {",
+            "                New-Item -ItemType Directory -Force -Path $targetParent | Out-Null",
+            "            }",
+            "            if (Test-Path -LiteralPath $target -PathType Leaf) {",
+            "                Copy-Item -LiteralPath $target -Destination $linkPath -Force -ErrorAction SilentlyContinue",
+            "                Write-Host \"[FILE]  $target -> $linkPath\" -ForegroundColor Cyan",
+            "            } else {",
+            "                Copy-Item -LiteralPath $linkPath -Destination $target -Force -ErrorAction SilentlyContinue",
+            "                Write-Host \"[SEED]  $linkPath -> $target\" -ForegroundColor Green",
+            "            }",
+            "            continue",
+            "        }",
+            "    }",
+            "",
             "    if (-not (Test-Path -LiteralPath $target)) {",
             "        New-Item -ItemType Directory -Force -Path $target | Out-Null",
             "        Write-Host \"[MKDIR] $target\" -ForegroundColor Cyan",
             "    }",
-            "    if ($r.seed_defaults) {",
-            f"        $defDir = Join-Path (Join-Path $GameDrive '{DEFAULTS_DIR_NAME}') $entryId",
+            "    if ($r.seed_defaults -and $DriveReady) {",
+            f"        $defDir = Join-Path (Join-Path $GameDriveRoot '{DEFAULTS_DIR_NAME}') $entryId",
             "        $hasFiles = Get-ChildItem -LiteralPath $target -Force -ErrorAction SilentlyContinue",
             "        if ((-not $hasFiles) -and (Test-Path -LiteralPath $defDir)) {",
             "            Copy-Item -Path (Join-Path $defDir '*') -Destination $target -Recurse -Force -ErrorAction SilentlyContinue",
             "            Write-Host \"[SEED]  $defDir -> $target\" -ForegroundColor Green",
             "        }",
             "    }",
+            "",
+            "    # Automatically wire NTFS directory junction on this PC's thin clone for any new entry.",
+            "    if ($DriveReady -and $relOk) {",
+            "        $linkPath = Join-Path $GameDriveRoot $relWin",
+            "        $parentDir = Split-Path -Parent $linkPath",
+            "        if (-not (Test-Path -LiteralPath $parentDir)) {",
+            "            continue",
+            "        }",
+            "        if (Test-Path -LiteralPath $linkPath) {",
+            "            $item = Get-Item -LiteralPath $linkPath -Force",
+            "            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {",
+            "                continue",
+            "            }",
+            "            $hasLocal = Get-ChildItem -LiteralPath $target -Force -ErrorAction SilentlyContinue",
+            "            if ($r.seed_defaults -and (-not $hasLocal)) {",
+            "                Copy-Item -Path (Join-Path $linkPath '*') -Destination $target -Recurse -Force -ErrorAction SilentlyContinue",
+            "            }",
+            "            Remove-Item -LiteralPath $linkPath -Recurse -Force",
+            "        }",
+            "        try {",
+            "            New-Item -ItemType Junction -Path $linkPath -Target $target | Out-Null",
+            "            Write-Host \"[LINK]  $linkPath -> $target\" -ForegroundColor Cyan",
+            "        } catch {",
+            "            Write-Warning \"Could not create junction $linkPath -> ${target}: $_\"",
+            "        }",
+            "    }",
             "}",
-            "Write-Host 'C:\\GameData is ready.' -ForegroundColor Green",
+            "Write-Host \"$InstallDir & clone redirects are ready.\" -ForegroundColor Green",
         ]
     )
     return "\n".join(lines) + "\n"

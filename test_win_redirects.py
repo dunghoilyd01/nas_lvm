@@ -279,6 +279,91 @@ class WinLinkSwapperTests(unittest.TestCase):
         self.assertEqual(os.readlink(cfg_link), "C:/GameData/WuWa/Config")
         self.assertFalse((self.mnt / ".nas_winlinks_client").exists())
 
+    def test_client_local_paths_txt_roundtrip_and_master_sync(self) -> None:
+        raw = (
+            "# Custom client-local list\n"
+            "shader_cache | SteamLibrary/steamapps/common/NewRPG/Saved/PSO\n"
+            "config | SteamLibrary/steamapps/common/NewRPG/Saved/Config | C:\\GameData\\NewRPG\\Config | true | newrpg_cfg | ai:qwen3:1.7b\n"
+            "client_only | SteamLibrary/steamapps/common/NewRPG/user.ini\n"
+        )
+        saved = wr.set_client_local_paths_text(raw, self.state)
+        self.assertEqual(len(saved["entries"]), 3)
+        self.assertTrue((self.state / wr.CLIENT_LOCAL_PATHS_FILENAME).is_file())
+        self.assertIn("ai:qwen3:1.7b", saved["text"])
+
+        # Mirror to master volume writes BOTH .nas_redirects.json and .nas_client_local_paths.txt
+        changed = wr.sync_master_manifest(self.mnt, saved["entries"], logger=self.logger)
+        self.assertTrue(changed)
+        self.assertTrue((self.mnt / wr.MASTER_MANIFEST_NAME).is_file())
+        self.assertTrue((self.mnt / wr.MASTER_CLIENT_LOCAL_FILENAME).is_file())
+        self.assertIn("NewRPG/Saved/PSO", (self.mnt / wr.MASTER_CLIENT_LOCAL_FILENAME).read_text(encoding="utf-8"))
+
+        # Windows client script includes .nas_client_local_paths.txt dynamic parser, interactive prompt, and Junction creation
+        win_script = (Path(__file__).resolve().parent / "client" / "setup-windows-client.ps1").read_text(encoding="utf-8")
+        self.assertIn(".nas_client_local_paths.txt", win_script)
+        self.assertIn("Parse-ClientLocalPathsFile", win_script)
+        self.assertIn("New-Item -ItemType Junction", win_script)
+        self.assertIn("Find-MountedNasGameDrive", win_script)
+        self.assertIn("Read-Host", win_script)
+        self.assertIn("$PSBoundParameters.ContainsKey('GameDrive')", win_script)
+        self.assertIn("[string]$InstallDir = ''", win_script)
+        self.assertIn("Test-NasVolumeMounted", win_script)
+        self.assertIn("Win32_Volume", win_script)
+        self.assertIn("Test-PathsOverlap", win_script)
+
+    def test_linux_client_reads_txt_and_redirects_regular_dirs_missing_dirs_and_files(self) -> None:
+        import subprocess
+
+        script = Path(__file__).resolve().parent / "client" / "nas-games-mount"
+        game_saved = self.mnt / "SteamLibrary" / "steamapps" / "common" / "NewRPG" / "Saved"
+        cfg_dir = game_saved / "Config"
+        cfg_dir.mkdir(parents=True)
+        (cfg_dir / "GameUserSettings.ini").write_text("Res=1440p\n", encoding="utf-8")
+        ini_file = self.mnt / "SteamLibrary" / "steamapps" / "common" / "NewRPG" / "user.ini"
+        ini_file.write_text("Vol=80\n", encoding="utf-8")
+        # Note: game_saved / "PSO" intentionally does not exist yet on disk
+
+        txt = (
+            "config | SteamLibrary/steamapps/common/NewRPG/Saved/Config | C:\\GameData\\NewRPG\\Config | true | newrpg_cfg | ai:qwen3:1.7b\n"
+            "shader_cache | SteamLibrary/steamapps/common/NewRPG/Saved/PSO | C:\\GameData\\NewRPG\\PSO | false | newrpg_pso | ai:qwen3:1.7b\n"
+            "client_only | SteamLibrary/steamapps/common/NewRPG/user.ini | C:\\GameData\\NewRPG\\user.ini | true | newrpg_ini | ai:qwen3:1.7b\n"
+        )
+        (self.mnt / wr.MASTER_CLIENT_LOCAL_FILENAME).write_text(txt, encoding="utf-8")
+
+        local_data = self.root / "local-ssd-newrpg"
+        env = dict(os.environ)
+        env["MNT"] = str(self.mnt)
+        env["LOCAL_DATA_ROOT"] = str(local_data)
+        env["OWNER"] = f"{os.getuid()}:{os.getgid()}"
+
+        res_swap = subprocess.run(["sh", str(script), "--swap-only"], env=env, text=True, capture_output=True, check=False)
+        self.assertEqual(res_swap.returncode, 0, msg=res_swap.stderr)
+
+        # 1. Existing regular config dir was seeded to local SSD and symlinked
+        self.assertTrue(cfg_dir.is_symlink())
+        self.assertEqual(os.readlink(cfg_dir), str(local_data / "newrpg_cfg"))
+        self.assertEqual((local_data / "newrpg_cfg" / "GameUserSettings.ini").read_text(encoding="utf-8"), "Res=1440p\n")
+
+        # 2. Missing PSO folder was proactively symlinked to local SSD
+        pso_dir = game_saved / "PSO"
+        self.assertTrue(pso_dir.is_symlink())
+        self.assertEqual(os.readlink(pso_dir), str(local_data / "newrpg_pso"))
+
+        # 3. Single client-local file was seeded & symlinked
+        self.assertTrue(ini_file.is_symlink())
+        self.assertEqual(os.readlink(ini_file), str(local_data / "newrpg_ini" / "user.ini"))
+        self.assertEqual((local_data / "newrpg_ini" / "user.ini").read_text(encoding="utf-8"), "Vol=80\n")
+
+        # Restore cleanly puts back regular dir & file and removes proactively created PSO symlink
+        res_restore = subprocess.run(["sh", str(script), "--restore-only"], env=env, text=True, capture_output=True, check=False)
+        self.assertEqual(res_restore.returncode, 0, msg=res_restore.stderr)
+        self.assertFalse(cfg_dir.is_symlink())
+        self.assertTrue(cfg_dir.is_dir())
+        self.assertFalse(pso_dir.exists() or pso_dir.is_symlink())
+        self.assertFalse(ini_file.is_symlink())
+        self.assertTrue(ini_file.is_file())
+        self.assertFalse((self.mnt / ".nas_winlinks_client").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

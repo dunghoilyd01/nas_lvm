@@ -2335,6 +2335,42 @@
         <article class="card card-full">
           <div class="card-header">
             <div>
+              <h2>Client-Local Paths List (<code>client_local_paths.txt</code>)</h2>
+              <p class="helper-text">
+                Plain-text list of per-client config &amp; shader-cache folders/files (mirrored to
+                <code>/.nas_client_local_paths.txt</code> on <code>lv_game_master</code>). Windows
+                and Linux client scripts automatically fetch this list on every login/boot and
+                redirect listed paths to each PC&rsquo;s local SSD &mdash; keeping client scripts untouched.
+              </p>
+            </div>
+            <div class="btn-row">
+              <span id="ai-client-paths-count" class="pill pill-neutral">0 path(s)</span>
+              <button id="btn-ai-client-paths-save" type="button" class="btn btn-sm btn-primary">
+                Save List
+              </button>
+            </div>
+          </div>
+          <div class="card-body">
+            <div class="form-row">
+              <label for="ai-client-paths-text" class="form-label">
+                Format: <code>kind | master_rel_path | windows_target | seed_defaults | id | source</code>
+                (or shorthand <code>shader_cache | SteamLibrary/steamapps/common/Game/Saved/PSO</code>)
+              </label>
+              <textarea
+                id="ai-client-paths-text"
+                class="form-control code-textarea"
+                rows="8"
+                spellcheck="false"
+                placeholder="shader_cache | SteamLibrary/steamapps/common/MyGame/Saved/PSO"
+              ></textarea>
+            </div>
+            <p id="ai-client-paths-msg" class="validation-msg"></p>
+          </div>
+        </article>
+
+        <article class="card card-full">
+          <div class="card-header">
+            <div>
               <h2>AI Decision Log</h2>
               <p class="helper-text">
                 Audit trail of every AI classification and action in <strong>ADVISORY</strong> and

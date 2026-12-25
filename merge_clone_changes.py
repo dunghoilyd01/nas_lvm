@@ -60,6 +60,7 @@ if str(SCRIPT_DIR) not in sys.path:
 import ai_advisor as aia
 import clone_serving as cs
 import nas_common as nc
+import win_redirects as wr
 
 DEFAULT_STATE_DIR = Path("/var/lib/nas-game-updater")
 DEFAULT_HOLD_SECONDS = 30.0 * 60.0
@@ -2978,6 +2979,20 @@ def _is_binary_consistency_blocker(record: Mapping[str, Any]) -> bool:
     return "executable" in reason
 
 
+def _compiled_client_local_paths(state_dir_path: Path) -> list[tuple[str, str]]:
+    """Return compiled matcher entries for all enabled client-local redirect paths."""
+    try:
+        reg = wr.get_redirects(state_dir_path)
+    except Exception:
+        return []
+    rels = [
+        str(e.get("master_rel_path") or "")
+        for e in (reg.get("entries") or [])
+        if e.get("enabled", True) and e.get("master_rel_path")
+    ]
+    return _compile_whitelist(rels)
+
+
 def _collect_ai_extra_roots(
     clone_root: Path,
     existing_roots: Sequence[str],
@@ -3181,18 +3196,30 @@ def ai_triage_clone(
                                 aia.mark_games_first_play_reviewed(awaiting_scopes, cfg.state_dir_path)
 
                             approved_paths = list(ai_res.get("merge_approved_paths") or [])
-                            if ai_mode == "on" and approved_paths and not cfg.dry_run:
+                            redirects_added = list(ai_res.get("redirects_added") or [])
+                            if ai_mode == "on" and (approved_paths or redirects_added) and not cfg.dry_run:
                                 compiled_whitelist = _compile_whitelist(
                                     get_whitelist(cfg.state_dir_path)["entries"]
                                 )
+                                client_local_compiled = _compiled_client_local_paths(cfg.state_dir_path)
+                                approved_paths = [
+                                    p for p in approved_paths
+                                    if not _matches_compiled_whitelist(p, client_local_compiled)
+                                ]
                                 approved_set = set(approved_paths)
                                 for rec in changed_records:
                                     if rec.get("path") in approved_set and not _is_binary_consistency_blocker(rec):
                                         rec["status"] = "eligible"
                                         rec["reason"] = "AI ON mode approved shared resource"
-                                chosen = _expand_selection(report, approved_paths)
-                                if chosen:
-                                    with MountClass(merge_master_mount, logger, read_only=False) as master_rw_root:
+                                chosen = _expand_selection(report, approved_paths) if approved_paths else []
+                                with MountClass(merge_master_mount, logger, read_only=False) as master_rw_root:
+                                    if redirects_added:
+                                        wr.sync_master_manifest(
+                                            master_rw_root,
+                                            wr.get_redirects(cfg.state_dir_path)["entries"],
+                                            logger=logger,
+                                        )
+                                    if chosen:
                                         merged, failed = _merge_mounted_selection(
                                             clone_root,
                                             master_rw_root,
@@ -3658,7 +3685,24 @@ def auto_merge_clone(
                                 if r.get("path"):
                                     approved_paths.append(str(r["path"]))
 
+                        # Always exclude configured client-local paths (configs/shader caches) from auto-merge
+                        client_local_compiled = _compiled_client_local_paths(cfg.state_dir_path)
+                        if client_local_compiled and approved_paths:
+                            filtered_approved: list[str] = []
+                            for p in approved_paths:
+                                if _matches_compiled_whitelist(p, client_local_compiled):
+                                    continue
+                                filtered_approved.append(p)
+                            if len(filtered_approved) != len(approved_paths):
+                                excluded_local = set(approved_paths) - set(filtered_approved)
+                                for r in changed_records:
+                                    if r.get("path") in excluded_local:
+                                        r["status"] = "skipped"
+                                        r["reason"] = "excluded: client-local config/shader path (client_local_paths.txt)"
+                                approved_paths = filtered_approved
+
                         # AI Mode evaluation (ADVISORY logs only; ON can approve safe assets & exclude shaders/configs)
+                        ai_redirects_added: list[str] = []
                         if ai_active and not report.get("cancelled"):
                             seen_whitelisted = {str(r.get("path") or "") for r in changed_records}
                             ai_eval_inputs: list[dict[str, Any]] = list(changed_records)
@@ -3685,6 +3729,7 @@ def auto_merge_clone(
                                     logger=logger,
                                 )
                                 if ai_mode == "on":
+                                    ai_redirects_added = list(ai_res.get("redirects_added") or [])
                                     if ai_res.get("whitelisted_added"):
                                         compiled_whitelist = _compile_whitelist(
                                             get_whitelist(cfg.state_dir_path)["entries"]
@@ -3726,23 +3771,31 @@ def auto_merge_clone(
                             + (" (scan stopped early)." if report["cancelled"] else ".")
                         )
 
-                        if not report.get("cancelled") and approved_paths:
-                            did_merge = True
+                        if not report.get("cancelled") and (approved_paths or ai_redirects_added):
+                            did_merge = bool(approved_paths)
                             save_report(clone_lv, report, cfg.state_dir_path)
-                            chosen = _expand_selection(report, approved_paths)
-                            logger.log(
-                                f"[AUTO-MERGE] {clone_lv}: merging {len(chosen)} whitelisted change(s)."
-                            )
-                            with MountClass(merge_master_mount, logger, read_only=False) as master_rw_root:
-                                merged, failed = _merge_mounted_selection(
-                                    clone_root,
-                                    master_rw_root,
-                                    chosen,
-                                    logger,
-                                    compiled_whitelist=compiled_whitelist,
-                                    vendor_hashes=vendor_hashes,
-                                    allow_overwrite=True,
+                            chosen = _expand_selection(report, approved_paths) if approved_paths else []
+                            if chosen:
+                                logger.log(
+                                    f"[AUTO-MERGE] {clone_lv}: merging {len(chosen)} whitelisted change(s)."
                                 )
+                            with MountClass(merge_master_mount, logger, read_only=False) as master_rw_root:
+                                if ai_redirects_added:
+                                    wr.sync_master_manifest(
+                                        master_rw_root,
+                                        wr.get_redirects(cfg.state_dir_path)["entries"],
+                                        logger=logger,
+                                    )
+                                if chosen:
+                                    merged, failed = _merge_mounted_selection(
+                                        clone_root,
+                                        master_rw_root,
+                                        chosen,
+                                        logger,
+                                        compiled_whitelist=compiled_whitelist,
+                                        vendor_hashes=vendor_hashes,
+                                        allow_overwrite=True,
+                                    )
                     if master_iscsi.has_detached:
                         master_iscsi.mark_lio_save_needed()
     finally:
