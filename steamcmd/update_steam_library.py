@@ -4332,9 +4332,12 @@ def main(argv: list[str] | None = None) -> int:
     if not args.library_path:
         parser.error("library_path is required (pass as positional argument or set STEAM_LIBRARY_PATH).")
 
-    install_ids = parse_id_csv(args.install_appids)
-    if install_ids is not None:
-        bad_ids = [aid for aid in sorted(install_ids) if not aid.isdigit()]
+    install_ids: set[str] | None = None
+    if args.install_appids is not None:
+        install_ids = parse_id_csv(args.install_appids)
+        if not install_ids:
+            parser.error("--install requires at least one numeric AppID.")
+        bad_ids = [aid for aid in sorted(install_ids) if not aid.isdigit() or int(aid) <= 0]
         if bad_ids:
             parser.error(f"--install AppID(s) must be numeric, got: {', '.join(bad_ids)}")
         if args.appids:

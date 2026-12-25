@@ -600,6 +600,10 @@ def scan_installed_games(
         if not matched:
             continue
 
+        meta_status = str(meta.get("install_status") or "").strip().lower()
+        if meta_status in ("incomplete", "installing"):
+            continue
+
         general = ini_data.get("general") or ini_data.get("") or {}
         local_ver = general.get("game_version") or str(meta.get("game_version") or "")
         if not local_ver:

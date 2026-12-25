@@ -97,7 +97,8 @@ flush_vm_com_log() {
 
   if (( file_size > VM_LOG_OFFSET )); then
     local chunk combined ends_nl=0
-    chunk="$(tail -c +"$((VM_LOG_OFFSET + 1))" "$STATUS_FILE" 2>/dev/null | sanitize_com_stream || true)"
+    chunk="$(tail -c +"$((VM_LOG_OFFSET + 1))" "$STATUS_FILE" 2>/dev/null | sanitize_com_stream || true; printf x)"
+    chunk="${chunk%x}"
     VM_LOG_OFFSET=$file_size
     if [[ -n "$chunk" ]]; then
       combined="${VM_LOG_PARTIAL}${chunk}"

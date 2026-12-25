@@ -222,6 +222,9 @@ def run_streaming_command(
                     break
                 except UnicodeDecodeError:
                     continue
+            else:
+                decoded = raw.decode("utf-8", errors="replace")
+                decoder_tail = b""
             combined = text_tail + decoded.replace("\r\n", "\n").replace("\r", "\n")
             parts = combined.split("\n")
             text_tail = parts.pop()

@@ -434,7 +434,7 @@ class HoyoNasEngine:
             log_cb(f"==> [{entry.name}] Successfully updated to v{main_b.tag}!")
 
             # If a predownload for the NEXT version is already live, download it immediately too
-            if pre_b is not None and pre_b.tag and pre_b.tag != main_b.tag:
+            if pre_b is not None and pre_b.tag and _is_remote_newer(pre_b.tag, main_b.tag):
                 updated_inst = InstalledGame(
                     biz=inst.biz,
                     region=inst.region,
@@ -563,7 +563,7 @@ class HoyoNasEngine:
             staging_dir.rename(game_dir)
             moved_to_old = False
             shutil.rmtree(old_dir, ignore_errors=True)
-        except Exception:
+        except BaseException:
             if moved_to_old and old_dir.exists() and not game_dir.exists():
                 try:
                     old_dir.rename(game_dir)
