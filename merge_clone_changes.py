@@ -2346,19 +2346,31 @@ def _scan_clone_impl(
 
     try:
         _assert_not_maintenance_mounted(cfg, clone_lv)
-        cs.verify_master_quiescent(master_cfg)
         with cs.MasterIscsiQuiesce(master_cfg, logger, rtslib_mod=rtslib_mod) as master_iscsi:
+            cs.verify_master_quiescent(
+                master_cfg,
+                allow_dry_run_lio_open=bool(getattr(master_iscsi, "dry_run_would_detach", False)),
+            )
             with cs.CloneServingQuiesce(
                 cfg.vg,
                 clone_lv,
                 logger,
                 rtslib_mod=rtslib_mod,
+                dry_run=cfg.dry_run,
                 defer_lio_save=master_iscsi.has_detached,
             ) as lease:
                 if lease.skipped_reason is not None:
                     raise CloneChangesError(
                         f"Cannot scan {clone_lv} while it is in use: {lease.skipped_reason}"
                     )
+                if cfg.dry_run:
+                    report["dry_run"] = True
+                    report["roots"] = list(cfg.scan_roots)
+                    logger.log(
+                        f"[DRY-RUN] Would scan {cfg.vg}/{clone_lv} against {cfg.master_lv} "
+                        "(no mounts or state writes performed)."
+                    )
+                    return report
                 for directory in cleanup_dirs:
                     directory.mkdir(parents=True, exist_ok=True)
 
@@ -2922,8 +2934,11 @@ def merge_selection(
     failed: list[dict[str, Any]] = []
     try:
         _assert_not_maintenance_mounted(cfg, clone_lv)
-        cs.verify_master_quiescent(master_cfg)
         with cs.MasterIscsiQuiesce(master_cfg, logger, rtslib_mod=rtslib_mod) as master_iscsi:
+            cs.verify_master_quiescent(
+                master_cfg,
+                allow_dry_run_lio_open=bool(getattr(master_iscsi, "dry_run_would_detach", False)),
+            )
             with cs.CloneServingQuiesce(
                 cfg.vg,
                 clone_lv,
@@ -3126,19 +3141,38 @@ def ai_triage_clone(
                 return scan_cancel_requested(clone_lv, token, cfg.state_dir_path)
 
             _assert_not_maintenance_mounted(cfg, clone_lv)
-            cs.verify_master_quiescent(master_cfg)
             with cs.MasterIscsiQuiesce(master_cfg, logger, rtslib_mod=rtslib_mod) as master_iscsi:
+                cs.verify_master_quiescent(
+                    master_cfg,
+                    allow_dry_run_lio_open=bool(getattr(master_iscsi, "dry_run_would_detach", False)),
+                )
                 with cs.CloneServingQuiesce(
                     cfg.vg,
                     clone_lv,
                     logger,
                     rtslib_mod=rtslib_mod,
+                    dry_run=cfg.dry_run,
                     defer_lio_save=master_iscsi.has_detached,
                 ) as lease:
                     if lease.skipped_reason is not None:
                         raise CloneChangesError(
                             f"Cannot AI-triage {clone_lv} while in use: {lease.skipped_reason}"
                         )
+                    if cfg.dry_run:
+                        logger.log(
+                            f"[DRY-RUN] Would run AI triage on {cfg.vg}/{clone_lv} "
+                            "(no mounts or state writes performed)."
+                        )
+                        return {
+                            "clone": clone_lv,
+                            "mode": ai_mode,
+                            "dry_run": True,
+                            "decisions": [],
+                            "merged": [],
+                            "failed": [],
+                            "skipped": True,
+                            "master_gen_before": int(master_state["master_gen"]),
+                        }
                     for directory in cleanup_dirs:
                         directory.mkdir(parents=True, exist_ok=True)
                     with MountClass(clone_cfg_mount, logger, read_only=True) as clone_root:
@@ -3472,13 +3506,17 @@ def auto_merge_clone(
                 return scan_cancel_requested(clone_lv, token, cfg.state_dir_path)
 
             _assert_not_maintenance_mounted(cfg, clone_lv)
-            cs.verify_master_quiescent(master_cfg)
             with cs.MasterIscsiQuiesce(master_cfg, logger, rtslib_mod=rtslib_mod) as master_iscsi:
+                cs.verify_master_quiescent(
+                    master_cfg,
+                    allow_dry_run_lio_open=bool(getattr(master_iscsi, "dry_run_would_detach", False)),
+                )
                 with cs.CloneServingQuiesce(
                     cfg.vg,
                     clone_lv,
                     logger,
                     rtslib_mod=rtslib_mod,
+                    dry_run=cfg.dry_run,
                     defer_lio_save=master_iscsi.has_detached,
                 ) as lease:
                     if lease.skipped_reason is not None:
@@ -3595,6 +3633,13 @@ def auto_merge_clone(
                                             incomplete_markers=(incomplete_markers if incomplete_guard else None),
                                             explicit_roots=ai_extra_roots,
                                         )
+                                        if ai_tmp_report.get("cancelled"):
+                                            report["cancelled"] = True
+                                            report["cancel_requested_at"] = (
+                                                ai_tmp_report.get("cancel_requested_at") or _now()
+                                            )
+                                        if ai_tmp_report.get("truncated"):
+                                            report["truncated"] = True
                         else:
                             report["roots"] = []
 
@@ -3743,15 +3788,101 @@ def auto_merge_clone(
                                                 r["reason"] = "excluded by AI ON mode (shader cache / config / junk)"
                                     ai_merge_set = set(ai_res.get("merge_approved_paths") or [])
                                     if ai_merge_set:
+                                        # Re-check deterministic guards (client-local paths,
+                                        # first-winner generation, incomplete downloads, and
+                                        # scope-level binary blockers) before admitting AI ON paths.
+                                        client_local_compiled = _compiled_client_local_paths(cfg.state_dir_path)
+                                        extra_by_scope: dict[str, list[dict[str, Any]]] = {}
+                                        for er in ai_extra_records:
+                                            esc = str(er.get("scope") or resolve_game_scope(str(er.get("path") or ""))[1])
+                                            extra_by_scope.setdefault(esc, []).append(er)
+
+                                        blocked_ai_scopes: set[str] = set()
+                                        for esc, erecs in extra_by_scope.items():
+                                            sample_p = str(erecs[0].get("path") or "")
+                                            gsc = str(erecs[0].get("game_scope") or resolve_game_scope(sample_p)[0])
+                                            if first_winner_enabled:
+                                                eff_gen, eff_by = scope_effective_gen(master_state, esc, sample_p)
+                                                if clone_base_gen is not None and eff_gen > clone_base_gen:
+                                                    blocked_ai_scopes.add(esc)
+                                                    _record_skipped_scope(
+                                                        esc,
+                                                        f"already updated on master by {eff_by or 'earlier update'} "
+                                                        f"(gen {eff_gen} > clone base gen {clone_base_gen})",
+                                                        winner=eff_by,
+                                                        master_gen=eff_gen,
+                                                        clone_base_gen=clone_base_gen,
+                                                    )
+                                                    continue
+                                                if clone_base_gen is None and eff_gen > 0:
+                                                    sc_meta = (master_state.get("scopes") or {}).get(esc) or {}
+                                                    last_ts = sc_meta.get("last_updated_at")
+                                                    if isinstance(last_ts, (int, float)) and all(
+                                                        (int(r.get("mtime_ns") or 0) / 1e9) < float(last_ts)
+                                                        for r in erecs
+                                                    ):
+                                                        blocked_ai_scopes.add(esc)
+                                                        _record_skipped_scope(
+                                                            esc,
+                                                            f"older than master update by {eff_by or 'earlier update'}",
+                                                            winner=eff_by,
+                                                            master_gen=eff_gen,
+                                                        )
+                                                        continue
+                                            if incomplete_guard and gsc in incomplete_markers:
+                                                blocked_ai_scopes.add(esc)
+                                                detail = "; ".join(incomplete_markers[gsc][:3])
+                                                _record_skipped_scope(
+                                                    esc,
+                                                    f"incomplete download detected ({detail})",
+                                                    incomplete=True,
+                                                )
+                                                continue
+                                            if binary_guard and any(_is_binary_consistency_blocker(r) for r in erecs):
+                                                blocked_ai_scopes.add(esc)
+                                                sample_bin = str(
+                                                    next(r.get("path") for r in erecs if _is_binary_consistency_blocker(r))
+                                                )
+                                                _record_skipped_scope(
+                                                    esc,
+                                                    f"binary update detected ({sample_bin}) alongside data changes; "
+                                                    "run server updater or review manually",
+                                                    binary_update=True,
+                                                )
+
                                         approved_set = set(approved_paths)
                                         for r in changed_records:
                                             rp = str(r.get("path") or "")
-                                            if rp in ai_merge_set and not _is_binary_consistency_blocker(r):
-                                                r["status"] = "eligible"
-                                                r["reason"] = "approved by AI ON mode (shared resource)"
-                                                if rp not in approved_set:
-                                                    approved_paths.append(rp)
-                                                    approved_set.add(rp)
+                                            if rp not in ai_merge_set or _is_binary_consistency_blocker(r):
+                                                continue
+                                            r_scope = str(r.get("scope") or resolve_game_scope(rp)[1])
+                                            if r_scope in blocked_ai_scopes or r_scope in skipped_scope_keys:
+                                                r["status"] = "skipped"
+                                                r["reason"] = f"deferred by deterministic guard ({r_scope})"
+                                                continue
+                                            if client_local_compiled and _matches_compiled_whitelist(rp, client_local_compiled):
+                                                r["status"] = "skipped"
+                                                r["reason"] = "excluded: client-local config/shader path (client_local_paths.txt)"
+                                                continue
+                                            r["status"] = "eligible"
+                                            r["reason"] = "approved by AI ON mode (shared resource)"
+                                            if rp not in approved_set:
+                                                approved_paths.append(rp)
+                                                approved_set.add(rp)
+                                    elif ai_redirects_added and approved_paths:
+                                        client_local_compiled = _compiled_client_local_paths(cfg.state_dir_path)
+                                        if client_local_compiled:
+                                            filtered_after_ai = [
+                                                p for p in approved_paths
+                                                if not _matches_compiled_whitelist(p, client_local_compiled)
+                                            ]
+                                            if len(filtered_after_ai) != len(approved_paths):
+                                                excl_after = set(approved_paths) - set(filtered_after_ai)
+                                                for r in changed_records:
+                                                    if r.get("path") in excl_after:
+                                                        r["status"] = "skipped"
+                                                        r["reason"] = "excluded: client-local config/shader path (client_local_paths.txt)"
+                                                approved_paths = filtered_after_ai
                             if ai_awaiting_scopes:
                                 aia.mark_games_first_play_reviewed(ai_awaiting_scopes, cfg.state_dir_path)
 

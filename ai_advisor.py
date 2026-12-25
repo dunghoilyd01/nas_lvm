@@ -1926,6 +1926,11 @@ def approve_decision_by_id(
     match = next((d for d in all_items if str(d.get("id")) == str(decision_id)), None)
     if match is None:
         raise AiAdvisorError(f"AI decision {decision_id!r} not found.")
+    if str(match.get("action") or "") == "merge_once":
+        raise AiAdvisorError(
+            "One-time merge decisions ('merge_once') cannot be applied from config-only approval; "
+            "merge the files directly in the Clone Changes tab."
+        )
     ok, summary = apply_decision_to_configs(match, root)
     if not ok:
         raise AiAdvisorError(summary)
@@ -2321,20 +2326,32 @@ def detect_new_games_on_mount(
 
 
 def _target_folder_for_path(rel_path: str) -> str:
-    """Collapse a file path into its meaningful parent folder (capped at game + 3 levels)."""
+    """
+    Collapse a file path into its meaningful parent folder (capped at game + 3 levels),
+    NEVER collapsing into a library container or a game's root install directory.
+    """
     p = PurePosixPath(rel_path)
     parts = [c for c in p.parent.parts if c not in ("", ".")]
     if not parts:
         return rel_path
     folded = [c.casefold() for c in parts]
-    # Keep up to 3 levels inside the game directory so folders stay clean & reusable
-    if len(folded) >= 4 and folded[0] == "steamlibrary" and folded[1] == "steamapps" and folded[2] == "common":
-        depth_cap = 7  # SteamLibrary/steamapps/common/<Game>/a/b/c
-    elif len(folded) >= 2 and folded[0] == "hoyo":
-        depth_cap = 5  # hoyo/<Game>/a/b/c
-    else:
-        depth_cap = 4
-    return "/".join(parts[:depth_cap])
+    # Never collapse a file sitting directly in a library container or game install root
+    # into that whole container / game root folder.
+    if folded[0] == "steamlibrary":
+        if len(folded) <= 2:
+            return rel_path
+        if folded[1] == "steamapps" and len(folded) >= 3 and folded[2] == "common":
+            if len(folded) <= 4:
+                return rel_path
+            return "/".join(parts[:7])  # SteamLibrary/steamapps/common/<Game>/a/b/c
+        return "/".join(parts[:4])
+    if folded[0] == "hoyo":
+        if len(folded) <= 2:
+            return rel_path
+        return "/".join(parts[:5])  # hoyo/<Game>/a/b/c
+    if len(folded) <= 1:
+        return rel_path
+    return "/".join(parts[:4])
 
 
 def _game_name_from_scope(game_scope: str, known_games: Mapping[str, Mapping[str, Any]]) -> tuple[str, str]:

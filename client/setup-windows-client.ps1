@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
   NAS Game Client — Dynamic Local C:\GameData Redirect & Junction Sync (Windows)
   Runs automatically on every logon once installed with -InstallTask.
@@ -254,6 +254,10 @@ foreach ($r in $Items) {
         $parentDir = Split-Path -Parent $linkPath
         if (Test-Path -LiteralPath $linkPath -PathType Leaf) {
             # Single-file client-local config: keep local copy under $InstallDir (avoid brittle file symlinks).
+            if (Test-Path -LiteralPath $target -PathType Container) {
+                Write-Warning "Skipping single-file redirect '$relPath': local target '$target' is an existing directory."
+                continue
+            }
             $targetParent = Split-Path -Parent $target
             if ($targetParent -and -not (Test-Path -LiteralPath $targetParent)) {
                 New-Item -ItemType Directory -Force -Path $targetParent | Out-Null
@@ -269,6 +273,9 @@ foreach ($r in $Items) {
         }
     }
 
+    if (-not $DriveReady) {
+        continue
+    }
     if (-not (Test-Path -LiteralPath $target)) {
         New-Item -ItemType Directory -Force -Path $target | Out-Null
         Write-Host "[MKDIR] $target" -ForegroundColor Cyan

@@ -321,6 +321,23 @@ def normalize_master_rel_path(raw: str) -> str:
         raise WinRedirectError("master_rel_path has no components")
     if parts[0].casefold() in _BLOCKED_TOP_LEVEL:
         raise WinRedirectError(f"system/reserved path {parts[0]!r} cannot be redirected")
+    folded = [p.casefold() for p in parts]
+    if len(folded) == 1:
+        raise WinRedirectError(
+            f"cannot redirect top-level directory {parts[0]!r}; specify a subfolder or file inside a game"
+        )
+    if folded[0] == "steamlibrary":
+        if len(folded) == 2 and folded[1] == "steamapps":
+            raise WinRedirectError("cannot redirect Steam library root 'SteamLibrary/steamapps'")
+        if len(folded) >= 3 and folded[1] == "steamapps" and folded[2] == "common":
+            if len(folded) <= 4:
+                raise WinRedirectError(
+                    f"cannot redirect Steam game install root {'/'.join(parts)!r}; specify a subfolder or file inside the game"
+                )
+    elif folded[0] == "hoyo" and len(folded) <= 2:
+        raise WinRedirectError(
+            f"cannot redirect HoYo game install root {'/'.join(parts)!r}; specify a subfolder or file inside the game"
+        )
     return "/".join(parts)
 
 
@@ -1207,7 +1224,10 @@ def generate_windows_master_setup_ps1(
     `C:\\GameData\\...`.
     """
     drv = drive_letter.strip().rstrip("\\").rstrip(":") + ":"
-    enabled = [e for e in entries if e.get("enabled", True)]
+    enabled = [
+        e for e in entries
+        if e.get("enabled", True) and str(e.get("kind") or "").strip().lower() != "client_only"
+    ]
     lines = [
         "#Requires -Version 5.1",
         "<#",
@@ -1254,6 +1274,10 @@ def generate_windows_master_setup_ps1(
             "        continue",
             "    }",
             "    if (Test-Path -LiteralPath $linkPath) {",
+            "        if (Test-Path -LiteralPath $linkPath -PathType Leaf) {",
+            "            Write-Warning \"[SKIP] Regular file (not a directory); client script handles single-file redirects: $linkPath\"",
+            "            continue",
+            "        }",
             "        $item = Get-Item -LiteralPath $linkPath -Force",
             "        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {",
             "            Write-Host \"[OK]   Already a Windows link: $linkPath\" -ForegroundColor Green",
@@ -1323,7 +1347,10 @@ def generate_windows_client_bootstrap_ps1(
          caches and config folders work with zero script edits!).
     """
     drv = drive_letter.strip().rstrip("\\").rstrip(":") + ":"
-    enabled = [e for e in entries if e.get("enabled", True)]
+    enabled = [
+        e for e in entries
+        if e.get("enabled", True) and str(e.get("kind") or "").strip().lower() != "client_only"
+    ]
     lines = [
         "#Requires -Version 5.1",
         "<#",
@@ -1590,6 +1617,10 @@ def generate_windows_client_bootstrap_ps1(
             "        $parentDir = Split-Path -Parent $linkPath",
             "        if (Test-Path -LiteralPath $linkPath -PathType Leaf) {",
             "            # Single-file client-local config: keep local copy under $InstallDir (avoid brittle file symlinks).",
+            "            if (Test-Path -LiteralPath $target -PathType Container) {",
+            "                Write-Warning \"Skipping single-file redirect '$relPath': local target '$target' is an existing directory.\"",
+            "                continue",
+            "            }",
             "            $targetParent = Split-Path -Parent $target",
             "            if ($targetParent -and -not (Test-Path -LiteralPath $targetParent)) {",
             "                New-Item -ItemType Directory -Force -Path $targetParent | Out-Null",
@@ -1605,6 +1636,9 @@ def generate_windows_client_bootstrap_ps1(
             "        }",
             "    }",
             "",
+            "    if (-not $DriveReady) {",
+            "        continue",
+            "    }",
             "    if (-not (Test-Path -LiteralPath $target)) {",
             "        New-Item -ItemType Directory -Force -Path $target | Out-Null",
             "        Write-Host \"[MKDIR] $target\" -ForegroundColor Cyan",

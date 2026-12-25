@@ -33,6 +33,10 @@ foreach ($r in $Redirects) {
         continue
     }
     if (Test-Path -LiteralPath $linkPath) {
+        if (Test-Path -LiteralPath $linkPath -PathType Leaf) {
+            Write-Warning "[SKIP] Regular file (not a directory); client script handles single-file redirects: $linkPath"
+            continue
+        }
         $item = Get-Item -LiteralPath $linkPath -Force
         if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
             Write-Host "[OK]   Already a Windows link: $linkPath" -ForegroundColor Green
