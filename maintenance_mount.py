@@ -33,8 +33,10 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import shutil
+import signal
 import sys
 import time
 from typing import Any
@@ -64,6 +66,21 @@ class MaintenanceMountError(RuntimeError):
 
 class MaintenanceMountBusy(MaintenanceMountError):
     """Raised when the shared updater lock is already held."""
+
+
+class MaintenanceUnmountBusy(MaintenanceMountError):
+    """Raised when unmounting a maintenance volume fails and force unmount may resolve it."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        mount_dir: str | Path | None = None,
+        busy_processes: list[dict[str, Any]] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.mount_dir = str(mount_dir) if mount_dir is not None else None
+        self.busy_processes = list(busy_processes or [])
 
 
 def default_state_dir() -> Path:
@@ -657,6 +674,317 @@ def _mount_ntfs(cfg: MaintenanceConfig, device: str, mount_dir: Path, logger: An
         )
 
 
+def _read_proc_stat(pid: int) -> tuple[str, int] | None:
+    """Return `(state, ppid)` from `/proc/<pid>/stat`, or None if unavailable."""
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    rparen = raw.rfind(")")
+    if rparen < 0:
+        return None
+    fields = raw[rparen + 1 :].split()
+    if len(fields) < 2:
+        return None
+    try:
+        return fields[0], int(fields[1])
+    except ValueError:
+        return None
+
+
+def _protected_pids() -> set[int]:
+    """Return PIDs that force-unmount must never signal (PID 1/2, self, ancestors)."""
+    protected: set[int] = {0, 1, 2}
+    pid = os.getpid()
+    seen: set[int] = set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        protected.add(pid)
+        stat_info = _read_proc_stat(pid)
+        if stat_info is not None:
+            ppid = stat_info[1]
+        elif pid == os.getpid():
+            ppid = os.getppid()
+        else:
+            break
+        if ppid <= 1:
+            break
+        pid = ppid
+    return protected
+
+
+def _is_kernel_thread(pid: int) -> bool:
+    if pid <= 2:
+        return True
+    stat_info = _read_proc_stat(pid)
+    if stat_info is None:
+        return False
+    _state, ppid = stat_info
+    if ppid != 2:
+        return False
+    try:
+        cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+    return len(cmdline) == 0
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    stat_info = _read_proc_stat(pid)
+    if stat_info is not None and stat_info[0] in ("Z", "X", "x"):
+        return False
+    return True
+
+
+def _describe_pid(pid: int) -> dict[str, Any] | None:
+    proc_dir = Path(f"/proc/{pid}")
+    comm = ""
+    cmdline = ""
+    user = ""
+    has_proc = False
+    try:
+        comm = (proc_dir / "comm").read_text(encoding="utf-8", errors="replace").strip()
+        has_proc = True
+    except OSError:
+        pass
+    try:
+        raw_cmd = (proc_dir / "cmdline").read_bytes()
+        if raw_cmd:
+            cmdline = " ".join(
+                part.decode("utf-8", errors="replace")
+                for part in raw_cmd.split(b"\x00")
+                if part
+            ).strip()
+            if len(cmdline) > 160:
+                cmdline = cmdline[:157] + "..."
+        has_proc = True
+    except OSError:
+        pass
+    try:
+        for line in (proc_dir / "status").read_text(
+            encoding="utf-8", errors="replace"
+        ).splitlines():
+            if line.startswith("Uid:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    uid = int(parts[1])
+                    try:
+                        user = pwd.getpwuid(uid).pw_name
+                    except KeyError:
+                        user = str(uid)
+                break
+        has_proc = True
+    except (OSError, ValueError):
+        pass
+    if not has_proc and not _pid_is_alive(pid):
+        return None
+    return {
+        "pid": int(pid),
+        "comm": comm or "unknown",
+        "cmdline": cmdline,
+        "user": user,
+    }
+
+
+def _scan_proc_for_mount(mount_dir: Path, protected: set[int]) -> set[int]:
+    """Pure-Python `/proc` fallback when neither `fuser` nor `lsof` is installed."""
+    pids: set[int] = set()
+    try:
+        mount_stat = os.stat(mount_dir)
+        root_stat = os.stat("/")
+    except OSError:
+        return pids
+    if mount_stat.st_dev == root_stat.st_dev:
+        return pids
+    mount_dev = mount_stat.st_dev
+    mount_prefix = str(mount_dir.resolve()).rstrip("/")
+
+    proc_root = Path("/proc")
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return pids
+
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid in protected or pid <= 1:
+            continue
+        matched = False
+        for link_name in ("cwd", "root"):
+            link_path = entry / link_name
+            try:
+                if os.stat(link_path).st_dev == mount_dev:
+                    matched = True
+                    break
+            except OSError:
+                try:
+                    target = os.readlink(link_path)
+                    if target == mount_prefix or target.startswith(mount_prefix + "/"):
+                        matched = True
+                        break
+                except OSError:
+                    pass
+        if not matched:
+            fd_dir = entry / "fd"
+            try:
+                for fd_entry in fd_dir.iterdir():
+                    try:
+                        if os.stat(fd_entry).st_dev == mount_dev:
+                            matched = True
+                            break
+                    except OSError:
+                        try:
+                            target = os.readlink(fd_entry)
+                            if target == mount_prefix or target.startswith(mount_prefix + "/"):
+                                matched = True
+                                break
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+        if matched:
+            pids.add(pid)
+    return pids
+
+
+def _find_mount_busy_processes(
+    mount_dir: Path,
+    *,
+    device: str | None = None,
+) -> list[dict[str, Any]]:
+    """Return processes holding `mount_dir` (when mounted) or `device` open."""
+    protected = _protected_pids()
+    candidate_pids: set[int] = set()
+
+    mount_str = str(mount_dir)
+    mount_active = bool(mount_str and mount_str != "/" and nc.is_mountpoint(mount_dir))
+    dev_str = str(device) if device else ""
+    dev_exists = bool(dev_str.startswith("/dev/") and Path(dev_str).exists())
+
+    has_fuser = bool(shutil.which("fuser"))
+    has_lsof = bool(shutil.which("lsof"))
+
+    if mount_active:
+        if has_fuser:
+            res = nc.run_capture(["fuser", "-M", "-m", mount_str], timeout=15)
+            for token in re.findall(r"\b(\d+)\b", res.stdout or ""):
+                candidate_pids.add(int(token))
+        if has_lsof:
+            res = nc.run_capture(
+                ["lsof", "-n", "-P", "-t", "+f", "--", mount_str], timeout=15
+            )
+            for line in (res.stdout or "").splitlines():
+                stripped = line.strip()
+                if stripped.isdigit():
+                    candidate_pids.add(int(stripped))
+        if not has_fuser and not has_lsof:
+            candidate_pids.update(_scan_proc_for_mount(mount_dir, protected))
+
+    if dev_exists:
+        if has_fuser:
+            res = nc.run_capture(["fuser", dev_str], timeout=15)
+            for token in re.findall(r"\b(\d+)\b", res.stdout or ""):
+                candidate_pids.add(int(token))
+        if has_lsof:
+            res = nc.run_capture(["lsof", "-n", "-P", "-t", "--", dev_str], timeout=15)
+            for line in (res.stdout or "").splitlines():
+                stripped = line.strip()
+                if stripped.isdigit():
+                    candidate_pids.add(int(stripped))
+
+    processes: list[dict[str, Any]] = []
+    for pid in sorted(candidate_pids):
+        if pid <= 1 or pid in protected or _is_kernel_thread(pid):
+            continue
+        desc = _describe_pid(pid)
+        if desc is not None:
+            processes.append(desc)
+    return processes
+
+
+def _wait_pids_exit(pids: list[int], timeout: float) -> list[int]:
+    """Wait up to `timeout` seconds for `pids` to exit; return remaining alive PIDs."""
+    remaining = [pid for pid in pids if _pid_is_alive(pid)]
+    if not remaining or timeout <= 0:
+        return remaining
+    deadline = time.monotonic() + timeout
+    while remaining and time.monotonic() < deadline:
+        time.sleep(min(0.2, max(0.01, deadline - time.monotonic())))
+        remaining = [pid for pid in remaining if _pid_is_alive(pid)]
+    return remaining
+
+
+def _kill_mount_busy_processes(
+    mount_dir: Path,
+    logger: Any,
+    *,
+    device: str | None = None,
+    sigterm_wait: float = 2.0,
+    sigkill_wait: float = 2.0,
+) -> list[dict[str, Any]]:
+    """Terminate processes holding `mount_dir`/`device` busy (SIGTERM then SIGKILL)."""
+    procs = _find_mount_busy_processes(mount_dir, device=device)
+    if not procs:
+        return []
+
+    killed: dict[int, dict[str, Any]] = {}
+    term_pids: list[int] = []
+    summary = ", ".join(f"{p['pid']} ({p.get('comm') or 'unknown'})" for p in procs)
+    logger.log(
+        f"[MAINT] Force unmount: sending SIGTERM to busy process(es) on {mount_dir}: {summary}"
+    )
+    for proc in procs:
+        pid = int(proc["pid"])
+        try:
+            os.kill(pid, signal.SIGTERM)
+            killed[pid] = proc
+            term_pids.append(pid)
+        except ProcessLookupError:
+            continue
+        except PermissionError as exc:
+            logger.log(f"[MAINT] Could not SIGTERM PID {pid}: {exc}")
+
+    survivors = set(_wait_pids_exit(term_pids, sigterm_wait))
+    still_busy = _find_mount_busy_processes(mount_dir, device=device)
+    for proc in still_busy:
+        pid = int(proc["pid"])
+        survivors.add(pid)
+        killed.setdefault(pid, proc)
+
+    if survivors:
+        kill_pids = sorted(survivors)
+        kill_summary = ", ".join(
+            f"{pid} ({(killed.get(pid) or {}).get('comm') or 'unknown'})"
+            for pid in kill_pids
+        )
+        logger.log(
+            f"[MAINT] Force unmount: sending SIGKILL to remaining busy process(es) "
+            f"on {mount_dir}: {kill_summary}"
+        )
+        sent_kill: list[int] = []
+        for pid in kill_pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+                sent_kill.append(pid)
+            except ProcessLookupError:
+                continue
+            except PermissionError as exc:
+                logger.log(f"[MAINT] Could not SIGKILL PID {pid}: {exc}")
+        _wait_pids_exit(sent_kill, sigkill_wait)
+
+    return [killed[pid] for pid in sorted(killed)]
+
+
 def _umount(
     cfg: MaintenanceConfig,
     mount_dir: Path,
@@ -664,9 +992,21 @@ def _umount(
     logger: Any,
     *,
     device: str | None = None,
-) -> None:
+    force: bool = False,
+) -> list[dict[str, Any]]:
+    killed_by_pid: dict[int, dict[str, Any]] = {}
+
+    def _record(procs: list[dict[str, Any]]) -> None:
+        for proc in procs:
+            pid = int(proc["pid"])
+            killed_by_pid.setdefault(pid, proc)
+
     if not nc.is_mountpoint(mount_dir):
-        return
+        return []
+
+    if force:
+        _record(_kill_mount_busy_processes(mount_dir, logger, device=device))
+
     if not read_only:
         uag = _import_update_all_games()
         if shutil.which("fstrim") and uag.block_device_supports_discard(device):
@@ -686,14 +1026,35 @@ def _umount(
     for attempt in range(1, 4):
         res = nc.run_capture(["umount", str(mount_dir)], timeout=60)
         if res.returncode == 0 or not nc.is_mountpoint(mount_dir):
-            logger.log(f"[MAINT] Unmounted {mount_dir} cleanly.")
-            return
+            if killed_by_pid:
+                logger.log(
+                    f"[MAINT] Force-unmounted {mount_dir} after terminating "
+                    f"{len(killed_by_pid)} busy process(es)."
+                )
+            else:
+                logger.log(f"[MAINT] Unmounted {mount_dir} cleanly.")
+            return [killed_by_pid[pid] for pid in sorted(killed_by_pid)]
         last_err = (res.stderr or res.stdout).strip()
-        logger.log(
-            f"[MAINT] umount attempt {attempt}/3 busy ({last_err}); retrying..."
-        )
-        time.sleep(2)
-    raise MaintenanceMountError(f"umount {mount_dir} failed: {last_err}")
+        if force:
+            _record(_kill_mount_busy_processes(mount_dir, logger, device=device))
+            logger.log(
+                f"[MAINT] Force umount attempt {attempt}/3 busy ({last_err}); retrying..."
+            )
+            if attempt < 3:
+                time.sleep(1)
+        else:
+            logger.log(
+                f"[MAINT] umount attempt {attempt}/3 busy ({last_err}); retrying..."
+            )
+            if attempt < 3:
+                time.sleep(2)
+
+    busy_procs = _find_mount_busy_processes(mount_dir, device=device)
+    raise MaintenanceUnmountBusy(
+        f"umount {mount_dir} failed: {last_err}",
+        mount_dir=mount_dir,
+        busy_processes=busy_procs,
+    )
 
 
 def _summary(target: str, cfg: MaintenanceConfig, state: dict[str, Any] | None) -> dict[str, Any]:
@@ -975,7 +1336,8 @@ def _teardown_state(
     logger: Any,
     *,
     restore_exports: bool = True,
-) -> None:
+    force: bool = False,
+) -> list[dict[str, Any]]:
     """Unmount/detach/restore everything described by `state`, then delete it."""
     lv = str(state.get("lv") or "")
     if not lv:
@@ -983,6 +1345,17 @@ def _teardown_state(
     mount_dir = Path(str(state.get("mount_dir") or target_mount_dir(target, cfg)))
     read_only = bool(state.get("read_only", cfg.read_only))
     mapped_dev = str(state.get("device") or "") or None
+    killed_by_pid: dict[int, dict[str, Any]] = {}
+
+    def _record_killed(procs: Any) -> None:
+        if not isinstance(procs, list):
+            return
+        for proc in procs:
+            if isinstance(proc, dict) and "pid" in proc:
+                killed_by_pid.setdefault(int(proc["pid"]), proc)
+
+    if force and nc.is_mountpoint(mount_dir):
+        _record_killed(_kill_mount_busy_processes(mount_dir, logger, device=mapped_dev))
 
     if not read_only and str(state.get("kind") or "") == MASTER_TARGET and nc.is_mountpoint(mount_dir):
         try:
@@ -995,17 +1368,52 @@ def _teardown_state(
                 track_host_sentinel=True,
             )
         except Exception as exc:
-            raise MaintenanceMountError(
-                f"Failed to restore Windows junctions before unmounting {cfg.vg}/{lv}: {exc}"
-            ) from exc
+            msg = f"Failed to restore Windows junctions before unmounting {cfg.vg}/{lv}: {exc}"
+            if not force:
+                busy = _find_mount_busy_processes(mount_dir, device=mapped_dev)
+                raise MaintenanceUnmountBusy(
+                    msg, mount_dir=mount_dir, busy_processes=busy
+                ) from exc
+            raise MaintenanceMountError(msg) from exc
         if isinstance(restore_res, dict) and restore_res.get("errors"):
             joined_errs = "; ".join(str(e) for e in restore_res["errors"][:5])
-            raise MaintenanceMountError(
-                f"Failed to restore Windows junctions before unmounting {cfg.vg}/{lv}: {joined_errs}"
+            msg = (
+                f"Failed to restore Windows junctions before unmounting "
+                f"{cfg.vg}/{lv}: {joined_errs}"
             )
+            if not force:
+                busy = _find_mount_busy_processes(mount_dir, device=mapped_dev)
+                raise MaintenanceUnmountBusy(
+                    msg, mount_dir=mount_dir, busy_processes=busy
+                )
+            raise MaintenanceMountError(msg)
 
-    _umount(cfg, mount_dir, read_only, logger, device=mapped_dev)
-    _detach_mapped_device(cfg, f"/dev/{cfg.vg}/{lv}", state, logger)
+    if force:
+        umount_killed = _umount(
+            cfg, mount_dir, read_only, logger, device=mapped_dev, force=True
+        )
+    else:
+        umount_killed = _umount(cfg, mount_dir, read_only, logger, device=mapped_dev)
+    _record_killed(umount_killed)
+
+    try:
+        _detach_mapped_device(cfg, f"/dev/{cfg.vg}/{lv}", state, logger)
+    except MaintenanceMountError as exc:
+        if force:
+            _record_killed(
+                _kill_mount_busy_processes(
+                    mount_dir, logger, device=mapped_dev or f"/dev/{cfg.vg}/{lv}"
+                )
+            )
+            time.sleep(0.5)
+            _detach_mapped_device(cfg, f"/dev/{cfg.vg}/{lv}", state, logger)
+        else:
+            busy = _find_mount_busy_processes(
+                mount_dir, device=mapped_dev or f"/dev/{cfg.vg}/{lv}"
+            )
+            raise MaintenanceUnmountBusy(
+                str(exc), mount_dir=mount_dir, busy_processes=busy
+            ) from exc
 
     # Wait for the partition maps/LIO closure to release the LV before re-export.
     for _ in range(12):
@@ -1031,6 +1439,7 @@ def _teardown_state(
     _state_path(target, cfg).unlink(missing_ok=True)
     suffix = " without restoring exports" if not restore_exports else ""
     logger.log(f"[MAINT] Maintenance mount for {cfg.vg}/{lv} is fully released{suffix}.")
+    return [killed_by_pid[pid] for pid in sorted(killed_by_pid)]
 
 
 def unmount_target(
@@ -1039,6 +1448,7 @@ def unmount_target(
     logger: Any,
     *,
     restore_exports: bool = True,
+    force: bool = False,
 ) -> dict[str, Any]:
     lv, _kind = _select_target_lv(target, cfg)
     lock = nc.ExclusiveLock(cfg.lock_file)
@@ -1063,25 +1473,44 @@ def unmount_target(
             }
 
         if cfg.dry_run:
+            verb = "force-unmount" if force else "unmount"
             return {
                 "changed": False,
                 "dry_run": True,
+                "forced": bool(force),
                 **_summary(target, cfg, state),
                 "message": (
-                    f"[DRY-RUN] Would unmount {cfg.vg}/{lv}"
+                    f"[DRY-RUN] Would {verb} {cfg.vg}/{lv}"
                     + (" and restore exports." if restore_exports else " without restoring exports.")
                 ),
             }
 
-        _teardown_state(target, cfg, state, logger, restore_exports=restore_exports)
-        return {
-            "changed": True,
-            **_summary(target, cfg, None),
-            "message": (
+        killed = _teardown_state(
+            target, cfg, state, logger, restore_exports=restore_exports, force=force
+        )
+        if force:
+            proc_note = (
+                f" (terminated {len(killed)} busy process(es))"
+                if killed
+                else ""
+            )
+            msg = (
+                f"Force-unmounted {cfg.vg}/{lv}{proc_note} and restored its exports."
+                if restore_exports
+                else f"Force-unmounted {cfg.vg}/{lv}{proc_note} without restoring exports."
+            )
+        else:
+            msg = (
                 f"Unmounted {cfg.vg}/{lv} and restored its exports."
                 if restore_exports
                 else f"Unmounted {cfg.vg}/{lv} without restoring exports."
-            ),
+            )
+        return {
+            "changed": True,
+            "forced": bool(force),
+            "killed_processes": killed,
+            **_summary(target, cfg, None),
+            "message": msg,
         }
     finally:
         lock.release()
@@ -1116,6 +1545,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_mount.add_argument("--target", required=True, help="master or a clone LV name")
     p_unmount = sub.add_parser("unmount", help="Unmount and restore exports")
     p_unmount.add_argument("--target", required=True, help="master or a clone LV name")
+    p_unmount.add_argument(
+        "--force",
+        action="store_true",
+        help="Terminate processes holding the mount point busy before unmounting",
+    )
     p_status = sub.add_parser("status", help="Print maintenance mount status as JSON")
     p_status.add_argument("--target", default=None, help="master or a clone LV name")
     return parser
@@ -1153,7 +1587,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "mount":
             result = mount_target(args.target, cfg, logger)
         elif args.command == "unmount":
-            result = unmount_target(args.target, cfg, logger)
+            result = unmount_target(
+                args.target, cfg, logger, force=bool(getattr(args, "force", False))
+            )
         else:
             if args.target:
                 result = {"ok": True, "mount": get_status(args.target, cfg)}
@@ -1163,6 +1599,21 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     except MaintenanceMountBusy as exc:
         print(json.dumps({"ok": False, "code": "LOCK_BUSY", "error": str(exc)}, indent=2))
+        return 1
+    except MaintenanceUnmountBusy as exc:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "code": "MAINTENANCE_UNMOUNT_FAILED",
+                    "error": str(exc),
+                    "can_force_unmount": not bool(getattr(args, "force", False)),
+                    "mount_dir": exc.mount_dir,
+                    "busy_processes": exc.busy_processes,
+                },
+                indent=2,
+            )
+        )
         return 1
     except MaintenanceMountError as exc:
         print(

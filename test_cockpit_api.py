@@ -753,6 +753,82 @@ class TestCockpitApi(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(payload["code"], "MAINTENANCE_MOUNTED")
 
+    def test_maintenance_unmount_busy_and_force_retry(self) -> None:
+        busy_procs = [
+            {"pid": 4242, "comm": "bash", "cmdline": "-bash", "user": "huynguyen"},
+        ]
+        busy_exc = api.mm.MaintenanceUnmountBusy(
+            "umount /mnt/game_master failed: umount: /mnt/game_master: target is busy.",
+            mount_dir="/mnt/game_master",
+            busy_processes=busy_procs,
+        )
+
+        # Normal unmount failure returns structured payload with can_force_unmount=True
+        with patch.object(api.mm, "unmount_target", side_effect=busy_exc):
+            rc, payload = self._run_cli(
+                ["--cockpit", "maintenance-mount", "--target", "master", "--enabled", "false"]
+            )
+        self.assertEqual(rc, 0)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["code"], "MAINTENANCE_UNMOUNT_FAILED")
+        self.assertTrue(payload["can_force_unmount"])
+        self.assertEqual(payload["target"], "master")
+        self.assertEqual(payload["mount_dir"], "/mnt/game_master")
+        self.assertEqual(payload["busy_processes"], busy_procs)
+        self.assertIn("bash (PID 4242)", payload["detail"])
+
+        # Force unmount retry passes force=True and succeeds
+        force_calls: list[tuple[str, bool]] = []
+
+        def fake_force_unmount(target, _cfg, _logger, *, force=False):
+            force_calls.append((target, force))
+            return {
+                "changed": True,
+                "forced": force,
+                "killed_processes": busy_procs,
+                "message": "Force-unmounted vg_raid0/lv_game_pc1 (terminated 1 busy process(es)) and restored its exports.",
+            }
+
+        with (
+            patch.object(api.mm, "unmount_target", side_effect=fake_force_unmount),
+            patch.object(api.mm, "collect_status", return_value={"master": {}, "clones": []}),
+        ):
+            rc, payload = self._run_cli(
+                [
+                    "--cockpit",
+                    "maintenance-mount",
+                    "--target",
+                    "lv_game_pc1",
+                    "--enabled",
+                    "false",
+                    "--force",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["forced"])
+        self.assertEqual(payload["action"], "unmount")
+        self.assertEqual(payload["target"], "lv_game_pc1")
+        self.assertEqual(force_calls, [("lv_game_pc1", True)])
+
+        # If force unmount itself still fails, can_force_unmount is False
+        with patch.object(api.mm, "unmount_target", side_effect=busy_exc):
+            rc, payload = self._run_cli(
+                [
+                    "--cockpit",
+                    "maintenance-mount",
+                    "--target",
+                    "master",
+                    "--enabled",
+                    "false",
+                    "--force",
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["code"], "MAINTENANCE_UNMOUNT_FAILED")
+        self.assertFalse(payload["can_force_unmount"])
+
     def test_clone_changes_commands_state_and_launch_units(self) -> None:
         recorded: list[list[str]] = []
 

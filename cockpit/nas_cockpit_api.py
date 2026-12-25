@@ -124,12 +124,14 @@ class ApiError(Exception):
         message: str,
         detail: str = "",
         exit_code: int = 1,
+        extra: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.detail = detail
         self.exit_code = exit_code
+        self.extra = dict(extra or {})
 
     def to_payload(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -139,6 +141,8 @@ class ApiError(Exception):
         }
         if self.detail:
             payload["detail"] = self.detail
+        if self.extra:
+            payload.update(self.extra)
         return payload
 
 
@@ -4300,16 +4304,20 @@ def cmd_maintenance_mount(paths: ApiPaths, args: argparse.Namespace) -> dict[str
     except ValueError as exc:
         raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
 
+    force = bool(getattr(args, "force", False))
     cfg = _maintenance_config(paths)
     try:
         target_lv, kind = mm.resolve_target(args.target, cfg)
     except mm.MaintenanceMountError as exc:
         raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
 
+    resolved_target = mm.MASTER_TARGET if kind == mm.MASTER_TARGET else target_lv
     logger = _NullLogger(paths.log_dir)
     try:
         if enabled:
             result = mm.mount_target(args.target, cfg, logger)
+        elif force:
+            result = mm.unmount_target(args.target, cfg, logger, force=True)
         else:
             result = mm.unmount_target(args.target, cfg, logger)
     except mm.MaintenanceMountBusy as exc:
@@ -4317,6 +4325,36 @@ def cmd_maintenance_mount(paths: ApiPaths, args: argparse.Namespace) -> dict[str
             "LOCK_BUSY",
             str(exc),
             "Wait for the current operation to finish.",
+        ) from exc
+    except mm.MaintenanceUnmountBusy as exc:
+        detail_parts: list[str] = []
+        if exc.busy_processes:
+            proc_summary = ", ".join(
+                f"{p.get('comm') or 'pid'} (PID {p.get('pid')})"
+                for p in exc.busy_processes[:8]
+            )
+            if len(exc.busy_processes) > 8:
+                proc_summary += f", +{len(exc.busy_processes) - 8} more"
+            detail_parts.append(f"Processes using mount point: {proc_summary}.")
+        if not force:
+            detail_parts.append(
+                "Retry with Force Unmount to terminate processes holding the mount point busy."
+            )
+        else:
+            detail_parts.append(
+                "Check `lsof`, `fuser -vm`, and host logs to see what is still holding the volume open."
+            )
+        raise ApiError(
+            "MAINTENANCE_UNMOUNT_FAILED",
+            str(exc),
+            " ".join(detail_parts),
+            extra={
+                "can_force_unmount": not force,
+                "target": resolved_target,
+                "kind": kind,
+                "mount_dir": exc.mount_dir or str(mm.target_mount_dir(args.target, cfg)),
+                "busy_processes": exc.busy_processes,
+            },
         ) from exc
     except mm.MaintenanceMountError as exc:
         raise ApiError(
@@ -4332,7 +4370,8 @@ def cmd_maintenance_mount(paths: ApiPaths, args: argparse.Namespace) -> dict[str
     return {
         "ok": True,
         "action": "mount" if enabled else "unmount",
-        "target": mm.MASTER_TARGET if kind == mm.MASTER_TARGET else target_lv,
+        "forced": bool(force and not enabled),
+        "target": resolved_target,
         "kind": kind,
         "mount": result,
         "mounts": mounts,
@@ -7741,6 +7780,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--enabled",
         required=True,
         help="true to mount, false to unmount and restore exports",
+    )
+    p_maint.add_argument(
+        "--force",
+        action="store_true",
+        help="When unmounting (--enabled false), kill processes holding the mount point busy before retrying",
     )
 
     p_vm_pwr = subparsers.add_parser(

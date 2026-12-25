@@ -2527,6 +2527,66 @@
         return true;
     }
 
+    function shouldOfferForceMaintenanceUnmount(err, options) {
+        const opts = options || {};
+        if (opts.enabled || opts.force) {
+            return false;
+        }
+        if (!err || typeof err !== "object") {
+            return false;
+        }
+        if (err.can_force_unmount === false) {
+            return false;
+        }
+        if (err.can_force_unmount === true) {
+            return true;
+        }
+        return err.code === "MAINTENANCE_UNMOUNT_FAILED";
+    }
+
+    function buildForceMaintenanceUnmountDialog(target, err) {
+        const info = err && typeof err === "object" ? err : {};
+        const targetLabel =
+            target === "master"
+                ? "lv_game_master"
+                : String(target || "maintenance volume");
+        const mountDir = info.mount_dir ? ` (${info.mount_dir})` : "";
+        const reason = info.error || formatCockpitError(err);
+        const lines = [
+            `Failed to unmount ${targetLabel}${mountDir}:`,
+            reason,
+        ];
+        const procs = Array.isArray(info.busy_processes) ? info.busy_processes : [];
+        if (procs.length > 0) {
+            lines.push("");
+            lines.push("Processes currently keeping this mount point busy:");
+            const shown = procs.slice(0, 8);
+            for (const p of shown) {
+                const pid = p && p.pid !== undefined ? String(p.pid) : "?";
+                const comm = p && p.comm ? String(p.comm) : "process";
+                const user = p && p.user ? `, user ${p.user}` : "";
+                const cmd =
+                    p && p.cmdline && p.cmdline !== comm ? ` — ${p.cmdline}` : "";
+                lines.push(`• ${comm} (PID ${pid}${user})${cmd}`);
+            }
+            if (procs.length > shown.length) {
+                lines.push(`• ...and ${procs.length - shown.length} more process(es)`);
+            }
+        }
+        lines.push("");
+        lines.push(
+            procs.length > 0
+                ? "Retry with Force Unmount? This will terminate the processes making the mount point busy (SIGTERM, then SIGKILL if needed), unmount the volume, and restore its iSCSI export."
+                : "Retry with Force Unmount? This will kill any process making the mount point busy (SIGTERM, then SIGKILL if needed), unmount the volume, and restore its iSCSI export."
+        );
+        return {
+            title: "Unmount Failed — Retry Force Unmount?",
+            body: lines.join("\n"),
+            confirmLabel: "Force Unmount",
+            isDanger: true,
+        };
+    }
+
     return {
         WATCHER_SLIDER_MIN_SEC,
         WATCHER_SLIDER_MAX_SEC,
@@ -2611,5 +2671,7 @@
         classifyAiStatusBadge,
         filterAiDecisions,
         validateAiConfigDraft,
+        shouldOfferForceMaintenanceUnmount,
+        buildForceMaintenanceUnmountDialog,
     };
 }));

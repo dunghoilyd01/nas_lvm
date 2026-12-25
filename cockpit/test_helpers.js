@@ -972,3 +972,46 @@ test("AI Mode tab routing, badge classifiers, decision filtering, and config val
         })
     );
 });
+
+test("maintenance force-unmount dialog decision and formatting helpers", () => {
+    const busyErr = {
+        ok: false,
+        code: "MAINTENANCE_UNMOUNT_FAILED",
+        error: "umount /mnt/game_master failed: umount: /mnt/game_master: target is busy.",
+        can_force_unmount: true,
+        mount_dir: "/mnt/game_master",
+        busy_processes: [
+            { pid: 4242, comm: "bash", cmdline: "-bash", user: "huynguyen" },
+            { pid: 4300, comm: "rsync", cmdline: "rsync -a /mnt/game_master /tmp/out", user: "root" },
+        ],
+    };
+
+    assert.equal(H.shouldOfferForceMaintenanceUnmount(busyErr, { enabled: false, force: false }), true);
+    assert.equal(H.shouldOfferForceMaintenanceUnmount(busyErr, { enabled: true, force: false }), false);
+    assert.equal(H.shouldOfferForceMaintenanceUnmount(busyErr, { enabled: false, force: true }), false);
+    assert.equal(
+        H.shouldOfferForceMaintenanceUnmount({ code: "LOCK_BUSY", error: "Lock is busy" }, { enabled: false, force: false }),
+        false
+    );
+    assert.equal(
+        H.shouldOfferForceMaintenanceUnmount({ code: "MAINTENANCE_UNMOUNT_FAILED", can_force_unmount: false }, { enabled: false, force: false }),
+        false
+    );
+
+    const masterDlg = H.buildForceMaintenanceUnmountDialog("master", busyErr);
+    assert.equal(masterDlg.confirmLabel, "Force Unmount");
+    assert.equal(masterDlg.isDanger, true);
+    assert.match(masterDlg.body, /lv_game_master \(\/mnt\/game_master\)/);
+    assert.match(masterDlg.body, /bash \(PID 4242, user huynguyen\)/);
+    assert.match(masterDlg.body, /rsync \(PID 4300, user root\) — rsync -a \/mnt\/game_master \/tmp\/out/);
+    assert.match(masterDlg.body, /SIGTERM, then SIGKILL/);
+
+    const cloneDlg = H.buildForceMaintenanceUnmountDialog("lv_game_pc1", {
+        code: "MAINTENANCE_UNMOUNT_FAILED",
+        error: "umount /mnt/game_pc1 failed: target is busy",
+        mount_dir: "/mnt/game_pc1",
+        busy_processes: [],
+    });
+    assert.match(cloneDlg.body, /lv_game_pc1 \(\/mnt\/game_pc1\)/);
+    assert.match(cloneDlg.body, /kill any process making the mount point busy/);
+});

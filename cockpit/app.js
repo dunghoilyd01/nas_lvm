@@ -5503,34 +5503,72 @@
         );
     }
 
-    function handleMaintenanceMountToggle(target, cb) {
-        const want = Boolean(cb.checked);
-        // Revert immediately; the next status refresh reflects the real state.
-        cb.checked = !want;
+    function runMaintenanceMountAction(target, enabled, force) {
+        const isForce = Boolean(force && !enabled);
         const label =
             target === "master"
-                ? "Master maintenance mount"
-                : `Maintenance mount ${target}`;
-        runMutatingAction(
+                ? isForce
+                    ? "Force unmount master maintenance mount"
+                    : "Master maintenance mount"
+                : isForce
+                    ? `Force unmount maintenance mount ${target}`
+                    : `Maintenance mount ${target}`;
+        const args = [
+            "maintenance-mount",
+            "--target",
+            target,
+            "--enabled",
+            enabled ? "true" : "false",
+        ];
+        if (isForce) {
+            args.push("--force");
+        }
+        return runMutatingAction(
             label,
-            [
-                "maintenance-mount",
-                "--target",
-                target,
-                "--enabled",
-                want ? "true" : "false",
-            ],
+            args,
             (payload) => {
                 const mount = (payload && payload.mount) || {};
                 showToast(
                     mount.message ||
-                        (want
+                        (enabled
                             ? "Maintenance mount enabled."
-                            : "Maintenance mount disabled."),
+                            : isForce
+                                ? "Maintenance mount force-unmounted."
+                                : "Maintenance mount disabled."),
                     "ok"
                 );
+            },
+            {
+                onError: (err) => {
+                    if (
+                        H.shouldOfferForceMaintenanceUnmount(err, {
+                            enabled,
+                            force: isForce,
+                        })
+                    ) {
+                        const dlg = H.buildForceMaintenanceUnmountDialog(target, err);
+                        openConfirmModal(
+                            dlg.title,
+                            dlg.body,
+                            dlg.confirmLabel,
+                            () => {
+                                runMaintenanceMountAction(target, false, true);
+                            },
+                            dlg.isDanger
+                        );
+                        return true;
+                    }
+                    return false;
+                },
             }
         );
+    }
+
+    function handleMaintenanceMountToggle(target, cb) {
+        const want = Boolean(cb.checked);
+        // Revert immediately; the next status refresh reflects the real state.
+        cb.checked = !want;
+        runMaintenanceMountAction(target, want, false);
     }
 
     function getScheduleTargetInfo(st, target) {
@@ -6148,21 +6186,32 @@
     // -----------------------------------------------------------------------
 
     async function runMutatingAction(label, args, onSuccess, apiOptions) {
+        const opts = apiOptions || {};
+        let handledError = null;
         state.busyAction = true;
         try {
             renderAll();
-            const payload = await runApi(args, Object.assign({ requireAdmin: true }, apiOptions || {}));
+            const payload = await runApi(args, Object.assign({ requireAdmin: true }, opts));
             if (typeof onSuccess === "function") {
                 onSuccess(payload);
             }
             await refreshStatus({ quiet: true });
             return payload;
         } catch (err) {
-            showToast(`${label} failed: ${H.formatCockpitError(err)}`, "error");
+            if (typeof opts.onError === "function") {
+                handledError = err;
+            } else {
+                showToast(`${label} failed: ${H.formatCockpitError(err)}`, "error");
+            }
             return null;
         } finally {
             state.busyAction = false;
             renderAll();
+            if (handledError !== null) {
+                if (opts.onError(handledError) !== true) {
+                    showToast(`${label} failed: ${H.formatCockpitError(handledError)}`, "error");
+                }
+            }
         }
     }
 
