@@ -47,6 +47,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import ai_advisor as aia
 import clone_serving as cs
 import maintenance_mount as mm
 import merge_clone_changes as mcc
@@ -289,6 +290,68 @@ def trigger_clone_auto_merge(cfg: WatcherConfig, clone_lv: str) -> str:
         f"[ERROR] Clone {cfg.vg}/{clone_lv} auto-merge exited with code "
         f"{proc.returncode}:\n{tail}"
     )
+    return "FAILED"
+
+
+def trigger_clone_ai_triage(cfg: WatcherConfig, clone_lv: str) -> str:
+    """Invoke ``merge_clone_changes.py ai-triage --clone <clone_lv>``."""
+    if nc.is_lock_busy(cfg.lock_file):
+        log_msg(
+            f"[WATCH] Lock {cfg.lock_file} is busy (another updater/scan is running); "
+            f"deferring AI triage for {clone_lv}."
+        )
+        return "LOCK_BUSY"
+
+    cmd = [
+        cfg.python_bin,
+        str(cfg.auto_merger_path),
+        "--vg",
+        cfg.vg,
+        "--master-lv",
+        cfg.master_lv,
+        "--thinpool",
+        cfg.thinpool_lv,
+        "--vm-name",
+        cfg.vm_name,
+        "--run-as",
+        cfg.run_as_user,
+        "--lock-file",
+        str(cfg.lock_file),
+        "--log-dir",
+        str(cfg.log_dir),
+        "--state-dir",
+        str(cfg.clone_state_dir),
+        "ai-triage",
+        "--clone",
+        clone_lv,
+    ]
+    if cfg.dry_run:
+        cmd.append("--dry-run")
+
+    log_msg(f"[WATCH] Running AI triage for disconnected clone {cfg.vg}/{clone_lv} ...")
+    try:
+        proc = subprocess.run(
+            cmd,
+            text=True,
+            capture_output=True,
+            timeout=cfg.auto_merge_timeout_sec,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        log_msg(f"[ERROR] AI triage for {cfg.vg}/{clone_lv} timed out.")
+        return "FAILED"
+    except OSError as exc:
+        log_msg(f"[ERROR] Failed to launch AI triage for {clone_lv}: {exc}")
+        return "FAILED"
+
+    combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
+    if "Skipping overlapping " in combined:
+        return "LOCK_BUSY"
+    if proc.returncode == 0:
+        log_msg(f"[WATCH] AI triage for {cfg.vg}/{clone_lv} completed.")
+        return "OK"
+    tail = "\n".join(combined.splitlines()[-6:]) if combined else "(no output)"
+    log_msg(f"[WARN] AI triage for {cfg.vg}/{clone_lv} exited {proc.returncode}:\n{tail}")
     return "FAILED"
 
 
@@ -627,6 +690,13 @@ class CloneDisconnectWatcher:
                     if mcc.auto_merge_enabled(clone_lv, self.cfg.clone_state_dir):
                         self._attempt_auto_merge(clone_lv, st, now, outcomes)
                     else:
+                        if aia.should_run_disconnect_triage(self.cfg.clone_state_dir):
+                            ai_outcome = trigger_clone_ai_triage(self.cfg, clone_lv)
+                            if ai_outcome == "LOCK_BUSY":
+                                st.state = "RETRY_WAIT"
+                                st.pending_action = "refresh"
+                                st.next_retry_at = now + self.cfg.lock_retry_sec
+                                continue
                         self._attempt_refresh(clone_lv, st, now, outcomes)
             elif st.state == "HOLD_WAIT":
                 hold = mcc.get_hold(clone_lv, self.cfg.clone_state_dir, now=hold_now)

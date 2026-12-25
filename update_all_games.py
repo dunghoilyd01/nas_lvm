@@ -1150,6 +1150,26 @@ def _orchestrate_inner(cfg: OrchestratorConfig, logger: nc.RunLogger, start_ts: 
                                             logger.log(f"[WARN] Could not bump master gen for Steam: {exc}")
                                 if (
                                     update_results
+                                    and any(r.status == "UPDATED" for r in update_results)
+                                ):
+                                    try:
+                                        import ai_advisor as aia
+
+                                        if aia.is_ai_active(getattr(cfg, "clone_state_dir", None)):
+                                            aia.detect_new_games_on_mount(
+                                                mnt,
+                                                steam_subdir=cfg.steam_subdir,
+                                                hoyo_subdir=cfg.hoyo_subdir,
+                                                trigger="new_game_install",
+                                                base=getattr(cfg, "clone_state_dir", None),
+                                                vm_name=cfg.vm_name,
+                                                run_as_user=cfg.run_as_user,
+                                                logger=logger,
+                                            )
+                                    except Exception as exc:
+                                        logger.log(f"[AI][WARN] New game detection during update failed: {exc}")
+                                if (
+                                    update_results
                                     and not any(
                                         r.status in {"UPDATED", "FAILED"}
                                         for r in update_results

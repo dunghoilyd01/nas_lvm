@@ -57,6 +57,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import ai_advisor as aia
 import clone_serving as cs
 import nas_common as nc
 
@@ -2977,6 +2978,257 @@ def _is_binary_consistency_blocker(record: Mapping[str, Any]) -> bool:
     return "executable" in reason
 
 
+def _collect_ai_extra_roots(
+    clone_root: Path,
+    existing_roots: Sequence[str],
+    state_dir_path: Path,
+) -> tuple[list[str], list[str]]:
+    """
+    Collect targeted non-whitelisted game roots for AI Mode without scanning the
+    whole disk:
+      1. Any game marked ``awaiting_first_play`` in ``ai_known_games.json``.
+      2. Unwhitelisted 1-level Steam/HoYo game directories when resource merge
+         or local redirect detection is active.
+
+    Returns ``(extra_roots, awaiting_scope_ids)``.
+    """
+    cfg = aia.get_config(state_dir_path)
+    if cfg.get("mode", "off") == "off":
+        return ([], [])
+
+    existing_folded = [r.strip("/").casefold() for r in existing_roots if r.strip("/")]
+
+    def _already_covered(rel: str) -> bool:
+        rf = rel.strip("/").casefold()
+        for ex in existing_folded:
+            if rf == ex or rf.startswith(ex + "/"):
+                return True
+        return False
+
+    extra: list[str] = []
+    seen: set[str] = set()
+    awaiting_scopes: list[str] = []
+
+    def _add(rel: str) -> None:
+        cleaned = rel.strip("/")
+        if not cleaned:
+            return
+        cf = cleaned.casefold()
+        if cf in seen or _already_covered(cleaned):
+            return
+        cand = clone_root / cleaned
+        if cand.is_dir() and not cand.is_symlink():
+            seen.add(cf)
+            extra.append(cleaned)
+
+    for gmeta in aia.get_awaiting_first_play_roots(state_dir_path):
+        rel_p = str(gmeta.get("install_rel_path") or "").strip("/")
+        sid = str(gmeta.get("scope_id") or "")
+        if rel_p and (clone_root / rel_p).is_dir():
+            if sid:
+                awaiting_scopes.append(sid)
+            _add(rel_p)
+
+    if cfg.get("enable_resource_merge", True) or cfg.get("enable_local_folder_redirects", True):
+        for container in ("SteamLibrary/steamapps/common", "hoyo"):
+            cdir = clone_root / container
+            if not cdir.is_dir() or cdir.is_symlink():
+                continue
+            try:
+                with os.scandir(cdir) as it:
+                    entries_sorted = sorted(it, key=lambda e: e.name.casefold())
+                for entry in entries_sorted:
+                    if entry.is_dir(follow_symlinks=False) and not entry.name.startswith("."):
+                        _add(f"{container}/{entry.name}")
+            except OSError:
+                pass
+
+    return (extra, awaiting_scopes)
+
+
+def ai_triage_clone(
+    cfg: CloneChangeConfig,
+    clone_lv: str,
+    logger: nc.RunLogger,
+) -> dict[str, Any]:
+    """
+    Targeted AI triage on a disconnected clone (used when per-clone auto-merge is OFF
+    or triggered explicitly). Scans only new-game / game-library directories — never
+    the whole disk. In ``advisory`` mode, logs decisions only (zero disk writes).
+    In ``on`` mode, updates whitelist/win_redirects and merges AI-approved safe assets.
+    """
+    ai_cfg = aia.get_config(cfg.state_dir_path)
+    ai_mode = ai_cfg.get("mode", "off")
+    if ai_mode == "off":
+        return {"clone": clone_lv, "mode": "off", "decisions": [], "merged": [], "failed": [], "skipped": True}
+
+    lv_info = nc.get_lv_info(cfg.vg, clone_lv)
+    if lv_info is None or not lv_info.is_active:
+        raise CloneChangesError(f"Clone LV {cfg.vg}/{clone_lv} is missing or inactive.")
+
+    master_state = get_master_state(cfg.state_dir_path)
+    wl_info = get_whitelist(cfg.state_dir_path)
+    compiled_whitelist = _compile_whitelist(wl_info["entries"])
+    vendor_hashes = _load_vendor_hashes(cfg.state_dir_path)
+    smart_opts = dict(wl_info.get("smart_options") or default_smart_options())
+    exclude_dirs = frozenset(str(d).casefold() for d in (smart_opts.get("exclude_dirs") or ()))
+    exclude_globs = tuple(str(g).casefold() for g in (smart_opts.get("exclude_globs") or ()))
+
+    master_cfg = _mount_cfg(cfg, cfg.master_lv, cfg.mount_dir)
+    clone_cfg_mount = _mount_cfg(cfg, clone_lv, cfg.scan_work_dir / "clone")
+    scan_master_mount = _mount_cfg(cfg, cfg.master_lv, cfg.scan_work_dir / "master")
+    merge_master_mount = _mount_cfg(cfg, cfg.master_lv, cfg.merge_work_dir / "master")
+    cleanup_dirs = {
+        clone_cfg_mount.mount_dir,
+        scan_master_mount.mount_dir,
+        merge_master_mount.mount_dir,
+    }
+    MountClass = _import_mount_class()
+    rtslib_mod = cs._import_rtslib()
+
+    report: dict[str, Any] = {
+        "version": 2,
+        "clone": clone_lv,
+        "vg": cfg.vg,
+        "master_lv": cfg.master_lv,
+        "scanned_at": _now(),
+        "roots": [],
+        "files": [],
+        "truncated": False,
+        "cancelled": False,
+        "cancel_requested_at": None,
+        "error": None,
+        "data_percent_before": lv_info.data_percent,
+    }
+    ai_res: dict[str, Any] = {"mode": ai_mode, "decisions": [], "merge_approved_paths": []}
+    merged: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+    awaiting_scopes: list[str] = []
+
+    try:
+        with scan_run(clone_lv, cfg.state_dir_path) as token:
+            def cancel_requested() -> bool:
+                return scan_cancel_requested(clone_lv, token, cfg.state_dir_path)
+
+            _assert_not_maintenance_mounted(cfg, clone_lv)
+            cs.verify_master_quiescent(master_cfg)
+            with cs.MasterIscsiQuiesce(master_cfg, logger, rtslib_mod=rtslib_mod) as master_iscsi:
+                with cs.CloneServingQuiesce(
+                    cfg.vg,
+                    clone_lv,
+                    logger,
+                    rtslib_mod=rtslib_mod,
+                    defer_lio_save=master_iscsi.has_detached,
+                ) as lease:
+                    if lease.skipped_reason is not None:
+                        raise CloneChangesError(
+                            f"Cannot AI-triage {clone_lv} while in use: {lease.skipped_reason}"
+                        )
+                    for directory in cleanup_dirs:
+                        directory.mkdir(parents=True, exist_ok=True)
+                    with MountClass(clone_cfg_mount, logger, read_only=True) as clone_root:
+                        with MountClass(scan_master_mount, logger, read_only=True) as master_ro_root:
+                            if ai_cfg.get("enable_new_game_detection", True):
+                                try:
+                                    aia.detect_new_games_on_mount(
+                                        master_ro_root,
+                                        trigger="first_play_watch",
+                                        base=cfg.state_dir_path,
+                                        vm_name=cfg.vm_name,
+                                        run_as_user=cfg.run_as_user,
+                                        logger=logger,
+                                    )
+                                except Exception as exc:
+                                    logger.log(f"[AI][WARN] New game detection failed: {exc}")
+
+                            extra_roots, awaiting_scopes = _collect_ai_extra_roots(
+                                clone_root, (), cfg.state_dir_path
+                            )
+                            changed_records: list[dict[str, Any]] = []
+                            if extra_roots:
+                                scan_cfg = replace(cfg, scan_roots=tuple(extra_roots))
+                                changed_records = _scan_mounted_roots(
+                                    scan_cfg,
+                                    clone_lv,
+                                    clone_root,
+                                    master_ro_root,
+                                    logger,
+                                    report,
+                                    compiled_whitelist=compiled_whitelist,
+                                    vendor_hashes=vendor_hashes,
+                                    cancel_requested=cancel_requested,
+                                    allow_overwrite=False,
+                                    exclude_dirs=exclude_dirs,
+                                    exclude_globs=exclude_globs,
+                                    dedup_identical=True,
+                                    explicit_roots=extra_roots,
+                                )
+                            report["files"] = changed_records
+                            report["scanned_at"] = _now()
+
+                        if changed_records and not report.get("cancelled"):
+                            trigger_name = "first_play_watch" if awaiting_scopes else "auto_merge"
+                            ai_res = aia.evaluate_clone_changes(
+                                changed_records,
+                                clone_lv=clone_lv,
+                                trigger=trigger_name,
+                                base=cfg.state_dir_path,
+                                vm_name=cfg.vm_name,
+                                run_as_user=cfg.run_as_user,
+                                logger=logger,
+                            )
+                            if awaiting_scopes:
+                                aia.mark_games_first_play_reviewed(awaiting_scopes, cfg.state_dir_path)
+
+                            approved_paths = list(ai_res.get("merge_approved_paths") or [])
+                            if ai_mode == "on" and approved_paths and not cfg.dry_run:
+                                compiled_whitelist = _compile_whitelist(
+                                    get_whitelist(cfg.state_dir_path)["entries"]
+                                )
+                                approved_set = set(approved_paths)
+                                for rec in changed_records:
+                                    if rec.get("path") in approved_set and not _is_binary_consistency_blocker(rec):
+                                        rec["status"] = "eligible"
+                                        rec["reason"] = "AI ON mode approved shared resource"
+                                chosen = _expand_selection(report, approved_paths)
+                                if chosen:
+                                    with MountClass(merge_master_mount, logger, read_only=False) as master_rw_root:
+                                        merged, failed = _merge_mounted_selection(
+                                            clone_root,
+                                            master_rw_root,
+                                            chosen,
+                                            logger,
+                                            compiled_whitelist=compiled_whitelist,
+                                            vendor_hashes=vendor_hashes,
+                                            allow_overwrite=True,
+                                        )
+                        elif awaiting_scopes:
+                            aia.mark_games_first_play_reviewed(awaiting_scopes, cfg.state_dir_path)
+                    if master_iscsi.has_detached:
+                        master_iscsi.mark_lio_save_needed()
+    finally:
+        _cleanup_empty_mount_dirs(cleanup_dirs)
+
+    if merged:
+        bump_master_for_paths(
+            cfg.state_dir_path,
+            updated_by=f"ai:{clone_lv}",
+            paths=[str(m["path"]) for m in merged],
+            sizes={str(m["path"]): int(m.get("size") or 0) for m in merged},
+        )
+        _finalize_merge_report(cfg, clone_lv, report, merged, failed, logger)
+
+    return {
+        "clone": clone_lv,
+        "mode": ai_mode,
+        "decisions": ai_res.get("decisions") or [],
+        "merged": merged,
+        "failed": failed,
+        "skipped": not bool(merged),
+        "master_gen_before": int(master_state["master_gen"]),
+    }
+
+
 def auto_merge_clone(
     cfg: CloneChangeConfig,
     clone_lv: str,
@@ -2993,10 +3245,14 @@ def auto_merge_clone(
         content-hash dedup, incomplete-download rejection, and blocked-binary
         consistency checks.
     """
+    ai_cfg = aia.get_config(cfg.state_dir_path)
+    ai_mode = ai_cfg.get("mode", "off")
+    ai_active = ai_mode in ("advisory", "on")
+
     wl_info = get_whitelist(cfg.state_dir_path)
     entries = list(wl_info["entries"])
     smart_opts = dict(wl_info.get("smart_options") or default_smart_options())
-    if not entries:
+    if not entries and not ai_active:
         logger.log(
             f"[AUTO-MERGE] {clone_lv}: whitelist is empty; refusing to refresh so "
             "client changes are not discarded. Add a whitelist entry or disable "
@@ -3246,25 +3502,72 @@ def auto_merge_clone(
                             for gsc, reason_txt in _detect_incomplete_steam_games(clone_root).items():
                                 incomplete_markers.setdefault(gsc, []).append(reason_txt)
 
-                        if roots_to_scan:
+                        ai_extra_roots: list[str] = []
+                        ai_awaiting_scopes: list[str] = []
+                        ai_extra_records: list[dict[str, Any]] = []
+
+                        if roots_to_scan or ai_active:
                             with MountClass(scan_master_mount, logger, read_only=True) as master_ro_root:
-                                changed_records = _scan_mounted_roots(
-                                    scan_cfg,
-                                    clone_lv,
-                                    clone_root,
-                                    master_ro_root,
-                                    logger,
-                                    report,
-                                    compiled_whitelist=compiled_whitelist,
-                                    vendor_hashes=vendor_hashes,
-                                    cancel_requested=cancel_requested,
-                                    allow_overwrite=True,
-                                    exclude_dirs=exclude_dirs,
-                                    exclude_globs=exclude_globs,
-                                    dedup_identical=True,
-                                    incomplete_markers=(incomplete_markers if incomplete_guard else None),
-                                    explicit_roots=roots_to_scan,
-                                )
+                                if ai_active and ai_cfg.get("enable_new_game_detection", True):
+                                    try:
+                                        aia.detect_new_games_on_mount(
+                                            master_ro_root,
+                                            trigger="auto_merge",
+                                            base=cfg.state_dir_path,
+                                            vm_name=cfg.vm_name,
+                                            run_as_user=cfg.run_as_user,
+                                            logger=logger,
+                                        )
+                                    except Exception as exc:
+                                        logger.log(f"[AI][WARN] New game check failed: {exc}")
+
+                                if roots_to_scan:
+                                    changed_records = _scan_mounted_roots(
+                                        scan_cfg,
+                                        clone_lv,
+                                        clone_root,
+                                        master_ro_root,
+                                        logger,
+                                        report,
+                                        compiled_whitelist=compiled_whitelist,
+                                        vendor_hashes=vendor_hashes,
+                                        cancel_requested=cancel_requested,
+                                        allow_overwrite=True,
+                                        exclude_dirs=exclude_dirs,
+                                        exclude_globs=exclude_globs,
+                                        dedup_identical=True,
+                                        incomplete_markers=(incomplete_markers if incomplete_guard else None),
+                                        explicit_roots=roots_to_scan,
+                                    )
+                                else:
+                                    report["roots"] = []
+
+                                if ai_active and not report.get("cancelled"):
+                                    ai_extra_roots, ai_awaiting_scopes = _collect_ai_extra_roots(
+                                        clone_root,
+                                        roots_to_scan,
+                                        cfg.state_dir_path,
+                                    )
+                                    if ai_extra_roots:
+                                        ai_scan_cfg = replace(cfg, scan_roots=tuple(ai_extra_roots))
+                                        ai_tmp_report = dict(report)
+                                        ai_extra_records = _scan_mounted_roots(
+                                            ai_scan_cfg,
+                                            clone_lv,
+                                            clone_root,
+                                            master_ro_root,
+                                            logger,
+                                            ai_tmp_report,
+                                            compiled_whitelist=compiled_whitelist,
+                                            vendor_hashes=vendor_hashes,
+                                            cancel_requested=cancel_requested,
+                                            allow_overwrite=False,
+                                            exclude_dirs=exclude_dirs,
+                                            exclude_globs=exclude_globs,
+                                            dedup_identical=True,
+                                            incomplete_markers=(incomplete_markers if incomplete_guard else None),
+                                            explicit_roots=ai_extra_roots,
+                                        )
                         else:
                             report["roots"] = []
 
@@ -3354,6 +3657,58 @@ def auto_merge_clone(
                             for r in eligible_recs:
                                 if r.get("path"):
                                     approved_paths.append(str(r["path"]))
+
+                        # AI Mode evaluation (ADVISORY logs only; ON can approve safe assets & exclude shaders/configs)
+                        if ai_active and not report.get("cancelled"):
+                            seen_whitelisted = {str(r.get("path") or "") for r in changed_records}
+                            ai_eval_inputs: list[dict[str, Any]] = list(changed_records)
+                            for extra_rec in ai_extra_records:
+                                ep = str(extra_rec.get("path") or "")
+                                if ep and ep not in seen_whitelisted:
+                                    seen_whitelisted.add(ep)
+                                    ai_eval_inputs.append(extra_rec)
+                                    # Extra records default to skipped unless AI ON explicitly approves them
+                                    extra_copy = dict(extra_rec)
+                                    extra_copy["status"] = "skipped"
+                                    extra_copy["reason"] = "AI advisory scan (outside static whitelist)"
+                                    changed_records.append(extra_copy)
+
+                            if ai_eval_inputs:
+                                ai_trigger = "first_play_watch" if ai_awaiting_scopes else "auto_merge"
+                                ai_res = aia.evaluate_clone_changes(
+                                    ai_eval_inputs,
+                                    clone_lv=clone_lv,
+                                    trigger=ai_trigger,
+                                    base=cfg.state_dir_path,
+                                    vm_name=cfg.vm_name,
+                                    run_as_user=cfg.run_as_user,
+                                    logger=logger,
+                                )
+                                if ai_mode == "on":
+                                    if ai_res.get("whitelisted_added"):
+                                        compiled_whitelist = _compile_whitelist(
+                                            get_whitelist(cfg.state_dir_path)["entries"]
+                                        )
+                                    excluded_set = set(ai_res.get("exclude_from_merge_paths") or [])
+                                    if excluded_set:
+                                        approved_paths = [p for p in approved_paths if p not in excluded_set]
+                                        for r in changed_records:
+                                            if r.get("path") in excluded_set:
+                                                r["status"] = "skipped"
+                                                r["reason"] = "excluded by AI ON mode (shader cache / config / junk)"
+                                    ai_merge_set = set(ai_res.get("merge_approved_paths") or [])
+                                    if ai_merge_set:
+                                        approved_set = set(approved_paths)
+                                        for r in changed_records:
+                                            rp = str(r.get("path") or "")
+                                            if rp in ai_merge_set and not _is_binary_consistency_blocker(r):
+                                                r["status"] = "eligible"
+                                                r["reason"] = "approved by AI ON mode (shared resource)"
+                                                if rp not in approved_set:
+                                                    approved_paths.append(rp)
+                                                    approved_set.add(rp)
+                            if ai_awaiting_scopes:
+                                aia.mark_games_first_play_reviewed(ai_awaiting_scopes, cfg.state_dir_path)
 
                         report["files"] = changed_records
                         report["skipped_scopes"] = skipped_scopes
@@ -3633,6 +3988,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p_auto.add_argument("--clone", required=True)
 
+    p_ai = sub.add_parser(
+        "ai-triage",
+        help="Run targeted AI triage on new/changed game folders (ADVISORY logs; ON applies)",
+    )
+    p_ai.add_argument("--clone", required=True)
+
     p_cancel = sub.add_parser("cancel-scan", help="Ask a running scan to stop")
     p_cancel.add_argument("--clone", required=True)
 
@@ -3712,7 +4073,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"ok": True, "clone": args.clone, "cleared": cleared}, indent=2))
         return 0
     if (
-        args.command in {"scan", "merge", "auto-merge"}
+        args.command in {"scan", "merge", "auto-merge", "ai-triage"}
         and not cfg.dry_run
         and os.geteuid() != 0
     ):
@@ -3738,6 +4099,9 @@ def main(argv: list[str] | None = None) -> int:
             return bool(result["merged"]) or bool(result.get("dry_run"))
         if args.command == "auto-merge":
             result = auto_merge_clone(cfg, args.clone, logger)
+            return not result.get("failed")
+        if args.command == "ai-triage":
+            result = ai_triage_clone(cfg, args.clone, logger)
             return not result.get("failed")
         return False
 

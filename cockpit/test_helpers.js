@@ -886,3 +886,86 @@ test("compressCloneSelectionPaths collapses fully-selected subtrees safely", () 
         "Games/PGR/PGR_Data/StreamingAssets/matrix",
     ]);
 });
+
+test("AI Mode tab routing, badge classifiers, decision filtering, and config validation", () => {
+    assert.equal(H.resolveTabFromLocation(["ai-advisor"]), "ai-advisor");
+    assert.equal(H.resolveTabFromLocation("#/ai"), "ai-advisor");
+    assert.equal(H.resolveTabFromLocation("#/ai-decisions"), "ai-advisor");
+
+    assert.equal(H.normalizeAiMode("ADVISORY"), "advisory");
+    assert.equal(H.normalizeAiMode("on"), "on");
+    assert.equal(H.normalizeAiMode("invalid"), "off");
+
+    assert.deepEqual(H.classifyAiModePill("off"), { text: "AI: OFF", variant: "neutral" });
+    assert.deepEqual(H.classifyAiModePill("advisory"), { text: "AI: ADVISORY", variant: "warn" });
+    assert.deepEqual(H.classifyAiModePill("on"), { text: "AI: ON", variant: "ok" });
+
+    assert.equal(H.classifyAiCategoryBadge("shader_cache").label, "Shader Cache");
+    assert.equal(H.classifyAiCategoryBadge("shared_game_asset").variant, "ok");
+    assert.equal(H.classifyAiStatusBadge("blocked_by_policy").variant, "danger");
+    assert.equal(H.classifyAiStatusBadge("advisory_logged").variant, "info");
+
+    const sampleDecisions = [
+        {
+            id: "1",
+            status: "advisory_logged",
+            category: "shader_cache",
+            game_name: "Wuthering Waves",
+            target_path: "SteamLibrary/steamapps/common/Wuthering Waves/Client/Saved/PSO",
+            reason: "Compiled shader cache",
+            model: "qwen3:1.7b",
+        },
+        {
+            id: "2",
+            status: "applied",
+            category: "shared_game_asset",
+            game_name: "Punishing Gray Raven",
+            target_path: "SteamLibrary/steamapps/common/PGR/PGR_Data/Resources",
+            reason: "Voice pack download",
+            model: "qwen3:4b",
+        },
+    ];
+    assert.equal(H.filterAiDecisions(sampleDecisions, { status: "applied" }).length, 1);
+    assert.equal(H.filterAiDecisions(sampleDecisions, { category: "shader_cache" }).length, 1);
+    assert.equal(H.filterAiDecisions(sampleDecisions, { query: "qwen3:4b" }).length, 1);
+    assert.equal(H.filterAiDecisions(sampleDecisions, { query: "nonexistent" }).length, 0);
+
+    assert.equal(
+        H.validateAiConfigDraft({
+            mode: "advisory",
+            model: "qwen3:1.7b",
+            llm_url: "http://127.0.0.1:11434",
+            keep_alive: "2m",
+            min_confidence: 0.85,
+            num_ctx: 4096,
+            num_thread: 3,
+            searxng_enabled: true,
+            searxng_url: "http://127.0.0.1:8080",
+            ludusavi_enabled: true,
+            ludusavi_url: "https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/master/data/manifest.yaml",
+        }),
+        true
+    );
+    assert.throws(() =>
+        H.validateAiConfigDraft({
+            mode: "on",
+            model: "bad model name with spaces",
+            llm_url: "http://127.0.0.1:11434",
+            keep_alive: "2m",
+            min_confidence: 0.85,
+            num_ctx: 4096,
+            num_thread: 3,
+        })
+    );
+    assert.throws(() =>
+        H.validateAiConfigDraft({
+            mode: "advisory",
+            model: "qwen3:1.7b",
+            llm_url: "file:///etc/passwd",
+            keep_alive: "2m",
+            min_confidence: 0.85,
+            num_ctx: 4096,
+            num_thread: 3,
+        })
+    );
+});

@@ -154,6 +154,12 @@
         raidWizardExtras: [],
         provisionMasterCustomIqn: false,
         provisionMasterCustomBs: false,
+        aiLoaded: false,
+        aiLoading: false,
+        aiData: null,
+        aiDraftMode: "off",
+        aiFormPopulatedStamp: "",
+        aiAvailableModels: [],
     };
 
     const dom = {};
@@ -165,6 +171,7 @@
     function cacheDom() {
         const ids = [
             "hdr-timezone", "hdr-last-updated", "hdr-lock-badge", "hdr-lock-text",
+            "hdr-ai-badge", "hdr-ai-text",
             "btn-hdr-force-update", "btn-hdr-force-refresh", "btn-hdr-reload",
             "banner-admin", "banner-warnings", "banner-warnings-text",
             "banner-active-job", "banner-active-job-title", "banner-active-job-text",
@@ -178,6 +185,20 @@
             "panel-clones", "panel-steam", "panel-hoyo", "panel-vm", "panel-updates", "panel-settings",
             "tab-clone-changes", "panel-clone-changes", "clone-changes-sections",
             "clone-changes-notice", "btn-clone-changes-reload",
+            "tab-ai-advisor", "tab-ai-badge", "panel-ai-advisor",
+            "ai-current-mode-pill", "btn-ai-mode-off", "btn-ai-mode-advisory", "btn-ai-mode-on",
+            "ai-mode-desc", "ai-mode-on-warn",
+            "ai-provider", "ai-model", "ai-model-datalist", "btn-ai-fetch-models", "ai-llm-url",
+            "ai-min-confidence", "ai-keep-alive", "ai-num-thread", "ai-num-ctx",
+            "ai-disable-thinking", "ai-skip-vm",
+            "ai-ludusavi-enabled", "ai-ludusavi-url", "btn-ai-sync-ludusavi", "ai-ludusavi-status",
+            "ai-searxng-enabled", "ai-searxng-url", "ai-searxng-max", "ai-search-ttl",
+            "ai-enable-new-games", "ai-enable-redirects", "ai-enable-merge",
+            "btn-ai-save-config", "btn-ai-test", "ai-config-msg", "ai-test-results",
+            "btn-ai-analyze-new", "btn-ai-analyze-all", "ai-triage-clone-select", "btn-ai-triage-clone",
+            "ai-known-games-summary", "ai-known-games-tbody",
+            "btn-ai-reload", "btn-ai-clear-log", "ai-stats-pills",
+            "ai-filter-status", "ai-filter-category", "ai-filter-search", "ai-decisions-tbody",
             "clone-whitelist-list", "clone-whitelist-source", "clone-whitelist-input",
             "btn-clone-whitelist-add", "btn-clone-whitelist-save",
             "btn-clone-whitelist-reset", "clone-whitelist-msg",
@@ -624,6 +645,7 @@
         const tabs = [
             ["clones", dom["tab-clones"], dom["panel-clones"]],
             ["clone-changes", dom["tab-clone-changes"], dom["panel-clone-changes"]],
+            ["ai-advisor", dom["tab-ai-advisor"], dom["panel-ai-advisor"]],
             ["steam", dom["tab-steam"], dom["panel-steam"]],
             ["hoyo", dom["tab-hoyo"], dom["panel-hoyo"]],
             ["vm", dom["tab-vm"], dom["panel-vm"]],
@@ -651,6 +673,8 @@
             onHoyoTabActivated();
         } else if (resolved === "clone-changes") {
             onCloneChangesTabActivated();
+        } else if (resolved === "ai-advisor") {
+            onAiAdvisorTabActivated();
         } else if (resolved === "vm") {
             onVmTabActivated();
         } else if (resolved === "updates") {
@@ -943,6 +967,7 @@
             ["header", () => renderHeaderAndBanners(st)],
             ["clones", () => renderTabClones(st)],
             ["clone-changes", () => renderTabCloneChanges(st)],
+            ["ai-advisor", () => renderTabAiAdvisor(st)],
             ["steam", () => renderTabSteam(st)],
             ["hoyo", () => renderTabHoyo(st)],
             ["vm", () => renderTabVm(st)],
@@ -977,6 +1002,33 @@
         } else {
             dom["hdr-lock-badge"].className = "pill pill-ok";
             dom["hdr-lock-text"].textContent = "Idle";
+        }
+
+        const aiSummary = st.ai || {};
+        const aiMode = H.normalizeAiMode(aiSummary.mode);
+        const aiPill = H.classifyAiModePill(aiMode);
+        if (dom["hdr-ai-badge"] && dom["hdr-ai-text"]) {
+            dom["hdr-ai-badge"].className = `pill pill-${aiPill.variant} hdr-ai-pill-btn`;
+            dom["hdr-ai-text"].textContent = aiMode === "off"
+                ? aiPill.text
+                : `${aiPill.text} (${aiSummary.model || "qwen3:1.7b"})`;
+        }
+        if (dom["tab-ai-badge"]) {
+            const decStats = aiSummary.decisions || {};
+            const totalDec = Number(decStats.total || 0);
+            const pendingAdv = Number(decStats.advisory_logged || 0);
+            if (aiMode === "off" && totalDec === 0) {
+                dom["tab-ai-badge"].hidden = true;
+            } else {
+                dom["tab-ai-badge"].hidden = false;
+                const badgeCount = pendingAdv > 0 ? pendingAdv : totalDec;
+                setPill(
+                    dom["tab-ai-badge"],
+                    String(badgeCount),
+                    pendingAdv > 0 ? "warn" : (aiMode === "on" ? "ok" : "neutral")
+                );
+                dom["tab-ai-badge"].classList.add("tab-inline-badge");
+            }
         }
 
         const canEdit = hasAdminAccess();
@@ -2389,6 +2441,35 @@
             }
         });
         buttonRow.appendChild(stopBtn);
+
+        const aiModeNow = H.normalizeAiMode(state.status && state.status.ai && state.status.ai.mode);
+        if (aiModeNow !== "off") {
+            const aiTriageBtn = document.createElement("button");
+            aiTriageBtn.type = "button";
+            aiTriageBtn.className = "btn btn-sm btn-secondary";
+            aiTriageBtn.textContent = "AI Triage Scan";
+            aiTriageBtn.disabled = !canEdit || busy || !summary;
+            aiTriageBtn.addEventListener("click", async () => {
+                aiTriageBtn.disabled = true;
+                try {
+                    const payload = await runApi(
+                        ["ai-triage-scan", "--clone", clone],
+                        { requireAdmin: true }
+                    );
+                    showToast(
+                        payload.message || `AI triage logged decisions for ${clone}.`,
+                        "ok"
+                    );
+                    state.aiLoaded = false;
+                    switchTab("ai-advisor", true);
+                } catch (err) {
+                    showToast(`AI triage failed: ${H.formatCockpitError(err)}`, "error");
+                } finally {
+                    aiTriageBtn.disabled = false;
+                }
+            });
+            buttonRow.appendChild(aiTriageBtn);
+        }
 
         const selectBtn = document.createElement("button");
         selectBtn.type = "button";
@@ -11654,6 +11735,723 @@
     }
 
     // -----------------------------------------------------------------------
+    // AI Decisions & Mode Tab
+    // -----------------------------------------------------------------------
+
+    function updateAiModeSwitchVisual(mode) {
+        const norm = H.normalizeAiMode(mode);
+        state.aiDraftMode = norm;
+        const buttons = [
+            ["off", dom["btn-ai-mode-off"], "is-off"],
+            ["advisory", dom["btn-ai-mode-advisory"], "is-advisory"],
+            ["on", dom["btn-ai-mode-on"], "is-on"],
+        ];
+        for (const [m, btn, cls] of buttons) {
+            if (!btn) {
+                continue;
+            }
+            const selected = m === norm;
+            btn.classList.toggle("is-selected", selected);
+            btn.classList.toggle(cls, selected);
+            btn.setAttribute("aria-checked", selected ? "true" : "false");
+        }
+        if (dom["ai-current-mode-pill"]) {
+            const pill = H.classifyAiModePill(norm);
+            setPill(dom["ai-current-mode-pill"], pill.text, pill.variant);
+        }
+        if (dom["ai-mode-desc"]) {
+            if (norm === "off") {
+                dom["ai-mode-desc"].textContent =
+                    "OFF: AI is completely disabled (zero network calls, zero model loading).";
+            } else if (norm === "advisory") {
+                dom["ai-mode-desc"].textContent =
+                    "ADVISORY: Detects new games, grounds folders via Ludusavi + SearXNG, and logs AI decisions below with ZERO changes to disk or configs.";
+            } else {
+                dom["ai-mode-desc"].textContent =
+                    "ON: Logs every decision AND automatically applies high-confidence whitelist, win_redirects, and safe non-executable clone merge decisions on disk.";
+            }
+        }
+        if (dom["ai-mode-on-warn"]) {
+            dom["ai-mode-on-warn"].hidden = norm !== "on";
+        }
+    }
+
+    function populateAiConfigForm(cfg, force) {
+        if (!cfg) {
+            return;
+        }
+        const stamp = String(cfg.updated_at || cfg.source || "default");
+        if (!force && state.aiFormPopulatedStamp === stamp) {
+            return;
+        }
+        state.aiFormPopulatedStamp = stamp;
+        updateAiModeSwitchVisual(cfg.mode || "off");
+        dom["ai-provider"].value = cfg.provider || "ollama";
+        dom["ai-model"].value = cfg.model || "qwen3:1.7b";
+        dom["ai-llm-url"].value = cfg.llm_url || "http://127.0.0.1:11434";
+        dom["ai-min-confidence"].value = String(cfg.min_confidence ?? 0.85);
+        dom["ai-keep-alive"].value = cfg.keep_alive || "2m";
+        dom["ai-num-thread"].value = String(cfg.num_thread ?? 3);
+        dom["ai-num-ctx"].value = String(cfg.num_ctx ?? 4096);
+        dom["ai-disable-thinking"].checked = cfg.disable_thinking !== false;
+        dom["ai-skip-vm"].checked = cfg.skip_when_vm_running !== false;
+        dom["ai-ludusavi-enabled"].checked = cfg.ludusavi_enabled !== false;
+        dom["ai-ludusavi-url"].value = cfg.ludusavi_url || "";
+        dom["ai-searxng-enabled"].checked = cfg.searxng_enabled !== false;
+        dom["ai-searxng-url"].value = cfg.searxng_url || "http://127.0.0.1:8080";
+        dom["ai-searxng-max"].value = String(cfg.searxng_max_results ?? 5);
+        dom["ai-search-ttl"].value = String(cfg.search_cache_ttl_hours ?? 168);
+        dom["ai-enable-new-games"].checked = cfg.enable_new_game_detection !== false;
+        dom["ai-enable-redirects"].checked = cfg.enable_local_folder_redirects !== false;
+        dom["ai-enable-merge"].checked = cfg.enable_resource_merge !== false;
+    }
+
+    function collectAiConfigDraft() {
+        return {
+            mode: state.aiDraftMode || "off",
+            provider: dom["ai-provider"].value || "ollama",
+            model: dom["ai-model"].value.trim(),
+            llm_url: dom["ai-llm-url"].value.trim(),
+            min_confidence: Number(dom["ai-min-confidence"].value),
+            keep_alive: dom["ai-keep-alive"].value.trim() || "2m",
+            num_thread: Number.parseInt(dom["ai-num-thread"].value, 10),
+            num_ctx: Number.parseInt(dom["ai-num-ctx"].value, 10),
+            disable_thinking: Boolean(dom["ai-disable-thinking"].checked),
+            skip_when_vm_running: Boolean(dom["ai-skip-vm"].checked),
+            ludusavi_enabled: Boolean(dom["ai-ludusavi-enabled"].checked),
+            ludusavi_url: dom["ai-ludusavi-url"].value.trim(),
+            searxng_enabled: Boolean(dom["ai-searxng-enabled"].checked),
+            searxng_url: dom["ai-searxng-url"].value.trim(),
+            searxng_max_results: Number.parseInt(dom["ai-searxng-max"].value, 10) || 5,
+            search_cache_ttl_hours: Number(dom["ai-search-ttl"].value) || 168,
+            enable_new_game_detection: Boolean(dom["ai-enable-new-games"].checked),
+            enable_local_folder_redirects: Boolean(dom["ai-enable-redirects"].checked),
+            enable_resource_merge: Boolean(dom["ai-enable-merge"].checked),
+        };
+    }
+
+    function updateAiModelDatalist(models) {
+        const dl = dom["ai-model-datalist"];
+        if (!dl) {
+            return;
+        }
+        const defaults = ["qwen3:1.7b", "qwen3:4b", "phi4-mini", "gemma4:e2b"];
+        const names = [];
+        const seen = new Set();
+        for (const item of models || []) {
+            const name = typeof item === "string" ? item : item && item.name;
+            if (name && !seen.has(name)) {
+                seen.add(name);
+                names.push(name);
+            }
+        }
+        for (const d of defaults) {
+            if (!seen.has(d)) {
+                seen.add(d);
+                names.push(d);
+            }
+        }
+        dl.textContent = "";
+        for (const n of names) {
+            const opt = document.createElement("option");
+            opt.value = n;
+            dl.appendChild(opt);
+        }
+    }
+
+    async function loadAiStatus(opts) {
+        const options = opts || {};
+        if (state.aiLoading) {
+            return;
+        }
+        state.aiLoading = true;
+        try {
+            const payload = await runApi(["ai-status", "--limit", "250"], { requireAdmin: false });
+            state.aiData = payload;
+            state.aiLoaded = true;
+            populateAiConfigForm(payload.config, Boolean(options.forceForm));
+            renderTabAiAdvisor(state.status);
+        } catch (err) {
+            if (!options.quiet) {
+                showToast(`Failed to load AI status: ${H.formatCockpitError(err)}`, "error");
+            }
+        } finally {
+            state.aiLoading = false;
+        }
+    }
+
+    function onAiAdvisorTabActivated() {
+        loadAiStatus({ quiet: false, forceForm: !state.aiLoaded });
+    }
+
+    function renderAiKnownGamesTable(games) {
+        const tbody = dom["ai-known-games-tbody"];
+        const summaryEl = dom["ai-known-games-summary"];
+        if (!tbody) {
+            return;
+        }
+        const rows = Array.isArray(games) ? games : [];
+        if (summaryEl) {
+            const awaiting = rows.filter((g) => g.status === "awaiting_first_play").length;
+            summaryEl.textContent = rows.length
+                ? `Tracking ${rows.length} game(s) (${awaiting} awaiting first-play runtime scan).`
+                : "No games tracked yet. Click 'Detect New Games' or install a game while AI Mode is ADVISORY/ON.";
+        }
+        tbody.textContent = "";
+        if (!rows.length) {
+            const tr = document.createElement("tr");
+            const td = document.createElement("td");
+            td.colSpan = 5;
+            td.className = "empty-cell";
+            td.textContent = "No tracked games yet.";
+            tr.appendChild(td);
+            tbody.appendChild(tr);
+            return;
+        }
+        for (const g of rows) {
+            const tr = document.createElement("tr");
+            const tdName = document.createElement("td");
+            const strong = document.createElement("strong");
+            strong.textContent = g.name || g.scope_id || "-";
+            tdName.appendChild(strong);
+            if (g.appid) {
+                const sub = document.createElement("span");
+                sub.className = "ai-decision-meta";
+                sub.textContent = `AppID ${g.appid}`;
+                tdName.appendChild(sub);
+            }
+            tr.appendChild(tdName);
+
+            const tdPlat = document.createElement("td");
+            tdPlat.appendChild(createPill(String(g.platform || "-"), "neutral"));
+            tr.appendChild(tdPlat);
+
+            const tdPath = document.createElement("td");
+            const code = document.createElement("code");
+            code.textContent = g.install_rel_path || "-";
+            tdPath.appendChild(code);
+            tr.appendChild(tdPath);
+
+            const tdStatus = document.createElement("td");
+            const st = String(g.status || "reviewed");
+            tdStatus.appendChild(
+                createPill(
+                    st === "awaiting_first_play" ? "Awaiting First Play" : "Reviewed",
+                    st === "awaiting_first_play" ? "warn" : "ok"
+                )
+            );
+            tr.appendChild(tdStatus);
+
+            const tdSeen = document.createElement("td");
+            tdSeen.textContent = g.first_seen_at_iso || "-";
+            tr.appendChild(tdSeen);
+            tbody.appendChild(tr);
+        }
+    }
+
+    function renderAiDecisionsTable(decisions) {
+        const tbody = dom["ai-decisions-tbody"];
+        if (!tbody) {
+            return;
+        }
+        const canEdit = hasAdminAccess();
+        const filtered = H.filterAiDecisions(decisions, {
+            status: dom["ai-filter-status"] ? dom["ai-filter-status"].value : "",
+            category: dom["ai-filter-category"] ? dom["ai-filter-category"].value : "",
+            query: dom["ai-filter-search"] ? dom["ai-filter-search"].value : "",
+        });
+
+        tbody.textContent = "";
+        if (!filtered.length) {
+            const tr = document.createElement("tr");
+            const td = document.createElement("td");
+            td.colSpan = 6;
+            td.className = "empty-cell";
+            td.textContent = (decisions && decisions.length)
+                ? "No decisions match the current filters."
+                : "No AI decisions logged yet. Switch AI Mode to ADVISORY or ON to start logging.";
+            tr.appendChild(td);
+            tbody.appendChild(tr);
+            return;
+        }
+
+        for (const item of filtered) {
+            const tr = document.createElement("tr");
+
+            // Col 1: Time / Mode / Trigger
+            const tdTime = document.createElement("td");
+            const tsDiv = document.createElement("div");
+            tsDiv.textContent = item.timestamp_iso || "-";
+            tdTime.appendChild(tsDiv);
+            const modeRow = document.createElement("div");
+            modeRow.className = "pill-group";
+            const mPill = H.classifyAiModePill(item.mode);
+            modeRow.appendChild(createPill(mPill.text, mPill.variant));
+            if (item.trigger) {
+                modeRow.appendChild(createPill(String(item.trigger), "neutral"));
+            }
+            tdTime.appendChild(modeRow);
+            if (item.clone) {
+                const cMeta = document.createElement("span");
+                cMeta.className = "ai-decision-meta";
+                cMeta.textContent = `Clone: ${item.clone}`;
+                tdTime.appendChild(cMeta);
+            }
+            tr.appendChild(tdTime);
+
+            // Col 2: Game & Path
+            const tdGame = document.createElement("td");
+            const gStrong = document.createElement("strong");
+            gStrong.textContent = item.game_name || item.game_scope || "-";
+            tdGame.appendChild(gStrong);
+            const pCode = document.createElement("code");
+            pCode.className = "ai-decision-path";
+            pCode.textContent = item.target_path || "-";
+            tdGame.appendChild(pCode);
+            const metaParts = [];
+            if (Number(item.file_count || 0) > 0) {
+                metaParts.push(`${item.file_count} file(s)`);
+            }
+            if (Number(item.total_bytes || 0) > 0) {
+                metaParts.push(H.formatBytes(item.total_bytes));
+            }
+            if (metaParts.length) {
+                const mSpan = document.createElement("span");
+                mSpan.className = "ai-decision-meta";
+                mSpan.textContent = metaParts.join(" · ");
+                tdGame.appendChild(mSpan);
+            }
+            tr.appendChild(tdGame);
+
+            // Col 3: Category / Action / Confidence / Model
+            const tdDec = document.createElement("td");
+            const cat = H.classifyAiCategoryBadge(item.category);
+            tdDec.appendChild(createPill(cat.label, cat.variant));
+            const actMeta = document.createElement("span");
+            actMeta.className = "ai-decision-meta";
+            const confPct = Math.round(Number(item.confidence || 0) * 100);
+            actMeta.textContent = `Action: ${item.action || "-"} · Confidence: ${confPct}%`;
+            tdDec.appendChild(actMeta);
+            const modMeta = document.createElement("span");
+            modMeta.className = "ai-decision-meta";
+            modMeta.textContent = `Model: ${item.model || "-"}`;
+            tdDec.appendChild(modMeta);
+            tr.appendChild(tdDec);
+
+            // Col 4: Reasoning & Grounding (Ludusavi + SearXNG)
+            const tdReason = document.createElement("td");
+            const rDiv = document.createElement("div");
+            rDiv.textContent = item.reason || "-";
+            tdReason.appendChild(rDiv);
+            if (item.applied_summary) {
+                const appSpan = document.createElement("span");
+                appSpan.className = "ai-decision-meta";
+                appSpan.textContent = item.applied_summary;
+                tdReason.appendChild(appSpan);
+            }
+            const g = item.grounding || {};
+            const gRow = document.createElement("div");
+            gRow.className = "ai-grounding-list";
+            if (g.ludusavi_matched) {
+                gRow.appendChild(createPill("Ludusavi Hit", "ok"));
+            }
+            if (g.searxng_ok && Array.isArray(g.searxng_hits) && g.searxng_hits.length) {
+                gRow.appendChild(
+                    createPill(
+                        `SearXNG (${g.searxng_hits.length}${g.searxng_cached ? " cached" : ""})`,
+                        "info"
+                    )
+                );
+            }
+            if (g.searxng_error && g.searxng_error !== "SearXNG disabled") {
+                gRow.appendChild(createPill("SearXNG offline", "warn"));
+            }
+            if (gRow.childNodes.length) {
+                tdReason.appendChild(gRow);
+            }
+            tr.appendChild(tdReason);
+
+            // Col 5: Status
+            const tdStatus = document.createElement("td");
+            const stBadge = H.classifyAiStatusBadge(item.status);
+            tdStatus.appendChild(createPill(stBadge.label, stBadge.variant));
+            tr.appendChild(tdStatus);
+
+            // Col 6: Actions
+            const tdAct = document.createElement("td");
+            tdAct.className = "col-actions";
+            const canApprove =
+                canEdit &&
+                !item.applied &&
+                ["advisory_logged", "skipped_low_confidence"].includes(String(item.status || "")) &&
+                ["merge_and_whitelist", "merge_once", "add_win_redirect", "ignore"].includes(
+                    String(item.action || "")
+                );
+            const canDismiss =
+                canEdit &&
+                !item.applied &&
+                !["dismissed", "approved_by_user", "applied"].includes(String(item.status || ""));
+
+            if (canApprove || canDismiss) {
+                const rowBtns = document.createElement("div");
+                rowBtns.className = "btn-row";
+                if (canApprove) {
+                    const appBtn = document.createElement("button");
+                    appBtn.type = "button";
+                    appBtn.className = "btn btn-sm btn-primary";
+                    appBtn.textContent = "Approve & Apply";
+                    appBtn.addEventListener("click", () => handleAiDecisionAction(item.id, "approve"));
+                    rowBtns.appendChild(appBtn);
+                }
+                if (canDismiss) {
+                    const disBtn = document.createElement("button");
+                    disBtn.type = "button";
+                    disBtn.className = "btn btn-sm btn-ghost";
+                    disBtn.textContent = "Dismiss";
+                    disBtn.addEventListener("click", () => handleAiDecisionAction(item.id, "dismiss"));
+                    rowBtns.appendChild(disBtn);
+                }
+                tdAct.appendChild(rowBtns);
+            } else {
+                const doneSpan = document.createElement("span");
+                doneSpan.className = "muted";
+                doneSpan.textContent = item.applied ? "Applied" : "-";
+                tdAct.appendChild(doneSpan);
+            }
+            tr.appendChild(tdAct);
+
+            tbody.appendChild(tr);
+        }
+    }
+
+    function renderTabAiAdvisor(st) {
+        const canEdit = hasAdminAccess();
+        const clones = (st && Array.isArray(st.clones)) ? st.clones.map((c) => c.clone_lv) : [];
+        const sel = dom["ai-triage-clone-select"];
+        if (sel) {
+            const prev = sel.value;
+            sel.textContent = "";
+            for (const c of clones) {
+                const opt = document.createElement("option");
+                opt.value = c;
+                opt.textContent = c;
+                sel.appendChild(opt);
+            }
+            if (prev && clones.includes(prev)) {
+                sel.value = prev;
+            }
+        }
+
+        for (const id of [
+            "btn-ai-mode-off", "btn-ai-mode-advisory", "btn-ai-mode-on",
+            "btn-ai-save-config", "btn-ai-sync-ludusavi",
+            "btn-ai-analyze-new", "btn-ai-analyze-all", "btn-ai-triage-clone",
+            "btn-ai-clear-log",
+        ]) {
+            if (dom[id]) {
+                dom[id].disabled = !canEdit;
+            }
+        }
+
+        const data = state.aiData;
+        if (!data) {
+            if (st && st.ai) {
+                updateAiModeSwitchVisual(st.ai.mode || "off");
+            }
+            return;
+        }
+        const ludu = data.ludusavi || {};
+        if (dom["ai-ludusavi-status"]) {
+            dom["ai-ludusavi-status"].textContent = ludu.cached
+                ? `Cached: ${ludu.game_count} games (${ludu.steam_index_count} Steam AppIDs) · Synced ${ludu.synced_at_iso || "-"}`
+                : "Manifest cache: not synced yet. Click 'Sync Manifest' to download the PCGamingWiki index.";
+        }
+
+        const statsEl = dom["ai-stats-pills"];
+        if (statsEl) {
+            const d = (data.summary && data.summary.decisions) || {};
+            statsEl.textContent = "";
+            statsEl.appendChild(createPill(`Total: ${d.total || 0}`, "neutral"));
+            statsEl.appendChild(createPill(`Advisory: ${d.advisory_logged || 0}`, "info"));
+            statsEl.appendChild(createPill(`Applied (ON): ${d.applied || 0}`, "ok"));
+            statsEl.appendChild(createPill(`Approved: ${d.approved_by_user || 0}`, "ok"));
+            statsEl.appendChild(createPill(`Low Conf: ${d.skipped_low_confidence || 0}`, "warn"));
+            statsEl.appendChild(createPill(`Blocked: ${d.blocked_by_policy || 0}`, "danger"));
+        }
+
+        renderAiKnownGamesTable(data.known_games || []);
+        renderAiDecisionsTable(data.decisions || []);
+    }
+
+    async function saveAiConfig(overrideUpdates, quietToast) {
+        if (!hasAdminAccess()) {
+            showToast("Enable Administrative Access in Cockpit to change AI settings.", "warn");
+            return;
+        }
+        const draft = { ...collectAiConfigDraft(), ...(overrideUpdates || {}) };
+        try {
+            H.validateAiConfigDraft(draft);
+        } catch (err) {
+            setValidationMessage(dom["ai-config-msg"], err.message, "error");
+            return;
+        }
+        setValidationMessage(dom["ai-config-msg"], "", "");
+        try {
+            const payload = await runApi(["ai-set-config", "--config-stdin"], {
+                requireAdmin: true,
+                stdinText: JSON.stringify(draft),
+            });
+            state.aiFormPopulatedStamp = "";
+            if (!quietToast) {
+                showToast(payload.message || "AI Mode settings saved.", "ok");
+            }
+            await loadAiStatus({ quiet: true, forceForm: true });
+            await loadStatus({ quiet: true });
+        } catch (err) {
+            const msg = H.formatCockpitError(err);
+            setValidationMessage(dom["ai-config-msg"], msg, "error");
+            showToast(`Failed to save AI settings: ${msg}`, "error");
+        }
+    }
+
+    function handleAiModeSwitchClick(targetMode) {
+        if (!hasAdminAccess()) {
+            showToast("Enable Administrative Access in Cockpit to switch AI Mode.", "warn");
+            return;
+        }
+        const norm = H.normalizeAiMode(targetMode);
+        if (norm === "on" && state.aiDraftMode !== "on") {
+            openConfirmModal(
+                "Enable AI Mode: ON",
+                "In ON mode, high-confidence AI decisions automatically update clone_whitelist.json, " +
+                    "win_redirects.json, and merge policy-safe game assets into lv_game_master during clone triage. " +
+                    "Executables, scripts, and unsafe paths remain strictly blocked, and every decision is logged. Continue?",
+                "Enable AI Mode: ON",
+                async () => {
+                    updateAiModeSwitchVisual("on");
+                    await saveAiConfig({ mode: "on" });
+                },
+                false
+            );
+            return;
+        }
+        updateAiModeSwitchVisual(norm);
+        saveAiConfig({ mode: norm });
+    }
+
+    async function fetchAiModels() {
+        const btn = dom["btn-ai-fetch-models"];
+        if (btn) {
+            btn.disabled = true;
+        }
+        try {
+            const payload = await runApi(
+                [
+                    "ai-models",
+                    "--provider",
+                    dom["ai-provider"].value || "ollama",
+                    "--llm-url",
+                    dom["ai-llm-url"].value.trim(),
+                ],
+                { requireAdmin: false }
+            );
+            if (!payload.connected) {
+                showToast(`Could not list models: ${payload.error || "endpoint unreachable"}`, "warn");
+                return;
+            }
+            state.aiAvailableModels = payload.models || [];
+            updateAiModelDatalist(state.aiAvailableModels);
+            showToast(
+                `Found ${state.aiAvailableModels.length} model(s) on ${payload.provider}.`,
+                "ok"
+            );
+        } catch (err) {
+            showToast(`Fetch models failed: ${H.formatCockpitError(err)}`, "error");
+        } finally {
+            if (btn) {
+                btn.disabled = false;
+            }
+        }
+    }
+
+    async function testAiConnections() {
+        const btn = dom["btn-ai-test"];
+        const box = dom["ai-test-results"];
+        if (btn) {
+            btn.disabled = true;
+        }
+        try {
+            const draft = collectAiConfigDraft();
+            const res = await runApi(["ai-test", "--config-stdin"], {
+                requireAdmin: false,
+                stdinText: JSON.stringify(draft),
+            });
+            if (box) {
+                box.hidden = false;
+                box.textContent = "";
+                const llm = res.llm || {};
+                const sx = res.searxng || {};
+                const lu = res.ludusavi || {};
+
+                const mkLine = (label, ok, detail) => {
+                    const row = document.createElement("div");
+                    row.appendChild(createPill(ok ? "OK" : "FAIL", ok ? "ok" : "danger"));
+                    const txt = document.createElement("span");
+                    txt.textContent = ` ${label}: ${detail}`;
+                    row.appendChild(txt);
+                    return row;
+                };
+
+                box.appendChild(
+                    mkLine(
+                        `LLM (${llm.provider || "ollama"})`,
+                        Boolean(llm.ok && llm.model_found),
+                        llm.ok
+                            ? (llm.model_found
+                                ? `Connected — model '${llm.target_model}' available`
+                                : `Connected, but model '${llm.target_model}' not pulled yet (installed: ${(llm.installed_models || []).join(", ") || "none"})`)
+                            : (llm.error || "unreachable")
+                    )
+                );
+                if (sx.enabled) {
+                    box.appendChild(
+                        mkLine(
+                            "SearXNG JSON API",
+                            Boolean(sx.ok),
+                            sx.ok ? `Connected (${sx.result_count || 0} sample hit(s))` : (sx.error || "unreachable")
+                        )
+                    );
+                }
+                if (lu.enabled) {
+                    box.appendChild(
+                        mkLine(
+                            "Ludusavi Manifest",
+                            Boolean(lu.cached),
+                            lu.cached
+                                ? `Cached (${lu.game_count} games, ${lu.steam_index_count} Steam IDs)`
+                                : "Not synced yet (click 'Sync Manifest')"
+                        )
+                    );
+                }
+                if (llm.ok && Array.isArray(llm.installed_models)) {
+                    updateAiModelDatalist(llm.installed_models);
+                }
+            }
+        } catch (err) {
+            showToast(`Connection test failed: ${H.formatCockpitError(err)}`, "error");
+        } finally {
+            if (btn) {
+                btn.disabled = false;
+            }
+        }
+    }
+
+    async function syncAiLudusavi() {
+        const btn = dom["btn-ai-sync-ludusavi"];
+        if (btn) {
+            btn.disabled = true;
+        }
+        try {
+            const url = dom["ai-ludusavi-url"].value.trim();
+            const args = ["ai-sync-ludusavi"];
+            if (url) {
+                args.push("--url", url);
+            }
+            const res = await runApi(args, { requireAdmin: true });
+            showToast(res.message || "Ludusavi manifest synced.", "ok");
+            await loadAiStatus({ quiet: true });
+            await loadStatus({ quiet: true });
+        } catch (err) {
+            showToast(`Ludusavi sync failed: ${H.formatCockpitError(err)}`, "error");
+        } finally {
+            if (btn) {
+                btn.disabled = !hasAdminAccess();
+            }
+        }
+    }
+
+    async function runAiAnalyzeGames(forceAll) {
+        const btn = forceAll ? dom["btn-ai-analyze-all"] : dom["btn-ai-analyze-new"];
+        if (btn) {
+            btn.disabled = true;
+        }
+        try {
+            const args = ["ai-analyze-games"];
+            if (forceAll) {
+                args.push("--force-all");
+            }
+            const res = await runApi(args, { requireAdmin: true });
+            showToast(res.message || "AI game analysis complete.", "ok");
+            await loadAiStatus({ quiet: true });
+            await loadStatus({ quiet: true });
+        } catch (err) {
+            showToast(`AI game analysis failed: ${H.formatCockpitError(err)}`, "error");
+        } finally {
+            if (btn) {
+                btn.disabled = !hasAdminAccess();
+            }
+        }
+    }
+
+    async function runAiTriageSelectedClone() {
+        const clone = dom["ai-triage-clone-select"] ? dom["ai-triage-clone-select"].value : "";
+        if (!clone) {
+            showToast("Select a clone first.", "warn");
+            return;
+        }
+        const btn = dom["btn-ai-triage-clone"];
+        if (btn) {
+            btn.disabled = true;
+        }
+        try {
+            const res = await runApi(["ai-triage-scan", "--clone", clone], { requireAdmin: true });
+            showToast(res.message || `AI triage complete for ${clone}.`, "ok");
+            await loadAiStatus({ quiet: true });
+            await loadStatus({ quiet: true });
+        } catch (err) {
+            showToast(`AI triage failed: ${H.formatCockpitError(err)}`, "error");
+        } finally {
+            if (btn) {
+                btn.disabled = !hasAdminAccess();
+            }
+        }
+    }
+
+    async function handleAiDecisionAction(decisionId, action) {
+        try {
+            const res = await runApi(
+                ["ai-decision-action", "--id", decisionId, "--action", action],
+                { requireAdmin: true }
+            );
+            showToast(res.message || `Decision ${action}d.`, "ok");
+            state.winRedirectsLoaded = false;
+            await loadAiStatus({ quiet: true });
+            await loadStatus({ quiet: true });
+        } catch (err) {
+            showToast(`Action failed: ${H.formatCockpitError(err)}`, "error");
+        }
+    }
+
+    function handleAiClearDecisions() {
+        openConfirmModal(
+            "Clear AI Decision Log",
+            "Remove all logged entries from the AI Decisions tab? Already-applied whitelist and redirect rules are preserved.",
+            "Clear Log",
+            async () => {
+                try {
+                    const res = await runApi(["ai-clear-decisions"], { requireAdmin: true });
+                    showToast(res.message || "AI decision log cleared.", "ok");
+                    await loadAiStatus({ quiet: true });
+                    await loadStatus({ quiet: true });
+                } catch (err) {
+                    showToast(`Failed to clear log: ${H.formatCockpitError(err)}`, "error");
+                }
+            },
+            true
+        );
+    }
+
+    // -----------------------------------------------------------------------
     // Event Wiring
     // -----------------------------------------------------------------------
 
@@ -11662,6 +12460,7 @@
         for (const tabBtn of [
             dom["tab-clones"],
             dom["tab-clone-changes"],
+            dom["tab-ai-advisor"],
             dom["tab-steam"],
             dom["tab-hoyo"],
             dom["tab-vm"],
@@ -11673,6 +12472,44 @@
                 switchTab(tabBtn.dataset.tab, true);
             });
         }
+
+        if (dom["hdr-ai-badge"]) {
+            dom["hdr-ai-badge"].addEventListener("click", () => {
+                switchTab("ai-advisor", true);
+            });
+        }
+
+        // AI Mode 3-state switch & AI Decisions controls
+        for (const [btnId, modeVal] of [
+            ["btn-ai-mode-off", "off"],
+            ["btn-ai-mode-advisory", "advisory"],
+            ["btn-ai-mode-on", "on"],
+        ]) {
+            if (dom[btnId]) {
+                dom[btnId].addEventListener("click", () => handleAiModeSwitchClick(modeVal));
+            }
+        }
+        dom["btn-ai-save-config"].addEventListener("click", () => saveAiConfig());
+        dom["btn-ai-fetch-models"].addEventListener("click", fetchAiModels);
+        dom["btn-ai-test"].addEventListener("click", testAiConnections);
+        dom["btn-ai-sync-ludusavi"].addEventListener("click", syncAiLudusavi);
+        dom["btn-ai-analyze-new"].addEventListener("click", () => runAiAnalyzeGames(false));
+        dom["btn-ai-analyze-all"].addEventListener("click", () => runAiAnalyzeGames(true));
+        dom["btn-ai-triage-clone"].addEventListener("click", runAiTriageSelectedClone);
+        dom["btn-ai-reload"].addEventListener("click", () => loadAiStatus({ quiet: false, forceForm: true }));
+        dom["btn-ai-clear-log"].addEventListener("click", handleAiClearDecisions);
+        for (const fltId of ["ai-filter-status", "ai-filter-category"]) {
+            dom[fltId].addEventListener("change", () => {
+                if (state.aiData) {
+                    renderAiDecisionsTable(state.aiData.decisions || []);
+                }
+            });
+        }
+        dom["ai-filter-search"].addEventListener("input", () => {
+            if (state.aiData) {
+                renderAiDecisionsTable(state.aiData.decisions || []);
+            }
+        });
 
         // Master iSCSI export toggles
         for (const toggleEl of [

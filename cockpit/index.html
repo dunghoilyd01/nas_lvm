@@ -16,6 +16,14 @@
             <span class="status-dot"></span>
             <span id="hdr-lock-text">Idle</span>
           </span>
+          <button
+            id="hdr-ai-badge"
+            type="button"
+            class="pill pill-neutral hdr-ai-pill-btn"
+            title="Open AI Decisions & Mode settings"
+          >
+            <span id="hdr-ai-text">AI: OFF</span>
+          </button>
         </div>
         <p class="subtitle">SteamLibrary &middot; HoYoPlay &middot; Windows VM (tiny10) &middot; LVM/iSCSI Thin Clones</p>
         <div class="header-meta">
@@ -111,6 +119,17 @@
         data-tab="clone-changes"
       >
         Clone Changes
+      </button>
+      <button
+        id="tab-ai-advisor"
+        class="tab-btn"
+        type="button"
+        role="tab"
+        aria-selected="false"
+        aria-controls="panel-ai-advisor"
+        data-tab="ai-advisor"
+      >
+        AI Decisions <span id="tab-ai-badge" class="pill pill-neutral tab-inline-badge" hidden>0</span>
       </button>
       <button
         id="tab-steam"
@@ -2028,6 +2047,357 @@
                 </tr>
               </tbody>
             </table>
+          </div>
+        </article>
+      </section>
+
+      <!-- TAB: AI Decisions & Mode -->
+      <section
+        id="panel-ai-advisor"
+        class="tab-panel"
+        role="tabpanel"
+        aria-labelledby="tab-ai-advisor"
+        hidden
+      >
+        <div class="cards-grid cards-grid-2">
+          <article class="card">
+            <div class="card-header">
+              <div>
+                <h2>AI Mode &amp; Dynamic Model</h2>
+                <p class="helper-text">
+                  3-state switch controlling new-game detection, shader cache / config redirects,
+                  and hotfix / additional resource clone merging.
+                </p>
+              </div>
+              <span id="ai-current-mode-pill" class="pill pill-neutral">AI: OFF</span>
+            </div>
+            <div class="card-body">
+              <div class="form-row">
+                <span class="form-label">AI Mode Switch</span>
+                <div class="ai-mode-switch" role="radiogroup" aria-label="AI Mode">
+                  <button
+                    id="btn-ai-mode-off"
+                    type="button"
+                    class="ai-mode-btn is-selected is-off"
+                    data-ai-mode="off"
+                    aria-checked="true"
+                    role="radio"
+                  >
+                    OFF
+                  </button>
+                  <button
+                    id="btn-ai-mode-advisory"
+                    type="button"
+                    class="ai-mode-btn"
+                    data-ai-mode="advisory"
+                    aria-checked="false"
+                    role="radio"
+                  >
+                    ADVISORY
+                  </button>
+                  <button
+                    id="btn-ai-mode-on"
+                    type="button"
+                    class="ai-mode-btn"
+                    data-ai-mode="on"
+                    aria-checked="false"
+                    role="radio"
+                  >
+                    ON
+                  </button>
+                </div>
+                <p id="ai-mode-desc" class="helper-text">
+                  OFF: AI is completely disabled (zero network calls, zero model loading).
+                </p>
+                <div id="ai-mode-on-warn" class="alert alert-warning" hidden>
+                  <strong>ON Mode active:</strong> High-confidence decisions (&ge; Min Confidence)
+                  automatically update <code>clone_whitelist.json</code>,
+                  <code>win_redirects.json</code>, and merge policy-safe game assets into
+                  <code>lv_game_master</code>. Executables, scripts, and unsafe paths stay strictly blocked.
+                </div>
+              </div>
+
+              <div class="cards-grid cards-grid-2">
+                <div class="form-row">
+                  <label for="ai-provider" class="form-label">LLM Provider</label>
+                  <select id="ai-provider" class="form-control">
+                    <option value="ollama">Ollama (Local NAS)</option>
+                    <option value="openai_compatible">OpenAI-Compatible (llama-server / API)</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label for="ai-model" class="form-label">Model (Dynamic)</label>
+                  <div class="inline-input-row">
+                    <input
+                      id="ai-model"
+                      type="text"
+                      class="form-control"
+                      list="ai-model-datalist"
+                      value="qwen3:1.7b"
+                      placeholder="e.g. qwen3:1.7b, qwen3:4b, phi4-mini"
+                    >
+                    <datalist id="ai-model-datalist">
+                      <option value="qwen3:1.7b"></option>
+                      <option value="qwen3:4b"></option>
+                      <option value="phi4-mini"></option>
+                      <option value="gemma4:e2b"></option>
+                    </datalist>
+                    <button id="btn-ai-fetch-models" type="button" class="btn btn-sm btn-secondary">
+                      Fetch Models
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="form-row">
+                <label for="ai-llm-url" class="form-label">LLM Endpoint URL</label>
+                <input
+                  id="ai-llm-url"
+                  type="text"
+                  class="form-control"
+                  value="http://127.0.0.1:11434"
+                  placeholder="http://127.0.0.1:11434"
+                >
+              </div>
+
+              <div class="cards-grid cards-grid-2">
+                <div class="form-row">
+                  <label for="ai-min-confidence" class="form-label">Min Confidence (ON mode)</label>
+                  <input
+                    id="ai-min-confidence"
+                    type="number"
+                    min="0.50"
+                    max="0.99"
+                    step="0.01"
+                    value="0.85"
+                    class="form-control"
+                  >
+                </div>
+                <div class="form-row">
+                  <label for="ai-keep-alive" class="form-label">Unload Idle After (keep_alive)</label>
+                  <input id="ai-keep-alive" type="text" class="form-control" value="2m" placeholder="2m">
+                </div>
+              </div>
+
+              <div class="cards-grid cards-grid-2">
+                <div class="form-row">
+                  <label for="ai-num-thread" class="form-label">CPU Threads (leave 1 core for iSCSI)</label>
+                  <input id="ai-num-thread" type="number" min="1" max="64" step="1" value="3" class="form-control">
+                </div>
+                <div class="form-row">
+                  <label for="ai-num-ctx" class="form-label">Context Window (num_ctx)</label>
+                  <input id="ai-num-ctx" type="number" min="512" max="65536" step="512" value="4096" class="form-control">
+                </div>
+              </div>
+
+              <div class="form-row">
+                <label class="check-label">
+                  <input id="ai-disable-thinking" type="checkbox" checked>
+                  <span>Disable chain-of-thought (<code>think: false</code>) for fast structured JSON on CPU</span>
+                </label>
+                <label class="check-label">
+                  <input id="ai-skip-vm" type="checkbox" checked>
+                  <span>Skip local Ollama inference while <code>tiny10</code> VM is running (8 GB RAM protection)</span>
+                </label>
+              </div>
+            </div>
+          </article>
+
+          <article class="card">
+            <div class="card-header">
+              <div>
+                <h2>Knowledge Grounding &amp; Capabilities</h2>
+                <p class="helper-text">
+                  Feed PCGamingWiki (Ludusavi Manifest) and self-hosted SearXNG snippets into the
+                  model before making folder decisions.
+                </p>
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="form-row">
+                <label class="check-label">
+                  <input id="ai-ludusavi-enabled" type="checkbox" checked>
+                  <span><strong>Layer 0: Ludusavi Manifest</strong> (offline PCGamingWiki config &amp; save index)</span>
+                </label>
+                <div class="inline-input-row">
+                  <input
+                    id="ai-ludusavi-url"
+                    type="text"
+                    class="form-control"
+                    placeholder="https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/master/data/manifest.yaml"
+                  >
+                  <button id="btn-ai-sync-ludusavi" type="button" class="btn btn-sm btn-secondary">
+                    Sync Manifest
+                  </button>
+                </div>
+                <div id="ai-ludusavi-status" class="helper-text">Manifest cache: not synced yet.</div>
+              </div>
+
+              <div class="form-row">
+                <label class="check-label">
+                  <input id="ai-searxng-enabled" type="checkbox" checked>
+                  <span><strong>Layer 1: Self-Hosted SearXNG</strong> (JSON search for shader caches, new games &amp; resources)</span>
+                </label>
+                <input
+                  id="ai-searxng-url"
+                  type="text"
+                  class="form-control"
+                  value="http://127.0.0.1:8080"
+                  placeholder="http://127.0.0.1:8080"
+                >
+                <div class="cards-grid cards-grid-2">
+                  <div class="form-row">
+                    <label for="ai-searxng-max" class="form-label">Max Search Snippets</label>
+                    <input id="ai-searxng-max" type="number" min="1" max="15" step="1" value="5" class="form-control">
+                  </div>
+                  <div class="form-row">
+                    <label for="ai-search-ttl" class="form-label">Search Cache TTL (hours)</label>
+                    <input id="ai-search-ttl" type="number" min="1" max="8760" step="1" value="168" class="form-control">
+                  </div>
+                </div>
+              </div>
+
+              <div class="form-row">
+                <span class="form-label">AI Decision Scope</span>
+                <label class="check-label">
+                  <input id="ai-enable-new-games" type="checkbox" checked>
+                  <span>New game detection (manifest diff + first-play targeted watch)</span>
+                </label>
+                <label class="check-label">
+                  <input id="ai-enable-redirects" type="checkbox" checked>
+                  <span>Local folder processing (shader caches &amp; in-folder configs &rarr; <code>win_redirects.json</code>)</span>
+                </label>
+                <label class="check-label">
+                  <input id="ai-enable-merge" type="checkbox" checked>
+                  <span>Hotfix / voice-pack / additional resource detection &amp; clone merge decisions</span>
+                </label>
+              </div>
+
+              <div class="btn-row">
+                <button id="btn-ai-save-config" type="button" class="btn btn-primary">
+                  Save AI Settings
+                </button>
+                <button id="btn-ai-test" type="button" class="btn btn-secondary">
+                  Test LLM &amp; SearXNG
+                </button>
+              </div>
+              <p id="ai-config-msg" class="validation-msg"></p>
+              <div id="ai-test-results" class="ai-test-box" hidden></div>
+            </div>
+          </article>
+        </div>
+
+        <article class="card card-full">
+          <div class="card-header">
+            <div>
+              <h2>Tracked Games &amp; Manual Analysis</h2>
+              <p class="helper-text">
+                Detects newly installed games via Steam <code>.acf</code> manifests, 1-level
+                <code>hoyo/</code> folders, and standalone root dirs (never walks the whole disk).
+              </p>
+            </div>
+            <div class="btn-row">
+              <button id="btn-ai-analyze-new" type="button" class="btn btn-sm btn-secondary">
+                Detect New Games
+              </button>
+              <button id="btn-ai-analyze-all" type="button" class="btn btn-sm btn-ghost">
+                Re-analyze All Games
+              </button>
+              <select id="ai-triage-clone-select" class="form-control form-control-sm" aria-label="Select clone report for AI triage"></select>
+              <button id="btn-ai-triage-clone" type="button" class="btn btn-sm btn-primary">
+                AI Triage Saved Clone Scan
+              </button>
+            </div>
+          </div>
+          <div class="card-body">
+            <div id="ai-known-games-summary" class="helper-text">No games tracked yet.</div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Game</th>
+                    <th>Platform</th>
+                    <th>Install Path</th>
+                    <th>Status</th>
+                    <th>First Seen</th>
+                  </tr>
+                </thead>
+                <tbody id="ai-known-games-tbody">
+                  <tr>
+                    <td colspan="5" class="empty-cell">No tracked games yet.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </article>
+
+        <article class="card card-full">
+          <div class="card-header">
+            <div>
+              <h2>AI Decision Log</h2>
+              <p class="helper-text">
+                Audit trail of every AI classification and action in <strong>ADVISORY</strong> and
+                <strong>ON</strong> modes. Approve any advisory suggestion to apply it immediately.
+              </p>
+            </div>
+            <div class="btn-row">
+              <button id="btn-ai-reload" type="button" class="btn btn-sm btn-secondary">
+                Reload
+              </button>
+              <button id="btn-ai-clear-log" type="button" class="btn btn-sm btn-ghost">
+                Clear Log
+              </button>
+            </div>
+          </div>
+          <div class="card-body">
+            <div id="ai-stats-pills" class="pill-group ai-stats-row"></div>
+            <div class="ai-filter-row">
+              <select id="ai-filter-status" class="form-control form-control-sm" aria-label="Filter by status">
+                <option value="">All Statuses</option>
+                <option value="advisory_logged">Advisory Logged</option>
+                <option value="applied">Applied (ON)</option>
+                <option value="approved_by_user">Approved by User</option>
+                <option value="applied_ignored">Ignored (ON)</option>
+                <option value="skipped_low_confidence">Low Confidence</option>
+                <option value="blocked_by_policy">Policy Blocked</option>
+                <option value="dismissed">Dismissed</option>
+                <option value="error">AI Error</option>
+              </select>
+              <select id="ai-filter-category" class="form-control form-control-sm" aria-label="Filter by category">
+                <option value="">All Categories</option>
+                <option value="shared_game_asset">Shared Resource (Merge)</option>
+                <option value="shader_cache">Shader Cache (Redirect)</option>
+                <option value="user_config">User Config (Redirect)</option>
+                <option value="ephemeral_junk">Ephemeral Junk (Ignore)</option>
+                <option value="suspicious_review">Manual Review</option>
+              </select>
+              <input
+                id="ai-filter-search"
+                type="search"
+                class="form-control form-control-sm"
+                placeholder="Search game, path, reason, model..."
+              >
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Time / Mode</th>
+                    <th>Game &amp; Path</th>
+                    <th>Decision &amp; Confidence</th>
+                    <th>Reasoning &amp; Grounding</th>
+                    <th>Status</th>
+                    <th class="col-actions">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="ai-decisions-tbody">
+                  <tr>
+                    <td colspan="6" class="empty-cell">No AI decisions logged yet.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
           </div>
         </article>
       </section>

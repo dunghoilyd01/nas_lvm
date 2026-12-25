@@ -2091,6 +2091,23 @@ def run_manager(
                     else:
                         initial_area = "steam" if args.steam else ("hoyo" if args.hoyo else None)
                         changed = interactive_main_menu(cfg, mnt, logger, initial_area=initial_area)
+                    if changed and rc == 0:
+                        try:
+                            import ai_advisor as aia
+
+                            if aia.is_ai_active(getattr(cfg, "clone_state_dir", None)):
+                                aia.detect_new_games_on_mount(
+                                    mnt,
+                                    steam_subdir=cfg.steam_subdir,
+                                    hoyo_subdir=cfg.hoyo_subdir,
+                                    trigger="new_game_install",
+                                    base=getattr(cfg, "clone_state_dir", None),
+                                    vm_name=cfg.vm_name,
+                                    run_as_user=cfg.run_as_user,
+                                    logger=logger,
+                                )
+                        except Exception as exc:
+                            logger.log(f"[AI][WARN] Post-install new game detection failed: {exc}")
             except KeyboardInterrupt:
                 logger.log("\n[WARN] Interrupted — drive safely unmounted.")
                 rc = 130

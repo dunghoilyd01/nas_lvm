@@ -1,0 +1,575 @@
+#!/usr/bin/env python3
+"""Unit and integration tests for `ai_advisor.py` and Cockpit AI Mode endpoints."""
+
+from __future__ import annotations
+
+import argparse
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+REPO_DIR = Path(__file__).resolve().parent
+for _p in (REPO_DIR, REPO_DIR / "cockpit"):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+import ai_advisor as aia
+import merge_clone_changes as mcc
+import nas_cockpit_api as api
+import win_redirects as wr
+
+
+SAMPLE_LUDUSAVI_YAML = """\
+---
+"Wuthering Waves":
+  files:
+    "<base>/Client/Saved/Config":
+      tags:
+        - config
+    "<winLocalAppData>/WutheringWaves/Saved":
+      tags:
+        - save
+  steam:
+    id: 3513350
+"Elden Ring":
+  files:
+    "<winAppData>/EldenRing":
+      tags:
+        - save
+  steam:
+    id: 1245620
+"Custom Indie":
+  files:
+    "<game>/UserConfig":
+      tags: [config, save]
+"""
+
+
+class AiConfigAndGroundingTests(unittest.TestCase):
+    def test_defaults_and_dynamic_model_switching(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cfg = aia.get_config(base)
+            self.assertEqual(cfg["mode"], "off")
+            self.assertEqual(cfg["model"], "qwen3:1.7b")
+            self.assertEqual(cfg["provider"], "ollama")
+            self.assertEqual(cfg["num_thread"], 3)
+            self.assertEqual(cfg["num_ctx"], 4096)
+            self.assertFalse(aia.is_ai_active(base))
+
+            updated = aia.set_config(
+                {"mode": "advisory", "model": "qwen3:4b", "min_confidence": 0.9},
+                base,
+            )
+            self.assertEqual(updated["mode"], "advisory")
+            self.assertEqual(updated["model"], "qwen3:4b")
+            self.assertEqual(updated["min_confidence"], 0.9)
+            self.assertTrue(aia.is_ai_active(base))
+
+            reloaded = aia.get_config(base)
+            self.assertEqual(reloaded["model"], "qwen3:4b")
+            self.assertEqual(reloaded["mode"], "advisory")
+            self.assertEqual(reloaded["source"], "custom")
+
+            # Switch dynamically to another provider/model
+            updated2 = aia.set_config(
+                {"mode": "on", "provider": "openai_compatible", "model": "phi4-mini"},
+                base,
+            )
+            self.assertEqual(updated2["mode"], "on")
+            self.assertEqual(updated2["provider"], "openai_compatible")
+            self.assertEqual(updated2["model"], "phi4-mini")
+
+    def test_config_validation_rejects_bad_urls_modes_and_models(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            with self.assertRaises(aia.AiAdvisorError):
+                aia.set_config({"mode": "turbo"}, base)
+            with self.assertRaises(aia.AiAdvisorError):
+                aia.set_config({"model": "bad model; rm -rf /"}, base)
+            with self.assertRaises(aia.AiAdvisorError):
+                aia.set_config({"llm_url": "file:///etc/passwd"}, base)
+            with self.assertRaises(aia.AiAdvisorError):
+                aia.set_config({"llm_url": "http://user:pass@127.0.0.1:11434"}, base)
+            with self.assertRaises(aia.AiAdvisorError):
+                aia.set_config({"searxng_url": "ftp://127.0.0.1:8080"}, base)
+            with self.assertRaises(aia.AiAdvisorError):
+                aia.set_config({"min_confidence": 0.2}, base)
+            with self.assertRaises(aia.AiAdvisorError):
+                aia.set_config({"keep_alive": "forever"}, base)
+
+    def test_ludusavi_yaml_parser_and_lookup_filters_install_vs_client_local(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            res = aia.sync_ludusavi_manifest(
+                {"ludusavi_url": "https://example.invalid/manifest.yaml"},
+                base,
+                fetch_fn=lambda _url, _t: SAMPLE_LUDUSAVI_YAML.encode("utf-8"),
+            )
+            self.assertEqual(res["game_count"], 3)
+            self.assertEqual(res["steam_index_count"], 2)
+
+            hit = aia.lookup_ludusavi("Wuthering Waves", appid="3513350", base=base)
+            self.assertTrue(hit["matched"])
+            self.assertEqual(hit["source"], "ludusavi:steam_appid:3513350")
+            self.assertEqual(hit["install_dir_paths"][0]["path"], "Client/Saved/Config")
+            self.assertEqual(hit["install_dir_paths"][0]["tags"], ["config"])
+            self.assertTrue(
+                any("<winLocalAppData>" in p["path"] for p in hit["client_local_paths"])
+            )
+
+            # Inline YAML tags syntax + name lookup
+            indie = aia.lookup_ludusavi("Custom Indie", base=base)
+            self.assertTrue(indie["matched"])
+            self.assertEqual(indie["install_dir_paths"][0]["path"], "UserConfig")
+            self.assertEqual(indie["install_dir_paths"][0]["tags"], ["config", "save"])
+
+    def test_searxng_query_caching_and_offline_degradation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            calls: list[str] = []
+
+            def fake_http(url: str, **_kwargs):
+                calls.append(url)
+                return {
+                    "results": [
+                        {
+                            "title": "PCGamingWiki - NewGame",
+                            "url": "https://www.pcgamingwiki.com/wiki/NewGame",
+                            "content": "Shader cache is stored in Saved/PSO inside the install directory.",
+                        }
+                    ]
+                }
+
+            cfg = aia.get_config(base)
+            q = aia.build_game_search_query("NewGame", "PSO")
+            r1 = aia.query_searxng(q, cfg, base, http_json_fn=fake_http)
+            self.assertTrue(r1["ok"])
+            self.assertFalse(r1["cached"])
+            self.assertEqual(len(r1["results"]), 1)
+            self.assertEqual(len(calls), 1)
+
+            # Second identical query uses disk cache
+            r2 = aia.query_searxng(q, cfg, base, http_json_fn=fake_http)
+            self.assertTrue(r2["ok"])
+            self.assertTrue(r2["cached"])
+            self.assertEqual(len(calls), 1)
+
+            # Offline SearXNG degrades cleanly without raising
+            def fail_http(_url: str, **_kwargs):
+                raise OSError("Connection refused")
+
+            r3 = aia.query_searxng("another query", cfg, base, http_json_fn=fail_http)
+            self.assertFalse(r3["ok"])
+            self.assertIn("Connection refused", r3["error"])
+
+    def test_ollama_and_openai_payload_and_model_listing(self) -> None:
+        captured: dict[str, object] = {}
+
+        def fake_ollama(url: str, *, method: str = "GET", payload=None, **_kwargs):
+            captured["url"] = url
+            captured["method"] = method
+            captured["payload"] = payload
+            if url.endswith("/api/tags"):
+                return {"models": [{"name": "qwen3:1.7b", "size": 1400000000}, {"name": "qwen3:4b"}]}
+            return {
+                "message": {
+                    "content": json.dumps(
+                        {
+                            "category": "shader_cache",
+                            "action": "add_win_redirect",
+                            "confidence": 0.93,
+                            "redirect_kind": "shader_cache",
+                            "reason": "PSO files are GPU-specific compiled shaders.",
+                        }
+                    )
+                }
+            }
+
+        cfg = aia.default_config()
+        models = aia.list_available_models(cfg, http_json_fn=fake_ollama)
+        self.assertTrue(models["ok"])
+        self.assertEqual([m["name"] for m in models["models"]], ["qwen3:1.7b", "qwen3:4b"])
+
+        verdict = aia.query_llm_decision("sys", "usr", cfg, http_json_fn=fake_ollama)
+        self.assertEqual(verdict["category"], "shader_cache")
+        self.assertEqual(verdict["action"], "add_win_redirect")
+        self.assertAlmostEqual(verdict["confidence"], 0.93)
+        sent = captured["payload"]
+        assert isinstance(sent, dict)
+        self.assertEqual(sent["model"], "qwen3:1.7b")
+        self.assertFalse(sent["think"])
+        self.assertEqual(sent["keep_alive"], "2m")
+        self.assertEqual(sent["options"]["num_thread"], 3)
+        self.assertEqual(sent["options"]["num_ctx"], 4096)
+
+
+class AiModesAndSecurityTests(unittest.TestCase):
+    def _fake_searxng(self, query: str, _cfg, _base):
+        return {
+            "ok": True,
+            "cached": False,
+            "query": query,
+            "results": [
+                {
+                    "title": "PCGamingWiki",
+                    "url": "https://www.pcgamingwiki.com/wiki/TestGame",
+                    "snippet": "TestGame stores shaders in Saved/PSO and voice packs in Resources/Voice.",
+                }
+            ],
+            "error": None,
+        }
+
+    def test_advisory_mode_logs_decisions_only_without_disk_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            aia.set_config({"mode": "advisory", "skip_when_vm_running": False}, base)
+            wl_before = mcc.get_whitelist(base)["entries"]
+            wr_before = wr.get_redirects(base)["entries"]
+
+            def fake_llm(_sys: str, user: str, _cfg):
+                if "PSO" in user:
+                    return {
+                        "category": "shader_cache",
+                        "action": "add_win_redirect",
+                        "confidence": 0.95,
+                        "redirect_kind": "shader_cache",
+                        "reason": "DirectX shader pipeline cache.",
+                    }
+                return {
+                    "category": "shared_game_asset",
+                    "action": "merge_and_whitelist",
+                    "confidence": 0.94,
+                    "redirect_kind": "none",
+                    "reason": "Shared voice pack assets.",
+                }
+
+            records = [
+                {
+                    "path": "SteamLibrary/steamapps/common/NewRPG/Saved/PSO/dx12.upipelinecache",
+                    "status": "eligible",
+                    "size": 1024,
+                    "game_scope": "steam:newrpg",
+                },
+                {
+                    "path": "SteamLibrary/steamapps/common/NewRPG/Resources/Voice/jp_01.pak",
+                    "status": "eligible",
+                    "size": 4096,
+                    "game_scope": "steam:newrpg",
+                },
+            ]
+            res = aia.evaluate_clone_changes(
+                records,
+                clone_lv="lv_game_pc1",
+                trigger="auto_merge",
+                base=base,
+                llm_fn=fake_llm,
+                searxng_fn=self._fake_searxng,
+            )
+
+            self.assertEqual(res["mode"], "advisory")
+            self.assertEqual(len(res["decisions"]), 2)
+            # ADVISORY mode NEVER mutates whitelist, redirects, or merge approvals
+            self.assertEqual(res["merge_approved_paths"], [])
+            self.assertEqual(res["exclude_from_merge_paths"], [])
+            self.assertEqual(res["redirects_added"], [])
+            self.assertEqual(res["whitelisted_added"], [])
+            self.assertEqual(mcc.get_whitelist(base)["entries"], wl_before)
+            self.assertEqual(wr.get_redirects(base)["entries"], wr_before)
+
+            logged = aia.get_decisions(base)
+            self.assertEqual(len(logged), 2)
+            self.assertTrue(all(d["status"] == "advisory_logged" and not d["applied"] for d in logged))
+
+            # Operator can manually Approve & Apply an advisory decision from the log
+            shader_dec = next(d for d in logged if d["category"] == "shader_cache")
+            approved = aia.approve_decision_by_id(shader_dec["id"], base)
+            self.assertEqual(approved["status"], "approved_by_user")
+            self.assertTrue(approved["applied"])
+            self.assertTrue(
+                any(
+                    e["master_rel_path"] == "SteamLibrary/steamapps/common/NewRPG/Saved/PSO"
+                    for e in wr.get_redirects(base)["entries"]
+                )
+            )
+
+    def test_on_mode_applies_high_confidence_and_blocks_binaries_and_low_conf(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            aia.set_config(
+                {"mode": "on", "min_confidence": 0.85, "skip_when_vm_running": False},
+                base,
+            )
+
+            def fake_llm(_sys: str, user: str, _cfg):
+                if "Resources/Hotfix" in user:
+                    return {
+                        "category": "shared_game_asset",
+                        "action": "merge_and_whitelist",
+                        "confidence": 0.96,
+                        "redirect_kind": "none",
+                        "reason": "Hotfix .pak data safe for all PCs.",
+                    }
+                if "Saved/ShaderCache" in user:
+                    return {
+                        "category": "shader_cache",
+                        "action": "add_win_redirect",
+                        "confidence": 0.92,
+                        "redirect_kind": "shader_cache",
+                        "reason": "GPU shader cache should redirect to local C:.",
+                    }
+                if "Binaries" in user:
+                    return {
+                        "category": "shared_game_asset",
+                        "action": "merge_and_whitelist",
+                        "confidence": 0.99,
+                        "redirect_kind": "none",
+                        "reason": "Even if model tries to approve binaries, security must block.",
+                    }
+                return {
+                    "category": "shared_game_asset",
+                    "action": "merge_and_whitelist",
+                    "confidence": 0.62,
+                    "redirect_kind": "none",
+                    "reason": "Uncertain folder.",
+                }
+
+            records = [
+                {
+                    "path": "SteamLibrary/steamapps/common/StarGame/Resources/Hotfix/patch_01.pak",
+                    "status": "eligible",
+                    "size": 8192,
+                    "game_scope": "steam:stargame",
+                },
+                {
+                    "path": "SteamLibrary/steamapps/common/StarGame/Saved/ShaderCache/gpu.cache",
+                    "status": "eligible",
+                    "size": 2048,
+                    "game_scope": "steam:stargame",
+                },
+                {
+                    "path": "SteamLibrary/steamapps/common/StarGame/Binaries/game.exe",
+                    "status": "blocked",
+                    "reason": "blocked executable extension .exe",
+                    "size": 4096,
+                    "game_scope": "steam:stargame",
+                },
+                {
+                    "path": "SteamLibrary/steamapps/common/StarGame/Mystery/blob.dat",
+                    "status": "eligible",
+                    "size": 512,
+                    "game_scope": "steam:stargame",
+                },
+            ]
+
+            res = aia.evaluate_clone_changes(
+                records,
+                clone_lv="lv_game_pc2",
+                trigger="auto_merge",
+                base=base,
+                llm_fn=fake_llm,
+                searxng_fn=self._fake_searxng,
+            )
+
+            self.assertEqual(
+                res["merge_approved_paths"],
+                ["SteamLibrary/steamapps/common/StarGame/Resources/Hotfix/patch_01.pak"],
+            )
+            self.assertEqual(
+                res["exclude_from_merge_paths"],
+                ["SteamLibrary/steamapps/common/StarGame/Saved/ShaderCache/gpu.cache"],
+            )
+            self.assertIn(
+                "SteamLibrary/steamapps/common/StarGame/Resources/Hotfix",
+                mcc.get_whitelist(base)["entries"],
+            )
+            self.assertTrue(
+                any(
+                    e["master_rel_path"] == "SteamLibrary/steamapps/common/StarGame/Saved/ShaderCache"
+                    and e["kind"] == "shader_cache"
+                    for e in wr.get_redirects(base)["entries"]
+                )
+            )
+
+            by_path = {d["target_path"]: d for d in aia.get_decisions(base)}
+            self.assertEqual(
+                by_path["SteamLibrary/steamapps/common/StarGame/Resources/Hotfix"]["status"],
+                "applied",
+            )
+            self.assertEqual(
+                by_path["SteamLibrary/steamapps/common/StarGame/Saved/ShaderCache"]["status"],
+                "applied",
+            )
+            self.assertEqual(
+                by_path["SteamLibrary/steamapps/common/StarGame/Binaries"]["status"],
+                "blocked_by_policy",
+            )
+            self.assertEqual(
+                by_path["SteamLibrary/steamapps/common/StarGame/Mystery"]["status"],
+                "skipped_low_confidence",
+            )
+
+    def test_new_game_detection_uses_manifests_and_arms_first_play_watch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "state"
+            mnt = Path(tmp) / "mnt_master"
+            # Seed Steam manifest + shallow config dir + HoYo game + blocked Windows system dir
+            steamapps = mnt / "SteamLibrary" / "steamapps"
+            (steamapps / "common" / "Wuthering Waves" / "Client" / "Saved" / "Config").mkdir(
+                parents=True
+            )
+            (steamapps / "appmanifest_3513350.acf").write_text(
+                '"AppState"\n{\n  "appid" "3513350"\n  "name" "Wuthering Waves"\n  "installdir" "Wuthering Waves"\n}\n',
+                encoding="utf-8",
+            )
+            (mnt / "hoyo" / "ZenlessZoneZero").mkdir(parents=True)
+            (mnt / "Windows" / "System32").mkdir(parents=True)
+
+            aia.sync_ludusavi_manifest(
+                {"ludusavi_url": "https://example.invalid/manifest.yaml"},
+                base,
+                fetch_fn=lambda _u, _t: SAMPLE_LUDUSAVI_YAML.encode("utf-8"),
+            )
+            aia.set_config({"mode": "advisory", "skip_when_vm_running": False}, base)
+
+            def fake_llm(_sys: str, _usr: str, _cfg):
+                return {
+                    "category": "user_config",
+                    "action": "add_win_redirect",
+                    "confidence": 0.91,
+                    "redirect_kind": "config",
+                    "reason": "Matched Ludusavi install-dir config path.",
+                }
+
+            res = aia.detect_new_games_on_mount(
+                mnt,
+                trigger="new_game_install",
+                base=base,
+                llm_fn=fake_llm,
+                searxng_fn=self._fake_searxng,
+            )
+            self.assertEqual(len(res["new_games"]), 2)
+            known = aia.get_known_games(base)
+            self.assertIn("steam:wuthering waves", known)
+            self.assertIn("hoyo:zenlesszonezero", known)
+            self.assertNotIn("path:windows", known)
+            self.assertEqual(known["steam:wuthering waves"]["status"], "awaiting_first_play")
+            self.assertTrue(aia.should_run_disconnect_triage(base))
+
+            # Second pass sees no new games (idempotent, zero redundant LLM calls)
+            res2 = aia.detect_new_games_on_mount(
+                mnt,
+                trigger="new_game_install",
+                base=base,
+                llm_fn=lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not call LLM")),
+                searxng_fn=self._fake_searxng,
+            )
+            self.assertEqual(res2["new_games"], [])
+
+            aia.mark_games_first_play_reviewed(["steam:wuthering waves", "hoyo:zenlesszonezero"], base)
+            self.assertFalse(aia.should_run_disconnect_triage(base))
+
+    def test_vm_running_guard_skips_local_ollama_on_8gb_nas(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            aia.set_config({"mode": "on", "skip_when_vm_running": True}, base)
+            with mock.patch("nas_common.get_incus_vm_state", return_value="RUNNING"):
+                res = aia.classify_folder_with_ai(
+                    game_name="TestGame",
+                    game_scope="steam:testgame",
+                    target_path="SteamLibrary/steamapps/common/TestGame/Saved/PSO",
+                    base=base,
+                    searxng_fn=self._fake_searxng,
+                )
+            self.assertIsNotNone(res["error"])
+            self.assertIn("8 GB RAM protection", res["error"])
+            self.assertEqual(res["verdict"]["action"], "manual_review")
+
+
+class CockpitAiApiTests(unittest.TestCase):
+    def _make_paths(self, tmp: Path) -> api.ApiPaths:
+        return api.ApiPaths(
+            repo_dir=REPO_DIR,
+            schedule_config=tmp / "sched.env",
+            watcher_config=tmp / "watch.env",
+            systemd_dir=tmp / "systemd",
+            log_dir=tmp / "logs",
+            lock_file=tmp / "updater.lock",
+            vg="vg_raid0",
+            master_lv="lv_game_master",
+            thinpool_lv="thinpool_game",
+            vm_name="tiny10",
+            mount_dir=tmp / "mnt",
+            run_as_user="nasuser",
+            python_bin=sys.executable,
+            env_file=tmp / ".env",
+            master_lio_backup=tmp / "lio.json",
+            vm_status_log=tmp / "fco.log",
+            clone_state_dir=tmp / "state",
+            maintenance_state_dir=tmp / "maint",
+        )
+
+    def test_cockpit_ai_endpoints_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = self._make_paths(Path(tmp))
+
+            st = api.cmd_ai_status(paths, argparse.Namespace(limit=50))
+            self.assertTrue(st["ok"])
+            self.assertEqual(st["config"]["mode"], "off")
+            self.assertEqual(st["config"]["model"], "qwen3:1.7b")
+
+            with mock.patch.object(api, "require_privileged", return_value=None):
+                payload_in = json.dumps(
+                    {"mode": "advisory", "model": "qwen3:4b", "searxng_url": "http://127.0.0.1:8080"}
+                )
+                with mock.patch.object(sys, "stdin", io.StringIO(payload_in)):
+                    saved = api.cmd_ai_set_config(
+                        paths,
+                        argparse.Namespace(config_stdin=True, mode=None, model=None),
+                    )
+                self.assertTrue(saved["ok"])
+                self.assertEqual(saved["config"]["mode"], "advisory")
+                self.assertEqual(saved["config"]["model"], "qwen3:4b")
+
+                # Record a decision, approve it, then clear log
+                dec = aia.record_decision(
+                    {
+                        "mode": "advisory",
+                        "trigger": "manual_scan_triage",
+                        "game_scope": "steam:mygame",
+                        "game_name": "MyGame",
+                        "target_path": "SteamLibrary/steamapps/common/MyGame/Resources",
+                        "category": "shared_game_asset",
+                        "action": "merge_and_whitelist",
+                        "confidence": 0.95,
+                        "reason": "Voice packs",
+                    },
+                    paths.clone_state_dir,
+                )
+                decs = api.cmd_ai_decisions(
+                    paths,
+                    argparse.Namespace(mode="advisory", status=None, category=None, limit=50),
+                )
+                self.assertEqual(len(decs["decisions"]), 1)
+
+                acted = api.cmd_ai_decision_action(
+                    paths,
+                    argparse.Namespace(id=dec["id"], action="approve"),
+                )
+                self.assertTrue(acted["ok"])
+                self.assertEqual(acted["decision"]["status"], "approved_by_user")
+                self.assertIn(
+                    "SteamLibrary/steamapps/common/MyGame/Resources",
+                    mcc.get_whitelist(paths.clone_state_dir)["entries"],
+                )
+
+                cleared = api.cmd_ai_clear_decisions(paths, argparse.Namespace())
+                self.assertEqual(cleared["cleared"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

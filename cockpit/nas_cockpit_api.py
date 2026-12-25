@@ -38,6 +38,7 @@ for _p in (REPO_DIR, REPO_DIR / "steamcmd", REPO_DIR / "hoyo_sophon"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
+import ai_advisor as aia
 import clone_serving as cs
 from hoyo_nas.api import REGIONS as HOYO_REGIONS, HoyoApiClient, HoyoApiError
 from hoyo_nas.engine import HoyoNasEngine
@@ -1327,6 +1328,7 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
             ).to_dict()
             for c in clones
         ],
+        "ai": aia.status_summary(paths.clone_state_dir, env_file=paths.env_file),
         "clone_changes": {
             "state_dir": str(paths.clone_state_dir),
             "busy": (
@@ -2202,6 +2204,271 @@ def cmd_win_redirect_scripts(paths: ApiPaths, args: argparse.Namespace) -> dict[
     }
 
 
+def _read_json_object_stdin(label: str, max_bytes: int = 256 * 1024) -> dict[str, Any]:
+    raw = sys.stdin.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ApiError("VALIDATION_ERROR", f"{label} exceeds maximum payload size.", exit_code=2)
+    try:
+        parsed = json.loads(raw.strip() or "{}")
+    except json.JSONDecodeError as exc:
+        raise ApiError("VALIDATION_ERROR", f"Invalid {label} JSON: {exc}", exit_code=2) from exc
+    if not isinstance(parsed, dict):
+        raise ApiError("VALIDATION_ERROR", f"Expected a JSON object for {label}.", exit_code=2)
+    return parsed
+
+
+def cmd_ai_status(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    limit = max(1, min(500, int(getattr(args, "limit", 200) or 200)))
+    cfg = aia.get_config(paths.clone_state_dir, env_file=paths.env_file)
+    games_map = aia.get_known_games(paths.clone_state_dir)
+    known_games = sorted(
+        games_map.values(),
+        key=lambda g: float(g.get("first_seen_at") or 0.0),
+        reverse=True,
+    )
+    return {
+        "ok": True,
+        "config": cfg,
+        "defaults": aia.default_config(env_file=paths.env_file),
+        "summary": aia.status_summary(paths.clone_state_dir, env_file=paths.env_file),
+        "ludusavi": aia.ludusavi_cache_status(paths.clone_state_dir),
+        "known_games": known_games,
+        "decisions": aia.get_decisions(paths.clone_state_dir, limit=limit),
+    }
+
+
+def cmd_ai_set_config(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    require_privileged("change AI Mode configuration")
+    updates: dict[str, Any] = {}
+    if getattr(args, "config_stdin", False):
+        updates.update(_read_json_object_stdin("AI config"))
+    if getattr(args, "mode", None):
+        updates["mode"] = args.mode
+    if getattr(args, "model", None):
+        updates["model"] = args.model
+    if not updates:
+        raise ApiError(
+            "VALIDATION_ERROR",
+            "Provide --config-stdin or at least one of --mode / --model.",
+            exit_code=2,
+        )
+    try:
+        cfg = aia.set_config(updates, paths.clone_state_dir, env_file=paths.env_file)
+    except aia.AiAdvisorError as exc:
+        raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+    return {
+        "ok": True,
+        "config": cfg,
+        "summary": aia.status_summary(paths.clone_state_dir, env_file=paths.env_file),
+        "message": f"AI Mode saved: {cfg['mode'].upper()} (model: {cfg['model']}).",
+    }
+
+
+def cmd_ai_decisions(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    limit = max(1, min(500, int(getattr(args, "limit", 200) or 200)))
+    items = aia.get_decisions(
+        paths.clone_state_dir,
+        mode=(getattr(args, "mode", None) or None),
+        status=(getattr(args, "status", None) or None),
+        category=(getattr(args, "category", None) or None),
+        limit=limit,
+    )
+    return {
+        "ok": True,
+        "decisions": items,
+        "stats": aia.decision_stats(paths.clone_state_dir),
+    }
+
+
+def cmd_ai_decision_action(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    require_privileged("act on an AI decision")
+    decision_id = str(getattr(args, "id", "") or "").strip()
+    action = str(getattr(args, "action", "") or "").strip().lower()
+    if not decision_id:
+        raise ApiError("VALIDATION_ERROR", "--id is required.", exit_code=2)
+    try:
+        if action == "approve":
+            updated = aia.approve_decision_by_id(decision_id, paths.clone_state_dir)
+            msg = updated.get("applied_summary") or "Decision approved and applied."
+        elif action == "dismiss":
+            updated = aia.dismiss_decision_by_id(decision_id, paths.clone_state_dir)
+            msg = "Decision dismissed."
+        else:
+            raise ApiError("VALIDATION_ERROR", f"Unsupported action: {action!r}", exit_code=2)
+    except aia.AiAdvisorError as exc:
+        raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+    return {
+        "ok": True,
+        "decision": updated,
+        "stats": aia.decision_stats(paths.clone_state_dir),
+        "message": msg,
+    }
+
+
+def cmd_ai_clear_decisions(paths: ApiPaths, _args: argparse.Namespace) -> dict[str, Any]:
+    require_privileged("clear the AI decision log")
+    removed = aia.clear_decisions(paths.clone_state_dir)
+    return {
+        "ok": True,
+        "cleared": removed,
+        "stats": aia.decision_stats(paths.clone_state_dir),
+        "message": f"Cleared {removed} AI decision log entry(ies).",
+    }
+
+
+def cmd_ai_models(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    cfg = aia.get_config(paths.clone_state_dir, env_file=paths.env_file)
+    if getattr(args, "provider", None):
+        cfg["provider"] = args.provider
+    if getattr(args, "llm_url", None):
+        try:
+            cfg["llm_url"] = aia.validate_http_url(args.llm_url, label="LLM URL")
+        except aia.AiAdvisorError as exc:
+            raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+    res = aia.list_available_models(cfg, paths.clone_state_dir)
+    return {
+        "ok": True,
+        "connected": bool(res.get("ok")),
+        "provider": res.get("provider"),
+        "models": res.get("models") or [],
+        "error": res.get("error"),
+    }
+
+
+def cmd_ai_test(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    cfg = aia.get_config(paths.clone_state_dir, env_file=paths.env_file)
+    if getattr(args, "config_stdin", False):
+        overrides = _read_json_object_stdin("AI config")
+        try:
+            cfg = aia.normalize_config({**cfg, **overrides}, base_defaults=cfg)
+        except aia.AiAdvisorError as exc:
+            raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+    return aia.test_connections(cfg, paths.clone_state_dir)
+
+
+def cmd_ai_sync_ludusavi(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    require_privileged("sync the Ludusavi PCGamingWiki manifest")
+    cfg = aia.get_config(paths.clone_state_dir, env_file=paths.env_file)
+    if getattr(args, "url", None):
+        cfg["ludusavi_url"] = args.url
+    try:
+        res = aia.sync_ludusavi_manifest(cfg, paths.clone_state_dir)
+    except aia.AiAdvisorError as exc:
+        raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+    except Exception as exc:
+        raise ApiError("SYNC_FAILED", f"Failed to sync Ludusavi manifest: {exc}") from exc
+    return {
+        **res,
+        "ludusavi": aia.ludusavi_cache_status(paths.clone_state_dir),
+        "message": f"Synced Ludusavi manifest ({res['game_count']} games, {res['steam_index_count']} Steam IDs).",
+    }
+
+
+def cmd_ai_triage_scan(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    clone_lv = _single_clone(args.clone)
+    require_privileged("run AI triage on a clone scan report")
+    try:
+        res = aia.triage_saved_clone_report(
+            clone_lv,
+            base=paths.clone_state_dir,
+            vm_name=paths.vm_name,
+            run_as_user=paths.run_as_user,
+        )
+    except aia.AiAdvisorError as exc:
+        raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+    return {
+        **res,
+        "message": (
+            f"AI ({res['mode'].upper()}) evaluated {res['decisions_logged']} folder(s) "
+            f"for {clone_lv}."
+        ),
+    }
+
+
+def cmd_ai_analyze_games(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    require_privileged("scan the master volume for new games with AI")
+    cfg_ai = aia.get_config(paths.clone_state_dir, env_file=paths.env_file)
+    if cfg_ai.get("mode", "off") == "off":
+        raise ApiError(
+            "VALIDATION_ERROR",
+            "AI Mode is OFF. Switch AI Mode to ADVISORY or ON before analyzing games.",
+            exit_code=2,
+        )
+    units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+    _check_busy_or_raise(paths, units)
+    _maintenance_guard(paths, "analyze installed games with AI")
+
+    lock = nc.ExclusiveLock(paths.lock_file)
+    if not lock.acquire():
+        raise ApiError(
+            "LOCK_BUSY",
+            f"Updater lock {lock.active_path or paths.lock_file} is currently busy.",
+            "Wait for the running operation to finish.",
+        )
+    try:
+        vm_state = nc.get_incus_vm_state(paths.vm_name, paths.run_as_user)
+        if not nc.is_vm_quiescent_state(vm_state):
+            raise ApiError(
+                "MASTER_BUSY",
+                f"VM '{paths.vm_name}' is in state '{vm_state}' (expected 'STOPPED').",
+                "Stop tiny10 before scanning the master volume.",
+            )
+        clones = _configured_clones(paths)
+        cfg = uag.OrchestratorConfig(
+            repo_dir=paths.repo_dir,
+            vg=paths.vg,
+            master_lv=paths.master_lv,
+            thinpool_lv=paths.thinpool_lv,
+            clones=clones,
+            mount_dir=paths.mount_dir,
+            vm_name=paths.vm_name,
+            run_as_user=paths.run_as_user,
+            lock_file=paths.lock_file,
+            log_dir=paths.log_dir,
+            run_fstrim=False,
+        )
+        silent_logger = _NullLogger(paths.log_dir)
+        force_all = bool(getattr(args, "force_all", False))
+        try:
+            with cs.MasterIscsiQuiesce(cfg, silent_logger):
+                with uag.MasterVolumeMount(cfg, silent_logger, read_only=True) as mnt:
+                    force_scopes: list[str] | None = None
+                    if force_all:
+                        discovered = aia._discover_games_on_mount(
+                            mnt,
+                            steam_subdir=cfg.steam_subdir,
+                            hoyo_subdir=cfg.hoyo_subdir,
+                        )
+                        force_scopes = list(discovered.keys())
+                    result = aia.detect_new_games_on_mount(
+                        mnt,
+                        steam_subdir=cfg.steam_subdir,
+                        hoyo_subdir=cfg.hoyo_subdir,
+                        trigger="manual_analyze",
+                        base=paths.clone_state_dir,
+                        vm_name=paths.vm_name,
+                        run_as_user=paths.run_as_user,
+                        force_analyze_scopes=force_scopes,
+                    )
+        except nc.SafetyAbortError as exc:
+            raise ApiError("MASTER_BUSY", str(exc)) from exc
+        except Exception as exc:
+            raise ApiError("AI_ANALYZE_FAILED", f"AI game analysis failed: {exc}") from exc
+
+        return {
+            "ok": True,
+            "mode": result["mode"],
+            "new_games": result["new_games"],
+            "decisions": result["decisions"],
+            "message": (
+                f"AI ({result['mode'].upper()}) analyzed {len(result['new_games'])} game(s) "
+                f"and logged {len(result['decisions'])} decision(s)."
+            ),
+        }
+    finally:
+        lock.release()
+
+
 def cmd_cancel_scan_clone_changes(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
     clone_lv = _single_clone(args.clone)
     require_privileged("stop a clone scan")
@@ -2827,6 +3094,19 @@ def cmd_scan_games(paths: ApiPaths, raw_regions: str) -> dict[str, Any]:
                     hoyo_rows = _scan_hoyo_games_mounted(
                         mnt, cfg.hoyo_subdir, regions, catalog
                     )
+                    if aia.is_ai_active(paths.clone_state_dir):
+                        try:
+                            aia.detect_new_games_on_mount(
+                                mnt,
+                                steam_subdir=cfg.steam_subdir,
+                                hoyo_subdir=cfg.hoyo_subdir,
+                                trigger="new_game_install",
+                                base=paths.clone_state_dir,
+                                vm_name=paths.vm_name,
+                                run_as_user=paths.run_as_user,
+                            )
+                        except Exception:
+                            pass
         except nc.SafetyAbortError as exc:
             raise ApiError("MASTER_BUSY", str(exc)) from exc
         except ApiError:
@@ -7828,6 +8108,43 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_setup_mode.add_argument("--restore-arrays", action="store_true")
     p_setup_mode.add_argument("--dry-run", action="store_true")
 
+    # AI Mode & Decision Log endpoints
+    p_ai_status = subparsers.add_parser("ai-status", help="Read AI Mode config, grounding status, and decisions")
+    p_ai_status.add_argument("--limit", type=int, default=200)
+
+    p_ai_cfg = subparsers.add_parser("ai-set-config", help="Update AI Mode (off/advisory/on) and model/grounding settings")
+    p_ai_cfg.add_argument("--config-stdin", action="store_true")
+    p_ai_cfg.add_argument("--mode", choices=aia.VALID_AI_MODES, default=None)
+    p_ai_cfg.add_argument("--model", default=None)
+
+    p_ai_dec = subparsers.add_parser("ai-decisions", help="Query AI decision log with optional filters")
+    p_ai_dec.add_argument("--mode", choices=aia.VALID_AI_MODES, default=None)
+    p_ai_dec.add_argument("--status", default=None)
+    p_ai_dec.add_argument("--category", default=None)
+    p_ai_dec.add_argument("--limit", type=int, default=200)
+
+    p_ai_act = subparsers.add_parser("ai-decision-action", help="Approve or dismiss a logged AI decision")
+    p_ai_act.add_argument("--id", required=True)
+    p_ai_act.add_argument("--action", required=True, choices=("approve", "dismiss"))
+
+    subparsers.add_parser("ai-clear-decisions", help="Clear all entries in the AI decision log")
+
+    p_ai_models = subparsers.add_parser("ai-models", help="List available models from Ollama / OpenAI-compatible server")
+    p_ai_models.add_argument("--provider", choices=aia.VALID_AI_PROVIDERS, default=None)
+    p_ai_models.add_argument("--llm-url", default=None)
+
+    p_ai_test = subparsers.add_parser("ai-test", help="Test LLM, SearXNG, and Ludusavi connectivity")
+    p_ai_test.add_argument("--config-stdin", action="store_true")
+
+    p_ai_ludu = subparsers.add_parser("ai-sync-ludusavi", help="Download and index the Ludusavi PCGamingWiki manifest")
+    p_ai_ludu.add_argument("--url", default=None)
+
+    p_ai_triage = subparsers.add_parser("ai-triage-scan", help="Run AI triage on a saved clone scan report")
+    p_ai_triage.add_argument("--clone", required=True)
+
+    p_ai_games = subparsers.add_parser("ai-analyze-games", help="Scan master volume read-only for new games and run AI analysis")
+    p_ai_games.add_argument("--force-all", action="store_true")
+
     return parser
 
 
@@ -7977,6 +8294,26 @@ def dispatch(args: argparse.Namespace, paths: ApiPaths) -> dict[str, Any]:
         return cmd_storage_health(paths, args)
     if cmd == "storage-disk-activity":
         return cmd_storage_disk_activity(paths, args)
+    if cmd == "ai-status":
+        return cmd_ai_status(paths, args)
+    if cmd == "ai-set-config":
+        return cmd_ai_set_config(paths, args)
+    if cmd == "ai-decisions":
+        return cmd_ai_decisions(paths, args)
+    if cmd == "ai-decision-action":
+        return cmd_ai_decision_action(paths, args)
+    if cmd == "ai-clear-decisions":
+        return cmd_ai_clear_decisions(paths, args)
+    if cmd == "ai-models":
+        return cmd_ai_models(paths, args)
+    if cmd == "ai-test":
+        return cmd_ai_test(paths, args)
+    if cmd == "ai-sync-ludusavi":
+        return cmd_ai_sync_ludusavi(paths, args)
+    if cmd == "ai-triage-scan":
+        return cmd_ai_triage_scan(paths, args)
+    if cmd == "ai-analyze-games":
+        return cmd_ai_analyze_games(paths, args)
     raise ApiError("UNKNOWN_COMMAND", f"Unsupported command: {cmd}", exit_code=2)
 
 

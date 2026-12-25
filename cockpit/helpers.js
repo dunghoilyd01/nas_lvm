@@ -26,6 +26,7 @@
     const VALID_TABS = new Set([
         "clones",
         "clone-changes",
+        "ai-advisor",
         "steam",
         "hoyo",
         "vm",
@@ -487,7 +488,14 @@
             segments = pathInput.replace(/^#?\/?/, "").split("/");
         }
         const raw = String(segments[0] || "").trim().toLowerCase();
-        const first = raw === "games" ? "steam" : (raw === "disks" ? "storage" : raw);
+        const first =
+            raw === "games"
+                ? "steam"
+                : raw === "disks"
+                    ? "storage"
+                    : (raw === "ai" || raw === "ai-decisions")
+                        ? "ai-advisor"
+                        : raw;
         return VALID_TABS.has(first) ? first : "clones";
     }
 
@@ -2367,6 +2375,154 @@
         return out;
     }
 
+    const VALID_AI_MODES = new Set(["off", "advisory", "on"]);
+    const AI_MODEL_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$/;
+    const AI_KEEP_ALIVE_RE = /^(?:-1|0|\d+(?:ms|s|m|h))$/;
+
+    function normalizeAiMode(raw) {
+        const val = String(raw || "off").trim().toLowerCase();
+        return VALID_AI_MODES.has(val) ? val : "off";
+    }
+
+    function classifyAiModePill(mode) {
+        const norm = normalizeAiMode(mode);
+        if (norm === "on") {
+            return { text: "AI: ON", variant: "ok" };
+        }
+        if (norm === "advisory") {
+            return { text: "AI: ADVISORY", variant: "warn" };
+        }
+        return { text: "AI: OFF", variant: "neutral" };
+    }
+
+    function classifyAiCategoryBadge(category) {
+        const cat = String(category || "").trim().toLowerCase();
+        if (cat === "shared_game_asset") {
+            return { label: "Shared Resource", variant: "ok" };
+        }
+        if (cat === "shader_cache") {
+            return { label: "Shader Cache", variant: "info" };
+        }
+        if (cat === "user_config") {
+            return { label: "User Config", variant: "info" };
+        }
+        if (cat === "ephemeral_junk") {
+            return { label: "Ephemeral Junk", variant: "neutral" };
+        }
+        return { label: "Manual Review", variant: "warn" };
+    }
+
+    function classifyAiStatusBadge(status) {
+        const st = String(status || "").trim().toLowerCase();
+        if (st === "applied" || st === "approved_by_user") {
+            return {
+                label: st === "applied" ? "Applied (ON)" : "Approved",
+                variant: "ok",
+            };
+        }
+        if (st === "applied_ignored") {
+            return { label: "Ignored (ON)", variant: "neutral" };
+        }
+        if (st === "advisory_logged") {
+            return { label: "Advisory Logged", variant: "info" };
+        }
+        if (st === "skipped_low_confidence") {
+            return { label: "Low Confidence", variant: "warn" };
+        }
+        if (st === "blocked_by_policy") {
+            return { label: "Policy Blocked", variant: "danger" };
+        }
+        if (st === "dismissed") {
+            return { label: "Dismissed", variant: "neutral" };
+        }
+        if (st === "error") {
+            return { label: "AI Error", variant: "danger" };
+        }
+        return { label: st || "-", variant: "neutral" };
+    }
+
+    function filterAiDecisions(decisions, filters) {
+        const items = Array.isArray(decisions) ? decisions : [];
+        const f = filters || {};
+        const status = String(f.status || "").trim().toLowerCase();
+        const category = String(f.category || "").trim().toLowerCase();
+        const query = String(f.query || "").trim().toLowerCase();
+        return items.filter((item) => {
+            if (!item || typeof item !== "object") {
+                return false;
+            }
+            if (status && String(item.status || "").toLowerCase() !== status) {
+                return false;
+            }
+            if (category && String(item.category || "").toLowerCase() !== category) {
+                return false;
+            }
+            if (query) {
+                const hay = [
+                    item.game_name,
+                    item.game_scope,
+                    item.target_path,
+                    item.reason,
+                    item.action,
+                    item.clone,
+                    item.model,
+                    item.applied_summary,
+                ]
+                    .map((v) => String(v || "").toLowerCase())
+                    .join(" ");
+                if (!hay.includes(query)) {
+                    return false;
+                }
+            }
+            return true;
+        });
+    }
+
+    function validateAiConfigDraft(draft) {
+        const d = draft || {};
+        const mode = String(d.mode || "off").trim().toLowerCase();
+        if (!VALID_AI_MODES.has(mode)) {
+            throw new Error(`Invalid AI mode '${d.mode}'. Expected off, advisory, or on.`);
+        }
+        const model = String(d.model || "").trim();
+        if (!model || !AI_MODEL_NAME_RE.test(model)) {
+            throw new Error("Invalid model name. Example: qwen3:1.7b or qwen3:4b.");
+        }
+        const llmUrl = String(d.llm_url || "").trim();
+        if (!/^https?:\/\/[^/\s]+/i.test(llmUrl)) {
+            throw new Error("LLM endpoint URL must start with http:// or https://.");
+        }
+        const keepAlive = String(d.keep_alive || "2m").trim();
+        if (!AI_KEEP_ALIVE_RE.test(keepAlive)) {
+            throw new Error("Invalid keep_alive value (examples: 0, 60s, 2m, 5m).");
+        }
+        const minConf = Number(d.min_confidence);
+        if (!Number.isFinite(minConf) || minConf < 0.5 || minConf > 0.99) {
+            throw new Error("Min confidence must be between 0.50 and 0.99.");
+        }
+        const numCtx = Number(d.num_ctx);
+        if (!Number.isInteger(numCtx) || numCtx < 512 || numCtx > 65536) {
+            throw new Error("Context length (num_ctx) must be an integer between 512 and 65536.");
+        }
+        const numThread = Number(d.num_thread);
+        if (!Number.isInteger(numThread) || numThread < 1 || numThread > 64) {
+            throw new Error("CPU threads (num_thread) must be an integer between 1 and 64.");
+        }
+        if (d.searxng_enabled) {
+            const sx = String(d.searxng_url || "").trim();
+            if (!/^https?:\/\/[^/\s]+/i.test(sx)) {
+                throw new Error("SearXNG URL must start with http:// or https://.");
+            }
+        }
+        if (d.ludusavi_enabled) {
+            const lu = String(d.ludusavi_url || "").trim();
+            if (!/^https?:\/\/[^/\s]+/i.test(lu)) {
+                throw new Error("Ludusavi manifest URL must start with http:// or https://.");
+            }
+        }
+        return true;
+    }
+
     return {
         WATCHER_SLIDER_MIN_SEC,
         WATCHER_SLIDER_MAX_SEC,
@@ -2445,5 +2601,11 @@
         formatSmartIndicatorsSummary,
         chunkStringForCockpit,
         compressCloneSelectionPaths,
+        normalizeAiMode,
+        classifyAiModePill,
+        classifyAiCategoryBadge,
+        classifyAiStatusBadge,
+        filterAiDecisions,
+        validateAiConfigDraft,
     };
 }));
