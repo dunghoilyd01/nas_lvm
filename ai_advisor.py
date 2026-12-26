@@ -2109,6 +2109,135 @@ def dismiss_decision_by_id(
     )
 
 
+def reevaluate_decision_by_id(
+    decision_id: str,
+    base: Path | str | None = None,
+    *,
+    vm_name: str = nc.DEFAULT_VM_NAME,
+    run_as_user: str | None = None,
+    force_refresh: bool = True,
+    llm_fn: Callable[..., dict[str, Any]] | None = None,
+    searxng_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """
+    Re-run grounding + LLM classification for an existing unapplied decision
+    (typically one in ``error`` status after an LLM timeout) and update it in place.
+    """
+    import merge_clone_changes as mcc
+
+    root = state_dir(base)
+    cfg = get_config(root)
+    mode = str(cfg.get("mode") or "off")
+    if mode == "off":
+        raise AiAdvisorError(
+            "AI Mode is OFF. Switch AI Mode to ADVISORY or ON before re-evaluating."
+        )
+
+    all_items = get_decisions(root, limit=0)
+    match = next((d for d in all_items if str(d.get("id")) == str(decision_id)), None)
+    if match is None:
+        raise AiAdvisorError(f"AI decision {decision_id!r} not found.")
+    if match.get("applied"):
+        raise AiAdvisorError("Decision was already applied and cannot be re-evaluated.")
+    target_path = str(match.get("target_path") or "").strip()
+    if not target_path:
+        raise AiAdvisorError("Decision has no target_path to re-evaluate.")
+
+    sample_files = [str(f) for f in (match.get("sample_files") or []) if str(f).strip()]
+    stored_exts = [str(e).lower() for e in (match.get("extensions") or []) if str(e).strip()]
+    if stored_exts:
+        extensions = sorted(set(stored_exts))
+    else:
+        extensions = sorted({Path(f).suffix.lower() for f in sample_files if Path(f).suffix})
+
+    has_blocked_binaries = bool(match.get("has_blocked_binaries")) or any(
+        ext in mcc.BLOCKED_EXTENSIONS for ext in extensions
+    )
+    game_scope = str(match.get("game_scope") or "")
+    game_name = str(match.get("game_name") or game_scope or PurePosixPath(target_path).parts[0])
+    appid = str(match.get("appid") or "")
+    file_count = int(match.get("file_count") or len(sample_files))
+    total_bytes = int(match.get("total_bytes") or 0)
+
+    root.mkdir(parents=True, exist_ok=True)
+    triage_lock_path = root / AI_TRIAGE_LOCK_FILENAME
+    triage_fp = open(triage_lock_path, "a+", encoding="utf-8")
+    try:
+        fcntl.flock(triage_fp.fileno(), fcntl.LOCK_EX)
+        classification = classify_folder_with_ai(
+            game_name=game_name,
+            game_scope=game_scope,
+            target_path=target_path,
+            appid=appid,
+            file_count=file_count,
+            total_bytes=total_bytes,
+            extensions=extensions,
+            sample_files=sample_files,
+            has_blocked_binaries=has_blocked_binaries,
+            force_refresh=force_refresh,
+            cfg=cfg,
+            base=root,
+            vm_name=vm_name,
+            run_as_user=run_as_user,
+            llm_fn=llm_fn,
+            searxng_fn=searxng_fn,
+        )
+    finally:
+        try:
+            fcntl.flock(triage_fp.fileno(), fcntl.LOCK_UN)
+        finally:
+            triage_fp.close()
+
+    outcome = _compute_decision_outcome(
+        mode=mode,
+        cfg=cfg,
+        target_path=target_path,
+        game_name=game_name,
+        classification=classification,
+        base=root,
+        has_blocked_binaries=has_blocked_binaries,
+        allow_merge_once_apply=False,
+    )
+
+    now = _now()
+    fp = _state_lock_fd(root)
+    try:
+        raw = _read_json(decisions_path(root))
+        items = list(raw.get("decisions") or []) if isinstance(raw, Mapping) else []
+        updated_record: dict[str, Any] | None = None
+        for item in items:
+            if isinstance(item, dict) and str(item.get("id")) == str(decision_id):
+                item["mode"] = mode
+                item["category"] = outcome["category"]
+                item["action"] = outcome["action"]
+                item["confidence"] = round(outcome["confidence"], 4)
+                item["redirect_kind"] = outcome["redirect_kind"]
+                item["reason"] = _sanitize_text(outcome["reason"], max_len=600)
+                item["model"] = str(cfg.get("model") or DEFAULT_AI_MODEL)
+                item["provider"] = str(cfg.get("provider") or "ollama")
+                item["grounding"] = outcome["grounding"]
+                item["status"] = outcome["status"]
+                item["applied"] = bool(outcome["applied"])
+                item["applied_summary"] = _sanitize_text(outcome["applied_summary"], max_len=400)
+                item["extensions"] = extensions[:15]
+                item["has_blocked_binaries"] = has_blocked_binaries
+                item["acted_at"] = now
+                item["acted_at_iso"] = _iso(now)
+                item["reevaluated_at"] = now
+                item["reevaluated_at_iso"] = _iso(now)
+                updated_record = dict(item)
+                break
+        if updated_record is None:
+            raise AiAdvisorError(f"AI decision {decision_id!r} not found.")
+        _atomic_write_json(
+            decisions_path(root),
+            {"version": 1, "updated_at": now, "decisions": items},
+        )
+        return updated_record
+    finally:
+        _release_lock(fp)
+
+
 # ---------------------------------------------------------------------------
 # New Game Detection (Manifest Diff + Shallow Folder Probe, No Whole-Disk Scan)
 # ---------------------------------------------------------------------------
@@ -2460,6 +2589,7 @@ def detect_new_games_on_mount(
                 file_count=len(cand["sample_files"]),
                 total_bytes=0,
                 sample_files=cand["sample_files"],
+                extensions=cand["extensions"],
                 classification=res,
                 base=root,
                 logger=logger,
@@ -2516,23 +2646,16 @@ def _game_name_from_scope(game_scope: str, known_games: Mapping[str, Mapping[str
     return (game_scope, "")
 
 
-def _finalize_and_log_decision(
+def _compute_decision_outcome(
     *,
     mode: str,
     cfg: Mapping[str, Any],
-    trigger: str,
-    clone_lv: str,
-    game_scope: str,
-    game_name: str,
-    appid: str,
     target_path: str,
-    file_count: int,
-    total_bytes: int,
-    sample_files: Sequence[str],
+    game_name: str,
     classification: Mapping[str, Any],
     base: Path,
-    logger: Any = None,
     has_blocked_binaries: bool = False,
+    allow_merge_once_apply: bool = True,
 ) -> dict[str, Any]:
     verdict = dict(classification.get("verdict") or {})
     grounding = dict(classification.get("grounding") or {})
@@ -2580,6 +2703,12 @@ def _finalize_and_log_decision(
             status = "applied_ignored"
             applied = True
             applied_summary = f"Excluded ephemeral folder '{target_path}' from clone merge."
+        elif action == "merge_once" and not allow_merge_once_apply:
+            status = "advisory_logged"
+            applied = False
+            applied_summary = (
+                "One-time merge ('merge_once') requires merging files from the Clone Changes tab."
+            )
         else:
             ok, summary = apply_decision_to_configs(
                 {
@@ -2601,6 +2730,54 @@ def _finalize_and_log_decision(
                 applied = False
                 applied_summary = summary
 
+    return {
+        "category": category,
+        "action": action,
+        "confidence": confidence,
+        "redirect_kind": redirect_kind,
+        "reason": reason,
+        "grounding": grounding,
+        "status": status,
+        "applied": applied,
+        "applied_summary": applied_summary,
+    }
+
+
+def _finalize_and_log_decision(
+    *,
+    mode: str,
+    cfg: Mapping[str, Any],
+    trigger: str,
+    clone_lv: str,
+    game_scope: str,
+    game_name: str,
+    appid: str,
+    target_path: str,
+    file_count: int,
+    total_bytes: int,
+    sample_files: Sequence[str],
+    classification: Mapping[str, Any],
+    base: Path,
+    logger: Any = None,
+    has_blocked_binaries: bool = False,
+    extensions: Sequence[str] = (),
+) -> dict[str, Any]:
+    outcome = _compute_decision_outcome(
+        mode=mode,
+        cfg=cfg,
+        target_path=target_path,
+        game_name=game_name,
+        classification=classification,
+        base=base,
+        has_blocked_binaries=has_blocked_binaries,
+        allow_merge_once_apply=True,
+    )
+    category = outcome["category"]
+    action = outcome["action"]
+    confidence = outcome["confidence"]
+    status = outcome["status"]
+    applied_summary = outcome["applied_summary"]
+
     record = record_decision(
         {
             "mode": mode,
@@ -2613,16 +2790,18 @@ def _finalize_and_log_decision(
             "file_count": int(file_count),
             "total_bytes": int(total_bytes),
             "sample_files": list(sample_files)[:10],
+            "extensions": sorted({str(e).lower() for e in extensions if str(e).strip()})[:15],
+            "has_blocked_binaries": bool(has_blocked_binaries),
             "category": category,
             "action": action,
             "confidence": round(confidence, 4),
-            "redirect_kind": redirect_kind,
-            "reason": reason,
+            "redirect_kind": outcome["redirect_kind"],
+            "reason": outcome["reason"],
             "model": str(cfg.get("model") or DEFAULT_AI_MODEL),
             "provider": str(cfg.get("provider") or "ollama"),
-            "grounding": grounding,
+            "grounding": outcome["grounding"],
             "status": status,
-            "applied": applied,
+            "applied": outcome["applied"],
             "applied_summary": applied_summary,
         },
         base,
@@ -2767,6 +2946,7 @@ def evaluate_clone_changes(
             file_count=len(grp["records"]),
             total_bytes=grp["total_bytes"],
             sample_files=grp["sample_files"],
+            extensions=sorted(grp["extensions"]),
             classification=classification,
             base=root,
             logger=logger,
@@ -3044,6 +3224,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_dec.add_argument("--limit", type=int, default=50)
     p_dec.add_argument("--status", default=None)
 
+    p_reeval = sub.add_parser(
+        "reevaluate",
+        help="Re-evaluate an existing unapplied AI decision (e.g. timed-out error) in place.",
+    )
+    p_reeval.add_argument("--id", required=True)
+
     p_triage = sub.add_parser("triage-report", help="Run AI triage on a saved clone scan report.")
     p_triage.add_argument("--clone", required=True)
 
@@ -3087,6 +3273,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "decisions":
             print(json.dumps({"ok": True, "decisions": get_decisions(base, status=args.status, limit=args.limit)}, indent=2))
+            return 0
+        if args.command == "reevaluate":
+            print(json.dumps({"ok": True, "decision": reevaluate_decision_by_id(args.id, base=base)}, indent=2))
             return 0
         if args.command == "triage-report":
             print(json.dumps(triage_saved_clone_report(args.clone, base=base), indent=2))

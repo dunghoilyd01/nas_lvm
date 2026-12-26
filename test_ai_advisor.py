@@ -708,6 +708,144 @@ class AiModesAndSecurityTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(events, ["lock_acquired", "auto_merge", "lock_released", "spawn:1"])
 
+    def test_reevaluate_error_decision_updates_in_place_in_advisory_and_on_modes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            # 1) Legacy timed-out error record (no stored `extensions` field)
+            err_dec = aia.record_decision(
+                {
+                    "mode": "advisory",
+                    "trigger": "auto_merge",
+                    "clone": "lv_game_pc1",
+                    "game_scope": "hoyo:star rail games",
+                    "game_name": "Star Rail Games",
+                    "target_path": "hoyo/Star Rail Games/StarRail_Data/SDKCaches/telemetry",
+                    "file_count": 2,
+                    "total_bytes": 102400,
+                    "sample_files": ["LogUploadService.db", "KibanaService.db"],
+                    "category": "suspicious_review",
+                    "action": "manual_review",
+                    "confidence": 0.0,
+                    "redirect_kind": "none",
+                    "reason": "LLM unavailable (timed out); failing closed to manual review.",
+                    "status": "error",
+                    "applied": False,
+                    "applied_summary": "AI unavailable: timed out",
+                },
+                base,
+            )
+
+            # Refused while AI Mode is OFF
+            with self.assertRaises(aia.AiAdvisorError):
+                aia.reevaluate_decision_by_id(err_dec["id"], base)
+
+            # 2) Re-evaluate in ADVISORY mode -> updated in place (count remains 1)
+            aia.set_config({"mode": "advisory", "skip_when_vm_running": False}, base)
+            seen_prompts: list[str] = []
+
+            def fake_llm(_sys: str, user: str, _cfg):
+                seen_prompts.append(user)
+                if "NewRPG/Saved/PSO" in user:
+                    return {
+                        "category": "shader_cache",
+                        "action": "add_win_redirect",
+                        "confidence": 0.94,
+                        "redirect_kind": "shader_cache",
+                        "reason": "GPU shader pipeline cache.",
+                    }
+                if "NewRPG/Binaries" in user:
+                    return {
+                        "category": "shared_game_asset",
+                        "action": "merge_and_whitelist",
+                        "confidence": 0.99,
+                        "redirect_kind": "none",
+                        "reason": "Should still be blocked by binary policy.",
+                    }
+                return {
+                    "category": "ephemeral_junk",
+                    "action": "ignore",
+                    "confidence": 0.95,
+                    "redirect_kind": "none",
+                    "reason": "Game telemetry databases.",
+                }
+
+            updated = aia.reevaluate_decision_by_id(
+                err_dec["id"],
+                base,
+                llm_fn=fake_llm,
+                searxng_fn=self._fake_searxng,
+            )
+            self.assertEqual(updated["id"], err_dec["id"])
+            self.assertEqual(updated["status"], "advisory_logged")
+            self.assertEqual(updated["category"], "ephemeral_junk")
+            self.assertEqual(updated["action"], "ignore")
+            self.assertEqual(updated["extensions"], [".db"])
+            self.assertIsNotNone(updated.get("reevaluated_at"))
+            self.assertEqual(len(aia.get_decisions(base)), 1)
+            self.assertEqual(aia.decision_stats(base)["error"], 0)
+            self.assertIn(".db", seen_prompts[0])
+
+            # 3) Re-evaluate in ON mode -> applies redirect and blocks future re-evaluation
+            aia.set_config({"mode": "on", "skip_when_vm_running": False}, base)
+            pso_err = aia.record_decision(
+                {
+                    "mode": "on",
+                    "trigger": "auto_merge",
+                    "game_scope": "steam:newrpg",
+                    "game_name": "NewRPG",
+                    "target_path": "SteamLibrary/steamapps/common/NewRPG/Saved/PSO",
+                    "sample_files": ["dx12.upipelinecache"],
+                    "category": "suspicious_review",
+                    "action": "manual_review",
+                    "confidence": 0.0,
+                    "status": "error",
+                    "applied": False,
+                },
+                base,
+            )
+            pso_updated = aia.reevaluate_decision_by_id(
+                pso_err["id"],
+                base,
+                llm_fn=fake_llm,
+                searxng_fn=self._fake_searxng,
+            )
+            self.assertEqual(pso_updated["status"], "applied")
+            self.assertTrue(pso_updated["applied"])
+            self.assertTrue(
+                any(
+                    e["master_rel_path"] == "SteamLibrary/steamapps/common/NewRPG/Saved/PSO"
+                    for e in wr.get_redirects(base)["entries"]
+                )
+            )
+            with self.assertRaises(aia.AiAdvisorError):
+                aia.reevaluate_decision_by_id(pso_err["id"], base, llm_fn=fake_llm)
+
+            # 4) Binary security guard still blocks executables during re-evaluation
+            bin_err = aia.record_decision(
+                {
+                    "mode": "on",
+                    "trigger": "auto_merge",
+                    "game_scope": "steam:newrpg",
+                    "game_name": "NewRPG",
+                    "target_path": "SteamLibrary/steamapps/common/NewRPG/Binaries",
+                    "sample_files": ["game.exe"],
+                    "category": "suspicious_review",
+                    "action": "manual_review",
+                    "confidence": 0.0,
+                    "status": "error",
+                    "applied": False,
+                },
+                base,
+            )
+            bin_updated = aia.reevaluate_decision_by_id(
+                bin_err["id"],
+                base,
+                llm_fn=fake_llm,
+                searxng_fn=self._fake_searxng,
+            )
+            self.assertEqual(bin_updated["status"], "blocked_by_policy")
+            self.assertFalse(bin_updated["applied"])
+
 
 class CockpitAiApiTests(unittest.TestCase):
     def _make_paths(self, tmp: Path) -> api.ApiPaths:
