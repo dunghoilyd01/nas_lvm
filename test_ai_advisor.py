@@ -57,8 +57,11 @@ class AiConfigAndGroundingTests(unittest.TestCase):
             self.assertEqual(cfg["mode"], "off")
             self.assertEqual(cfg["model"], "qwen3.5:2b")
             self.assertEqual(cfg["provider"], "ollama")
-            self.assertEqual(cfg["keep_alive"], "-1")
+            self.assertEqual(cfg["keep_alive"], "5m")
             self.assertTrue(cfg["enable_fast_rules"])
+            self.assertTrue(cfg["defer_llm_to_schedule"])
+            self.assertEqual(cfg["schedule_times"], "03:15")
+            self.assertTrue(cfg["unload_after_batch"])
             self.assertEqual(cfg["num_thread"], 3)
             self.assertEqual(cfg["num_ctx"], 2048)
             self.assertEqual(cfg["num_batch"], 128)
@@ -214,8 +217,9 @@ class AiConfigAndGroundingTests(unittest.TestCase):
         assert isinstance(sent, dict)
         self.assertEqual(sent["model"], "qwen3.5:2b")
         self.assertFalse(sent["think"])
-        self.assertEqual(sent["keep_alive"], -1)
-        self.assertIsInstance(sent["keep_alive"], int)
+        self.assertEqual(sent["keep_alive"], "5m")
+        self.assertEqual(aia._ollama_keep_alive_value("-1"), -1)
+        self.assertIsInstance(aia._ollama_keep_alive_value("-1"), int)
         self.assertEqual(aia._ollama_keep_alive_value("0"), 0)
         self.assertEqual(aia._ollama_keep_alive_value("2m"), "2m")
         self.assertEqual(sent["options"]["num_thread"], 3)
@@ -243,7 +247,10 @@ class AiModesAndSecurityTests(unittest.TestCase):
     def test_advisory_mode_logs_decisions_only_without_disk_changes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            aia.set_config({"mode": "advisory", "skip_when_vm_running": False}, base)
+            aia.set_config(
+                {"mode": "advisory", "skip_when_vm_running": False, "defer_llm_to_schedule": False},
+                base,
+            )
             wl_before = mcc.get_whitelist(base)["entries"]
             wr_before = wr.get_redirects(base)["entries"]
 
@@ -450,7 +457,10 @@ class AiModesAndSecurityTests(unittest.TestCase):
                 base,
                 fetch_fn=lambda _u, _t: SAMPLE_LUDUSAVI_YAML.encode("utf-8"),
             )
-            aia.set_config({"mode": "advisory", "skip_when_vm_running": False}, base)
+            aia.set_config(
+                {"mode": "advisory", "skip_when_vm_running": False, "defer_llm_to_schedule": False},
+                base,
+            )
 
             def fake_llm(_sys: str, _usr: str, _cfg):
                 return {
@@ -525,7 +535,10 @@ class AiModesAndSecurityTests(unittest.TestCase):
     ) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            aia.set_config({"mode": "advisory", "skip_when_vm_running": False}, base)
+            aia.set_config(
+                {"mode": "advisory", "skip_when_vm_running": False, "defer_llm_to_schedule": False},
+                base,
+            )
             calls: list[str] = []
 
             def flaky_then_ok(_sys: str, user: str, _cfg):
@@ -632,7 +645,10 @@ class AiModesAndSecurityTests(unittest.TestCase):
     def test_deferred_advisory_triage_payload_and_background_spawn(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            aia.set_config({"mode": "advisory", "skip_when_vm_running": False}, base)
+            aia.set_config(
+                {"mode": "advisory", "skip_when_vm_running": False, "defer_llm_to_schedule": False},
+                base,
+            )
             records = [
                 {
                     "path": "hoyo/Star Rail Games/StarRail_Data/Persistent/Asb/Windows/a.block",
@@ -759,7 +775,10 @@ class AiModesAndSecurityTests(unittest.TestCase):
                 aia.reevaluate_decision_by_id(err_dec["id"], base)
 
             # 2) Re-evaluate in ADVISORY mode -> updated in place (count remains 1)
-            aia.set_config({"mode": "advisory", "skip_when_vm_running": False}, base)
+            aia.set_config(
+                {"mode": "advisory", "skip_when_vm_running": False, "defer_llm_to_schedule": False},
+                base,
+            )
             seen_prompts: list[str] = []
 
             def fake_llm(_sys: str, user: str, _cfg):
@@ -859,7 +878,10 @@ class AiModesAndSecurityTests(unittest.TestCase):
                 base,
                 fetch_fn=lambda _u, _t: SAMPLE_LUDUSAVI_YAML.encode("utf-8"),
             )
-            aia.set_config({"mode": "advisory", "skip_when_vm_running": False}, base)
+            aia.set_config(
+                {"mode": "advisory", "skip_when_vm_running": False, "defer_llm_to_schedule": False},
+                base,
+            )
 
             def fail_llm(*_a, **_kw):
                 raise AssertionError("Stage 1 fast-path should NOT call LLM")
@@ -1113,15 +1135,365 @@ class AiModesAndSecurityTests(unittest.TestCase):
             self.assertTrue(warm["ok"])
             self.assertFalse(warm["skipped"])
             self.assertEqual(warm["model"], "qwen3.5:2b")
-            self.assertEqual(warm["keep_alive"], "-1")
+            self.assertEqual(warm["keep_alive"], "5m")
             self.assertEqual(warm["prompt_eval_count"], 370)
             self.assertEqual(len(seen_payloads), 2)
             self.assertFalse(seen_payloads[0]["think"])
             self.assertNotIn("think", seen_payloads[1])
-            self.assertEqual(seen_payloads[0]["keep_alive"], -1)
-            self.assertIsInstance(seen_payloads[0]["keep_alive"], int)
+            self.assertEqual(seen_payloads[0]["keep_alive"], "5m")
             self.assertEqual(seen_payloads[0]["options"]["num_predict"], 1)
             self.assertEqual(seen_payloads[0]["messages"][0]["content"], aia._SYSTEM_PROMPT)
+
+    def test_revert_merged_files_deletes_added_restores_overwritten_and_suppresses_reapply(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "state"
+            clone_root = root / "clone"
+            master_root = root / "master"
+            asb_rel = "hoyo/Star Rail Games/StarRail_Data/Persistent/Asb"
+            (clone_root / asb_rel).mkdir(parents=True)
+            (master_root / asb_rel).mkdir(parents=True)
+
+            # 1) Existing master file that will be overwritten (backed up to .nas_ai_backups/<id>/...)
+            f_existing_rel = f"{asb_rel}/existing.block"
+            (master_root / f_existing_rel).write_bytes(b"OLD_MASTER_DATA_V1")
+            (clone_root / f_existing_rel).write_bytes(b"NEW_CLONE_DATA_V2")
+
+            # 2) Brand-new file that did not exist on master before merge (deleted on revert)
+            f_added_rel = f"{asb_rel}/sub_new/new_file.block"
+            (clone_root / f_added_rel).parent.mkdir(parents=True)
+            (clone_root / f_added_rel).write_bytes(b"BRAND_NEW_ASSET_DATA")
+
+            # 3) Brand-new file that will later be modified by an official patch (protected on revert)
+            f_patched_rel = f"{asb_rel}/patched_later.block"
+            (clone_root / f_patched_rel).write_bytes(b"AI_MERGED_V1")
+
+            aia.set_config(
+                {"mode": "on", "skip_when_vm_running": False, "defer_llm_to_schedule": False},
+                base,
+            )
+
+            def fake_llm(_s: str, _u: str, _c):
+                return {
+                    "category": "shared_game_asset",
+                    "action": "merge_and_whitelist",
+                    "confidence": 0.96,
+                    "redirect_kind": "none",
+                    "reason": "Shared HoYo asset blocks.",
+                }
+
+            records = []
+            for rel in (f_existing_rel, f_added_rel, f_patched_rel):
+                st = (clone_root / rel).stat()
+                records.append(
+                    {
+                        "path": rel,
+                        "status": "eligible",
+                        "size": st.st_size,
+                        "mtime_ns": st.st_mtime_ns,
+                        "game_scope": "hoyo:star rail games",
+                    }
+                )
+
+            ai_res = aia.evaluate_clone_changes(
+                records,
+                clone_lv="lv_game_pc1",
+                trigger="auto_merge",
+                base=base,
+                llm_fn=fake_llm,
+                searxng_fn=self._fake_searxng,
+            )
+            dec = ai_res["decisions"][0]
+            dec_id = dec["id"]
+            self.assertEqual(dec["status"], "applied")
+            self.assertIn(asb_rel, mcc.get_whitelist(base)["entries"])
+            self.assertEqual(set(ai_res["merge_decision_id_by_path"].keys()), {f_existing_rel, f_added_rel, f_patched_rel})
+
+            # Run real _merge_mounted_selection with .nas_ai_backups/<dec_id> backup map
+            class _QuietLog:
+                def log(self, _msg: str) -> None:
+                    pass
+
+            backup_map = {
+                p: (master_root / aia.AI_BACKUP_DIR_NAME / did, f"{aia.AI_BACKUP_DIR_NAME}/{did}")
+                for p, did in ai_res["merge_decision_id_by_path"].items()
+            }
+            compiled_wl = mcc._compile_whitelist(mcc.get_whitelist(base)["entries"])
+            merged, failed = mcc._merge_mounted_selection(
+                clone_root,
+                master_root,
+                records,
+                _QuietLog(),
+                compiled_whitelist=compiled_wl,
+                vendor_hashes={},
+                allow_overwrite=True,
+                backup_root_by_path=backup_map,
+            )
+            self.assertEqual(failed, [])
+            self.assertEqual(len(merged), 3)
+            aia.attach_merged_files_to_decisions(merged, ai_res["merge_decision_id_by_path"], base=base)
+
+            # Verify overwrite backup exists with exact old bytes and master has new bytes
+            backup_existing = master_root / aia.AI_BACKUP_DIR_NAME / dec_id / f_existing_rel
+            self.assertTrue(backup_existing.is_file())
+            self.assertEqual(backup_existing.read_bytes(), b"OLD_MASTER_DATA_V1")
+            self.assertEqual((master_root / f_existing_rel).read_bytes(), b"NEW_CLONE_DATA_V2")
+            self.assertEqual((master_root / f_added_rel).read_bytes(), b"BRAND_NEW_ASSET_DATA")
+
+            # Simulate official patch updating patched_later.block after AI merge
+            (master_root / f_patched_rel).write_bytes(b"OFFICIAL_HOYO_PATCH_V3")
+
+            # Revert without master_mount_root refuses when merged_files exist
+            with self.assertRaises(aia.AiAdvisorError):
+                aia.revert_decision_by_id(dec_id, base)
+
+            # Revert with master_mount_root rolls back files & whitelist cleanly
+            reverted = aia.revert_decision_by_id(dec_id, base, master_mount_root=master_root)
+            self.assertEqual(reverted["status"], "reverted")
+            self.assertFalse(reverted["applied"])
+            self.assertEqual(reverted["revert_details"]["deleted_added"], 1)
+            self.assertEqual(reverted["revert_details"]["restored_overwritten"], 1)
+            self.assertEqual(len(reverted["revert_details"]["skipped_modified"]), 1)
+
+            # Newly added file & its empty subdir deleted; overwritten file restored to V1; patched file preserved!
+            self.assertFalse((master_root / f_added_rel).exists())
+            self.assertFalse((master_root / asb_rel / "sub_new").exists())
+            self.assertEqual((master_root / f_existing_rel).read_bytes(), b"OLD_MASTER_DATA_V1")
+            self.assertEqual((master_root / f_patched_rel).read_bytes(), b"OFFICIAL_HOYO_PATCH_V3")
+            self.assertNotIn(asb_rel, mcc.get_whitelist(base)["entries"])
+
+            # Revert suppression guard: next ON-mode evaluation does NOT auto-apply same folder/action
+            self.assertTrue(aia.is_action_reverted_suppressed(asb_rel, "merge_and_whitelist", base))
+            next_res = aia.evaluate_clone_changes(
+                records[:1],
+                clone_lv="lv_game_pc2",
+                trigger="auto_merge",
+                base=base,
+                llm_fn=fake_llm,
+                searxng_fn=self._fake_searxng,
+            )
+            self.assertEqual(next_res["decisions"][0]["status"], "advisory_logged")
+            self.assertFalse(next_res["decisions"][0]["applied"])
+            self.assertEqual(next_res["merge_approved_paths"], [])
+            self.assertNotIn(asb_rel, mcc.get_whitelist(base)["entries"])
+
+            # Manual Approve & Apply clears the suppression guard and re-applies cleanly
+            approved = aia.approve_decision_by_id(next_res["decisions"][0]["id"], base)
+            self.assertEqual(approved["status"], "approved_by_user")
+            self.assertFalse(aia.is_action_reverted_suppressed(asb_rel, "merge_and_whitelist", base))
+            self.assertIn(asb_rel, mcc.get_whitelist(base)["entries"])
+
+    def test_revert_win_redirect_removes_ai_entry_and_preserves_preexisting_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "state"
+            master_root = root / "master"
+            master_root.mkdir()
+            aia.set_config({"mode": "on", "skip_when_vm_running": False}, base)
+
+            # 1) AI creates a brand-new shader redirect for NewRPG/Saved/PSO
+            res = aia.evaluate_clone_changes(
+                [
+                    {
+                        "path": "SteamLibrary/steamapps/common/NewRPG/Saved/PSO/dx12.upipelinecache",
+                        "status": "eligible",
+                        "size": 2048,
+                        "game_scope": "steam:newrpg",
+                    }
+                ],
+                clone_lv="lv_game_pc1",
+                base=base,
+            )
+            dec = res["decisions"][0]
+            self.assertEqual(dec["status"], "applied")
+            self.assertTrue(
+                any(
+                    e["master_rel_path"] == "SteamLibrary/steamapps/common/NewRPG/Saved/PSO"
+                    for e in wr.get_redirects(base)["entries"]
+                )
+            )
+
+            # Revert removes AI-created redirect and syncs /.nas_client_local_paths.txt
+            reverted = aia.revert_decision_by_id(dec["id"], base, master_mount_root=master_root)
+            self.assertEqual(reverted["status"], "reverted")
+            self.assertFalse(
+                any(
+                    e["master_rel_path"] == "SteamLibrary/steamapps/common/NewRPG/Saved/PSO"
+                    for e in wr.get_redirects(base)["entries"]
+                )
+            )
+            self.assertTrue((master_root / wr.MASTER_CLIENT_LOCAL_FILENAME).is_file())
+            self.assertNotIn(
+                "NewRPG/Saved/PSO",
+                (master_root / wr.MASTER_CLIENT_LOCAL_FILENAME).read_text(encoding="utf-8"),
+            )
+
+            # 2) Pre-existing default redirect (wuwa_pso) is NEVER deleted on revert
+            res2 = aia.evaluate_clone_changes(
+                [
+                    {
+                        "path": "SteamLibrary/steamapps/common/Wuthering Waves/Client/Saved/PSO/s.upipelinecache",
+                        "status": "eligible",
+                        "size": 2048,
+                        "game_scope": "steam:wuthering waves",
+                    }
+                ],
+                clone_lv="lv_game_pc1",
+                base=base,
+            )
+            dec2 = res2["decisions"][0]
+            self.assertFalse(dec2["applied_effect"]["created"])
+            aia.revert_decision_by_id(dec2["id"], base)
+            self.assertTrue(
+                any(e["id"] == "wuwa_pso" for e in wr.get_redirects(base)["entries"])
+            )
+
+    def test_nightly_deferral_dedup_process_pending_unload_and_schedule_units(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "state"
+            sysd = root / "systemd"
+            aia.set_config(
+                {
+                    "mode": "on",
+                    "skip_when_vm_running": True,
+                    "defer_llm_to_schedule": True,
+                    "schedule_times": "03:15",
+                    "unload_after_batch": True,
+                },
+                base,
+            )
+
+            def fail_llm(*_a, **_kw):
+                raise AssertionError("Daytime deferral should NOT call LLM")
+
+            def fail_searx(*_a, **_kw):
+                raise AssertionError("Daytime deferral should NOT call SearXNG")
+
+            records = [
+                # Fast-path folder resolves immediately even during daytime deferral
+                {
+                    "path": "SteamLibrary/steamapps/common/NewGame/Saved/PSO/dx12.upipelinecache",
+                    "status": "eligible",
+                    "size": 4096,
+                    "game_scope": "steam:newgame",
+                },
+                # 2 unknown folders deferred to nightly batch
+                {
+                    "path": "hoyo/Star Rail Games/StarRail_Data/Persistent/Asb/Windows/a.block",
+                    "status": "eligible",
+                    "size": 8192,
+                    "game_scope": "hoyo:star rail games",
+                },
+                {
+                    "path": "hoyo/Star Rail Games/StarRail_Data/Persistent/IFix/p.bytes",
+                    "status": "eligible",
+                    "size": 4096,
+                    "game_scope": "hoyo:star rail games",
+                },
+            ]
+
+            res1 = aia.evaluate_clone_changes(
+                records,
+                clone_lv="lv_game_pc1",
+                base=base,
+                allow_defer=True,
+                llm_fn=fail_llm,
+                searxng_fn=fail_searx,
+            )
+            self.assertEqual(res1["deferred_count"], 2)
+            self.assertEqual(aia.decision_stats(base)["pending_llm"], 2)
+            self.assertEqual(aia.decision_stats(base)["applied"], 1)
+
+            # Repeat disconnect deduplicates pending_llm entries instead of duplicating rows
+            aia.evaluate_clone_changes(
+                records[1:2],
+                clone_lv="lv_game_pc2",
+                base=base,
+                allow_defer=True,
+                llm_fn=fail_llm,
+                searxng_fn=fail_searx,
+            )
+            self.assertEqual(aia.decision_stats(base)["pending_llm"], 2)
+
+            # Nightly batch processes both pending folders, applies whitelist, and unloads Ollama (keep_alive=0)
+            unload_payloads: list[dict[str, object]] = []
+            synced_master = []
+
+            def ok_llm(_s: str, user: str, _c):
+                if "IFix" in user:
+                    return {
+                        "category": "shader_cache",
+                        "action": "add_win_redirect",
+                        "confidence": 0.94,
+                        "redirect_kind": "shader_cache",
+                        "reason": "Test redirect from nightly batch.",
+                    }
+                return {
+                    "category": "shared_game_asset",
+                    "action": "merge_and_whitelist",
+                    "confidence": 0.95,
+                    "redirect_kind": "none",
+                    "reason": "Shared HoYo asset pack.",
+                }
+
+            def fake_unload_http(url: str, *, payload=None, **_kw):
+                assert url.endswith("/api/chat")
+                assert isinstance(payload, dict)
+                unload_payloads.append(dict(payload))
+                return {"done": True, "done_reason": "unload"}
+
+            with mock.patch("nas_common.get_incus_vm_state", return_value="STOPPED"):
+                batch = aia.process_pending_decisions(
+                    base,
+                    sync_master_fn=lambda: synced_master.append(True),
+                    llm_fn=ok_llm,
+                    searxng_fn=self._fake_searxng,
+                    http_json_fn=fake_unload_http,
+                )
+            self.assertTrue(batch["ok"])
+            self.assertEqual(batch["processed"], 2)
+            self.assertEqual(batch["succeeded"], 2)
+            self.assertTrue(batch["unloaded"])
+            self.assertEqual(len(unload_payloads), 1)
+            self.assertEqual(unload_payloads[0]["keep_alive"], 0)
+            self.assertEqual(len(synced_master), 1)
+            self.assertEqual(aia.decision_stats(base)["pending_llm"], 0)
+
+            # Second run with 0 pending exits cleanly without calling Ollama
+            empty_batch = aia.process_pending_decisions(base, http_json_fn=fake_unload_http)
+            self.assertEqual(empty_batch["processed"], 0)
+            self.assertFalse(empty_batch["unloaded"])
+            self.assertEqual(len(unload_payloads), 1)
+
+            # Pre-VM-start unload hook sends keep_alive=0
+            vm_unload = aia.unload_llm_before_vm_start(base, http_json_fn=fake_unload_http)
+            self.assertTrue(vm_unload["unloaded"])
+            self.assertEqual(len(unload_payloads), 2)
+
+            # Systemd timer generator & installer
+            cmds: list[list[str]] = []
+
+            def fake_run(cmd: list[str]):
+                cmds.append(cmd)
+                return (0, "", "")
+
+            sched_res = aia.manage_ai_schedule(
+                "install",
+                times="03:15,05:15",
+                systemd_dir=sysd,
+                base=base,
+                run_as_user="nasuser",
+                run_cmd_fn=fake_run,
+            )
+            self.assertTrue(sched_res["ok"])
+            self.assertEqual(sched_res["times"], "03:15,05:15")
+            timer_txt = (sysd / aia.AI_TIMER_UNIT).read_text(encoding="utf-8")
+            svc_txt = (sysd / aia.AI_SERVICE_UNIT).read_text(encoding="utf-8")
+            self.assertIn("OnCalendar=*-*-* 03,05:15:00", timer_txt)
+            self.assertIn("process-pending", svc_txt)
+            self.assertIn(["systemctl", "daemon-reload"], cmds)
+            self.assertIn(["systemctl", "enable", "--now", aia.AI_TIMER_UNIT], cmds)
 
 
 class CockpitAiApiTests(unittest.TestCase):
@@ -1155,8 +1527,10 @@ class CockpitAiApiTests(unittest.TestCase):
             self.assertTrue(st["ok"])
             self.assertEqual(st["config"]["mode"], "off")
             self.assertEqual(st["config"]["model"], "qwen3.5:2b")
-            self.assertEqual(st["config"]["keep_alive"], "-1")
+            self.assertEqual(st["config"]["keep_alive"], "5m")
             self.assertTrue(st["config"]["enable_fast_rules"])
+            self.assertTrue(st["config"]["defer_llm_to_schedule"])
+            self.assertEqual(st["ai_schedule"]["times"], "03:15")
 
             with mock.patch.object(api, "require_privileged", return_value=None):
                 payload_in = json.dumps(
@@ -1202,6 +1576,32 @@ class CockpitAiApiTests(unittest.TestCase):
                     "SteamLibrary/steamapps/common/MyGame/Resources",
                     mcc.get_whitelist(paths.clone_state_dir)["entries"],
                 )
+
+                # Revert approved decision via Cockpit API -> removes whitelist entry
+                reverted = api.cmd_ai_decision_action(
+                    paths,
+                    argparse.Namespace(id=dec["id"], action="revert", force_files=False),
+                )
+                self.assertTrue(reverted["ok"])
+                self.assertEqual(reverted["decision"]["status"], "reverted")
+                self.assertNotIn(
+                    "SteamLibrary/steamapps/common/MyGame/Resources",
+                    mcc.get_whitelist(paths.clone_state_dir)["entries"],
+                )
+
+                # Nightly AI schedule & process-pending Cockpit API endpoints
+                sched_out = api.cmd_ai_schedule(
+                    paths,
+                    argparse.Namespace(action="save", times="03:30"),
+                )
+                self.assertTrue(sched_out["ok"])
+                self.assertEqual(sched_out["times"], "03:30")
+                pending_out = api.cmd_ai_process_pending(
+                    paths,
+                    argparse.Namespace(include_errors=False, no_unload=False),
+                )
+                self.assertTrue(pending_out["ok"])
+                self.assertEqual(pending_out["processed"], 0)
 
                 # Re-evaluate an AI error decision via Cockpit API
                 err_dec = aia.record_decision(

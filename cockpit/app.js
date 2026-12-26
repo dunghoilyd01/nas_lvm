@@ -166,9 +166,12 @@
         aiModelsLoading: false,
         aiModelSelectSignature: "",
         aiReevaluatingIds: new Set(),
+        aiRevertingIds: new Set(),
         aiBulkReevaluating: false,
         aiBulkReevalProgress: "",
         aiWarmingUp: false,
+        aiProcessingPending: false,
+        aiSchedTimesStamp: "",
         aiPullProc: null,
         aiPulling: false,
         aiPullBuffer: "",
@@ -205,11 +208,14 @@
             "ai-pull-status", "ai-llm-url",
             "ai-min-confidence", "ai-keep-alive", "ai-num-thread", "ai-num-ctx",
             "ai-llm-timeout", "ai-num-batch", "ai-num-predict",
-            "ai-enable-fast-rules", "ai-disable-thinking", "ai-skip-vm",
+            "ai-enable-fast-rules", "ai-defer-llm-schedule", "ai-disable-thinking", "ai-skip-vm",
             "ai-ludusavi-enabled", "ai-ludusavi-url", "btn-ai-sync-ludusavi", "ai-ludusavi-status",
             "ai-searxng-enabled", "ai-searxng-url", "ai-searxng-max", "ai-search-ttl",
             "ai-enable-new-games", "ai-enable-redirects", "ai-enable-merge",
             "btn-ai-save-config", "btn-ai-test", "btn-ai-warmup", "ai-config-msg", "ai-test-results",
+            "ai-sched-pending-badge", "ai-sched-active-badge", "ai-sched-enabled-badge",
+            "ai-sched-times", "ai-sched-oncalendar", "ai-sched-next", "ai-sched-last", "ai-sched-result",
+            "btn-ai-sched-save", "btn-ai-sched-install", "btn-ai-sched-toggle", "btn-ai-process-pending", "ai-sched-msg",
             "btn-ai-analyze-new", "btn-ai-analyze-all", "ai-triage-clone-select", "btn-ai-triage-clone",
             "ai-known-games-summary", "ai-known-games-tbody",
             "btn-ai-reevaluate-errors", "btn-ai-reload", "btn-ai-clear-log", "ai-stats-pills",
@@ -11899,7 +11905,7 @@
         syncAiModelPullButtonState();
         dom["ai-llm-url"].value = cfg.llm_url || "http://127.0.0.1:11434";
         dom["ai-min-confidence"].value = String(cfg.min_confidence ?? 0.85);
-        dom["ai-keep-alive"].value = cfg.keep_alive || "-1";
+        dom["ai-keep-alive"].value = cfg.keep_alive || "5m";
         dom["ai-num-thread"].value = String(cfg.num_thread ?? 3);
         dom["ai-num-ctx"].value = String(cfg.num_ctx ?? 2048);
         if (dom["ai-llm-timeout"]) {
@@ -11913,6 +11919,9 @@
         }
         if (dom["ai-enable-fast-rules"]) {
             dom["ai-enable-fast-rules"].checked = cfg.enable_fast_rules !== false;
+        }
+        if (dom["ai-defer-llm-schedule"]) {
+            dom["ai-defer-llm-schedule"].checked = cfg.defer_llm_to_schedule !== false;
         }
         dom["ai-disable-thinking"].checked = cfg.disable_thinking !== false;
         dom["ai-skip-vm"].checked = cfg.skip_when_vm_running !== false;
@@ -11934,7 +11943,7 @@
             model: dom["ai-model"].value.trim(),
             llm_url: dom["ai-llm-url"].value.trim(),
             min_confidence: Number(dom["ai-min-confidence"].value),
-            keep_alive: dom["ai-keep-alive"].value.trim() || "-1",
+            keep_alive: dom["ai-keep-alive"].value.trim() || "5m",
             num_thread: Number.parseInt(dom["ai-num-thread"].value, 10),
             num_ctx: Number.parseInt(dom["ai-num-ctx"].value, 10),
             llm_timeout_sec: dom["ai-llm-timeout"] ? Number(dom["ai-llm-timeout"].value) : 180,
@@ -11942,6 +11951,9 @@
             num_predict: dom["ai-num-predict"] ? Number.parseInt(dom["ai-num-predict"].value, 10) : 256,
             enable_fast_rules: dom["ai-enable-fast-rules"]
                 ? Boolean(dom["ai-enable-fast-rules"].checked)
+                : true,
+            defer_llm_to_schedule: dom["ai-defer-llm-schedule"]
+                ? Boolean(dom["ai-defer-llm-schedule"].checked)
                 : true,
             disable_thinking: Boolean(dom["ai-disable-thinking"].checked),
             skip_when_vm_running: Boolean(dom["ai-skip-vm"].checked),
@@ -12294,8 +12306,22 @@
             if (g.fast_rule || String(g.decision_source || "").startsWith("deterministic_rule:")) {
                 gRow.appendChild(createPill("Fast Rule", "ok"));
             }
+            if (g.deferred || item.status === "pending_llm") {
+                gRow.appendChild(createPill("Scheduled Nightly", "warn"));
+            }
             if (g.ludusavi_matched) {
                 gRow.appendChild(createPill("Ludusavi Hit", "ok"));
+            }
+            if (Array.isArray(item.merged_files) && item.merged_files.length) {
+                const bkCnt = item.merged_files.filter((f) => f && f.existed_before).length;
+                gRow.appendChild(
+                    createPill(
+                        bkCnt > 0
+                            ? `${item.merged_files.length} merged (${bkCnt} backup)`
+                            : `${item.merged_files.length} merged`,
+                        "info"
+                    )
+                );
             }
             if (g.searxng_ok && Array.isArray(g.searxng_hits) && g.searxng_hits.length) {
                 gRow.appendChild(
@@ -12326,31 +12352,48 @@
             const tdAct = document.createElement("td");
             tdAct.className = "col-actions";
             const isReevalRow = state.aiReevaluatingIds.has(item.id);
+            const isRevertRow = state.aiRevertingIds.has(item.id);
             const canReevaluate = canEdit && H.canReevaluateAiDecision(item);
+            const canRevert = canEdit && H.canRevertAiDecision(item);
             const canApprove =
                 canEdit &&
                 !item.applied &&
-                ["advisory_logged", "skipped_low_confidence"].includes(String(item.status || "")) &&
+                ["advisory_logged", "skipped_low_confidence", "reverted"].includes(String(item.status || "")) &&
                 ["merge_and_whitelist", "add_win_redirect", "ignore"].includes(
                     String(item.action || "")
                 );
             const canDismiss =
                 canEdit &&
                 !item.applied &&
-                !["dismissed", "approved_by_user", "applied"].includes(String(item.status || ""));
+                !["dismissed", "approved_by_user", "applied", "reverted"].includes(String(item.status || ""));
 
-            if (canReevaluate || canApprove || canDismiss) {
+            if (canReevaluate || canRevert || canApprove || canDismiss) {
                 const rowBtns = document.createElement("div");
                 rowBtns.className = "btn-row";
                 if (canReevaluate) {
+                    const isPending = String(item.status || "") === "pending_llm";
                     const retryBtn = document.createElement("button");
                     retryBtn.type = "button";
                     retryBtn.className = "btn btn-sm btn-secondary";
-                    retryBtn.textContent = isReevalRow ? "Re-evaluating..." : "Re-evaluate";
-                    retryBtn.disabled = isReevalRow || state.aiBulkReevaluating;
-                    retryBtn.title = "Retry LLM classification for this failed entry";
+                    retryBtn.textContent = isReevalRow
+                        ? "Evaluating..."
+                        : (isPending ? "Run Now" : "Re-evaluate");
+                    retryBtn.disabled = isReevalRow || state.aiBulkReevaluating || state.aiProcessingPending;
+                    retryBtn.title = isPending
+                        ? "Evaluate this queued folder immediately instead of waiting for the nightly schedule"
+                        : "Retry LLM classification for this failed entry";
                     retryBtn.addEventListener("click", () => handleAiDecisionAction(item.id, "reevaluate"));
                     rowBtns.appendChild(retryBtn);
+                }
+                if (canRevert) {
+                    const revBtn = document.createElement("button");
+                    revBtn.type = "button";
+                    revBtn.className = "btn btn-sm btn-danger";
+                    revBtn.textContent = isRevertRow ? "Reverting..." : "Revert";
+                    revBtn.disabled = isRevertRow || state.aiBulkReevaluating;
+                    revBtn.title = "Undo this AI decision (config rules and any merged/replaced files)";
+                    revBtn.addEventListener("click", () => confirmRevertAiDecision(item));
+                    rowBtns.appendChild(revBtn);
                 }
                 if (canApprove) {
                     const appBtn = document.createElement("button");
@@ -12404,11 +12447,15 @@
         for (const id of [
             "btn-ai-mode-off", "btn-ai-mode-advisory", "btn-ai-mode-on",
             "btn-ai-save-config", "btn-ai-warmup", "btn-ai-sync-ludusavi",
+            "btn-ai-sched-save", "btn-ai-sched-install", "btn-ai-sched-toggle", "btn-ai-process-pending",
             "btn-ai-analyze-new", "btn-ai-analyze-all", "btn-ai-triage-clone",
             "btn-ai-clear-log", "btn-ai-client-paths-save",
         ]) {
             if (dom[id]) {
-                dom[id].disabled = !canEdit || (id === "btn-ai-warmup" && Boolean(state.aiWarmingUp));
+                dom[id].disabled =
+                    !canEdit ||
+                    (id === "btn-ai-warmup" && Boolean(state.aiWarmingUp)) ||
+                    (id === "btn-ai-process-pending" && Boolean(state.aiProcessingPending));
             }
         }
         syncAiModelPullButtonState();
@@ -12428,16 +12475,83 @@
                 : "Manifest cache: not synced yet. Click 'Sync Manifest' to download the PCGamingWiki index.";
         }
 
+        const aiSched = data.ai_schedule || null;
+        if (aiSched) {
+            const pendingCnt = Number(aiSched.pending_count || 0);
+            if (dom["ai-sched-pending-badge"]) {
+                setPill(
+                    dom["ai-sched-pending-badge"],
+                    `${pendingCnt} pending`,
+                    pendingCnt > 0 ? "warn" : "neutral"
+                );
+            }
+            const tUnit = aiSched.timer || {};
+            const sUnit = aiSched.service || {};
+            const installed = Boolean(tUnit.exists);
+            const active = tUnit.active_state === "active";
+            const enabled = tUnit.unit_file_state === "enabled";
+            if (dom["ai-sched-active-badge"]) {
+                setPill(
+                    dom["ai-sched-active-badge"],
+                    installed ? (active ? "Timer Active" : (tUnit.active_state || "Inactive")) : "Not Installed",
+                    active ? "ok" : "neutral"
+                );
+            }
+            if (dom["ai-sched-enabled-badge"]) {
+                setPill(
+                    dom["ai-sched-enabled-badge"],
+                    installed ? (enabled ? "Enabled" : (tUnit.unit_file_state || "Disabled")) : "-",
+                    enabled ? "info" : "neutral"
+                );
+            }
+            if (dom["ai-sched-times"]) {
+                const stamp = String(aiSched.times || "03:15");
+                if (state.aiSchedTimesStamp !== stamp) {
+                    dom["ai-sched-times"].value = stamp;
+                    state.aiSchedTimesStamp = stamp;
+                }
+            }
+            updateAiSchedulePreview();
+            if (dom["ai-sched-next"]) {
+                dom["ai-sched-next"].textContent = tUnit.next_elapse_iso || (installed ? "-" : "Not installed");
+            }
+            if (dom["ai-sched-last"]) {
+                dom["ai-sched-last"].textContent = tUnit.last_trigger_iso || "Never";
+            }
+            if (dom["ai-sched-result"]) {
+                dom["ai-sched-result"].textContent = sUnit.result
+                    ? `${sUnit.result} (${sUnit.active_state || "-"})`
+                    : "-";
+            }
+            if (dom["btn-ai-sched-toggle"]) {
+                dom["btn-ai-sched-toggle"].textContent = enabled ? "Disable Timer" : "Enable Timer";
+                dom["btn-ai-sched-toggle"].disabled = !canEdit || !installed;
+            }
+            if (dom["btn-ai-process-pending"]) {
+                dom["btn-ai-process-pending"].textContent = state.aiProcessingPending
+                    ? "Processing Pending..."
+                    : (pendingCnt > 0 ? `Process Pending Now (${pendingCnt})` : "Process Pending Now");
+                dom["btn-ai-process-pending"].disabled =
+                    !canEdit || state.aiProcessingPending || state.aiBulkReevaluating;
+            }
+        }
+
         const statsEl = dom["ai-stats-pills"];
         if (statsEl) {
             const d = (data.summary && data.summary.decisions) || {};
             statsEl.textContent = "";
             statsEl.appendChild(createPill(`Total: ${d.total || 0}`, "neutral"));
+            if ((d.pending_llm || 0) > 0) {
+                statsEl.appendChild(createPill(`Pending: ${d.pending_llm}`, "warn"));
+            }
             statsEl.appendChild(createPill(`Advisory: ${d.advisory_logged || 0}`, "info"));
             statsEl.appendChild(createPill(`Applied (ON): ${d.applied || 0}`, "ok"));
             statsEl.appendChild(createPill(`Approved: ${d.approved_by_user || 0}`, "ok"));
             statsEl.appendChild(createPill(`Low Conf: ${d.skipped_low_confidence || 0}`, "warn"));
             statsEl.appendChild(createPill(`Blocked: ${d.blocked_by_policy || 0}`, "danger"));
+            if ((d.reverted || 0) > 0) {
+                statsEl.appendChild(createPill(`Reverted: ${d.reverted}`, "neutral"));
+            }
             if ((d.error || 0) > 0) {
                 statsEl.appendChild(createPill(`Errors: ${d.error}`, "danger"));
             }
@@ -12445,8 +12559,8 @@
 
         const retryAllBtn = dom["btn-ai-reevaluate-errors"];
         if (retryAllBtn) {
-            const retryableCount = (data.decisions || []).filter((item) =>
-                H.canReevaluateAiDecision(item)
+            const retryableCount = (data.decisions || []).filter(
+                (item) => String(item.status || "") === "error" && H.canReevaluateAiDecision(item)
             ).length;
             retryAllBtn.hidden = retryableCount === 0 && !state.aiBulkReevaluating;
             retryAllBtn.textContent = state.aiBulkReevaluating
@@ -12994,13 +13108,121 @@
         }
     }
 
+    function updateAiSchedulePreview() {
+        const input = dom["ai-sched-times"];
+        const preview = dom["ai-sched-oncalendar"];
+        if (!input || !preview) {
+            return;
+        }
+        try {
+            const times = H.parseScheduleTimes(input.value || "03:15");
+            const cals = H.formatSystemdOnCalendar(times);
+            preview.textContent = cals.map((c) => `OnCalendar=${c}`).join("\n");
+            setValidationMessage(dom["ai-sched-msg"], "", "");
+        } catch (err) {
+            preview.textContent = "Invalid schedule time(s)";
+            setValidationMessage(dom["ai-sched-msg"], err.message, "error");
+        }
+    }
+
+    async function saveAiSchedule(action) {
+        if (!hasAdminAccess()) {
+            showToast("Enable Administrative Access in Cockpit to manage the AI schedule.", "warn");
+            return;
+        }
+        const rawTimes = dom["ai-sched-times"] ? dom["ai-sched-times"].value.trim() : "03:15";
+        const args = ["ai-schedule", "--action", action];
+        if (action === "save" || action === "install" || action === "enable") {
+            try {
+                const parsed = H.parseScheduleTimes(rawTimes);
+                args.push("--times", parsed.join(","));
+            } catch (err) {
+                setValidationMessage(dom["ai-sched-msg"], err.message, "error");
+                return;
+            }
+        }
+        setValidationMessage(dom["ai-sched-msg"], "", "");
+        try {
+            const res = await runApi(args, { requireAdmin: true });
+            state.aiSchedTimesStamp = "";
+            showToast(res.message || "AI schedule updated.", "ok");
+            await loadAiStatus({ quiet: true });
+        } catch (err) {
+            const msg = H.formatCockpitError(err);
+            setValidationMessage(dom["ai-sched-msg"], msg, "error");
+            showToast(`AI schedule update failed: ${msg}`, "error");
+        }
+    }
+
+    async function handleAiProcessPending() {
+        if (!hasAdminAccess()) {
+            showToast("Enable Administrative Access in Cockpit to run the AI pending batch.", "warn");
+            return;
+        }
+        if (state.aiProcessingPending) {
+            return;
+        }
+        state.aiProcessingPending = true;
+        renderTabAiAdvisor(state.status);
+        try {
+            const res = await runApi(["ai-process-pending"], { requireAdmin: true });
+            const warn = Boolean(res.skipped) || Number(res.failed || 0) > 0;
+            showToast(res.message || "Processed pending AI folders.", warn ? "warn" : "ok");
+            state.winRedirectsLoaded = false;
+            await loadAiStatus({ quiet: true });
+            await refreshStatus({ quiet: true });
+        } catch (err) {
+            showToast(`Pending AI batch failed: ${H.formatCockpitError(err)}`, "error");
+        } finally {
+            state.aiProcessingPending = false;
+            renderTabAiAdvisor(state.status);
+        }
+    }
+
+    function confirmRevertAiDecision(item) {
+        const mergedFiles = Array.isArray(item.merged_files) ? item.merged_files : [];
+        const addedCnt = mergedFiles.filter((f) => f && !f.existed_before).length;
+        const replacedCnt = mergedFiles.filter((f) => f && f.existed_before).length;
+        const details = [];
+        if (item.action === "add_win_redirect") {
+            details.push("remove the AI-added Windows redirect from win_redirects.json and client_local_paths.txt");
+        } else if (item.action === "merge_and_whitelist") {
+            details.push("remove the folder from clone_whitelist.json");
+        } else if (item.action === "ignore") {
+            details.push("clear its ephemeral-ignore status");
+        }
+        if (addedCnt > 0) {
+            details.push(`delete ${addedCnt} newly merged file(s) from lv_game_master`);
+        }
+        if (replacedCnt > 0) {
+            details.push(`restore ${replacedCnt} replaced file(s) from .nas_ai_backups on lv_game_master`);
+        }
+        details.push("suppress automatic re-apply for this folder/action until manually approved");
+        openConfirmModal(
+            "Revert AI Decision",
+            `Revert AI decision for '${item.target_path}'? This will: ${details.join("; ")}.`,
+            "Revert Decision",
+            async () => {
+                await handleAiDecisionAction(item.id, "revert");
+            },
+            true
+        );
+    }
+
     async function handleAiDecisionAction(decisionId, action) {
         const isReeval = action === "reevaluate";
+        const isRevert = action === "revert";
         if (isReeval) {
             if (state.aiReevaluatingIds.has(decisionId) || state.aiBulkReevaluating) {
                 return;
             }
             state.aiReevaluatingIds.add(decisionId);
+            renderTabAiAdvisor(state.status);
+        } else if (isRevert) {
+            if (state.aiRevertingIds.has(decisionId)) {
+                return;
+            }
+            state.aiRevertingIds.add(decisionId);
             renderTabAiAdvisor(state.status);
         }
         try {
@@ -13019,6 +13241,9 @@
             if (isReeval) {
                 state.aiReevaluatingIds.delete(decisionId);
                 renderTabAiAdvisor(state.status);
+            } else if (isRevert) {
+                state.aiRevertingIds.delete(decisionId);
+                renderTabAiAdvisor(state.status);
             }
         }
     }
@@ -13035,7 +13260,7 @@
             ? state.aiData.decisions
             : [];
         const targetIds = decisions
-            .filter((item) => H.canReevaluateAiDecision(item))
+            .filter((item) => String(item.status || "") === "error" && H.canReevaluateAiDecision(item))
             .map((item) => item.id);
         if (!targetIds.length) {
             showToast("No AI error entries to re-evaluate.", "info");
@@ -13171,6 +13396,26 @@
         dom["btn-ai-test"].addEventListener("click", testAiConnections);
         if (dom["btn-ai-warmup"]) {
             dom["btn-ai-warmup"].addEventListener("click", runAiWarmup);
+        }
+        if (dom["ai-sched-times"]) {
+            dom["ai-sched-times"].addEventListener("input", updateAiSchedulePreview);
+        }
+        if (dom["btn-ai-sched-save"]) {
+            dom["btn-ai-sched-save"].addEventListener("click", () => saveAiSchedule("save"));
+        }
+        if (dom["btn-ai-sched-install"]) {
+            dom["btn-ai-sched-install"].addEventListener("click", () => saveAiSchedule("install"));
+        }
+        if (dom["btn-ai-sched-toggle"]) {
+            dom["btn-ai-sched-toggle"].addEventListener("click", () => {
+                const tUnit =
+                    state.aiData && state.aiData.ai_schedule && state.aiData.ai_schedule.timer;
+                const isEnabled = Boolean(tUnit && tUnit.unit_file_state === "enabled");
+                saveAiSchedule(isEnabled ? "disable" : "enable");
+            });
+        }
+        if (dom["btn-ai-process-pending"]) {
+            dom["btn-ai-process-pending"].addEventListener("click", handleAiProcessPending);
         }
         dom["btn-ai-sync-ludusavi"].addEventListener("click", syncAiLudusavi);
         dom["btn-ai-analyze-new"].addEventListener("click", () => runAiAnalyzeGames(false));

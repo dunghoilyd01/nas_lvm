@@ -470,7 +470,7 @@ if ($Items.Count -eq 0 -and (Test-Path -LiteralPath $manifestPath)) {
 }
 if ($Items.Count -eq 0) { $Items = $Fallback }
 
-$BlockedTop = @('windows', 'program files', 'program files (x86)', 'programdata', '$recycle.bin', 'system volume information', 'boot', 'efi', 'recovery', '.git', '.nas_winlinks', '.nas_winlinks_client', '.nas_defaults')
+$BlockedTop = @('windows', 'program files', 'program files (x86)', 'programdata', '$recycle.bin', 'system volume information', 'boot', 'efi', 'recovery', '.git', '.nas_winlinks', '.nas_winlinks_client', '.nas_defaults', '.nas_ai_backups')
 $AllowedTargets = @{}
 foreach ($fb in $Fallback) { $AllowedTargets[$fb.windows_target.ToLowerInvariant()] = $true }
 $InstallDirPrefix = ($InstallDir.TrimEnd('\') + '\').ToLowerInvariant()

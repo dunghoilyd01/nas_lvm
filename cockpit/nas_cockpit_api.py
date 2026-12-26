@@ -2225,6 +2225,69 @@ def _read_json_object_stdin(label: str, max_bytes: int = 256 * 1024) -> dict[str
     return parsed
 
 
+def _build_ai_schedule_info(paths: ApiPaths, cfg: Mapping[str, Any]) -> dict[str, Any]:
+    times_csv = str(cfg.get("schedule_times") or aia.DEFAULT_AI_SCHEDULE_TIMES)
+    try:
+        parsed = nc.parse_schedule_times(times_csv)
+        on_cals = nc.format_systemd_on_calendar(parsed)
+    except ValueError:
+        parsed = nc.parse_schedule_times(aia.DEFAULT_AI_SCHEDULE_TIMES)
+        on_cals = nc.format_systemd_on_calendar(parsed)
+    units = query_systemd_units((aia.AI_TIMER_UNIT, aia.AI_SERVICE_UNIT), paths.systemd_dir)
+    stats = aia.decision_stats(paths.clone_state_dir)
+    return {
+        "times": ",".join(parsed),
+        "on_calendar": on_cals,
+        "defer_llm_to_schedule": bool(cfg.get("defer_llm_to_schedule", True)),
+        "unload_after_batch": bool(cfg.get("unload_after_batch", True)),
+        "pending_count": int(stats.get("pending_llm", 0)),
+        "timer_unit": aia.AI_TIMER_UNIT,
+        "service_unit": aia.AI_SERVICE_UNIT,
+        "timer": units.get(aia.AI_TIMER_UNIT, _default_unit_dict(aia.AI_TIMER_UNIT)),
+        "service": units.get(aia.AI_SERVICE_UNIT, _default_unit_dict(aia.AI_SERVICE_UNIT)),
+    }
+
+
+def _sync_master_redirects_best_effort(paths: ApiPaths) -> bool:
+    """Sync ``/.nas_client_local_paths.txt`` onto ``lv_game_master`` if master is quiescent."""
+    if mm.is_managed(mm.MASTER_TARGET, paths.vg, paths.maintenance_state_dir):
+        return False
+    lock = nc.ExclusiveLock(paths.lock_file)
+    if not lock.acquire():
+        return False
+    try:
+        vm_state = nc.get_incus_vm_state(paths.vm_name, paths.run_as_user)
+        if not nc.is_vm_quiescent_state(vm_state):
+            return False
+        clones = _configured_clones(paths)
+        cfg = uag.UpdaterConfig(
+            repo_dir=paths.repo_dir,
+            vg=paths.vg,
+            master_lv=paths.master_lv,
+            thinpool_lv=paths.thinpool_lv,
+            clones=clones,
+            mount_dir=paths.mount_dir,
+            vm_name=paths.vm_name,
+            run_as_user=paths.run_as_user,
+            log_dir=paths.log_dir,
+            lock_file=paths.lock_file,
+            clone_state_dir=paths.clone_state_dir,
+        )
+        silent_logger = _NullLogger(paths.log_dir)
+        with cs.MasterIscsiQuiesce(cfg, silent_logger):
+            with uag.MasterVolumeMount(cfg, silent_logger, read_only=False) as mnt:
+                wr.sync_master_manifest(
+                    mnt,
+                    wr.get_redirects(paths.clone_state_dir)["entries"],
+                    logger=silent_logger,
+                )
+        return True
+    except Exception:
+        return False
+    finally:
+        lock.release()
+
+
 def cmd_ai_status(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
     limit = max(1, min(500, int(getattr(args, "limit", 200) or 200)))
     cfg = aia.get_config(paths.clone_state_dir, env_file=paths.env_file)
@@ -2239,6 +2302,7 @@ def cmd_ai_status(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
         "config": cfg,
         "defaults": aia.default_config(env_file=paths.env_file),
         "summary": aia.status_summary(paths.clone_state_dir, env_file=paths.env_file),
+        "ai_schedule": _build_ai_schedule_info(paths, cfg),
         "ludusavi": aia.ludusavi_cache_status(paths.clone_state_dir),
         "known_games": known_games,
         "decisions": aia.get_decisions(paths.clone_state_dir, limit=limit),
@@ -2349,6 +2413,76 @@ def cmd_ai_decision_action(paths: ApiPaths, args: argparse.Namespace) -> dict[st
                     f"Re-evaluated '{updated.get('target_path')}': "
                     f"{updated.get('category')} / {updated.get('action')} ({conf_pct}%)."
                 )
+        elif action == "revert":
+            all_items = aia.get_decisions(paths.clone_state_dir, limit=0)
+            match = next((d for d in all_items if str(d.get("id")) == decision_id), None)
+            if match is None:
+                raise aia.AiAdvisorError(f"AI decision {decision_id!r} not found.")
+            merged_files = [
+                f for f in (match.get("merged_files") or []) if isinstance(f, dict)
+            ]
+            force_files = bool(getattr(args, "force_files", False))
+            if merged_files:
+                units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+                _check_busy_or_raise(paths, units)
+                _maintenance_guard(paths, "revert merged files on lv_game_master")
+                lock = nc.ExclusiveLock(paths.lock_file)
+                if not lock.acquire():
+                    raise ApiError(
+                        "LOCK_BUSY",
+                        f"Updater lock {lock.active_path or paths.lock_file} is currently busy.",
+                        "Wait for the running operation to finish before reverting merged files.",
+                    )
+                try:
+                    vm_state = nc.get_incus_vm_state(paths.vm_name, paths.run_as_user)
+                    if not nc.is_vm_quiescent_state(vm_state):
+                        raise ApiError(
+                            "MASTER_BUSY",
+                            f"VM '{paths.vm_name}' is in state '{vm_state}' (expected 'STOPPED').",
+                            "Stop tiny10 before reverting merged files on lv_game_master.",
+                        )
+                    clones = _configured_clones(paths)
+                    cfg_uag = uag.UpdaterConfig(
+                        repo_dir=paths.repo_dir,
+                        vg=paths.vg,
+                        master_lv=paths.master_lv,
+                        thinpool_lv=paths.thinpool_lv,
+                        clones=clones,
+                        mount_dir=paths.mount_dir,
+                        vm_name=paths.vm_name,
+                        run_as_user=paths.run_as_user,
+                        log_dir=paths.log_dir,
+                        lock_file=paths.lock_file,
+                        clone_state_dir=paths.clone_state_dir,
+                    )
+                    silent_logger = _NullLogger(paths.log_dir)
+                    try:
+                        with cs.MasterIscsiQuiesce(cfg_uag, silent_logger):
+                            with uag.MasterVolumeMount(cfg_uag, silent_logger, read_only=False) as mnt:
+                                updated = aia.revert_decision_by_id(
+                                    decision_id,
+                                    paths.clone_state_dir,
+                                    master_mount_root=mnt,
+                                    force_files=force_files,
+                                    logger=silent_logger,
+                                )
+                    except nc.SafetyAbortError as exc:
+                        raise ApiError("MASTER_BUSY", str(exc)) from exc
+                    try:
+                        mcc.bump_master_generation(
+                            paths.clone_state_dir,
+                            updated_by=f"ai:revert:{decision_id}",
+                        )
+                    except Exception:
+                        pass
+                finally:
+                    lock.release()
+            else:
+                updated = aia.revert_decision_by_id(decision_id, paths.clone_state_dir)
+                if updated.pop("_removed_redirect", False):
+                    _sync_master_redirects_best_effort(paths)
+            updated.pop("_removed_redirect", None)
+            msg = updated.get("applied_summary") or "Decision reverted."
         else:
             raise ApiError("VALIDATION_ERROR", f"Unsupported action: {action!r}", exit_code=2)
     except aia.AiAdvisorError as exc:
@@ -2524,6 +2658,51 @@ def cmd_ai_warmup(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
     except aia.AiAdvisorError as exc:
         raise ApiError("AI_WARMUP_FAILED", str(exc)) from exc
     return res
+
+
+def cmd_ai_process_pending(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    require_privileged("process queued AI decisions")
+    include_errors = bool(getattr(args, "include_errors", False))
+    unload_after = False if bool(getattr(args, "no_unload", False)) else None
+    try:
+        res = aia.process_pending_decisions(
+            paths.clone_state_dir,
+            vm_name=paths.vm_name,
+            run_as_user=paths.run_as_user,
+            include_errors=include_errors,
+            unload_after=unload_after,
+            sync_master_fn=lambda: _sync_master_redirects_best_effort(paths),
+        )
+    except aia.AiAdvisorError as exc:
+        raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+    return {
+        **res,
+        "stats": aia.decision_stats(paths.clone_state_dir),
+    }
+
+
+def cmd_ai_schedule(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    require_privileged("manage the nightly AI schedule")
+    action = str(getattr(args, "action", "save") or "save").strip().lower()
+    times = getattr(args, "times", None)
+    try:
+        res = aia.manage_ai_schedule(
+            action,
+            times=times,
+            systemd_dir=paths.systemd_dir,
+            repo_dir=paths.repo_dir,
+            base=paths.clone_state_dir,
+            python_bin=paths.python_bin,
+            run_as_user=paths.run_as_user,
+            log_dir=paths.log_dir,
+        )
+    except aia.AiAdvisorError as exc:
+        raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+    cfg = aia.get_config(paths.clone_state_dir, env_file=paths.env_file)
+    return {
+        **res,
+        "ai_schedule": _build_ai_schedule_info(paths, cfg),
+    }
 
 
 def cmd_ai_sync_ludusavi(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
@@ -4840,6 +5019,11 @@ def cmd_vm_power(paths: ApiPaths, action: str) -> dict[str, Any]:
                         "WINLINK_RECOVERY_FAILED",
                         f"Failed to restore stashed Windows junctions before starting VM '{paths.vm_name}': {exc}",
                     ) from exc
+
+            try:
+                aia.unload_llm_before_vm_start(base=paths.clone_state_dir)
+            except Exception:
+                pass
 
             incus_args = ["incus", "start", paths.vm_name]
             timeout_sec = 60
@@ -8355,9 +8539,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_ai_dec.add_argument("--category", default=None)
     p_ai_dec.add_argument("--limit", type=int, default=200)
 
-    p_ai_act = subparsers.add_parser("ai-decision-action", help="Approve, dismiss, or re-evaluate a logged AI decision")
+    p_ai_act = subparsers.add_parser("ai-decision-action", help="Approve, dismiss, re-evaluate, or revert a logged AI decision")
     p_ai_act.add_argument("--id", required=True)
-    p_ai_act.add_argument("--action", required=True, choices=("approve", "dismiss", "reevaluate"))
+    p_ai_act.add_argument("--action", required=True, choices=("approve", "dismiss", "reevaluate", "revert"))
+    p_ai_act.add_argument("--force-files", action="store_true")
 
     subparsers.add_parser("ai-clear-decisions", help="Clear all entries in the AI decision log")
 
@@ -8379,6 +8564,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Pre-load the configured LLM into RAM and prime its system-prompt KV cache",
     )
     p_ai_warmup.add_argument("--config-stdin", action="store_true")
+
+    p_ai_pending = subparsers.add_parser(
+        "ai-process-pending",
+        help="Process deferred pending_llm decisions in one warm batch and unload afterwards",
+    )
+    p_ai_pending.add_argument("--include-errors", action="store_true")
+    p_ai_pending.add_argument("--no-unload", action="store_true")
+
+    p_ai_sched = subparsers.add_parser(
+        "ai-schedule",
+        help="Configure or install/enable/disable the nightly AI systemd timer",
+    )
+    p_ai_sched.add_argument(
+        "--action",
+        choices=("save", "install", "enable", "disable", "remove"),
+        default="save",
+    )
+    p_ai_sched.add_argument("--times", default=None)
 
     p_ai_ludu = subparsers.add_parser("ai-sync-ludusavi", help="Download and index the Ludusavi PCGamingWiki manifest")
     p_ai_ludu.add_argument("--url", default=None)
@@ -8560,6 +8763,10 @@ def dispatch(args: argparse.Namespace, paths: ApiPaths) -> dict[str, Any]:
         return cmd_ai_test(paths, args)
     if cmd == "ai-warmup":
         return cmd_ai_warmup(paths, args)
+    if cmd == "ai-process-pending":
+        return cmd_ai_process_pending(paths, args)
+    if cmd == "ai-schedule":
+        return cmd_ai_schedule(paths, args)
     if cmd == "ai-sync-ludusavi":
         return cmd_ai_sync_ludusavi(paths, args)
     if cmd == "ai-triage-scan":

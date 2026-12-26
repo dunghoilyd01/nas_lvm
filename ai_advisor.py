@@ -83,12 +83,14 @@ VALID_ACTIONS: tuple[str, ...] = (
     "manual_review",
 )
 VALID_DECISION_STATUSES: tuple[str, ...] = (
+    "pending_llm",
     "advisory_logged",
     "applied",
     "applied_ignored",
     "skipped_low_confidence",
     "blocked_by_policy",
     "approved_by_user",
+    "reverted",
     "dismissed",
     "error",
 )
@@ -97,11 +99,15 @@ DEFAULT_STATE_DIR = Path("/var/lib/nas-game-updater")
 AI_CONFIG_FILENAME = "ai_config.json"
 AI_DECISIONS_FILENAME = "ai_decisions.json"
 AI_KNOWN_GAMES_FILENAME = "ai_known_games.json"
+AI_REVERTED_GUARDS_FILENAME = "ai_reverted_guards.json"
 AI_CACHE_DIRNAME = "ai_cache"
+AI_BACKUP_DIR_NAME = ".nas_ai_backups"
 LUDUSAVI_RAW_FILENAME = "ludusavi_manifest.yaml"
 LUDUSAVI_INDEX_FILENAME = "ludusavi_index.json"
 SEARCH_CACHE_FILENAME = "search_cache.json"
 FOLDER_DECISION_CACHE_FILENAME = "folder_decisions.json"
+AI_SERVICE_UNIT = "nas-game-updater-ai.service"
+AI_TIMER_UNIT = "nas-game-updater-ai.timer"
 
 DEFAULT_AI_MODEL = "qwen3.5:2b"
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
@@ -109,7 +115,8 @@ DEFAULT_SEARXNG_URL = "http://127.0.0.1:8080"
 DEFAULT_LUDUSAVI_URL = (
     "https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/master/data/manifest.yaml"
 )
-DEFAULT_KEEP_ALIVE = "-1"
+DEFAULT_KEEP_ALIVE = "5m"
+DEFAULT_AI_SCHEDULE_TIMES = "03:15"
 DEFAULT_NUM_CTX = 2048
 DEFAULT_NUM_THREAD = 3
 DEFAULT_NUM_BATCH = 128
@@ -126,6 +133,7 @@ MAX_MANIFEST_BYTES = 64 * 1024 * 1024
 AI_TRIAGE_LOCK_FILENAME = ".ai_triage.lock"
 _PROMPT_CACHE_VERSION = "v2"
 _VM_STATE_CACHE_TTL_SEC = 15.0
+_SAFE_DECISION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 # Stage 1 deterministic fast-path rule tables
 _FAST_SHARED_ASSET_EXTENSIONS: frozenset[str] = frozenset(
@@ -345,6 +353,7 @@ _SKIP_STANDALONE_TOP_DIRS: frozenset[str] = frozenset(
         ".nas_winlinks",
         ".nas_winlinks_client",
         ".nas_defaults",
+        ".nas_ai_backups",
         ".nas_redirects.json",
         "_garena_pdata",
         "lost+found",
@@ -525,6 +534,9 @@ def default_config(*, env_file: Path | None = None) -> dict[str, Any]:
         "num_predict": DEFAULT_NUM_PREDICT,
         "disable_thinking": True,
         "enable_fast_rules": True,
+        "defer_llm_to_schedule": True,
+        "schedule_times": _env("NAS_AI_SCHEDULE_TIMES", DEFAULT_AI_SCHEDULE_TIMES),
+        "unload_after_batch": True,
         "llm_timeout_sec": DEFAULT_LLM_TIMEOUT_SEC,
         "skip_when_vm_running": True,
         "min_confidence": DEFAULT_MIN_CONFIDENCE,
@@ -614,6 +626,12 @@ def normalize_config(
             f"Invalid keep_alive {keep_alive!r}. Examples: '0', '60s', '2m', '5m', '-1'."
         )
 
+    raw_schedule_times = str(merged.get("schedule_times") or DEFAULT_AI_SCHEDULE_TIMES).strip()
+    try:
+        schedule_times = ",".join(nc.parse_schedule_times(raw_schedule_times))
+    except ValueError as exc:
+        raise AiAdvisorError(f"Invalid schedule_times {raw_schedule_times!r}: {exc}") from exc
+
     num_ctx = _coerce_int(merged.get("num_ctx"), DEFAULT_NUM_CTX, low=512, high=65536, label="num_ctx")
     num_thread = _coerce_int(
         merged.get("num_thread"), DEFAULT_NUM_THREAD, low=1, high=64, label="num_thread"
@@ -688,6 +706,9 @@ def normalize_config(
         "num_predict": num_predict,
         "disable_thinking": _coerce_bool(merged.get("disable_thinking"), True),
         "enable_fast_rules": _coerce_bool(merged.get("enable_fast_rules"), True),
+        "defer_llm_to_schedule": _coerce_bool(merged.get("defer_llm_to_schedule"), True),
+        "schedule_times": schedule_times,
+        "unload_after_batch": _coerce_bool(merged.get("unload_after_batch"), True),
         "llm_timeout_sec": llm_timeout_sec,
         "skip_when_vm_running": _coerce_bool(merged.get("skip_when_vm_running"), True),
         "min_confidence": round(min_confidence, 4),
@@ -788,12 +809,14 @@ def decision_stats(base: Path | str | None = None) -> dict[str, int]:
     items = get_decisions(base, limit=0)
     stats = {
         "total": len(items),
+        "pending_llm": 0,
         "advisory_logged": 0,
         "applied": 0,
         "applied_ignored": 0,
         "skipped_low_confidence": 0,
         "blocked_by_policy": 0,
         "approved_by_user": 0,
+        "reverted": 0,
         "dismissed": 0,
         "error": 0,
     }
@@ -886,6 +909,105 @@ def clear_folder_decision_cache(base: Path | str | None = None) -> int:
         if cache_file.exists():
             _atomic_write_json(cache_file, {"version": 1, "entries": {}})
         return prev
+    finally:
+        _release_lock(fp)
+
+
+def _invalidate_folder_cache_for_path(target_path: str, base: Path | str | None = None) -> int:
+    """Remove cached folder decisions matching ``target_path`` (case-insensitive)."""
+    root = state_dir(base)
+    cache_file = cache_dir(root) / FOLDER_DECISION_CACHE_FILENAME
+    if not cache_file.exists():
+        return 0
+    needle = str(target_path or "").strip().casefold()
+    if not needle:
+        return 0
+    fp = _state_lock_fd(root)
+    try:
+        raw = _read_json(cache_file)
+        entries = dict(raw.get("entries") or {}) if isinstance(raw, Mapping) else {}
+        removed = 0
+        for key in list(entries.keys()):
+            item = entries.get(key)
+            if isinstance(item, Mapping) and str(item.get("target_path") or "").strip().casefold() == needle:
+                entries.pop(key, None)
+                removed += 1
+        if removed:
+            _atomic_write_json(cache_file, {"version": 1, "entries": entries})
+        return removed
+    finally:
+        _release_lock(fp)
+
+
+def _reverted_guards_path(base: Path | str | None = None) -> Path:
+    return state_dir(base) / AI_REVERTED_GUARDS_FILENAME
+
+
+def _guard_key(target_path: str, action: str) -> str:
+    return f"{str(target_path or '').strip().casefold()}::{str(action or '').strip().lower()}"
+
+
+def is_action_reverted_suppressed(
+    target_path: str,
+    action: str,
+    base: Path | str | None = None,
+) -> bool:
+    raw = _read_json(_reverted_guards_path(base))
+    guards = raw.get("guards") if isinstance(raw, Mapping) else None
+    if not isinstance(guards, Mapping):
+        return False
+    return _guard_key(target_path, action) in guards
+
+
+def _record_revert_suppression(
+    target_path: str,
+    action: str,
+    decision_id: str,
+    base: Path | str | None = None,
+) -> None:
+    root = state_dir(base)
+    gpath = _reverted_guards_path(root)
+    key = _guard_key(target_path, action)
+    now = _now()
+    fp = _state_lock_fd(root)
+    try:
+        raw = _read_json(gpath)
+        guards = dict(raw.get("guards") or {}) if isinstance(raw, Mapping) else {}
+        guards[key] = {
+            "target_path": str(target_path or "").strip(),
+            "action": str(action or "").strip().lower(),
+            "decision_id": str(decision_id or ""),
+            "reverted_at": now,
+            "reverted_at_iso": _iso(now),
+        }
+        if len(guards) > 500:
+            oldest = sorted(guards.keys(), key=lambda k: float(guards[k].get("reverted_at") or 0.0))
+            for old_k in oldest[: len(guards) - 500]:
+                guards.pop(old_k, None)
+        _atomic_write_json(gpath, {"version": 1, "updated_at": now, "guards": guards})
+    finally:
+        _release_lock(fp)
+
+
+def _clear_revert_suppression(
+    target_path: str,
+    action: str,
+    base: Path | str | None = None,
+) -> bool:
+    root = state_dir(base)
+    gpath = _reverted_guards_path(root)
+    if not gpath.exists():
+        return False
+    key = _guard_key(target_path, action)
+    fp = _state_lock_fd(root)
+    try:
+        raw = _read_json(gpath)
+        guards = dict(raw.get("guards") or {}) if isinstance(raw, Mapping) else {}
+        if key not in guards:
+            return False
+        guards.pop(key, None)
+        _atomic_write_json(gpath, {"version": 1, "updated_at": _now(), "guards": guards})
+        return True
     finally:
         _release_lock(fp)
 
@@ -2218,6 +2340,87 @@ def warmup_llm(
     }
 
 
+def unload_llm(
+    cfg: Mapping[str, Any] | None = None,
+    base: Path | str | None = None,
+    *,
+    timeout: float = 5.0,
+    http_json_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Immediately evict the configured Ollama model from RAM (``keep_alive: 0``)."""
+    root = state_dir(base)
+    active_cfg = dict(cfg or get_config(root))
+    provider = str(active_cfg.get("provider") or "ollama")
+    model = str(active_cfg.get("model") or DEFAULT_AI_MODEL)
+    if provider != "ollama":
+        return {
+            "ok": True,
+            "unloaded": False,
+            "provider": provider,
+            "model": model,
+            "error": None,
+            "message": f"Unload skipped: provider '{provider}' is not Ollama.",
+        }
+    llm_url = _llm_base_url(active_cfg.get("llm_url"), provider)
+    caller = http_json_fn or _http_json
+    headers: dict[str, str] = {}
+    api_key = _resolve_api_key(active_cfg)
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    body: dict[str, Any] = {
+        "model": model,
+        "keep_alive": 0,
+        "messages": [],
+    }
+    try:
+        caller(
+            f"{llm_url}/api/chat",
+            method="POST",
+            payload=body,
+            headers=headers,
+            timeout=timeout,
+        )
+        return {
+            "ok": True,
+            "unloaded": True,
+            "provider": provider,
+            "model": model,
+            "error": None,
+            "message": f"Unloaded Ollama model '{model}' from RAM.",
+        }
+    except Exception as exc:
+        err = _sanitize_text(str(exc), max_len=240)
+        return {
+            "ok": False,
+            "unloaded": False,
+            "provider": provider,
+            "model": model,
+            "error": err,
+            "message": f"Could not unload Ollama model '{model}': {err}",
+        }
+
+
+def unload_llm_before_vm_start(
+    base: Path | str | None = None,
+    *,
+    logger: Any = None,
+    http_json_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Best-effort hook called right before starting ``tiny10`` so Ollama frees RAM first."""
+    root = state_dir(base)
+    cfg = get_config(root)
+    if cfg.get("provider") != "ollama":
+        return {"ok": True, "unloaded": False, "skipped": True}
+    llm_url = str(cfg.get("llm_url") or "")
+    host = (urlparse.urlsplit(llm_url).hostname or "").lower()
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        return {"ok": True, "unloaded": False, "skipped": True}
+    res = unload_llm(cfg, root, timeout=5.0, http_json_fn=http_json_fn)
+    if res.get("unloaded") and logger and hasattr(logger, "log"):
+        logger.log(f"[AI] Unloaded local Ollama model '{res.get('model')}' before VM start.")
+    return res
+
+
 def test_connections(
     cfg: Mapping[str, Any] | None = None,
     base: Path | str | None = None,
@@ -2655,6 +2858,7 @@ def classify_folder_with_ai(
     has_blocked_binaries: bool = False,
     force_refresh: bool = False,
     use_fast_rules: bool = True,
+    allow_defer: bool = False,
     cfg: Mapping[str, Any] | None = None,
     base: Path | str | None = None,
     vm_name: str = nc.DEFAULT_VM_NAME,
@@ -2725,6 +2929,41 @@ def classify_folder_with_ai(
         cached = _lookup_folder_decision_cache(cache_key, ttl_sec, root)
         if cached is not None:
             return cached
+
+    if allow_defer and active_cfg.get("defer_llm_to_schedule", True):
+        sched = str(active_cfg.get("schedule_times") or DEFAULT_AI_SCHEDULE_TIMES)
+        return {
+            "verdict": {
+                "category": "suspicious_review",
+                "action": "manual_review",
+                "confidence": 0.0,
+                "redirect_kind": "none",
+                "reason": (
+                    f"Unknown folder queued for nightly scheduled LLM batch ({sched}) "
+                    "to keep Ollama RAM/CPU at 0 during daytime."
+                ),
+            },
+            "grounding": {
+                "decision_source": "deferred_schedule",
+                "fast_rule": False,
+                "deferred": True,
+                "ludusavi_matched": bool(ludu.get("matched")) if isinstance(ludu, Mapping) else False,
+                "ludusavi_source": str(ludu.get("source") or "") if isinstance(ludu, Mapping) else "",
+                "ludusavi_install_paths": [
+                    p.get("path") for p in (ludu.get("install_dir_paths") or [])[:8]
+                ]
+                if isinstance(ludu, Mapping)
+                else [],
+                "searxng_ok": False,
+                "searxng_cached": False,
+                "searxng_query": "",
+                "searxng_error": None,
+                "searxng_hits": [],
+                "llm_cached": False,
+            },
+            "error": None,
+            "deferred": True,
+        }
 
     if ludu is None:
         ludu = lookup_ludusavi(game_name, appid=appid, cfg=active_cfg, base=root, auto_sync=False)
@@ -2841,15 +3080,13 @@ def _build_win_redirect_entry(
     }
 
 
-def apply_decision_to_configs(
+def _apply_decision_to_configs_detailed(
     decision: Mapping[str, Any],
     base: Path | str | None = None,
-) -> tuple[bool, str]:
+) -> tuple[bool, str, dict[str, Any] | None]:
     """
-    Apply a verified AI decision to ``clone_whitelist.json`` or ``win_redirects.json``.
-
-    Strictly validates paths using ``merge_clone_changes`` and ``win_redirects``
-    validators so unsafe paths, system folders, or nested redirects are always rejected.
+    Apply a verified AI decision to ``clone_whitelist.json`` or ``win_redirects.json``
+    and return ``(ok, summary, applied_effect)`` for exact future rollback.
     """
     import merge_clone_changes as mcc
     import win_redirects as wr
@@ -2858,24 +3095,36 @@ def apply_decision_to_configs(
     action = str(decision.get("action") or "")
     target_path_raw = str(decision.get("target_path") or "").strip()
     if not target_path_raw:
-        return (False, "Decision has no target_path.")
+        return (False, "Decision has no target_path.", None)
 
     try:
         norm_rel = mcc.normalize_rel_path(target_path_raw)
     except mcc.CloneChangesError as exc:
-        return (False, f"Blocked by path policy: {exc}")
+        return (False, f"Blocked by path policy: {exc}", None)
 
     if action in ("merge_and_whitelist", "merge_once"):
         if action == "merge_once":
-            return (True, f"Approved one-time merge for '{norm_rel}' (whitelist unchanged).")
+            return (
+                True,
+                f"Approved one-time merge for '{norm_rel}' (whitelist unchanged).",
+                {"type": "merge_once", "created": False, "entry": norm_rel},
+            )
         wl_info = mcc.get_whitelist(root)
         entries = list(wl_info.get("entries") or [])
         folded = {e.casefold() for e in entries}
         if norm_rel.casefold() in folded:
-            return (True, f"'{norm_rel}' is already in clone_whitelist.json.")
+            return (
+                True,
+                f"'{norm_rel}' is already in clone_whitelist.json.",
+                {"type": "whitelist", "created": False, "entry": norm_rel},
+            )
         entries.append(norm_rel)
         mcc.set_whitelist(entries, root, smart_options=wl_info.get("smart_options"))
-        return (True, f"Added '{norm_rel}' to clone_whitelist.json.")
+        return (
+            True,
+            f"Added '{norm_rel}' to clone_whitelist.json.",
+            {"type": "whitelist", "created": True, "entry": norm_rel},
+        )
 
     if action == "add_win_redirect":
         kind = str(decision.get("redirect_kind") or "")
@@ -2888,11 +3137,21 @@ def apply_decision_to_configs(
         for item in existing:
             ex_fold = str(item.get("master_rel_path") or "").casefold()
             if ex_fold == rel_fold:
-                return (True, f"'{norm_rel}' already has a Windows redirect ({item.get('id')}).")
+                return (
+                    True,
+                    f"'{norm_rel}' already has a Windows redirect ({item.get('id')}).",
+                    {
+                        "type": "win_redirect",
+                        "created": False,
+                        "redirect_id": str(item.get("id") or ""),
+                        "master_rel_path": norm_rel,
+                    },
+                )
             if rel_fold.startswith(ex_fold + "/") or ex_fold.startswith(rel_fold + "/"):
                 return (
                     False,
                     f"Redirect conflict: '{norm_rel}' overlaps existing redirect '{item.get('master_rel_path')}'.",
+                    None,
                 )
         src_tag = f"ai:{decision.get('model')}" if decision.get("model") else "ai"
         new_entry = _build_win_redirect_entry(
@@ -2902,23 +3161,329 @@ def apply_decision_to_configs(
         try:
             wr.set_redirects(existing, root)
         except wr.WinRedirectError as exc:
-            return (False, f"Blocked by win_redirects policy: {exc}")
+            return (False, f"Blocked by win_redirects policy: {exc}", None)
         return (
             True,
             f"Added '{norm_rel}' -> '{new_entry['windows_target']}' ({kind}) to client_local_paths.txt & win_redirects.json.",
+            {
+                "type": "win_redirect",
+                "created": True,
+                "redirect_id": new_entry["id"],
+                "master_rel_path": norm_rel,
+                "windows_target": new_entry["windows_target"],
+            },
         )
 
     if action == "ignore":
-        return (True, f"Marked '{norm_rel}' as ignored ephemeral data.")
+        return (
+            True,
+            f"Marked '{norm_rel}' as ignored ephemeral data.",
+            {"type": "ignore", "created": True, "entry": norm_rel},
+        )
 
-    return (False, f"Action '{action}' requires manual review.")
+    return (False, f"Action '{action}' requires manual review.", None)
+
+
+def apply_decision_to_configs(
+    decision: Mapping[str, Any],
+    base: Path | str | None = None,
+) -> tuple[bool, str]:
+    """
+    Apply a verified AI decision to ``clone_whitelist.json`` or ``win_redirects.json``.
+
+    Strictly validates paths using ``merge_clone_changes`` and ``win_redirects``
+    validators so unsafe paths, system folders, or nested redirects are always rejected.
+    """
+    ok, summary, _effect = _apply_decision_to_configs_detailed(decision, base)
+    return (ok, summary)
+
+
+def attach_merged_files_to_decisions(
+    merged: Sequence[Mapping[str, Any]],
+    decision_id_by_path: Mapping[str, str],
+    base: Path | str | None = None,
+) -> int:
+    """
+    Record per-file merge + `.nas_ai_backups/<decision_id>` metadata on each AI
+    decision whose files were merged into `lv_game_master` so Revert can delete
+    newly added files and restore overwritten files atomically.
+    """
+    by_dec: dict[str, list[dict[str, Any]]] = {}
+    for entry in merged:
+        rel = str(entry.get("path") or "").strip()
+        dec_id = str(decision_id_by_path.get(rel) or "").strip()
+        if not rel or not dec_id:
+            continue
+        by_dec.setdefault(dec_id, []).append(
+            {
+                "path": rel,
+                "existed_before": bool(entry.get("overwritten")),
+                "merged_sha256": str(entry.get("sha256") or ""),
+                "size": int(entry.get("size") or 0),
+                "backup_rel_path": str(entry.get("backup_rel_path") or ""),
+            }
+        )
+    if not by_dec:
+        return 0
+    root = state_dir(base)
+    updated = 0
+    fp = _state_lock_fd(root)
+    try:
+        raw = _read_json(decisions_path(root))
+        items = list(raw.get("decisions") or []) if isinstance(raw, Mapping) else []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            did = str(item.get("id") or "")
+            if did not in by_dec:
+                continue
+            existing_files = [
+                f for f in (item.get("merged_files") or []) if isinstance(f, Mapping)
+            ]
+            seen = {str(f.get("path") or "").casefold(): idx for idx, f in enumerate(existing_files)}
+            for mf in by_dec[did]:
+                k = mf["path"].casefold()
+                if k in seen:
+                    existing_files[seen[k]] = mf
+                else:
+                    seen[k] = len(existing_files)
+                    existing_files.append(mf)
+            item["merged_files"] = existing_files
+            added_cnt = sum(1 for f in existing_files if not f.get("existed_before"))
+            over_cnt = sum(1 for f in existing_files if f.get("existed_before"))
+            note = f"Merged {len(existing_files)} file(s) ({added_cnt} new, {over_cnt} replaced w/ backup)."
+            prev_sum = str(item.get("applied_summary") or "").strip()
+            if note not in prev_sum:
+                item["applied_summary"] = _sanitize_text(
+                    f"{prev_sum} {note}".strip() if prev_sum else note,
+                    max_len=400,
+                )
+            updated += 1
+        if updated:
+            _atomic_write_json(
+                decisions_path(root),
+                {"version": 1, "updated_at": _now(), "decisions": items},
+            )
+    finally:
+        _release_lock(fp)
+    return updated
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fp:
+        while True:
+            chunk = fp.read(256 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _min_protected_depth_for_rel(rel: str) -> int:
+    """Minimum number of path components below master_root that must never be pruned."""
+    parts = [p.casefold() for p in PurePosixPath(rel).parts if p not in ("", ".")]
+    if not parts:
+        return 1
+    if parts[0] == "steamlibrary":
+        if len(parts) >= 4 and parts[1] == "steamapps" and parts[2] == "common":
+            return 4  # SteamLibrary/steamapps/common/<Game>
+        return 2
+    if parts[0] == "hoyo":
+        return 2  # hoyo/<Game>
+    return 1  # <StandaloneGame>
+
+
+def _assert_no_symlink_components(master_root: Path, rel: str) -> Path:
+    cur = master_root
+    for part in PurePosixPath(rel).parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            raise AiAdvisorError(f"Unsafe path traversal in {rel!r}.")
+        cur = cur / part
+        if os.path.lexists(cur) and cur.is_symlink():
+            raise AiAdvisorError(f"Refusing to follow symlink at {cur}.")
+    return cur
+
+
+def _prune_empty_parents_under_game_root(file_path: Path, master_root: Path, rel: str) -> None:
+    min_depth = _min_protected_depth_for_rel(rel)
+    cur = file_path.parent
+    while cur != master_root:
+        try:
+            cur_rel = cur.relative_to(master_root)
+        except ValueError:
+            break
+        if len(cur_rel.parts) <= min_depth:
+            break
+        try:
+            cur.rmdir()
+        except OSError:
+            break
+        cur = cur.parent
+
+
+def revert_merged_files_on_mount(
+    master_root: Path,
+    decision: Mapping[str, Any],
+    *,
+    force: bool = False,
+    logger: Any = None,
+) -> dict[str, Any]:
+    """
+    Roll back files merged by an AI decision on a mounted RW ``lv_game_master``:
+      - Files that did NOT exist before merge (``existed_before == False``) are
+        deleted (after SHA-256 verification unless ``force=True``) along with any
+        empty directories created beneath the game root.
+      - Files that existed before merge (``existed_before == True``) are restored
+        atomically from ``<master_root>/.nas_ai_backups/<decision_id>/<rel>``
+        replacing the newly merged file with the original backup.
+    """
+    import merge_clone_changes as mcc
+
+    dec_id = str(decision.get("id") or "").strip()
+    if not _SAFE_DECISION_ID_RE.fullmatch(dec_id):
+        raise AiAdvisorError(f"Invalid decision id for backup rollback: {dec_id!r}")
+
+    merged_files = [f for f in (decision.get("merged_files") or []) if isinstance(f, Mapping)]
+    deleted_added = 0
+    restored_overwritten = 0
+    already_missing = 0
+    skipped_modified: list[str] = []
+    missing_backups: list[str] = []
+
+    for mf in merged_files:
+        raw_rel = str(mf.get("path") or "").strip()
+        if not raw_rel:
+            continue
+        try:
+            rel = mcc.normalize_rel_path(raw_rel)
+        except mcc.CloneChangesError as exc:
+            raise AiAdvisorError(f"Unsafe merged file path {raw_rel!r}: {exc}") from exc
+
+        existed_before = bool(mf.get("existed_before"))
+        expected_sha = str(mf.get("merged_sha256") or "").strip().lower()
+        target_file = _assert_no_symlink_components(master_root, rel)
+
+        if not existed_before:
+            if not os.path.lexists(target_file):
+                already_missing += 1
+                continue
+            if target_file.is_symlink() or not target_file.is_file():
+                skipped_modified.append(f"{rel} (not a regular file)")
+                continue
+            if expected_sha and not force:
+                actual_sha = _sha256_file(target_file)
+                if actual_sha != expected_sha:
+                    skipped_modified.append(f"{rel} (modified since merge)")
+                    continue
+            target_file.unlink()
+            _prune_empty_parents_under_game_root(target_file, master_root, rel)
+            deleted_added += 1
+            if logger and hasattr(logger, "log"):
+                logger.log(f"[AI:REVERT] Deleted newly merged file {rel}")
+            continue
+
+        # existed_before == True: restore original file from .nas_ai_backups/<dec_id>/<rel>
+        backup_rel = str(mf.get("backup_rel_path") or f"{AI_BACKUP_DIR_NAME}/{dec_id}/{rel}").strip()
+        backup_parts = [p for p in PurePosixPath(backup_rel.replace("\\", "/")).parts if p not in ("", ".")]
+        if (
+            len(backup_parts) < 3
+            or backup_parts[0] != AI_BACKUP_DIR_NAME
+            or backup_parts[1] != dec_id
+            or ".." in backup_parts
+        ):
+            raise AiAdvisorError(f"Unsafe backup path {backup_rel!r}.")
+        backup_file = _assert_no_symlink_components(master_root, "/".join(backup_parts))
+        if not backup_file.is_file() or backup_file.is_symlink():
+            missing_backups.append(rel)
+            continue
+        if os.path.lexists(target_file):
+            if target_file.is_symlink() or not target_file.is_file():
+                skipped_modified.append(f"{rel} (target is not a regular file)")
+                continue
+            if expected_sha and not force:
+                actual_sha = _sha256_file(target_file)
+                if actual_sha != expected_sha:
+                    skipped_modified.append(f"{rel} (modified since merge)")
+                    continue
+        target_file.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(backup_file, target_file)
+        restored_overwritten += 1
+        if logger and hasattr(logger, "log"):
+            logger.log(f"[AI:REVERT] Restored original file {rel} from backup")
+
+    # Clean up the decision's backup directory once restored
+    dec_backup_dir = master_root / AI_BACKUP_DIR_NAME / dec_id
+    if not skipped_modified and not missing_backups and dec_backup_dir.is_dir() and not dec_backup_dir.is_symlink():
+        try:
+            shutil.rmtree(dec_backup_dir)
+        except OSError:
+            pass
+    root_backup_dir = master_root / AI_BACKUP_DIR_NAME
+    if root_backup_dir.is_dir() and not root_backup_dir.is_symlink():
+        try:
+            root_backup_dir.rmdir()
+        except OSError:
+            pass
+
+    if deleted_added or restored_overwritten:
+        try:
+            mcc._sync_mount_root(master_root)
+        except Exception:
+            pass
+
+    return {
+        "ok": not missing_backups and not skipped_modified,
+        "deleted_added": deleted_added,
+        "restored_overwritten": restored_overwritten,
+        "already_missing": already_missing,
+        "skipped_modified": skipped_modified,
+        "missing_backups": missing_backups,
+    }
+
+
+def prune_ai_backups_on_mount(
+    master_root: Path,
+    *,
+    max_age_days: float = 30.0,
+    logger: Any = None,
+) -> dict[str, Any]:
+    """Remove un-reverted ``.nas_ai_backups/<id>`` folders older than ``max_age_days``."""
+    backup_root = master_root / AI_BACKUP_DIR_NAME
+    if not backup_root.is_dir() or backup_root.is_symlink():
+        return {"pruned": 0}
+    cutoff = _now() - max(1.0, float(max_age_days)) * 86400.0
+    pruned = 0
+    try:
+        with os.scandir(backup_root) as it:
+            for entry in it:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if st.st_mtime < cutoff:
+                    shutil.rmtree(entry.path, ignore_errors=True)
+                    pruned += 1
+                    if logger and hasattr(logger, "log"):
+                        logger.log(f"[AI] Pruned expired backup folder {AI_BACKUP_DIR_NAME}/{entry.name}")
+        try:
+            backup_root.rmdir()
+        except OSError:
+            pass
+    except OSError:
+        pass
+    return {"pruned": pruned}
 
 
 def approve_decision_by_id(
     decision_id: str,
     base: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Operator manually approves an advisory/skipped decision from Cockpit."""
+    """Operator manually approves an advisory/skipped/reverted decision from Cockpit."""
     root = state_dir(base)
     all_items = get_decisions(root, limit=0)
     match = next((d for d in all_items if str(d.get("id")) == str(decision_id)), None)
@@ -2929,16 +3494,199 @@ def approve_decision_by_id(
             "One-time merge decisions ('merge_once') cannot be applied from config-only approval; "
             "merge the files directly in the Clone Changes tab."
         )
-    ok, summary = apply_decision_to_configs(match, root)
+    ok, summary, effect = _apply_decision_to_configs_detailed(match, root)
     if not ok:
         raise AiAdvisorError(summary)
-    return update_decision_status(
-        decision_id,
-        status="approved_by_user",
-        applied=True,
-        applied_summary=summary,
-        base=root,
+    _clear_revert_suppression(
+        str(match.get("target_path") or ""),
+        str(match.get("action") or ""),
+        root,
     )
+    now = _now()
+    fp = _state_lock_fd(root)
+    try:
+        raw = _read_json(decisions_path(root))
+        items = list(raw.get("decisions") or []) if isinstance(raw, Mapping) else []
+        target: dict[str, Any] | None = None
+        for item in items:
+            if isinstance(item, dict) and str(item.get("id")) == str(decision_id):
+                item["status"] = "approved_by_user"
+                item["applied"] = True
+                item["applied_summary"] = _sanitize_text(summary, max_len=400)
+                if effect is not None:
+                    item["applied_effect"] = effect
+                item["acted_at"] = now
+                item["acted_at_iso"] = _iso(now)
+                target = dict(item)
+                break
+        if target is None:
+            raise AiAdvisorError(f"AI decision {decision_id!r} not found.")
+        _atomic_write_json(
+            decisions_path(root),
+            {"version": 1, "updated_at": now, "decisions": items},
+        )
+        return target
+    finally:
+        _release_lock(fp)
+
+
+def revert_decision_by_id(
+    decision_id: str,
+    base: Path | str | None = None,
+    *,
+    master_mount_root: Path | None = None,
+    force_files: bool = False,
+    logger: Any = None,
+) -> dict[str, Any]:
+    """
+    Revert an applied AI decision:
+      1. If files were merged into ``lv_game_master``, delete newly added files and
+         restore overwritten files from ``.nas_ai_backups/<decision_id>/``.
+      2. Remove any AI-created entry from ``win_redirects.json`` / ``client_local_paths.txt``
+         or ``clone_whitelist.json`` (never removing pre-existing manual/default rules).
+      3. Sync ``/.nas_client_local_paths.txt`` on ``master_mount_root`` if mounted RW.
+      4. Invalidate folder decision cache and record an operator revert-suppression
+         guard so ON mode does not automatically re-apply the same action next time.
+    """
+    import merge_clone_changes as mcc
+    import win_redirects as wr
+
+    root = state_dir(base)
+    all_items = get_decisions(root, limit=0)
+    match = next((d for d in all_items if str(d.get("id")) == str(decision_id)), None)
+    if match is None:
+        raise AiAdvisorError(f"AI decision {decision_id!r} not found.")
+    st = str(match.get("status") or "")
+    if st == "reverted":
+        raise AiAdvisorError("Decision has already been reverted.")
+    if not match.get("applied") and st not in ("applied", "approved_by_user", "applied_ignored"):
+        raise AiAdvisorError(f"Decision status '{st}' has no applied changes to revert.")
+
+    merged_files = [f for f in (match.get("merged_files") or []) if isinstance(f, Mapping)]
+    file_result: dict[str, Any] | None = None
+    summary_parts: list[str] = []
+
+    if merged_files:
+        if master_mount_root is None:
+            raise AiAdvisorError(
+                f"Decision merged {len(merged_files)} file(s) into lv_game_master; "
+                "revert requires mounting lv_game_master RW to roll back files."
+            )
+        file_result = revert_merged_files_on_mount(
+            master_mount_root, match, force=force_files, logger=logger
+        )
+        if file_result["deleted_added"]:
+            summary_parts.append(f"Deleted {file_result['deleted_added']} newly merged file(s)")
+        if file_result["restored_overwritten"]:
+            summary_parts.append(
+                f"Restored {file_result['restored_overwritten']} replaced file(s) from backup"
+            )
+        if file_result["already_missing"]:
+            summary_parts.append(f"{file_result['already_missing']} file(s) already absent")
+        if file_result["skipped_modified"]:
+            summary_parts.append(
+                f"Skipped {len(file_result['skipped_modified'])} file(s) modified after merge"
+            )
+        if file_result["missing_backups"]:
+            summary_parts.append(
+                f"Missing backup for {len(file_result['missing_backups'])} replaced file(s)"
+            )
+
+    action = str(match.get("action") or "")
+    target_path = str(match.get("target_path") or "").strip()
+    effect = match.get("applied_effect") if isinstance(match.get("applied_effect"), Mapping) else {}
+    removed_redirect = False
+
+    if action == "add_win_redirect" and target_path:
+        reg = wr.get_redirects(root)
+        entries = list(reg.get("entries") or [])
+        eff_created = effect.get("created")
+        eff_id = str(effect.get("redirect_id") or "")
+        target_fold = target_path.casefold()
+        kept: list[dict[str, Any]] = []
+        removed_ids: list[str] = []
+        for entry in entries:
+            e_id = str(entry.get("id") or "")
+            e_path = str(entry.get("master_rel_path") or "").casefold()
+            e_src = str(entry.get("source") or "").lower()
+            should_remove = False
+            if eff_created is True:
+                should_remove = (eff_id and e_id == eff_id) or (e_path == target_fold)
+            elif eff_created is None:
+                # Legacy record without applied_effect: only remove AI-created entries
+                should_remove = e_path == target_fold and (
+                    e_id.startswith("ai-") or e_src.startswith("ai")
+                )
+            if should_remove:
+                removed_ids.append(e_id or e_path)
+            else:
+                kept.append(entry)
+        if removed_ids:
+            wr.set_redirects(kept, root)
+            removed_redirect = True
+            if master_mount_root is not None:
+                wr.sync_master_manifest(master_mount_root, kept, logger=logger)
+                summary_parts.append(
+                    f"Removed redirect ({', '.join(removed_ids)}) & synced master manifest"
+                )
+            else:
+                summary_parts.append(
+                    f"Removed redirect ({', '.join(removed_ids)}) from win_redirects.json & client_local_paths.txt"
+                )
+        else:
+            summary_parts.append("No AI-created redirect entry to remove (kept existing rule)")
+    elif action == "merge_and_whitelist" and target_path:
+        eff_created = effect.get("created")
+        if eff_created is False:
+            summary_parts.append("Kept pre-existing clone_whitelist.json entry")
+        else:
+            wl_info = mcc.get_whitelist(root)
+            entries = list(wl_info.get("entries") or [])
+            target_fold = target_path.casefold()
+            kept_wl = [e for e in entries if e.casefold() != target_fold]
+            if len(kept_wl) != len(entries):
+                mcc.set_whitelist(kept_wl, root, smart_options=wl_info.get("smart_options"))
+                summary_parts.append(f"Removed '{target_path}' from clone_whitelist.json")
+            else:
+                summary_parts.append(f"'{target_path}' was already absent from clone_whitelist.json")
+    elif action == "ignore":
+        summary_parts.append("Cleared ephemeral-ignore status")
+
+    _invalidate_folder_cache_for_path(target_path, root)
+    if target_path and action:
+        _record_revert_suppression(target_path, action, decision_id, root)
+        summary_parts.append("Auto-apply suppressed for this folder/action")
+
+    summary = "; ".join(summary_parts) + "." if summary_parts else "Reverted by operator."
+    now = _now()
+    fp = _state_lock_fd(root)
+    try:
+        raw = _read_json(decisions_path(root))
+        items = list(raw.get("decisions") or []) if isinstance(raw, Mapping) else []
+        updated_record: dict[str, Any] | None = None
+        for item in items:
+            if isinstance(item, dict) and str(item.get("id")) == str(decision_id):
+                item["status"] = "reverted"
+                item["applied"] = False
+                item["applied_summary"] = _sanitize_text(summary, max_len=400)
+                item["acted_at"] = now
+                item["acted_at_iso"] = _iso(now)
+                item["reverted_at"] = now
+                item["reverted_at_iso"] = _iso(now)
+                if file_result is not None:
+                    item["revert_details"] = file_result
+                updated_record = dict(item)
+                break
+        if updated_record is None:
+            raise AiAdvisorError(f"AI decision {decision_id!r} not found.")
+        _atomic_write_json(
+            decisions_path(root),
+            {"version": 1, "updated_at": now, "decisions": items},
+        )
+        updated_record["_removed_redirect"] = removed_redirect
+        return updated_record
+    finally:
+        _release_lock(fp)
 
 
 def dismiss_decision_by_id(
@@ -3068,6 +3816,8 @@ def reevaluate_decision_by_id(
                 item["status"] = outcome["status"]
                 item["applied"] = bool(outcome["applied"])
                 item["applied_summary"] = _sanitize_text(outcome["applied_summary"], max_len=400)
+                if outcome.get("applied_effect") is not None:
+                    item["applied_effect"] = outcome["applied_effect"]
                 item["extensions"] = extensions[:15]
                 item["has_blocked_binaries"] = has_blocked_binaries
                 item["acted_at"] = now
@@ -3521,12 +4271,18 @@ def _compute_decision_outcome(
 
     status = "advisory_logged"
     applied = False
+    applied_effect: dict[str, Any] | None = None
     applied_summary = "Logged only (ADVISORY mode — no changes made to disk)."
 
     if err:
         status = "error"
         applied = False
         applied_summary = f"AI unavailable: {err}"
+    elif classification.get("deferred") or grounding.get("deferred"):
+        status = "pending_llm"
+        applied = False
+        sched = str(cfg.get("schedule_times") or DEFAULT_AI_SCHEDULE_TIMES)
+        applied_summary = f"Deferred for nightly scheduled LLM batch ({sched})."
     elif (has_blocked_binaries and action in ("merge_and_whitelist", "merge_once")) or (
         str(grounding.get("decision_source") or "") == "deterministic_rule:blocked_binary"
     ):
@@ -3552,9 +4308,17 @@ def _compute_decision_outcome(
             applied_summary = (
                 f"Confidence {confidence:.2f} below threshold {min_conf:.2f}; logged for review only."
             )
+        elif is_action_reverted_suppressed(target_path, action, base):
+            status = "advisory_logged"
+            applied = False
+            applied_summary = (
+                "Auto-apply suppressed: operator previously reverted this action for this folder "
+                "(click Approve & Apply to re-enable)."
+            )
         elif action == "ignore" and category == "ephemeral_junk":
             status = "applied_ignored"
             applied = True
+            applied_effect = {"type": "ignore", "created": True, "entry": target_path}
             applied_summary = f"Excluded ephemeral folder '{target_path}' from clone merge."
         elif action == "merge_once" and not allow_merge_once_apply:
             status = "advisory_logged"
@@ -3563,14 +4327,18 @@ def _compute_decision_outcome(
                 "One-time merge ('merge_once') requires merging files from the Clone Changes tab."
             )
         else:
-            ok, summary = apply_decision_to_configs(
+            ok, summary, applied_effect = _apply_decision_to_configs_detailed(
                 {
                     "action": action,
                     "category": category,
                     "redirect_kind": redirect_kind,
                     "target_path": target_path,
                     "game_name": game_name,
-                    "model": str(cfg.get("model") or DEFAULT_AI_MODEL),
+                    "model": (
+                        "fast-rule"
+                        if grounding.get("fast_rule")
+                        else str(cfg.get("model") or DEFAULT_AI_MODEL)
+                    ),
                 },
                 base,
             )
@@ -3581,6 +4349,7 @@ def _compute_decision_outcome(
             else:
                 status = "blocked_by_policy"
                 applied = False
+                applied_effect = None
                 applied_summary = summary
 
     return {
@@ -3592,8 +4361,59 @@ def _compute_decision_outcome(
         "grounding": grounding,
         "status": status,
         "applied": applied,
+        "applied_effect": applied_effect,
         "applied_summary": applied_summary,
     }
+
+
+def _upsert_pending_decision(
+    entry: Mapping[str, Any],
+    base: Path,
+) -> dict[str, Any]:
+    """Deduplicate ``pending_llm`` rows per ``target_path`` across repeated disconnects."""
+    target_fold = str(entry.get("target_path") or "").strip().casefold()
+    now = _now()
+    fp = _state_lock_fd(base)
+    try:
+        raw = _read_json(decisions_path(base))
+        items = list(raw.get("decisions") or []) if isinstance(raw, Mapping) else []
+        for item in items:
+            if (
+                isinstance(item, dict)
+                and str(item.get("status") or "") == "pending_llm"
+                and str(item.get("target_path") or "").strip().casefold() == target_fold
+            ):
+                item["timestamp"] = now
+                item["timestamp_iso"] = _iso(now)
+                item["mode"] = str(entry.get("mode") or item.get("mode") or "advisory")
+                item["trigger"] = str(entry.get("trigger") or item.get("trigger") or "auto_merge")
+                item["clone"] = str(entry.get("clone") or item.get("clone") or "")
+                item["file_count"] = max(int(item.get("file_count") or 0), int(entry.get("file_count") or 0))
+                item["total_bytes"] = max(int(item.get("total_bytes") or 0), int(entry.get("total_bytes") or 0))
+                merged_exts = sorted(
+                    set(item.get("extensions") or []) | set(entry.get("extensions") or [])
+                )[:15]
+                item["extensions"] = merged_exts
+                merged_samples = list(
+                    dict.fromkeys(list(item.get("sample_files") or []) + list(entry.get("sample_files") or []))
+                )[:10]
+                item["sample_files"] = merged_samples
+                item["has_blocked_binaries"] = bool(
+                    item.get("has_blocked_binaries") or entry.get("has_blocked_binaries")
+                )
+                item["reason"] = _sanitize_text(entry.get("reason") or item.get("reason") or "", max_len=600)
+                item["applied_summary"] = _sanitize_text(
+                    entry.get("applied_summary") or item.get("applied_summary") or "",
+                    max_len=400,
+                )
+                _atomic_write_json(
+                    decisions_path(base),
+                    {"version": 1, "updated_at": now, "decisions": items},
+                )
+                return dict(item)
+    finally:
+        _release_lock(fp)
+    return record_decision(entry, base)
 
 
 def _finalize_and_log_decision(
@@ -3631,38 +4451,39 @@ def _finalize_and_log_decision(
     status = outcome["status"]
     applied_summary = outcome["applied_summary"]
 
-    record = record_decision(
-        {
-            "mode": mode,
-            "trigger": trigger,
-            "clone": clone_lv,
-            "game_scope": game_scope,
-            "game_name": game_name,
-            "appid": appid,
-            "target_path": target_path,
-            "file_count": int(file_count),
-            "total_bytes": int(total_bytes),
-            "sample_files": list(sample_files)[:10],
-            "extensions": sorted({str(e).lower() for e in extensions if str(e).strip()})[:15],
-            "has_blocked_binaries": bool(has_blocked_binaries),
-            "category": category,
-            "action": action,
-            "confidence": round(confidence, 4),
-            "redirect_kind": outcome["redirect_kind"],
-            "reason": outcome["reason"],
-            "model": (
-                "fast-rule"
-                if outcome["grounding"].get("fast_rule")
-                else str(cfg.get("model") or DEFAULT_AI_MODEL)
-            ),
-            "provider": str(cfg.get("provider") or "ollama"),
-            "grounding": outcome["grounding"],
-            "status": status,
-            "applied": outcome["applied"],
-            "applied_summary": applied_summary,
-        },
-        base,
-    )
+    payload: dict[str, Any] = {
+        "mode": mode,
+        "trigger": trigger,
+        "clone": clone_lv,
+        "game_scope": game_scope,
+        "game_name": game_name,
+        "appid": appid,
+        "target_path": target_path,
+        "file_count": int(file_count),
+        "total_bytes": int(total_bytes),
+        "sample_files": list(sample_files)[:10],
+        "extensions": sorted({str(e).lower() for e in extensions if str(e).strip()})[:15],
+        "has_blocked_binaries": bool(has_blocked_binaries),
+        "category": category,
+        "action": action,
+        "confidence": round(confidence, 4),
+        "redirect_kind": outcome["redirect_kind"],
+        "reason": outcome["reason"],
+        "model": (
+            "fast-rule"
+            if outcome["grounding"].get("fast_rule")
+            else ("pending-schedule" if status == "pending_llm" else str(cfg.get("model") or DEFAULT_AI_MODEL))
+        ),
+        "provider": str(cfg.get("provider") or "ollama"),
+        "grounding": outcome["grounding"],
+        "status": status,
+        "applied": outcome["applied"],
+        "applied_summary": applied_summary,
+    }
+    if outcome.get("applied_effect") is not None:
+        payload["applied_effect"] = outcome["applied_effect"]
+
+    record = _upsert_pending_decision(payload, base) if status == "pending_llm" else record_decision(payload, base)
     if logger and hasattr(logger, "log"):
         logger.log(
             f"[AI:{mode.upper()}] {target_path} -> {category}/{action} "
@@ -3681,6 +4502,7 @@ def evaluate_clone_changes(
     run_as_user: str | None = None,
     max_folders: int = 25,
     force_refresh: bool = False,
+    allow_defer: bool = False,
     logger: Any = None,
     llm_fn: Callable[..., dict[str, Any]] | None = None,
     searxng_fn: Callable[..., dict[str, Any]] | None = None,
@@ -3693,10 +4515,12 @@ def evaluate_clone_changes(
       - ``decisions``: list of logged decision records
       - ``merge_approved_paths``: file paths AI approved for merging (non-empty ONLY in ``on`` mode,
         and strictly excluding policy-blocked/executable files!)
+      - ``merge_decision_id_by_path``: mapping ``rel_path -> decision_id`` for backup tracking
       - ``exclude_from_merge_paths``: file paths AI classified as shader_cache / user_config /
         ephemeral_junk (non-empty ONLY in ``on`` mode)
       - ``redirects_added``: list of target folders added to ``win_redirects.json``
       - ``whitelisted_added``: list of target folders added to ``clone_whitelist.json``
+      - ``deferred_count``: number of unknown folders queued as ``pending_llm``
     """
     import merge_clone_changes as mcc
 
@@ -3708,9 +4532,11 @@ def evaluate_clone_changes(
             "mode": mode,
             "decisions": [],
             "merge_approved_paths": [],
+            "merge_decision_id_by_path": {},
             "exclude_from_merge_paths": [],
             "redirects_added": [],
             "whitelisted_added": [],
+            "deferred_count": 0,
         }
 
     known_games = get_known_games(root)
@@ -3767,12 +4593,17 @@ def evaluate_clone_changes(
 
     decisions: list[dict[str, Any]] = []
     merge_approved: list[str] = []
+    merge_decision_id_by_path: dict[str, str] = {}
     exclude_paths: list[str] = []
     redirects_added: list[str] = []
     whitelisted_added: list[str] = []
+    deferred_count = 0
+
+    defer_now = bool(allow_defer and cfg.get("defer_llm_to_schedule", True))
 
     # Pre-resolve game metadata and concurrently pre-fetch SearXNG only for
-    # folders that miss both Stage 1 fast rules and the folder decision cache.
+    # folders that miss both Stage 1 fast rules and the folder decision cache
+    # (and are NOT being deferred to the nightly schedule).
     resolved_items: list[tuple[dict[str, Any], str, str, list[str]]] = []
     queries_to_prefetch: list[str] = []
     seen_prefetch_queries: set[str] = set()
@@ -3783,7 +4614,7 @@ def evaluate_clone_changes(
         gname, appid = _game_name_from_scope(grp["game_scope"], known_games)
         sorted_exts = sorted(grp["extensions"])
         resolved_items.append((grp, gname, appid, sorted_exts))
-        if not cfg.get("searxng_enabled", True):
+        if defer_now or not cfg.get("searxng_enabled", True):
             continue
         if fast_rules_on:
             ludu = lookup_ludusavi(gname, appid=appid, cfg=cfg, base=root, auto_sync=False)
@@ -3845,6 +4676,7 @@ def evaluate_clone_changes(
             sample_files=grp["sample_files"],
             has_blocked_binaries=grp["has_blocked_binaries"],
             force_refresh=force_refresh,
+            allow_defer=allow_defer,
             cfg=cfg,
             base=root,
             vm_name=vm_name,
@@ -3873,11 +4705,16 @@ def evaluate_clone_changes(
             has_blocked_binaries=grp["has_blocked_binaries"],
         )
         decisions.append(rec)
+        if rec.get("status") == "pending_llm":
+            deferred_count += 1
 
         if mode == "on" and rec.get("applied"):
             act = rec.get("action")
             if act in ("merge_and_whitelist", "merge_once") and rec.get("category") == "shared_game_asset":
                 merge_approved.extend(grp["safe_paths"])
+                dec_id = str(rec.get("id") or "")
+                for sp in grp["safe_paths"]:
+                    merge_decision_id_by_path[sp] = dec_id
                 if act == "merge_and_whitelist":
                     whitelisted_added.append(grp["target_path"])
             elif act == "add_win_redirect":
@@ -3890,9 +4727,11 @@ def evaluate_clone_changes(
         "mode": mode,
         "decisions": decisions,
         "merge_approved_paths": sorted(set(merge_approved)),
+        "merge_decision_id_by_path": merge_decision_id_by_path,
         "exclude_from_merge_paths": sorted(set(exclude_paths)),
         "redirects_added": redirects_added,
         "whitelisted_added": whitelisted_added,
+        "deferred_count": deferred_count,
     }
 
 
@@ -3994,6 +4833,7 @@ def triage_payload_file(
             base=root,
             vm_name=vm_name,
             run_as_user=run_as_user,
+            allow_defer=True,
             logger=logger,
             llm_fn=llm_fn,
             searxng_fn=searxng_fn,
@@ -4005,6 +4845,7 @@ def triage_payload_file(
             "clone": clone_lv,
             "mode": res["mode"],
             "decisions_logged": len(res["decisions"]),
+            "deferred_count": int(res.get("deferred_count") or 0),
             "decisions": res["decisions"],
         }
     finally:
@@ -4092,6 +4933,437 @@ def spawn_background_advisory_triage(
     return payload_path
 
 
+def process_pending_decisions(
+    base: Path | str | None = None,
+    *,
+    vm_name: str = nc.DEFAULT_VM_NAME,
+    run_as_user: str | None = None,
+    include_errors: bool = False,
+    unload_after: bool | None = None,
+    sync_master_fn: Callable[[], None] | None = None,
+    logger: Any = None,
+    llm_fn: Callable[..., dict[str, Any]] | None = None,
+    searxng_fn: Callable[..., dict[str, Any]] | None = None,
+    http_json_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Nightly scheduled batch processor for deferred ``pending_llm`` decisions.
+
+    Exits immediately without touching Ollama if 0 items are queued. Otherwise
+    pre-fetches SearXNG in parallel, evaluates all queued unknown folders in
+    one warm LLM session, applies ON-mode configs, and unloads the Ollama model
+    from RAM immediately when finished (``keep_alive: 0``).
+    """
+    import merge_clone_changes as mcc
+
+    root = state_dir(base)
+    cfg = get_config(root)
+    mode = str(cfg.get("mode") or "off")
+    if mode == "off":
+        return {
+            "ok": True,
+            "mode": mode,
+            "skipped": True,
+            "processed": 0,
+            "succeeded": 0,
+            "failed": 0,
+            "redirects_added": [],
+            "whitelisted_added": [],
+            "unloaded": False,
+            "message": "AI Mode is OFF; skipped scheduled batch.",
+        }
+
+    target_statuses = {"pending_llm", "error"} if include_errors else {"pending_llm"}
+    pending = [
+        d
+        for d in get_decisions(root, limit=0)
+        if str(d.get("status") or "") in target_statuses and not d.get("applied") and str(d.get("target_path") or "").strip()
+    ]
+    if not pending:
+        return {
+            "ok": True,
+            "mode": mode,
+            "skipped": False,
+            "processed": 0,
+            "succeeded": 0,
+            "failed": 0,
+            "redirects_added": [],
+            "whitelisted_added": [],
+            "unloaded": False,
+            "message": "No pending folders queued for LLM analysis (Ollama stayed unloaded).",
+        }
+
+    should_unload = bool(cfg.get("unload_after_batch", True)) if unload_after is None else bool(unload_after)
+    vm_guard = _check_vm_blocks_ai(cfg, vm_name, run_as_user or nc.resolve_default_run_as())
+    if vm_guard:
+        if logger and hasattr(logger, "log"):
+            logger.log(f"[AI:SCHEDULE] {vm_guard}")
+        return {
+            "ok": False,
+            "mode": mode,
+            "skipped": True,
+            "processed": 0,
+            "succeeded": 0,
+            "failed": 0,
+            "redirects_added": [],
+            "whitelisted_added": [],
+            "unloaded": False,
+            "error": vm_guard,
+            "message": vm_guard,
+        }
+
+    root.mkdir(parents=True, exist_ok=True)
+    triage_lock_path = root / AI_TRIAGE_LOCK_FILENAME
+    lock_fp = open(triage_lock_path, "a+", encoding="utf-8")
+    processed_decisions: list[dict[str, Any]] = []
+    redirects_added: list[str] = []
+    whitelisted_added: list[str] = []
+    succeeded = 0
+    failed = 0
+    unloaded = False
+    llm_invoked = False
+
+    try:
+        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+
+        # Parallel SearXNG pre-fetch for all pending folders
+        prefetched: dict[str, dict[str, Any]] = {}
+        if cfg.get("searxng_enabled", True):
+            queries: list[str] = []
+            seen_q: set[str] = set()
+            for item in pending:
+                tp = str(item.get("target_path") or "")
+                gname = str(item.get("game_name") or item.get("game_scope") or PurePosixPath(tp).parts[0])
+                q = build_game_search_query(gname, folder_hint=PurePosixPath(tp).name)
+                if q not in seen_q:
+                    seen_q.add(q)
+                    queries.append(q)
+            if len(queries) >= 2:
+                search_caller = searxng_fn or query_searxng
+
+                def _fetch_one(q_str: str) -> tuple[str, dict[str, Any]]:
+                    try:
+                        return (q_str, dict(search_caller(q_str, cfg, root)))
+                    except Exception as exc:
+                        return (
+                            q_str,
+                            {"ok": False, "cached": False, "query": q_str, "results": [], "error": str(exc)},
+                        )
+
+                with ThreadPoolExecutor(max_workers=min(4, len(queries))) as pool:
+                    for q_str, q_res in pool.map(_fetch_one, queries):
+                        prefetched[q_str] = q_res
+
+        vm_state_cache: dict[str, Any] = {}
+        for match in pending:
+            dec_id = str(match.get("id") or "")
+            target_path = str(match.get("target_path") or "").strip()
+            sample_files = [str(f) for f in (match.get("sample_files") or []) if str(f).strip()]
+            stored_exts = [str(e).lower() for e in (match.get("extensions") or []) if str(e).strip()]
+            extensions = (
+                sorted(set(stored_exts))
+                if stored_exts
+                else sorted({Path(f).suffix.lower() for f in sample_files if Path(f).suffix})
+            )
+            has_blocked_binaries = bool(match.get("has_blocked_binaries")) or any(
+                ext in mcc.BLOCKED_EXTENSIONS for ext in extensions
+            )
+            game_scope = str(match.get("game_scope") or "")
+            game_name = str(match.get("game_name") or game_scope or PurePosixPath(target_path).parts[0])
+            appid = str(match.get("appid") or "")
+            file_count = int(match.get("file_count") or len(sample_files))
+            total_bytes = int(match.get("total_bytes") or 0)
+
+            classification = classify_folder_with_ai(
+                game_name=game_name,
+                game_scope=game_scope,
+                target_path=target_path,
+                appid=appid,
+                file_count=file_count,
+                total_bytes=total_bytes,
+                extensions=extensions,
+                sample_files=sample_files,
+                has_blocked_binaries=has_blocked_binaries,
+                force_refresh=True,
+                allow_defer=False,
+                cfg=cfg,
+                base=root,
+                vm_name=vm_name,
+                run_as_user=run_as_user,
+                vm_state_cache=vm_state_cache,
+                prefetched_searches=prefetched,
+                llm_fn=llm_fn,
+                searxng_fn=searxng_fn,
+            )
+            if not (classification.get("grounding") or {}).get("fast_rule"):
+                llm_invoked = True
+
+            outcome = _compute_decision_outcome(
+                mode=mode,
+                cfg=cfg,
+                target_path=target_path,
+                game_name=game_name,
+                classification=classification,
+                base=root,
+                has_blocked_binaries=has_blocked_binaries,
+                allow_merge_once_apply=False,
+            )
+            now = _now()
+            fp = _state_lock_fd(root)
+            try:
+                raw = _read_json(decisions_path(root))
+                items = list(raw.get("decisions") or []) if isinstance(raw, Mapping) else []
+                updated_rec: dict[str, Any] | None = None
+                for item in items:
+                    if isinstance(item, dict) and str(item.get("id")) == dec_id:
+                        item["mode"] = mode
+                        item["category"] = outcome["category"]
+                        item["action"] = outcome["action"]
+                        item["confidence"] = round(outcome["confidence"], 4)
+                        item["redirect_kind"] = outcome["redirect_kind"]
+                        item["reason"] = _sanitize_text(outcome["reason"], max_len=600)
+                        item["model"] = (
+                            "fast-rule"
+                            if outcome["grounding"].get("fast_rule")
+                            else str(cfg.get("model") or DEFAULT_AI_MODEL)
+                        )
+                        item["provider"] = str(cfg.get("provider") or "ollama")
+                        item["grounding"] = outcome["grounding"]
+                        item["status"] = outcome["status"]
+                        item["applied"] = bool(outcome["applied"])
+                        item["applied_summary"] = _sanitize_text(outcome["applied_summary"], max_len=400)
+                        if outcome.get("applied_effect") is not None:
+                            item["applied_effect"] = outcome["applied_effect"]
+                        item["extensions"] = extensions[:15]
+                        item["has_blocked_binaries"] = has_blocked_binaries
+                        item["acted_at"] = now
+                        item["acted_at_iso"] = _iso(now)
+                        item["reevaluated_at"] = now
+                        item["reevaluated_at_iso"] = _iso(now)
+                        updated_rec = dict(item)
+                        break
+                if updated_rec is not None:
+                    _atomic_write_json(
+                        decisions_path(root),
+                        {"version": 1, "updated_at": now, "decisions": items},
+                    )
+                    processed_decisions.append(updated_rec)
+            finally:
+                _release_lock(fp)
+
+            if outcome["status"] == "error":
+                failed += 1
+            else:
+                succeeded += 1
+                if mode == "on" and outcome["applied"]:
+                    if outcome["action"] == "add_win_redirect":
+                        redirects_added.append(target_path)
+                    elif outcome["action"] == "merge_and_whitelist":
+                        whitelisted_added.append(target_path)
+            if logger and hasattr(logger, "log"):
+                logger.log(
+                    f"[AI:SCHEDULE] {target_path} -> {outcome['category']}/{outcome['action']} "
+                    f"(conf={outcome['confidence']:.2f}, status={outcome['status']}): {outcome['applied_summary']}"
+                )
+
+        if redirects_added and callable(sync_master_fn):
+            try:
+                sync_master_fn()
+            except Exception as exc:
+                if logger and hasattr(logger, "log"):
+                    logger.log(f"[AI:SCHEDULE][WARN] Could not sync master manifest right now: {exc}")
+    finally:
+        if should_unload and llm_invoked:
+            ures = unload_llm(cfg, root, timeout=5.0, http_json_fn=http_json_fn)
+            unloaded = bool(ures.get("unloaded"))
+            if unloaded and logger and hasattr(logger, "log"):
+                logger.log(f"[AI:SCHEDULE] Unloaded Ollama model '{cfg.get('model')}' from RAM.")
+        try:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_fp.close()
+
+    return {
+        "ok": failed == 0,
+        "mode": mode,
+        "skipped": False,
+        "processed": len(processed_decisions),
+        "succeeded": succeeded,
+        "failed": failed,
+        "redirects_added": redirects_added,
+        "whitelisted_added": whitelisted_added,
+        "unloaded": unloaded,
+        "decisions": processed_decisions,
+        "message": (
+            f"Processed {len(processed_decisions)} queued folder(s) "
+            f"({succeeded} OK, {failed} error(s))"
+            + ("; unloaded model from RAM." if unloaded else ".")
+        ),
+    }
+
+
+def render_ai_systemd_units(
+    times_csv: str,
+    *,
+    repo_dir: Path | str | None = None,
+    state_dir_path: Path | str | None = None,
+    python_bin: str | None = None,
+    run_as_user: str | None = None,
+    log_dir: Path | str | None = None,
+) -> tuple[str, str]:
+    """Render ``nas-game-updater-ai.service`` and ``nas-game-updater-ai.timer`` unit contents."""
+    parsed = nc.parse_schedule_times(times_csv)
+    on_cals = nc.format_systemd_on_calendar(parsed)
+    repo = Path(repo_dir or SCRIPT_DIR).resolve()
+    py = str(python_bin or sys.executable)
+    st_dir = str(state_dir(state_dir_path))
+    user_arg = str(run_as_user or nc.resolve_default_run_as())
+    exec_parts = [
+        py,
+        str(repo / "ai_advisor.py"),
+        "--state-dir",
+        st_dir,
+        "process-pending",
+        "--run-as",
+        user_arg,
+    ]
+    if log_dir:
+        exec_parts.extend(["--log-dir", str(log_dir)])
+    exec_line = " ".join(exec_parts)
+
+    service = (
+        "[Unit]\n"
+        "Description=NAS Game Updater — Scheduled AI Pending Folder Batch\n"
+        "After=network-online.target ollama.service\n"
+        "Wants=network-online.target\n"
+        "\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        "Environment=PYTHONDONTWRITEBYTECODE=1\n"
+        f"WorkingDirectory={repo}\n"
+        f"ExecStart={exec_line}\n"
+        "Nice=10\n"
+        "IOSchedulingClass=best-effort\n"
+        "IOSchedulingPriority=6\n"
+    )
+    cal_lines = "\n".join(f"OnCalendar={line}" for line in on_cals)
+    timer = (
+        "[Unit]\n"
+        "Description=Run NAS Game Updater AI Pending Folder Batch on Schedule\n"
+        "\n"
+        "[Timer]\n"
+        f"{cal_lines}\n"
+        "Persistent=true\n"
+        "RandomizedDelaySec=60\n"
+        f"Unit={AI_SERVICE_UNIT}\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=timers.target\n"
+    )
+    return (service, timer)
+
+
+def manage_ai_schedule(
+    action: str,
+    *,
+    times: str | None = None,
+    systemd_dir: Path | str = Path("/etc/systemd/system"),
+    repo_dir: Path | str | None = None,
+    base: Path | str | None = None,
+    python_bin: str | None = None,
+    run_as_user: str | None = None,
+    log_dir: Path | str | None = None,
+    run_cmd_fn: Callable[[list[str]], tuple[int, str, str]] | None = None,
+) -> dict[str, Any]:
+    """Install, update, enable, disable, or remove ``nas-game-updater-ai.timer``."""
+    act = str(action or "save").strip().lower()
+    if act not in ("save", "install", "enable", "disable", "remove"):
+        raise AiAdvisorError(
+            f"Invalid AI schedule action {action!r}. Expected save, install, enable, disable, or remove."
+        )
+    root = state_dir(base)
+    cfg = get_config(root)
+    norm_times = str(cfg.get("schedule_times") or DEFAULT_AI_SCHEDULE_TIMES)
+    if times is not None and str(times).strip():
+        try:
+            norm_times = ",".join(nc.parse_schedule_times(str(times)))
+        except ValueError as exc:
+            raise AiAdvisorError(f"Invalid AI schedule times {times!r}: {exc}") from exc
+        cfg = set_config({"schedule_times": norm_times}, root)
+
+    sysd = Path(systemd_dir)
+    svc_path = sysd / AI_SERVICE_UNIT
+    tmr_path = sysd / AI_TIMER_UNIT
+
+    def _run_sys(cmd: list[str]) -> str:
+        if run_cmd_fn is not None:
+            rc, out, err = run_cmd_fn(cmd)
+        else:
+            res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            rc, out, err = res.returncode, res.stdout or "", res.stderr or ""
+        if rc != 0:
+            detail = (err or out or f"exit {rc}").strip()
+            raise AiAdvisorError(f"Command {' '.join(cmd)!r} failed: {detail}")
+        return out.strip()
+
+    on_cals = nc.format_systemd_on_calendar(nc.parse_schedule_times(norm_times))
+    if act == "save":
+        if tmr_path.is_file():
+            svc_txt, tmr_txt = render_ai_systemd_units(
+                norm_times,
+                repo_dir=repo_dir,
+                state_dir_path=root,
+                python_bin=python_bin,
+                run_as_user=run_as_user,
+                log_dir=log_dir,
+            )
+            svc_path.write_text(svc_txt, encoding="utf-8")
+            tmr_path.write_text(tmr_txt, encoding="utf-8")
+            _run_sys(["systemctl", "daemon-reload"])
+            _run_sys(["systemctl", "restart", AI_TIMER_UNIT])
+            msg = f"Saved AI schedule ({norm_times}) and updated {AI_TIMER_UNIT}."
+        else:
+            msg = f"Saved AI schedule ({norm_times}). Click 'Install & Enable Timer' to activate {AI_TIMER_UNIT}."
+    elif act in ("install", "enable"):
+        sysd.mkdir(parents=True, exist_ok=True)
+        svc_txt, tmr_txt = render_ai_systemd_units(
+            norm_times,
+            repo_dir=repo_dir,
+            state_dir_path=root,
+            python_bin=python_bin,
+            run_as_user=run_as_user,
+            log_dir=log_dir,
+        )
+        svc_path.write_text(svc_txt, encoding="utf-8")
+        tmr_path.write_text(tmr_txt, encoding="utf-8")
+        _run_sys(["systemctl", "daemon-reload"])
+        _run_sys(["systemctl", "enable", "--now", AI_TIMER_UNIT])
+        msg = f"Installed and enabled {AI_TIMER_UNIT} for {norm_times}."
+    elif act == "disable":
+        _run_sys(["systemctl", "disable", "--now", AI_TIMER_UNIT])
+        msg = f"Disabled {AI_TIMER_UNIT}."
+    else:  # remove
+        if tmr_path.is_file():
+            try:
+                _run_sys(["systemctl", "disable", "--now", AI_TIMER_UNIT])
+            except AiAdvisorError:
+                pass
+        tmr_path.unlink(missing_ok=True)
+        svc_path.unlink(missing_ok=True)
+        _run_sys(["systemctl", "daemon-reload"])
+        msg = f"Removed {AI_TIMER_UNIT} and {AI_SERVICE_UNIT}."
+
+    return {
+        "ok": True,
+        "action": act,
+        "times": norm_times,
+        "on_calendar": on_cals,
+        "timer_unit": AI_TIMER_UNIT,
+        "service_unit": AI_SERVICE_UNIT,
+        "message": msg,
+    }
+
+
 def status_summary(base: Path | str | None = None, *, env_file: Path | None = None) -> dict[str, Any]:
     root = state_dir(base)
     cfg = get_config(root, env_file=env_file)
@@ -4104,6 +5376,8 @@ def status_summary(base: Path | str | None = None, *, env_file: Path | None = No
         "provider": cfg["provider"],
         "model": cfg["model"],
         "llm_url": cfg["llm_url"],
+        "defer_llm_to_schedule": cfg["defer_llm_to_schedule"],
+        "schedule_times": cfg["schedule_times"],
         "searxng_enabled": cfg["searxng_enabled"],
         "searxng_url": cfg["searxng_url"],
         "ludusavi_enabled": cfg["ludusavi_enabled"],
@@ -4142,6 +5416,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_pull.add_argument("--model", required=True)
     sub.add_parser("test", help="Test LLM, SearXNG, and Ludusavi connectivity.")
     sub.add_parser("warmup", help="Pre-load the configured LLM into RAM and prime its system-prompt KV cache.")
+    sub.add_parser("unload", help="Immediately unload the configured Ollama model from RAM (keep_alive=0).")
 
     p_dec = sub.add_parser("decisions", help="List logged AI decisions.")
     p_dec.add_argument("--limit", type=int, default=50)
@@ -4149,9 +5424,36 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     p_reeval = sub.add_parser(
         "reevaluate",
-        help="Re-evaluate an existing unapplied AI decision (e.g. timed-out error) in place.",
+        help="Re-evaluate an existing unapplied AI decision (e.g. timed-out error or pending_llm) in place.",
     )
     p_reeval.add_argument("--id", required=True)
+
+    p_revert = sub.add_parser(
+        "revert",
+        help="Revert an applied AI decision (config rules and, if mounted, merged files/backups).",
+    )
+    p_revert.add_argument("--id", required=True)
+    p_revert.add_argument("--master-mount", default=None, help="Mounted RW lv_game_master path for file rollback.")
+    p_revert.add_argument("--force-files", action="store_true")
+
+    p_pending = sub.add_parser(
+        "process-pending",
+        help="Process all deferred pending_llm folders in one warm LLM batch and unload afterwards.",
+    )
+    p_pending.add_argument("--include-errors", action="store_true")
+    p_pending.add_argument("--no-unload", action="store_true")
+    p_pending.add_argument("--log-dir", default=None)
+    p_pending.add_argument("--run-as", default=None)
+
+    p_sched = sub.add_parser(
+        "schedule",
+        help="Manage the nightly systemd timer (nas-game-updater-ai.timer).",
+    )
+    p_sched.add_argument("--action", choices=("save", "install", "enable", "disable", "remove"), default="save")
+    p_sched.add_argument("--times", default=None)
+    p_sched.add_argument("--systemd-dir", default="/etc/systemd/system")
+    p_sched.add_argument("--log-dir", default=None)
+    p_sched.add_argument("--run-as", default=None)
 
     p_triage = sub.add_parser("triage-report", help="Run AI triage on a saved clone scan report.")
     p_triage.add_argument("--clone", required=True)
@@ -4201,11 +5503,65 @@ def main(argv: list[str] | None = None) -> int:
             res = warmup_llm(base=base)
             print(json.dumps(res, indent=2))
             return 0 if res.get("ok") else 1
+        if args.command == "unload":
+            res = unload_llm(base=base)
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
         if args.command == "decisions":
             print(json.dumps({"ok": True, "decisions": get_decisions(base, status=args.status, limit=args.limit)}, indent=2))
             return 0
         if args.command == "reevaluate":
             print(json.dumps({"ok": True, "decision": reevaluate_decision_by_id(args.id, base=base)}, indent=2))
+            return 0
+        if args.command == "revert":
+            mnt = Path(args.master_mount) if args.master_mount else None
+            print(
+                json.dumps(
+                    {
+                        "ok": True,
+                        "decision": revert_decision_by_id(
+                            args.id,
+                            base=base,
+                            master_mount_root=mnt,
+                            force_files=bool(args.force_files),
+                        ),
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+        if args.command == "process-pending":
+            run_logger = None
+            if args.log_dir:
+                run_logger = nc.RunLogger(
+                    Path(args.log_dir),
+                    owner_user=(args.run_as or nc.resolve_default_run_as()),
+                    file_prefix="ai-scheduled-batch",
+                )
+                run_logger.open()
+            try:
+                res = process_pending_decisions(
+                    base=base,
+                    run_as_user=args.run_as,
+                    include_errors=bool(args.include_errors),
+                    unload_after=(False if args.no_unload else None),
+                    logger=run_logger,
+                )
+            finally:
+                if run_logger is not None:
+                    run_logger.close()
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
+        if args.command == "schedule":
+            res = manage_ai_schedule(
+                args.action,
+                times=args.times,
+                systemd_dir=args.systemd_dir,
+                base=base,
+                run_as_user=args.run_as,
+                log_dir=args.log_dir,
+            )
+            print(json.dumps(res, indent=2))
             return 0
         if args.command == "triage-report":
             print(json.dumps(triage_saved_clone_report(args.clone, base=base), indent=2))

@@ -108,6 +108,7 @@ DEFAULT_AUTO_MERGE_EXCLUDE_DIRS: tuple[str, ...] = (
     ".nas_winlinks",
     ".nas_winlinks_client",
     ".nas_defaults",
+    ".nas_ai_backups",
     ".sophon_cache",
 )
 
@@ -2560,6 +2561,7 @@ def _copy_to_master(
     sync_file: bool = True,
     check_magic: bool = False,
     before_write: Callable[[], None] | None = None,
+    backup_destination: Path | None = None,
 ) -> str:
     """Copy one file to a temp file next to `destination`, verify, then atomically rename."""
     fd, src_st = _safe_source_open(source, verified_source_dirs=verified_source_dirs)
@@ -2622,8 +2624,21 @@ def _copy_to_master(
             tmp_path,
             ns=(int(src_st.st_atime_ns), int(src_st.st_mtime_ns)),
         )
-        os.replace(tmp_path, destination)
-        tmp_path = None
+        backed_up = False
+        if backup_destination is not None and os.path.lexists(destination):
+            backup_destination.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(destination, backup_destination)
+            backed_up = True
+        try:
+            os.replace(tmp_path, destination)
+            tmp_path = None
+        except BaseException:
+            if backed_up and backup_destination is not None and os.path.lexists(backup_destination):
+                try:
+                    os.replace(backup_destination, destination)
+                except OSError:
+                    pass
+            raise
         return actual
     finally:
         if bytes_written >= _DONTNEED_MIN_BYTES:
@@ -2720,6 +2735,7 @@ def _merge_mounted_selection(
     compiled_whitelist: list[tuple[str, str]],
     vendor_hashes: Mapping[str, str],
     allow_overwrite: bool = False,
+    backup_root_by_path: Mapping[str, tuple[Path, str]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Copy `chosen` files from mounted RO `clone_root` into mounted RW `master_root`."""
     merged: list[dict[str, Any]] = []
@@ -2805,6 +2821,8 @@ def _merge_mounted_selection(
                         )
                 destination_state["exists"] = exists_now
 
+            backup_spec = backup_root_by_path.get(rel) if backup_root_by_path else None
+            backup_dest = (backup_spec[0] / rel) if backup_spec else None
             digest = _copy_to_master(
                 source,
                 destination,
@@ -2813,8 +2831,10 @@ def _merge_mounted_selection(
                 sync_file=False,
                 check_magic=True,
                 before_write=_prepare_dest,
+                backup_destination=backup_dest,
             )
             destination_exists = destination_state["exists"]
+            backup_rel = f"{backup_spec[1]}/{rel}" if (destination_exists and backup_spec) else ""
             if destination.parent in dir_case_cache:
                 dir_case_cache[destination.parent][
                     destination.name.casefold()
@@ -2825,6 +2845,7 @@ def _merge_mounted_selection(
                     "sha256": digest,
                     "size": int(src_st.st_size),
                     "overwritten": destination_exists,
+                    "backup_rel_path": backup_rel,
                 }
             )
             item["status"] = "merged"
@@ -3234,6 +3255,7 @@ def ai_triage_clone(
                                     base=cfg.state_dir_path,
                                     vm_name=cfg.vm_name,
                                     run_as_user=cfg.run_as_user,
+                                    allow_defer=True,
                                     logger=logger,
                                 )
                                 if awaiting_scopes:
@@ -3241,6 +3263,7 @@ def ai_triage_clone(
 
                                 approved_paths = list(ai_res.get("merge_approved_paths") or [])
                                 redirects_added = list(ai_res.get("redirects_added") or [])
+                                merge_dec_map = dict(ai_res.get("merge_decision_id_by_path") or {})
                                 if ai_mode == "on" and (approved_paths or redirects_added) and not cfg.dry_run:
                                     compiled_whitelist = _compile_whitelist(
                                         get_whitelist(cfg.state_dir_path)["entries"]
@@ -3264,6 +3287,14 @@ def ai_triage_clone(
                                                 logger=logger,
                                             )
                                         if chosen:
+                                            backup_map = {
+                                                p: (
+                                                    master_rw_root / aia.AI_BACKUP_DIR_NAME / dec_id,
+                                                    f"{aia.AI_BACKUP_DIR_NAME}/{dec_id}",
+                                                )
+                                                for p, dec_id in merge_dec_map.items()
+                                                if p in approved_set and dec_id
+                                            }
                                             merged, failed = _merge_mounted_selection(
                                                 clone_root,
                                                 master_rw_root,
@@ -3272,7 +3303,14 @@ def ai_triage_clone(
                                                 compiled_whitelist=compiled_whitelist,
                                                 vendor_hashes=vendor_hashes,
                                                 allow_overwrite=True,
+                                                backup_root_by_path=backup_map,
                                             )
+                                            if merged and merge_dec_map:
+                                                aia.attach_merged_files_to_decisions(
+                                                    merged,
+                                                    merge_dec_map,
+                                                    base=cfg.state_dir_path,
+                                                )
                         elif awaiting_scopes:
                             aia.mark_games_first_play_reviewed(awaiting_scopes, cfg.state_dir_path)
                     if master_iscsi.has_detached:
@@ -3288,6 +3326,7 @@ def ai_triage_clone(
             base=cfg.state_dir_path,
             vm_name=cfg.vm_name,
             run_as_user=cfg.run_as_user,
+            allow_defer=True,
             logger=logger,
         )
         if pending_advisory_eval["awaiting_scopes"]:
@@ -3780,6 +3819,7 @@ def auto_merge_clone(
                         # AI Mode evaluation (ADVISORY defers LLM calls until after mounts/clone detach release;
                         # ON runs inline so it can approve safe assets & exclude shaders/configs before merge)
                         ai_redirects_added: list[str] = []
+                        ai_merge_dec_map: dict[str, str] = {}
                         pending_advisory_eval: dict[str, Any] | None = None
                         if ai_active and not report.get("cancelled"):
                             seen_whitelisted = {str(r.get("path") or "") for r in changed_records}
@@ -3814,10 +3854,12 @@ def auto_merge_clone(
                                     base=cfg.state_dir_path,
                                     vm_name=cfg.vm_name,
                                     run_as_user=cfg.run_as_user,
+                                    allow_defer=True,
                                     logger=logger,
                                 )
                                 if ai_mode == "on":
                                     ai_redirects_added = list(ai_res.get("redirects_added") or [])
+                                    ai_merge_dec_map = dict(ai_res.get("merge_decision_id_by_path") or {})
                                     if ai_res.get("whitelisted_added"):
                                         compiled_whitelist = _compile_whitelist(
                                             get_whitelist(cfg.state_dir_path)["entries"]
@@ -3961,6 +4003,15 @@ def auto_merge_clone(
                                         logger=logger,
                                     )
                                 if chosen:
+                                    chosen_paths = {str(c.get("path") or "") for c in chosen}
+                                    backup_map = {
+                                        p: (
+                                            master_rw_root / aia.AI_BACKUP_DIR_NAME / dec_id,
+                                            f"{aia.AI_BACKUP_DIR_NAME}/{dec_id}",
+                                        )
+                                        for p, dec_id in ai_merge_dec_map.items()
+                                        if p in chosen_paths and dec_id
+                                    }
                                     merged, failed = _merge_mounted_selection(
                                         clone_root,
                                         master_rw_root,
@@ -3969,7 +4020,14 @@ def auto_merge_clone(
                                         compiled_whitelist=compiled_whitelist,
                                         vendor_hashes=vendor_hashes,
                                         allow_overwrite=True,
+                                        backup_root_by_path=backup_map,
                                     )
+                                    if merged and ai_merge_dec_map:
+                                        aia.attach_merged_files_to_decisions(
+                                            merged,
+                                            ai_merge_dec_map,
+                                            base=cfg.state_dir_path,
+                                        )
                     if master_iscsi.has_detached:
                         master_iscsi.mark_lio_save_needed()
     finally:

@@ -2418,6 +2418,9 @@
 
     function classifyAiStatusBadge(status) {
         const st = String(status || "").trim().toLowerCase();
+        if (st === "pending_llm") {
+            return { label: "Pending LLM", variant: "warn" };
+        }
         if (st === "applied" || st === "approved_by_user") {
             return {
                 label: st === "applied" ? "Applied (ON)" : "Approved",
@@ -2436,6 +2439,9 @@
         if (st === "blocked_by_policy") {
             return { label: "Policy Blocked", variant: "danger" };
         }
+        if (st === "reverted") {
+            return { label: "Reverted", variant: "neutral" };
+        }
         if (st === "dismissed") {
             return { label: "Dismissed", variant: "neutral" };
         }
@@ -2452,10 +2458,27 @@
         if (decision.applied) {
             return false;
         }
-        if (String(decision.status || "").trim().toLowerCase() !== "error") {
+        const st = String(decision.status || "").trim().toLowerCase();
+        if (st !== "error" && st !== "pending_llm") {
             return false;
         }
         return Boolean(String(decision.target_path || "").trim());
+    }
+
+    function canRevertAiDecision(decision) {
+        if (!decision || typeof decision !== "object") {
+            return false;
+        }
+        const st = String(decision.status || "").trim().toLowerCase();
+        if (st === "reverted") {
+            return false;
+        }
+        return Boolean(
+            decision.applied ||
+            st === "applied" ||
+            st === "approved_by_user" ||
+            st === "applied_ignored"
+        );
     }
 
     function filterAiDecisions(decisions, filters) {
@@ -2556,9 +2579,9 @@
         if (!/^https?:\/\/[^/\s]+/i.test(llmUrl)) {
             throw new Error("LLM endpoint URL must start with http:// or https://.");
         }
-        const keepAlive = String(d.keep_alive || "-1").trim();
+        const keepAlive = String(d.keep_alive || "5m").trim();
         if (!AI_KEEP_ALIVE_RE.test(keepAlive)) {
-            throw new Error("Invalid keep_alive value (examples: -1, 0, 60s, 2m, 5m).");
+            throw new Error("Invalid keep_alive value (examples: 5m, 0, 60s, 2m, -1).");
         }
         const minConf = Number(d.min_confidence);
         if (!Number.isFinite(minConf) || minConf < 0.5 || minConf > 0.99) {
@@ -2748,6 +2771,7 @@
         classifyAiCategoryBadge,
         classifyAiStatusBadge,
         canReevaluateAiDecision,
+        canRevertAiDecision,
         filterAiDecisions,
         validateAiModelName,
         formatAiModelOptionLabel,

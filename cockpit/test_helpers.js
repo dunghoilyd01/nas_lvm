@@ -1070,6 +1070,17 @@ test("AI Mode tab routing, badge classifiers, decision filtering, and config val
     assert.equal(H.findMatchingInstalledAiModel("QWEN3:0.6B", installed), "qwen3:0.6b");
     assert.equal(H.findMatchingInstalledAiModel("phi4-mini", installed), "phi4-mini:latest");
     assert.equal(H.findMatchingInstalledAiModel("lfm2.5:1.2b", installed), "");
+
+    assert.equal(H.classifyAiStatusBadge("pending_llm").label, "Pending LLM");
+    assert.equal(H.classifyAiStatusBadge("reverted").label, "Reverted");
+    assert.equal(H.canReevaluateAiDecision({ status: "error", applied: false, target_path: "a/b" }), true);
+    assert.equal(H.canReevaluateAiDecision({ status: "pending_llm", applied: false, target_path: "a/b" }), true);
+    assert.equal(H.canReevaluateAiDecision({ status: "reverted", applied: false, target_path: "a/b" }), false);
+    assert.equal(H.canRevertAiDecision({ status: "applied", applied: true }), true);
+    assert.equal(H.canRevertAiDecision({ status: "approved_by_user", applied: true }), true);
+    assert.equal(H.canRevertAiDecision({ status: "applied_ignored", applied: true }), true);
+    assert.equal(H.canRevertAiDecision({ status: "reverted", applied: false }), false);
+    assert.equal(H.canRevertAiDecision({ status: "advisory_logged", applied: false }), false);
 });
 
 test("maintenance force-unmount dialog decision and formatting helpers", () => {

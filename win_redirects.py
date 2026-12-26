@@ -64,6 +64,7 @@ STASH_STATE_NAME = "state.json"
 MASTER_MANIFEST_NAME = ".nas_redirects.json"
 MASTER_CLIENT_LOCAL_FILENAME = ".nas_client_local_paths.txt"
 DEFAULTS_DIR_NAME = ".nas_defaults"
+AI_BACKUP_DIR_NAME = ".nas_ai_backups"
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _WIN_PATH_RE = re.compile(r"^[A-Za-z]:\\[^<>\"|?*\x00-\x1f]+$")
@@ -94,6 +95,7 @@ _BLOCKED_TOP_LEVEL = frozenset(
         ".git",
         STASH_DIR_NAME,
         DEFAULTS_DIR_NAME,
+        AI_BACKUP_DIR_NAME,
         MASTER_MANIFEST_NAME,
         MASTER_CLIENT_LOCAL_FILENAME,
     }
@@ -1834,7 +1836,7 @@ def generate_windows_client_bootstrap_ps1(
             "}",
             "if ($Items.Count -eq 0) { $Items = $Fallback }",
             "",
-            "$BlockedTop = @('windows', 'program files', 'program files (x86)', 'programdata', '$recycle.bin', 'system volume information', 'boot', 'efi', 'recovery', '.git', '.nas_winlinks', '.nas_winlinks_client', '.nas_defaults')",
+            "$BlockedTop = @('windows', 'program files', 'program files (x86)', 'programdata', '$recycle.bin', 'system volume information', 'boot', 'efi', 'recovery', '.git', '.nas_winlinks', '.nas_winlinks_client', '.nas_defaults', '.nas_ai_backups')",
             "$AllowedTargets = @{}",
             "foreach ($fb in $Fallback) { $AllowedTargets[$fb.windows_target.ToLowerInvariant()] = $true }",
             "$InstallDirPrefix = ($InstallDir.TrimEnd('\\') + '\\').ToLowerInvariant()",

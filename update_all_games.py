@@ -1196,6 +1196,15 @@ def _orchestrate_inner(cfg: OrchestratorConfig, logger: nc.RunLogger, start_ts: 
                         update_results.append(nc.StepResult("FCO", "DRY_RUN", f"VM {cfg.vm_name}"))
                     else:
                         try:
+                            try:
+                                import ai_advisor as aia
+
+                                aia.unload_llm_before_vm_start(
+                                    base=getattr(cfg, "clone_state_dir", None),
+                                    logger=logger,
+                                )
+                            except Exception:
+                                pass
                             wr.recover_swapped_links_if_needed(
                                 cfg, logger, base=getattr(cfg, "clone_state_dir", None)
                             )

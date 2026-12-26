@@ -2192,8 +2192,8 @@
                   >
                 </div>
                 <div class="form-row">
-                  <label for="ai-keep-alive" class="form-label">Unload Idle After (keep_alive, -1 = keep warm)</label>
-                  <input id="ai-keep-alive" type="text" class="form-control" value="-1" placeholder="-1">
+                  <label for="ai-keep-alive" class="form-label">Unload Idle After (keep_alive, e.g. 5m)</label>
+                  <input id="ai-keep-alive" type="text" class="form-control" value="5m" placeholder="5m">
                 </div>
               </div>
 
@@ -2227,6 +2227,10 @@
                 <label class="check-label">
                   <input id="ai-enable-fast-rules" type="checkbox" checked>
                   <span>Stage 1 fast-path rules &amp; Ludusavi exact match (skip LLM for obvious shaders, configs, telemetry, and binaries)</span>
+                </label>
+                <label class="check-label">
+                  <input id="ai-defer-llm-schedule" type="checkbox" checked>
+                  <span>Defer unknown folders to nightly AI schedule (0 MB Ollama RAM during daytime; fast-path &amp; cache still run live)</span>
                 </label>
                 <label class="check-label">
                   <input id="ai-disable-thinking" type="checkbox" checked>
@@ -2326,6 +2330,69 @@
             </div>
           </article>
         </div>
+
+        <article class="card card-full">
+          <div class="card-header">
+            <div>
+              <h2>Nightly Scheduled LLM Batch (<code>nas-game-updater-ai.timer</code>)</h2>
+              <p class="helper-text">
+                Loads <code>qwen3.5:2b</code> once per night to classify unknown folders queued during the day,
+                then unloads Ollama immediately (<code>keep_alive: 0</code>) so RAM stays free for gaming &amp; <code>tiny10</code>.
+              </p>
+            </div>
+            <div class="pill-group">
+              <span id="ai-sched-pending-badge" class="pill pill-neutral">0 pending</span>
+              <span id="ai-sched-active-badge" class="pill pill-neutral">-</span>
+              <span id="ai-sched-enabled-badge" class="pill pill-neutral">-</span>
+            </div>
+          </div>
+          <div class="card-body">
+            <div class="cards-grid cards-grid-2">
+              <div class="form-row">
+                <label for="ai-sched-times" class="form-label">Daily Run Time(s) (comma-separated, 24h or AM/PM)</label>
+                <input
+                  id="ai-sched-times"
+                  type="text"
+                  class="form-control"
+                  value="03:15"
+                  placeholder="e.g. 03:15 or 03:15,05:15"
+                >
+                <span class="form-label">Systemd <code>OnCalendar=</code></span>
+                <pre id="ai-sched-oncalendar" class="code-preview">OnCalendar=*-*-* 03:15:00</pre>
+                <p class="helper-text">Default <code>03:15</code> avoids the <code>04:00</code> VM update window and <code>:00</code>/<code>:30</code> Steam/HoYo runs. Exits in &lt;0.1s without loading Ollama if 0 folders are pending.</p>
+              </div>
+              <dl class="kv-list">
+                <div class="kv-row">
+                  <dt>Next Scheduled Run</dt>
+                  <dd id="ai-sched-next">-</dd>
+                </div>
+                <div class="kv-row">
+                  <dt>Last Trigger</dt>
+                  <dd id="ai-sched-last">-</dd>
+                </div>
+                <div class="kv-row">
+                  <dt>Last Service Result</dt>
+                  <dd id="ai-sched-result">-</dd>
+                </div>
+              </dl>
+            </div>
+            <div class="btn-row">
+              <button id="btn-ai-sched-save" type="button" class="btn btn-primary">
+                Save Schedule
+              </button>
+              <button id="btn-ai-sched-install" type="button" class="btn btn-secondary">
+                Install &amp; Enable Timer
+              </button>
+              <button id="btn-ai-sched-toggle" type="button" class="btn btn-secondary">
+                Disable Timer
+              </button>
+              <button id="btn-ai-process-pending" type="button" class="btn btn-secondary">
+                Process Pending Now
+              </button>
+            </div>
+            <p id="ai-sched-msg" class="validation-msg"></p>
+          </div>
+        </article>
 
         <article class="card card-full">
           <div class="card-header">
@@ -2434,12 +2501,14 @@
             <div class="ai-filter-row">
               <select id="ai-filter-status" class="form-control form-control-sm" aria-label="Filter by status">
                 <option value="">All Statuses</option>
+                <option value="pending_llm">Pending LLM</option>
                 <option value="advisory_logged">Advisory Logged</option>
                 <option value="applied">Applied (ON)</option>
                 <option value="approved_by_user">Approved by User</option>
                 <option value="applied_ignored">Ignored (ON)</option>
                 <option value="skipped_low_confidence">Low Confidence</option>
                 <option value="blocked_by_policy">Policy Blocked</option>
+                <option value="reverted">Reverted</option>
                 <option value="dismissed">Dismissed</option>
                 <option value="error">AI Error</option>
               </select>
