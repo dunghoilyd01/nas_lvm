@@ -2550,15 +2550,15 @@
         }
         const model = String(d.model || "").trim();
         if (!model || !AI_MODEL_NAME_RE.test(model)) {
-            throw new Error("Invalid model name. Example: qwen3:1.7b or qwen3:4b.");
+            throw new Error("Invalid model name. Example: qwen3.5:2b or qwen3:4b.");
         }
         const llmUrl = String(d.llm_url || "").trim();
         if (!/^https?:\/\/[^/\s]+/i.test(llmUrl)) {
             throw new Error("LLM endpoint URL must start with http:// or https://.");
         }
-        const keepAlive = String(d.keep_alive || "2m").trim();
+        const keepAlive = String(d.keep_alive || "-1").trim();
         if (!AI_KEEP_ALIVE_RE.test(keepAlive)) {
-            throw new Error("Invalid keep_alive value (examples: 0, 60s, 2m, 5m).");
+            throw new Error("Invalid keep_alive value (examples: -1, 0, 60s, 2m, 5m).");
         }
         const minConf = Number(d.min_confidence);
         if (!Number.isFinite(minConf) || minConf < 0.5 || minConf > 0.99) {

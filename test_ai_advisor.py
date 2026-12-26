@@ -55,8 +55,10 @@ class AiConfigAndGroundingTests(unittest.TestCase):
             base = Path(tmp)
             cfg = aia.get_config(base)
             self.assertEqual(cfg["mode"], "off")
-            self.assertEqual(cfg["model"], "qwen3:1.7b")
+            self.assertEqual(cfg["model"], "qwen3.5:2b")
             self.assertEqual(cfg["provider"], "ollama")
+            self.assertEqual(cfg["keep_alive"], "-1")
+            self.assertTrue(cfg["enable_fast_rules"])
             self.assertEqual(cfg["num_thread"], 3)
             self.assertEqual(cfg["num_ctx"], 2048)
             self.assertEqual(cfg["num_batch"], 128)
@@ -184,7 +186,7 @@ class AiConfigAndGroundingTests(unittest.TestCase):
             captured["method"] = method
             captured["payload"] = payload
             if url.endswith("/api/tags"):
-                return {"models": [{"name": "qwen3:1.7b", "size": 1400000000}, {"name": "qwen3:4b"}]}
+                return {"models": [{"name": "qwen3.5:2b", "size": 2700000000}, {"name": "qwen3:4b"}]}
             return {
                 "message": {
                     "content": json.dumps(
@@ -202,7 +204,7 @@ class AiConfigAndGroundingTests(unittest.TestCase):
         cfg = aia.default_config()
         models = aia.list_available_models(cfg, http_json_fn=fake_ollama)
         self.assertTrue(models["ok"])
-        self.assertEqual([m["name"] for m in models["models"]], ["qwen3:1.7b", "qwen3:4b"])
+        self.assertEqual([m["name"] for m in models["models"]], ["qwen3.5:2b", "qwen3:4b"])
 
         verdict = aia.query_llm_decision("sys", "usr", cfg, http_json_fn=fake_ollama)
         self.assertEqual(verdict["category"], "shader_cache")
@@ -210,9 +212,12 @@ class AiConfigAndGroundingTests(unittest.TestCase):
         self.assertAlmostEqual(verdict["confidence"], 0.93)
         sent = captured["payload"]
         assert isinstance(sent, dict)
-        self.assertEqual(sent["model"], "qwen3:1.7b")
+        self.assertEqual(sent["model"], "qwen3.5:2b")
         self.assertFalse(sent["think"])
-        self.assertEqual(sent["keep_alive"], "2m")
+        self.assertEqual(sent["keep_alive"], -1)
+        self.assertIsInstance(sent["keep_alive"], int)
+        self.assertEqual(aia._ollama_keep_alive_value("0"), 0)
+        self.assertEqual(aia._ollama_keep_alive_value("2m"), "2m")
         self.assertEqual(sent["options"]["num_thread"], 3)
         self.assertEqual(sent["options"]["num_ctx"], 2048)
         self.assertEqual(sent["options"]["num_batch"], 128)
@@ -489,16 +494,31 @@ class AiModesAndSecurityTests(unittest.TestCase):
             base = Path(tmp)
             aia.set_config({"mode": "on", "skip_when_vm_running": True}, base)
             with mock.patch("nas_common.get_incus_vm_state", return_value="RUNNING"):
+                # Ambiguous folder requires local LLM -> skipped while VM is running
                 res = aia.classify_folder_with_ai(
                     game_name="TestGame",
                     game_scope="steam:testgame",
-                    target_path="SteamLibrary/steamapps/common/TestGame/Saved/PSO",
+                    target_path="SteamLibrary/steamapps/common/TestGame/CustomData/Unknown",
+                    extensions=[".dat"],
+                    sample_files=["chunk_01.dat"],
                     base=base,
                     searxng_fn=self._fake_searxng,
+                )
+                # Stage 1 fast-path folder still resolves cleanly with 0 RAM/CPU impact
+                fast_res = aia.classify_folder_with_ai(
+                    game_name="TestGame",
+                    game_scope="steam:testgame",
+                    target_path="SteamLibrary/steamapps/common/TestGame/Saved/PSO",
+                    extensions=[".upipelinecache"],
+                    sample_files=["dx12.upipelinecache"],
+                    base=base,
                 )
             self.assertIsNotNone(res["error"])
             self.assertIn("8 GB RAM protection", res["error"])
             self.assertEqual(res["verdict"]["action"], "manual_review")
+            self.assertIsNone(fast_res["error"])
+            self.assertEqual(fast_res["verdict"]["category"], "shader_cache")
+            self.assertTrue(fast_res["grounding"]["fast_rule"])
 
     def test_folder_decision_cache_reuses_success_invalidates_on_change_and_never_caches_errors(
         self,
@@ -513,20 +533,20 @@ class AiModesAndSecurityTests(unittest.TestCase):
                 if len(calls) == 1:
                     raise TimeoutError("timed out")
                 return {
-                    "category": "ephemeral_junk",
-                    "action": "ignore",
+                    "category": "shared_game_asset",
+                    "action": "merge_and_whitelist",
                     "confidence": 0.92,
                     "redirect_kind": "none",
-                    "reason": "Telemetry database files.",
+                    "reason": "Shared game asset pack.",
                 }
 
             # 1) First call times out -> NOT cached
             r_err = aia.classify_folder_with_ai(
                 game_name="Star Rail Games",
                 game_scope="hoyo:star rail games",
-                target_path="hoyo/Star Rail Games/StarRail_Data/SDKCaches/telemetry",
-                extensions=[".db"],
-                sample_files=["telemetry.db"],
+                target_path="hoyo/Star Rail Games/StarRail_Data/Persistent/CustomPack",
+                extensions=[".dat"],
+                sample_files=["pack_01.dat"],
                 base=base,
                 llm_fn=flaky_then_ok,
                 searxng_fn=self._fake_searxng,
@@ -538,9 +558,9 @@ class AiModesAndSecurityTests(unittest.TestCase):
             r_ok = aia.classify_folder_with_ai(
                 game_name="Star Rail Games",
                 game_scope="hoyo:star rail games",
-                target_path="hoyo/Star Rail Games/StarRail_Data/SDKCaches/telemetry",
-                extensions=[".db"],
-                sample_files=["telemetry.db"],
+                target_path="hoyo/Star Rail Games/StarRail_Data/Persistent/CustomPack",
+                extensions=[".dat"],
+                sample_files=["pack_01.dat"],
                 base=base,
                 llm_fn=flaky_then_ok,
                 searxng_fn=self._fake_searxng,
@@ -553,26 +573,25 @@ class AiModesAndSecurityTests(unittest.TestCase):
             r_hit = aia.classify_folder_with_ai(
                 game_name="Star Rail Games",
                 game_scope="hoyo:star rail games",
-                target_path="hoyo/Star Rail Games/StarRail_Data/SDKCaches/telemetry",
-                extensions=[".db"],
-                sample_files=["telemetry.db"],
+                target_path="hoyo/Star Rail Games/StarRail_Data/Persistent/CustomPack",
+                extensions=[".dat"],
+                sample_files=["pack_01.dat"],
                 base=base,
                 llm_fn=flaky_then_ok,
                 searxng_fn=self._fake_searxng,
             )
             self.assertIsNone(r_hit["error"])
             self.assertTrue(r_hit["grounding"].get("llm_cached"))
-            self.assertEqual(r_hit["verdict"]["category"], "ephemeral_junk")
+            self.assertEqual(r_hit["verdict"]["category"], "shared_game_asset")
             self.assertEqual(len(calls), 2)
 
-            # 4) Extension change (.exe appears) busts cache and re-queries LLM
+            # 4) Extension change (.block appears) busts cache and re-queries LLM
             r_ext = aia.classify_folder_with_ai(
                 game_name="Star Rail Games",
                 game_scope="hoyo:star rail games",
-                target_path="hoyo/Star Rail Games/StarRail_Data/SDKCaches/telemetry",
-                extensions=[".db", ".exe"],
-                sample_files=["telemetry.db", "helper.exe"],
-                has_blocked_binaries=True,
+                target_path="hoyo/Star Rail Games/StarRail_Data/Persistent/CustomPack",
+                extensions=[".dat", ".block"],
+                sample_files=["pack_01.dat", "patch_02.block"],
                 base=base,
                 llm_fn=flaky_then_ok,
                 searxng_fn=self._fake_searxng,
@@ -581,13 +600,13 @@ class AiModesAndSecurityTests(unittest.TestCase):
             self.assertEqual(len(calls), 3)
 
             # 5) Switching model busts cache
-            aia.set_config({"model": "qwen3:0.6b"}, base)
+            aia.set_config({"model": "qwen3.5:0.8b"}, base)
             r_mod = aia.classify_folder_with_ai(
                 game_name="Star Rail Games",
                 game_scope="hoyo:star rail games",
-                target_path="hoyo/Star Rail Games/StarRail_Data/SDKCaches/telemetry",
-                extensions=[".db"],
-                sample_files=["telemetry.db"],
+                target_path="hoyo/Star Rail Games/StarRail_Data/Persistent/CustomPack",
+                extensions=[".dat"],
+                sample_files=["pack_01.dat"],
                 base=base,
                 llm_fn=flaky_then_ok,
                 searxng_fn=self._fake_searxng,
@@ -600,9 +619,9 @@ class AiModesAndSecurityTests(unittest.TestCase):
             r_after_clear = aia.classify_folder_with_ai(
                 game_name="Star Rail Games",
                 game_scope="hoyo:star rail games",
-                target_path="hoyo/Star Rail Games/StarRail_Data/SDKCaches/telemetry",
-                extensions=[".db"],
-                sample_files=["telemetry.db"],
+                target_path="hoyo/Star Rail Games/StarRail_Data/Persistent/CustomPack",
+                extensions=[".dat"],
+                sample_files=["pack_01.dat"],
                 base=base,
                 llm_fn=flaky_then_ok,
                 searxng_fn=self._fake_searxng,
@@ -711,7 +730,7 @@ class AiModesAndSecurityTests(unittest.TestCase):
     def test_reevaluate_error_decision_updates_in_place_in_advisory_and_on_modes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
-            # 1) Legacy timed-out error record (no stored `extensions` field)
+            # 1) Legacy timed-out error record for an ambiguous folder (no stored `extensions` field)
             err_dec = aia.record_decision(
                 {
                     "mode": "advisory",
@@ -719,10 +738,10 @@ class AiModesAndSecurityTests(unittest.TestCase):
                     "clone": "lv_game_pc1",
                     "game_scope": "hoyo:star rail games",
                     "game_name": "Star Rail Games",
-                    "target_path": "hoyo/Star Rail Games/StarRail_Data/SDKCaches/telemetry",
+                    "target_path": "hoyo/Star Rail Games/StarRail_Data/Persistent/CustomPack",
                     "file_count": 2,
                     "total_bytes": 102400,
-                    "sample_files": ["LogUploadService.db", "KibanaService.db"],
+                    "sample_files": ["pack_01.dat", "pack_02.dat"],
                     "category": "suspicious_review",
                     "action": "manual_review",
                     "confidence": 0.0,
@@ -745,28 +764,12 @@ class AiModesAndSecurityTests(unittest.TestCase):
 
             def fake_llm(_sys: str, user: str, _cfg):
                 seen_prompts.append(user)
-                if "NewRPG/Saved/PSO" in user:
-                    return {
-                        "category": "shader_cache",
-                        "action": "add_win_redirect",
-                        "confidence": 0.94,
-                        "redirect_kind": "shader_cache",
-                        "reason": "GPU shader pipeline cache.",
-                    }
-                if "NewRPG/Binaries" in user:
-                    return {
-                        "category": "shared_game_asset",
-                        "action": "merge_and_whitelist",
-                        "confidence": 0.99,
-                        "redirect_kind": "none",
-                        "reason": "Should still be blocked by binary policy.",
-                    }
                 return {
-                    "category": "ephemeral_junk",
-                    "action": "ignore",
+                    "category": "shared_game_asset",
+                    "action": "merge_and_whitelist",
                     "confidence": 0.95,
                     "redirect_kind": "none",
-                    "reason": "Game telemetry databases.",
+                    "reason": "Shared game asset pack.",
                 }
 
             updated = aia.reevaluate_decision_by_id(
@@ -777,15 +780,15 @@ class AiModesAndSecurityTests(unittest.TestCase):
             )
             self.assertEqual(updated["id"], err_dec["id"])
             self.assertEqual(updated["status"], "advisory_logged")
-            self.assertEqual(updated["category"], "ephemeral_junk")
-            self.assertEqual(updated["action"], "ignore")
-            self.assertEqual(updated["extensions"], [".db"])
+            self.assertEqual(updated["category"], "shared_game_asset")
+            self.assertEqual(updated["action"], "merge_and_whitelist")
+            self.assertEqual(updated["extensions"], [".dat"])
             self.assertIsNotNone(updated.get("reevaluated_at"))
             self.assertEqual(len(aia.get_decisions(base)), 1)
             self.assertEqual(aia.decision_stats(base)["error"], 0)
-            self.assertIn(".db", seen_prompts[0])
+            self.assertIn(".dat", seen_prompts[0])
 
-            # 3) Re-evaluate in ON mode -> applies redirect and blocks future re-evaluation
+            # 3) Re-evaluate in ON mode -> Stage 1 fast-path applies PSO redirect with 0 LLM calls
             aia.set_config({"mode": "on", "skip_when_vm_running": False}, base)
             pso_err = aia.record_decision(
                 {
@@ -811,6 +814,8 @@ class AiModesAndSecurityTests(unittest.TestCase):
             )
             self.assertEqual(pso_updated["status"], "applied")
             self.assertTrue(pso_updated["applied"])
+            self.assertTrue(pso_updated["grounding"].get("fast_rule"))
+            self.assertEqual(len(seen_prompts), 1)
             self.assertTrue(
                 any(
                     e["master_rel_path"] == "SteamLibrary/steamapps/common/NewRPG/Saved/PSO"
@@ -846,6 +851,278 @@ class AiModesAndSecurityTests(unittest.TestCase):
             self.assertEqual(bin_updated["status"], "blocked_by_policy")
             self.assertFalse(bin_updated["applied"])
 
+    def test_stage1_fast_rules_resolve_obvious_folders_with_zero_llm_or_searxng_calls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            aia.sync_ludusavi_manifest(
+                {"ludusavi_url": "https://example.invalid/manifest.yaml"},
+                base,
+                fetch_fn=lambda _u, _t: SAMPLE_LUDUSAVI_YAML.encode("utf-8"),
+            )
+            aia.set_config({"mode": "advisory", "skip_when_vm_running": False}, base)
+
+            def fail_llm(*_a, **_kw):
+                raise AssertionError("Stage 1 fast-path should NOT call LLM")
+
+            def fail_searx(*_a, **_kw):
+                raise AssertionError("Stage 1 fast-path should NOT call SearXNG")
+
+            records = [
+                # 1. Blocked executable -> blocked_by_policy
+                {
+                    "path": "SteamLibrary/steamapps/common/Wuthering Waves/Client/Binaries/Win64/Client-Win64-Shipping.exe",
+                    "status": "blocked",
+                    "reason": "blocked executable extension .exe",
+                    "size": 100_000_000,
+                    "game_scope": "steam:wuthering waves",
+                },
+                # 2. Shader cache -> shader_cache / add_win_redirect
+                {
+                    "path": "SteamLibrary/steamapps/common/Wuthering Waves/Client/Saved/PSO/dx12.upipelinecache",
+                    "status": "eligible",
+                    "size": 15_000_000,
+                    "game_scope": "steam:wuthering waves",
+                },
+                # 3. Ludusavi exact install-dir config -> user_config / add_win_redirect
+                {
+                    "path": "SteamLibrary/steamapps/common/Wuthering Waves/Client/Saved/Config/WindowsNoEditor/GameUserSettings.ini",
+                    "status": "eligible",
+                    "size": 4096,
+                    "game_scope": "steam:wuthering waves",
+                },
+                # 4. Ephemeral telemetry & HoYoPass -> ephemeral_junk / ignore
+                {
+                    "path": "hoyo/Star Rail Games/StarRail_Data/SDKCaches/telemetry/KibanaService.db",
+                    "status": "eligible",
+                    "size": 32768,
+                    "game_scope": "hoyo:star rail games",
+                },
+                {
+                    "path": "hoyo/Star Rail Games/StarRail_Data/Persistent/HoYoPass/cookie.dat",
+                    "status": "eligible",
+                    "size": 4096,
+                    "game_scope": "hoyo:star rail games",
+                },
+                # 5. Generic in-folder user config (not in Ludusavi) -> user_config / add_win_redirect
+                {
+                    "path": "SteamLibrary/steamapps/common/UnlistedRPG/Saved/Config/WindowsClient/settings.ini",
+                    "status": "eligible",
+                    "size": 2048,
+                    "game_scope": "steam:unlistedrpg",
+                },
+            ]
+
+            res = aia.evaluate_clone_changes(
+                records,
+                clone_lv="lv_game_pc1",
+                trigger="auto_merge",
+                base=base,
+                llm_fn=fail_llm,
+                searxng_fn=fail_searx,
+            )
+            by_path = {d["target_path"]: d for d in res["decisions"]}
+            self.assertEqual(len(by_path), 6)
+            for dec in by_path.values():
+                self.assertEqual(dec["model"], "fast-rule")
+                self.assertTrue(dec["grounding"]["fast_rule"])
+
+            bin_dec = by_path["SteamLibrary/steamapps/common/Wuthering Waves/Client/Binaries/Win64"]
+            self.assertEqual(bin_dec["status"], "blocked_by_policy")
+            self.assertEqual(bin_dec["category"], "suspicious_review")
+            self.assertEqual(bin_dec["grounding"]["decision_source"], "deterministic_rule:blocked_binary")
+
+            pso_dec = by_path["SteamLibrary/steamapps/common/Wuthering Waves/Client/Saved/PSO"]
+            self.assertEqual(pso_dec["category"], "shader_cache")
+            self.assertEqual(pso_dec["action"], "add_win_redirect")
+
+            ludu_dec = by_path["SteamLibrary/steamapps/common/Wuthering Waves/Client/Saved/Config"]
+            self.assertEqual(ludu_dec["category"], "user_config")
+            self.assertEqual(ludu_dec["action"], "add_win_redirect")
+            self.assertEqual(ludu_dec["grounding"]["decision_source"], "deterministic_rule:ludusavi_config")
+            self.assertTrue(ludu_dec["grounding"]["ludusavi_matched"])
+
+            tel_dec = by_path["hoyo/Star Rail Games/StarRail_Data/SDKCaches/telemetry"]
+            self.assertEqual(tel_dec["category"], "ephemeral_junk")
+            self.assertEqual(tel_dec["action"], "ignore")
+
+            hp_dec = by_path["hoyo/Star Rail Games/StarRail_Data/Persistent/HoYoPass"]
+            self.assertEqual(hp_dec["category"], "ephemeral_junk")
+            self.assertEqual(hp_dec["action"], "ignore")
+
+            cfg_dec = by_path["SteamLibrary/steamapps/common/UnlistedRPG/Saved/Config/WindowsClient"]
+            self.assertEqual(cfg_dec["category"], "user_config")
+            self.assertEqual(cfg_dec["grounding"]["decision_source"], "deterministic_rule:user_config")
+
+            # Shared game assets fall through to Stage 2 LLM
+            llm_hits: list[str] = []
+
+            def track_llm(_s: str, user: str, _c):
+                llm_hits.append(user)
+                return {
+                    "category": "shared_game_asset",
+                    "action": "merge_and_whitelist",
+                    "confidence": 0.94,
+                    "redirect_kind": "none",
+                    "reason": "Shared game asset block.",
+                }
+
+            asset_res = aia.classify_folder_with_ai(
+                game_name="Star Rail Games",
+                game_scope="hoyo:star rail games",
+                target_path="hoyo/Star Rail Games/StarRail_Data/Persistent/Asb/Windows",
+                extensions=[".block"],
+                sample_files=["asb_01.block"],
+                base=base,
+                llm_fn=track_llm,
+                searxng_fn=self._fake_searxng,
+            )
+            self.assertEqual(len(llm_hits), 1)
+            self.assertFalse(asset_res["grounding"]["fast_rule"])
+
+            # Disabling enable_fast_rules forces even Saved/PSO through Stage 2 LLM
+            aia.set_config({"enable_fast_rules": False}, base)
+            pso_llm = aia.classify_folder_with_ai(
+                game_name="Wuthering Waves",
+                game_scope="steam:wuthering waves",
+                target_path="SteamLibrary/steamapps/common/Wuthering Waves/Client/Saved/PSO",
+                extensions=[".upipelinecache"],
+                sample_files=["dx12.upipelinecache"],
+                base=base,
+                llm_fn=track_llm,
+                searxng_fn=self._fake_searxng,
+            )
+            self.assertEqual(len(llm_hits), 2)
+            self.assertFalse(pso_llm["grounding"]["fast_rule"])
+
+    def test_ludusavi_in_memory_cache_and_parallel_prefetch_and_vm_batch_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            aia.sync_ludusavi_manifest(
+                {"ludusavi_url": "https://example.invalid/manifest.yaml"},
+                base,
+                fetch_fn=lambda _u, _t: SAMPLE_LUDUSAVI_YAML.encode("utf-8"),
+            )
+
+            # 1) Ludusavi index is parsed from disk once and reused in memory
+            orig_read_json = aia._read_json
+            ludu_reads = 0
+
+            def counting_read_json(p: Path):
+                nonlocal ludu_reads
+                if p.name == aia.LUDUSAVI_INDEX_FILENAME:
+                    ludu_reads += 1
+                return orig_read_json(p)
+
+            with mock.patch.object(aia, "_read_json", side_effect=counting_read_json):
+                h1 = aia.lookup_ludusavi("Wuthering Waves", appid="3513350", base=base)
+                h2 = aia.lookup_ludusavi("Wuthering Waves", appid="3513350", base=base)
+                h3 = aia.lookup_ludusavi("Elden Ring", appid="1245620", base=base)
+            self.assertTrue(h1["matched"] and h2["matched"] and h3["matched"])
+            self.assertEqual(ludu_reads, 1)
+
+            # 2) Parallel SearXNG pre-fetch skips fast-rule folders, runs once per ambiguous
+            #    folder, and batches the Incus VM state check to a single call
+            aia.set_config({"mode": "advisory", "skip_when_vm_running": True}, base)
+            searx_queries: list[str] = []
+
+            def track_searx(query: str, _cfg, _base):
+                searx_queries.append(query)
+                return self._fake_searxng(query, _cfg, _base)
+
+            def ok_llm(_s: str, _u: str, _c):
+                return {
+                    "category": "shared_game_asset",
+                    "action": "merge_and_whitelist",
+                    "confidence": 0.93,
+                    "redirect_kind": "none",
+                    "reason": "Shared game asset.",
+                }
+
+            records = [
+                # 2 fast-path folders (should NOT trigger SearXNG)
+                {
+                    "path": "SteamLibrary/steamapps/common/GameA/Saved/PSO/s.upipelinecache",
+                    "status": "eligible",
+                    "size": 1000,
+                    "game_scope": "steam:gamea",
+                },
+                {
+                    "path": "SteamLibrary/steamapps/common/GameA/Saved/Logs/run.log",
+                    "status": "eligible",
+                    "size": 500,
+                    "game_scope": "steam:gamea",
+                },
+                # 3 ambiguous asset folders (SHOULD trigger parallel SearXNG pre-fetch once each)
+                {
+                    "path": "hoyo/Star Rail Games/StarRail_Data/Persistent/Asb/Windows/a.block",
+                    "status": "eligible",
+                    "size": 4000,
+                    "game_scope": "hoyo:star rail games",
+                },
+                {
+                    "path": "hoyo/Star Rail Games/StarRail_Data/Persistent/IFix/patch.bytes",
+                    "status": "eligible",
+                    "size": 3000,
+                    "game_scope": "hoyo:star rail games",
+                },
+                {
+                    "path": "hoyo/Star Rail Games/StarRail_Data/Persistent/Audio/jp.pck",
+                    "status": "eligible",
+                    "size": 2000,
+                    "game_scope": "hoyo:star rail games",
+                },
+            ]
+
+            with mock.patch("nas_common.get_incus_vm_state", return_value="STOPPED") as vm_mock:
+                res = aia.evaluate_clone_changes(
+                    records,
+                    clone_lv="lv_game_pc1",
+                    trigger="auto_merge",
+                    base=base,
+                    llm_fn=ok_llm,
+                    searxng_fn=track_searx,
+                )
+            self.assertEqual(len(res["decisions"]), 5)
+            self.assertEqual(len(searx_queries), 3)
+            self.assertEqual(vm_mock.call_count, 1)
+
+    def test_warmup_llm_primes_system_prompt_retries_think_and_respects_vm_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            aia.set_config({"mode": "advisory", "skip_when_vm_running": True}, base)
+
+            # 1) Skips cleanly when tiny10 VM is running
+            with mock.patch("nas_common.get_incus_vm_state", return_value="RUNNING"):
+                skipped = aia.warmup_llm(base=base)
+            self.assertFalse(skipped["ok"])
+            self.assertTrue(skipped["skipped"])
+            self.assertIn("8 GB RAM protection", skipped["error"])
+
+            # 2) Sends _SYSTEM_PROMPT + keep_alive='-1' + num_predict=1 and retries without think on HTTP 400
+            seen_payloads: list[dict[str, object]] = []
+
+            def fake_http(_url: str, *, payload=None, **_kwargs):
+                assert isinstance(payload, dict)
+                seen_payloads.append(dict(payload))
+                if len(seen_payloads) == 1:
+                    raise aia.AiAdvisorError("HTTP 400: model does not support think")
+                return {"prompt_eval_count": 370, "load_duration": 1_250_000_000}
+
+            with mock.patch("nas_common.get_incus_vm_state", return_value="STOPPED"):
+                warm = aia.warmup_llm(base=base, http_json_fn=fake_http)
+            self.assertTrue(warm["ok"])
+            self.assertFalse(warm["skipped"])
+            self.assertEqual(warm["model"], "qwen3.5:2b")
+            self.assertEqual(warm["keep_alive"], "-1")
+            self.assertEqual(warm["prompt_eval_count"], 370)
+            self.assertEqual(len(seen_payloads), 2)
+            self.assertFalse(seen_payloads[0]["think"])
+            self.assertNotIn("think", seen_payloads[1])
+            self.assertEqual(seen_payloads[0]["keep_alive"], -1)
+            self.assertIsInstance(seen_payloads[0]["keep_alive"], int)
+            self.assertEqual(seen_payloads[0]["options"]["num_predict"], 1)
+            self.assertEqual(seen_payloads[0]["messages"][0]["content"], aia._SYSTEM_PROMPT)
+
 
 class CockpitAiApiTests(unittest.TestCase):
     def _make_paths(self, tmp: Path) -> api.ApiPaths:
@@ -877,7 +1154,9 @@ class CockpitAiApiTests(unittest.TestCase):
             st = api.cmd_ai_status(paths, argparse.Namespace(limit=50))
             self.assertTrue(st["ok"])
             self.assertEqual(st["config"]["mode"], "off")
-            self.assertEqual(st["config"]["model"], "qwen3:1.7b")
+            self.assertEqual(st["config"]["model"], "qwen3.5:2b")
+            self.assertEqual(st["config"]["keep_alive"], "-1")
+            self.assertTrue(st["config"]["enable_fast_rules"])
 
             with mock.patch.object(api, "require_privileged", return_value=None):
                 payload_in = json.dumps(
@@ -980,6 +1259,26 @@ class CockpitAiApiTests(unittest.TestCase):
                 self.assertEqual(len(saved_txt["client_local_paths"]["entries"]), 1)
                 fetched_txt = api.cmd_ai_client_paths(paths, argparse.Namespace())
                 self.assertIn("MyGame/Saved/PSO", fetched_txt["client_local_paths"]["text"])
+
+                # Warm-up endpoint passes normalized config to warmup_llm
+                with mock.patch.object(
+                    aia,
+                    "warmup_llm",
+                    return_value={
+                        "ok": True,
+                        "model": "qwen3.5:2b",
+                        "keep_alive": "-1",
+                        "elapsed_sec": 1.2,
+                        "message": "Warmed up 'qwen3.5:2b' in 1.2s.",
+                    },
+                ) as warm_mock:
+                    with mock.patch.object(
+                        sys, "stdin", io.StringIO(json.dumps({"model": "qwen3.5:2b", "keep_alive": "-1"}))
+                    ):
+                        warm_res = api.cmd_ai_warmup(paths, argparse.Namespace(config_stdin=True))
+                self.assertTrue(warm_res["ok"])
+                self.assertEqual(warm_res["model"], "qwen3.5:2b")
+                warm_mock.assert_called_once()
 
     def test_pull_ollama_model_and_cockpit_endpoint(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

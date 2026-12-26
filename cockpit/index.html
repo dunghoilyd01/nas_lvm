@@ -2146,16 +2146,14 @@
                     type="text"
                     class="form-control"
                     list="ai-model-datalist"
-                    value="qwen3:1.7b"
-                    placeholder="e.g. qwen3:0.6b, qwen3:1.7b, gemma3:1b, lfm2.5:1.2b"
+                    value="qwen3.5:2b"
+                    placeholder="e.g. qwen3.5:2b, qwen3.5:0.8b, qwen3:1.7b, qwen3:4b"
                   >
                   <datalist id="ai-model-datalist">
-                    <option value="qwen3:0.6b"></option>
+                    <option value="qwen3.5:2b"></option>
+                    <option value="qwen3.5:0.8b"></option>
                     <option value="qwen3:1.7b"></option>
                     <option value="qwen3:4b"></option>
-                    <option value="gemma3:1b"></option>
-                    <option value="granite4:350m-h"></option>
-                    <option value="lfm2.5:1.2b"></option>
                     <option value="phi4-mini"></option>
                     <option value="gemma4:e2b"></option>
                   </datalist>
@@ -2194,8 +2192,8 @@
                   >
                 </div>
                 <div class="form-row">
-                  <label for="ai-keep-alive" class="form-label">Unload Idle After (keep_alive)</label>
-                  <input id="ai-keep-alive" type="text" class="form-control" value="2m" placeholder="2m">
+                  <label for="ai-keep-alive" class="form-label">Unload Idle After (keep_alive, -1 = keep warm)</label>
+                  <input id="ai-keep-alive" type="text" class="form-control" value="-1" placeholder="-1">
                 </div>
               </div>
 
@@ -2226,6 +2224,10 @@
               </div>
 
               <div class="form-row">
+                <label class="check-label">
+                  <input id="ai-enable-fast-rules" type="checkbox" checked>
+                  <span>Stage 1 fast-path rules &amp; Ludusavi exact match (skip LLM for obvious shaders, configs, telemetry, and binaries)</span>
+                </label>
                 <label class="check-label">
                   <input id="ai-disable-thinking" type="checkbox" checked>
                   <span>Disable chain-of-thought (<code>think: false</code>) for fast structured JSON on CPU</span>
@@ -2314,6 +2316,9 @@
                 </button>
                 <button id="btn-ai-test" type="button" class="btn btn-secondary">
                   Test LLM &amp; SearXNG
+                </button>
+                <button id="btn-ai-warmup" type="button" class="btn btn-secondary">
+                  Warm Up Model
                 </button>
               </div>
               <p id="ai-config-msg" class="validation-msg"></p>

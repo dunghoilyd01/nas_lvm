@@ -972,15 +972,16 @@ test("AI Mode tab routing, badge classifiers, decision filtering, and config val
     assert.equal(
         H.validateAiConfigDraft({
             mode: "advisory",
-            model: "qwen3:1.7b",
+            model: "qwen3.5:2b",
             llm_url: "http://127.0.0.1:11434",
-            keep_alive: "2m",
+            keep_alive: "-1",
             min_confidence: 0.85,
             num_ctx: 2048,
             num_thread: 3,
             llm_timeout_sec: 180,
             num_batch: 128,
             num_predict: 256,
+            enable_fast_rules: true,
             searxng_enabled: true,
             searxng_url: "http://127.0.0.1:8080",
             ludusavi_enabled: true,

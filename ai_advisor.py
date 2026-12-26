@@ -7,10 +7,11 @@ mode switch:
 
   - ``off``      : Completely disabled (zero network calls, zero model loads).
   - ``advisory`` : Detects new games, grounds unknown folders with the
-                   Ludusavi Manifest + SearXNG, runs the configured LLM
-                   (starter: ``qwen3:1.7b``, dynamically changeable), and logs
-                   every decision to ``ai_decisions.json`` (Cockpit "AI
-                   Decisions" tab) with ZERO changes to disk/configs.
+                   Ludusavi Manifest + SearXNG, runs Stage 1 deterministic
+                   fast-path rules plus the configured LLM (starter:
+                   ``qwen3.5:2b``, dynamically changeable), and logs every
+                   decision to ``ai_decisions.json`` (Cockpit "AI Decisions"
+                   tab) with ZERO changes to disk/configs.
   - ``on``       : Same pipeline, plus automatically applies high-confidence,
                    policy-verified decisions to ``clone_whitelist.json``,
                    ``win_redirects.json``, and eligible non-executable clone
@@ -19,17 +20,23 @@ mode switch:
 
 Design constraints for a 4-core / 8 GB RAM NAS:
   - Zero external Python dependencies (uses ``urllib.request`` only).
-  - Models unload when idle (``keep_alive="2m"``), cap context (``num_ctx=4096``)
-    and CPU threads (``num_thread=3``), and optionally skip inference while the
-    ``tiny10`` Windows VM is running so 8 GB RAM is never exhausted.
-  - Knowledge grounding caches both ``ludusavi-manifest`` and SearXNG responses
-    on disk under ``<state_dir>/ai_cache/``.
+  - Keeps ``qwen3.5:2b`` warm in RAM (``keep_alive="-1"``) so its system prompt
+    KV cache stays hot across disconnects (~2.1 GB RAM, fitting alongside a
+    2.6 GB ``tiny10`` VM), caps context (``num_ctx=2048``) and CPU threads
+    (``num_thread=3``), and optionally skips inference while ``tiny10`` is
+    running so CPU/RAM stay protected.
+  - Stage 1 deterministic rules + Ludusavi exact install-dir matching resolve
+    obvious shader caches, configs, telemetry/logs, and blocked binaries in
+    < 1 ms without touching SearXNG or Ollama.
+  - Knowledge grounding caches both ``ludusavi-manifest`` (plus an in-memory
+    index cache) and SearXNG responses on disk under ``<state_dir>/ai_cache/``.
 """
 
 from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import fcntl
 import hashlib
@@ -42,6 +49,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any
 from urllib import error as urlerror
@@ -95,13 +103,13 @@ LUDUSAVI_INDEX_FILENAME = "ludusavi_index.json"
 SEARCH_CACHE_FILENAME = "search_cache.json"
 FOLDER_DECISION_CACHE_FILENAME = "folder_decisions.json"
 
-DEFAULT_AI_MODEL = "qwen3:1.7b"
+DEFAULT_AI_MODEL = "qwen3.5:2b"
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
 DEFAULT_SEARXNG_URL = "http://127.0.0.1:8080"
 DEFAULT_LUDUSAVI_URL = (
     "https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/master/data/manifest.yaml"
 )
-DEFAULT_KEEP_ALIVE = "2m"
+DEFAULT_KEEP_ALIVE = "-1"
 DEFAULT_NUM_CTX = 2048
 DEFAULT_NUM_THREAD = 3
 DEFAULT_NUM_BATCH = 128
@@ -117,6 +125,135 @@ MAX_HTTP_JSON_BYTES = 4 * 1024 * 1024
 MAX_MANIFEST_BYTES = 64 * 1024 * 1024
 AI_TRIAGE_LOCK_FILENAME = ".ai_triage.lock"
 _PROMPT_CACHE_VERSION = "v2"
+_VM_STATE_CACHE_TTL_SEC = 15.0
+
+# Stage 1 deterministic fast-path rule tables
+_FAST_SHARED_ASSET_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".pak",
+        ".block",
+        ".pck",
+        ".blk",
+        ".bytes",
+        ".ucas",
+        ".utoc",
+        ".vpk",
+        ".bundle",
+        ".wem",
+        ".bnk",
+        ".awb",
+        ".acb",
+        ".usm",
+        ".bk2",
+    }
+)
+_FAST_SHADER_DIR_NAMES: frozenset[str] = frozenset(
+    {
+        "pso",
+        "pso_cache",
+        "psocache",
+        "shadercache",
+        "shader_cache",
+        "shadercaches",
+        "d3dscache",
+        "gpucache",
+        "pipelinecache",
+        "dxvk-cache",
+        "vkd3d-cache",
+        "nvidiacache",
+        "amdxc",
+    }
+)
+_FAST_SHADER_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".upipelinecache",
+        ".ushaderprecache",
+        ".dxvk-cache",
+        ".vkd3d-cache",
+        ".shadercache",
+        ".pso",
+    }
+)
+_FAST_JUNK_DIR_NAMES: frozenset[str] = frozenset(
+    {
+        "telemetry",
+        "apm",
+        "analytics",
+        "logs",
+        "log",
+        "crashdumps",
+        "crashes",
+        "crashreport",
+        "crashreports",
+        "crashhandler",
+        "webcache",
+        "webcaches",
+        "code cache",
+        "cefcache",
+        "hoyopass",
+        "temp",
+        "tmp",
+        "downloading",
+    }
+)
+_FAST_JUNK_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".log",
+        ".dmp",
+        ".mdmp",
+        ".tmp",
+        ".part",
+    }
+)
+_FAST_JUNK_FILENAME_PREFIXES: tuple[str, ...] = (
+    "telemetry.",
+    "gamelogplugin.",
+    "kibanaservice",
+    "loguploadservice",
+    "crashreport",
+    "apm_",
+)
+_FAST_CONFIG_DIR_NAMES: frozenset[str] = frozenset(
+    {
+        "config",
+        "configs",
+        "usersettings",
+        "savegames",
+        "savedgames",
+    }
+)
+_FAST_CONFIG_PLATFORM_SUBDIRS: frozenset[str] = frozenset(
+    {
+        "windows",
+        "windowsnoeditor",
+        "windowsclient",
+        "win64",
+        "pc",
+    }
+)
+_FAST_CONFIG_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".ini",
+        ".cfg",
+        ".conf",
+        ".json",
+        ".xml",
+        ".yaml",
+        ".yml",
+        ".sav",
+        ".save",
+        ".dat",
+        ".toml",
+        ".txt",
+    }
+)
+_FAST_CONFIG_MAX_BYTES = 50 * 1024 * 1024
+
+# Process-local caches to avoid re-parsing the ~16 MB Ludusavi JSON per folder
+_LUDUSAVI_MEM_LOCK = threading.Lock()
+_LUDUSAVI_INDEX_CACHE: dict[str, tuple[int, int, Mapping[str, Any]]] = {}
+_LUDUSAVI_LOOKUP_CACHE: dict[tuple[str, int, int, str, str], dict[str, Any]] = {}
+_SEARCH_CACHE_THREAD_LOCK = threading.Lock()
 
 _MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$")
 _KEEP_ALIVE_RE = re.compile(r"^(?:-1|0|\d+(?:ms|s|m|h))$")
@@ -387,6 +524,7 @@ def default_config(*, env_file: Path | None = None) -> dict[str, Any]:
         "num_batch": DEFAULT_NUM_BATCH,
         "num_predict": DEFAULT_NUM_PREDICT,
         "disable_thinking": True,
+        "enable_fast_rules": True,
         "llm_timeout_sec": DEFAULT_LLM_TIMEOUT_SEC,
         "skip_when_vm_running": True,
         "min_confidence": DEFAULT_MIN_CONFIDENCE,
@@ -549,6 +687,7 @@ def normalize_config(
         "num_batch": num_batch,
         "num_predict": num_predict,
         "disable_thinking": _coerce_bool(merged.get("disable_thinking"), True),
+        "enable_fast_rules": _coerce_bool(merged.get("enable_fast_rules"), True),
         "llm_timeout_sec": llm_timeout_sec,
         "skip_when_vm_running": _coerce_bool(merged.get("skip_when_vm_running"), True),
         "min_confidence": round(min_confidence, 4),
@@ -871,19 +1010,29 @@ def _http_request_bytes(
     if headers:
         req_headers.update(headers)
     req = urlrequest.Request(url, data=body, headers=req_headers, method=method)
-    with urlrequest.urlopen(req, timeout=timeout) as resp:
-        status = int(getattr(resp, "status", 200))
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            chunk = resp.read(65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
-                raise AiAdvisorError(f"HTTP response from {url} exceeded {max_bytes} bytes.")
-            chunks.append(chunk)
-        return status, b"".join(chunks)
+    try:
+        with urlrequest.urlopen(req, timeout=timeout) as resp:
+            status = int(getattr(resp, "status", 200))
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise AiAdvisorError(f"HTTP response from {url} exceeded {max_bytes} bytes.")
+                chunks.append(chunk)
+            return status, b"".join(chunks)
+    except urlerror.HTTPError as exc:
+        detail = ""
+        try:
+            err_body = exc.read(512).decode("utf-8", errors="replace").strip()
+            if err_body:
+                detail = f": {_sanitize_text(err_body, max_len=240)}"
+        except Exception:
+            pass
+        raise AiAdvisorError(f"HTTP {exc.code} {exc.reason}{detail}") from exc
 
 
 def _http_json(
@@ -1210,7 +1359,9 @@ def sync_ludusavi_manifest(
 
     cdir = cache_dir(root)
     cdir.mkdir(parents=True, exist_ok=True)
-    _atomic_write_json(cdir / LUDUSAVI_INDEX_FILENAME, parsed)
+    idx_path = cdir / LUDUSAVI_INDEX_FILENAME
+    _atomic_write_json(idx_path, parsed)
+    _invalidate_ludusavi_mem_cache(idx_path)
     return {
         "ok": True,
         "synced_at": now,
@@ -1219,6 +1370,56 @@ def sync_ludusavi_manifest(
         "steam_index_count": parsed["steam_index_count"],
         "source_url": url,
     }
+
+
+def _invalidate_ludusavi_mem_cache(idx_path: Path | None = None) -> None:
+    with _LUDUSAVI_MEM_LOCK:
+        if idx_path is None:
+            _LUDUSAVI_INDEX_CACHE.clear()
+            _LUDUSAVI_LOOKUP_CACHE.clear()
+            return
+        key = str(idx_path)
+        _LUDUSAVI_INDEX_CACHE.pop(key, None)
+        for lk in [k for k in _LUDUSAVI_LOOKUP_CACHE if k[0] == key]:
+            _LUDUSAVI_LOOKUP_CACHE.pop(lk, None)
+
+
+def _load_ludusavi_index_cached(
+    idx_path: Path,
+) -> tuple[Mapping[str, Any] | None, tuple[str, int, int] | None]:
+    try:
+        st = idx_path.stat()
+    except OSError:
+        return (None, None)
+    key = str(idx_path)
+    mtime_ns = int(st.st_mtime_ns)
+    size = int(st.st_size)
+    sig = (key, mtime_ns, size)
+    with _LUDUSAVI_MEM_LOCK:
+        cached = _LUDUSAVI_INDEX_CACHE.get(key)
+        if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+            return (cached[2], sig)
+
+    parsed = _read_json(idx_path)
+    if not isinstance(parsed, Mapping):
+        return (None, None)
+
+    with _LUDUSAVI_MEM_LOCK:
+        if len(_LUDUSAVI_INDEX_CACHE) >= 2 and key not in _LUDUSAVI_INDEX_CACHE:
+            _LUDUSAVI_INDEX_CACHE.clear()
+            _LUDUSAVI_LOOKUP_CACHE.clear()
+        else:
+            for lk in [k for k in _LUDUSAVI_LOOKUP_CACHE if k[0] == key]:
+                _LUDUSAVI_LOOKUP_CACHE.pop(lk, None)
+        _LUDUSAVI_INDEX_CACHE[key] = (mtime_ns, size, parsed)
+    return (parsed, sig)
+
+
+def _clone_ludusavi_result(res: Mapping[str, Any]) -> dict[str, Any]:
+    out = dict(res)
+    out["install_dir_paths"] = list(res.get("install_dir_paths") or [])
+    out["client_local_paths"] = list(res.get("client_local_paths") or [])
+    return out
 
 
 def lookup_ludusavi(
@@ -1235,7 +1436,7 @@ def lookup_ludusavi(
         return {"matched": False, "source": "disabled", "install_dir_paths": [], "client_local_paths": []}
 
     idx_path = cache_dir(root) / LUDUSAVI_INDEX_FILENAME
-    index = _read_json(idx_path)
+    index, file_sig = _load_ludusavi_index_cached(idx_path)
     ttl_sec = float(active_cfg.get("ludusavi_cache_ttl_hours") or DEFAULT_CACHE_TTL_HOURS) * 3600.0
     is_stale = (
         not isinstance(index, Mapping)
@@ -1245,19 +1446,26 @@ def lookup_ludusavi(
     if is_stale and auto_sync:
         try:
             sync_ludusavi_manifest(active_cfg, root)
-            index = _read_json(idx_path)
+            index, file_sig = _load_ludusavi_index_cached(idx_path)
         except Exception:
             pass
 
-    if not isinstance(index, Mapping):
+    if not isinstance(index, Mapping) or file_sig is None:
         return {"matched": False, "source": "not_cached", "install_dir_paths": [], "client_local_paths": []}
+
+    clean_appid = str(appid or "").strip()
+    norm = _normalize_game_key(game_name)
+    lookup_key = (file_sig[0], file_sig[1], file_sig[2], clean_appid, norm)
+    with _LUDUSAVI_MEM_LOCK:
+        hit_cached = _LUDUSAVI_LOOKUP_CACHE.get(lookup_key)
+        if hit_cached is not None:
+            return _clone_ludusavi_result(hit_cached)
 
     by_steam = index.get("by_steam") or {}
     by_name = index.get("by_name") or {}
     rec: Mapping[str, Any] | None = None
     match_via = ""
 
-    clean_appid = str(appid or "").strip()
     if clean_appid and clean_appid in by_steam:
         name_key = by_steam[clean_appid]
         if name_key in by_name:
@@ -1265,7 +1473,6 @@ def lookup_ludusavi(
             match_via = f"steam_appid:{clean_appid}"
 
     if rec is None:
-        norm = _normalize_game_key(game_name)
         if norm and norm in by_name:
             rec = by_name[norm]
             match_via = "exact_name"
@@ -1280,16 +1487,27 @@ def lookup_ludusavi(
                     break
 
     if not isinstance(rec, Mapping):
-        return {"matched": False, "source": "ludusavi_miss", "install_dir_paths": [], "client_local_paths": []}
+        result: dict[str, Any] = {
+            "matched": False,
+            "source": "ludusavi_miss",
+            "install_dir_paths": [],
+            "client_local_paths": [],
+        }
+    else:
+        result = {
+            "matched": True,
+            "source": f"ludusavi:{match_via}",
+            "game_name": str(rec.get("name") or game_name),
+            "steam_id": str(rec.get("steam_id") or ""),
+            "install_dir_paths": list(rec.get("install_dir_paths") or []),
+            "client_local_paths": list(rec.get("client_local_paths") or []),
+        }
 
-    return {
-        "matched": True,
-        "source": f"ludusavi:{match_via}",
-        "game_name": str(rec.get("name") or game_name),
-        "steam_id": str(rec.get("steam_id") or ""),
-        "install_dir_paths": list(rec.get("install_dir_paths") or []),
-        "client_local_paths": list(rec.get("client_local_paths") or []),
-    }
+    with _LUDUSAVI_MEM_LOCK:
+        if len(_LUDUSAVI_LOOKUP_CACHE) >= 512:
+            _LUDUSAVI_LOOKUP_CACHE.clear()
+        _LUDUSAVI_LOOKUP_CACHE[lookup_key] = _clone_ludusavi_result(result)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1371,18 +1589,29 @@ def query_searxng(
                 hits.append({"title": title, "url": url_str, "snippet": snippet})
 
     now = _now()
-    entries[cache_key] = {"query": query, "fetched_at": now, "results": hits}
-    # Keep cache bounded to 400 recent queries
-    if len(entries) > 400:
-        oldest_keys = sorted(
-            entries.keys(),
-            key=lambda k: float(entries[k].get("fetched_at") or 0.0),
-        )
-        for old_k in oldest_keys[: len(entries) - 400]:
-            entries.pop(old_k, None)
     try:
-        cache_dir(root).mkdir(parents=True, exist_ok=True)
-        _atomic_write_json(cache_file, {"version": 1, "entries": entries})
+        with _SEARCH_CACHE_THREAD_LOCK:
+            fp = _state_lock_fd(root)
+            try:
+                latest_data = _read_json(cache_file)
+                latest_entries = (
+                    dict(latest_data.get("entries") or {})
+                    if isinstance(latest_data, Mapping)
+                    else {}
+                )
+                latest_entries[cache_key] = {"query": query, "fetched_at": now, "results": hits}
+                # Keep cache bounded to 400 recent queries
+                if len(latest_entries) > 400:
+                    oldest_keys = sorted(
+                        latest_entries.keys(),
+                        key=lambda k: float(latest_entries[k].get("fetched_at") or 0.0),
+                    )
+                    for old_k in oldest_keys[: len(latest_entries) - 400]:
+                        latest_entries.pop(old_k, None)
+                cache_dir(root).mkdir(parents=True, exist_ok=True)
+                _atomic_write_json(cache_file, {"version": 1, "entries": latest_entries})
+            finally:
+                _release_lock(fp)
     except OSError:
         pass
 
@@ -1745,6 +1974,18 @@ def _validate_llm_verdict(raw: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _ollama_keep_alive_value(raw: Any) -> int | str:
+    """
+    Convert normalized ``keep_alive`` config string into the JSON value Ollama's
+    API expects: integer ``-1`` or ``0`` (Ollama rejects string ``"-1"``/``"0"``
+    with ``time: missing unit in duration``), or a Go duration string (``"2m"``).
+    """
+    s = str(raw if raw is not None else DEFAULT_KEEP_ALIVE).strip()
+    if s in ("-1", "0"):
+        return int(s)
+    return s
+
+
 def query_llm_decision(
     system_prompt: str,
     user_prompt: str,
@@ -1767,7 +2008,7 @@ def query_llm_decision(
         body: dict[str, Any] = {
             "model": model,
             "stream": False,
-            "keep_alive": str(cfg.get("keep_alive") or DEFAULT_KEEP_ALIVE),
+            "keep_alive": _ollama_keep_alive_value(cfg.get("keep_alive")),
             "format": DECISION_JSON_SCHEMA,
             "options": {
                 "temperature": 0,
@@ -1783,7 +2024,21 @@ def query_llm_decision(
         }
         if bool(cfg.get("disable_thinking", True)):
             body["think"] = False
-        resp = caller(f"{llm_url}/api/chat", method="POST", payload=body, headers=headers, timeout=timeout)
+        try:
+            resp = caller(f"{llm_url}/api/chat", method="POST", payload=body, headers=headers, timeout=timeout)
+        except AiAdvisorError as exc:
+            if "think" in body and "400" in str(exc) and "think" in str(exc).lower():
+                retry_body = dict(body)
+                retry_body.pop("think", None)
+                resp = caller(
+                    f"{llm_url}/api/chat",
+                    method="POST",
+                    payload=retry_body,
+                    headers=headers,
+                    timeout=timeout,
+                )
+            else:
+                raise
         content = ""
         if isinstance(resp, Mapping):
             msg = resp.get("message")
@@ -1819,6 +2074,148 @@ def query_llm_decision(
             if isinstance(first, Mapping) and isinstance(first.get("message"), Mapping):
                 content = str(first["message"].get("content") or "")
     return _validate_llm_verdict(_extract_json_object(content))
+
+
+def warmup_llm(
+    cfg: Mapping[str, Any] | None = None,
+    base: Path | str | None = None,
+    *,
+    vm_name: str = nc.DEFAULT_VM_NAME,
+    run_as_user: str | None = None,
+    http_json_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Pre-load the configured LLM into RAM and prime its system-prompt KV cache.
+
+    With ``keep_alive="-1"`` on Ollama, this pins the model weights and the
+    evaluated ``_SYSTEM_PROMPT`` KV prefix in memory so the first clone triage
+    runs at warm latency (~30 s) instead of paying cold load + prompt eval (~100 s).
+    """
+    root = state_dir(base)
+    active_cfg = dict(cfg or get_config(root))
+    provider = str(active_cfg.get("provider") or "ollama")
+    model = str(active_cfg.get("model") or DEFAULT_AI_MODEL)
+    keep_alive = str(active_cfg.get("keep_alive") or DEFAULT_KEEP_ALIVE)
+    llm_url = _llm_base_url(active_cfg.get("llm_url"), provider)
+    timeout = float(active_cfg.get("llm_timeout_sec") or DEFAULT_LLM_TIMEOUT_SEC)
+
+    vm_guard = _check_vm_blocks_ai(
+        active_cfg, vm_name, run_as_user or nc.resolve_default_run_as()
+    )
+    if vm_guard:
+        return {
+            "ok": False,
+            "skipped": True,
+            "provider": provider,
+            "model": model,
+            "keep_alive": keep_alive,
+            "elapsed_sec": 0.0,
+            "error": vm_guard,
+            "message": vm_guard,
+        }
+
+    caller = http_json_fn or _http_json
+    headers: dict[str, str] = {}
+    api_key = _resolve_api_key(active_cfg)
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    t0 = time.monotonic()
+    if provider == "ollama":
+        body: dict[str, Any] = {
+            "model": model,
+            "stream": False,
+            "keep_alive": _ollama_keep_alive_value(keep_alive),
+            "options": {
+                "temperature": 0,
+                "num_ctx": int(active_cfg.get("num_ctx") or DEFAULT_NUM_CTX),
+                "num_thread": int(active_cfg.get("num_thread") or DEFAULT_NUM_THREAD),
+                "num_batch": int(active_cfg.get("num_batch") or DEFAULT_NUM_BATCH),
+                "num_predict": 1,
+            },
+            "messages": [
+                {"role": "system", "content": _SYSTEM_PROMPT},
+                {"role": "user", "content": "ping"},
+            ],
+        }
+        if bool(active_cfg.get("disable_thinking", True)):
+            body["think"] = False
+        try:
+            resp = caller(
+                f"{llm_url}/api/chat",
+                method="POST",
+                payload=body,
+                headers=headers,
+                timeout=timeout,
+            )
+        except AiAdvisorError as exc:
+            if "think" in body and "400" in str(exc) and "think" in str(exc).lower():
+                retry_body = dict(body)
+                retry_body.pop("think", None)
+                resp = caller(
+                    f"{llm_url}/api/chat",
+                    method="POST",
+                    payload=retry_body,
+                    headers=headers,
+                    timeout=timeout,
+                )
+            else:
+                raise
+        elapsed_sec = round(time.monotonic() - t0, 2)
+        prompt_eval_count = (
+            int(resp.get("prompt_eval_count") or 0) if isinstance(resp, Mapping) else 0
+        )
+        load_duration_ms = (
+            round(float(resp.get("load_duration") or 0) / 1e6, 1)
+            if isinstance(resp, Mapping)
+            else 0.0
+        )
+        return {
+            "ok": True,
+            "skipped": False,
+            "provider": provider,
+            "model": model,
+            "keep_alive": keep_alive,
+            "elapsed_sec": elapsed_sec,
+            "prompt_eval_count": prompt_eval_count,
+            "load_duration_ms": load_duration_ms,
+            "error": None,
+            "message": (
+                f"Warmed up '{model}' in {elapsed_sec:.1f}s "
+                f"(keep_alive={keep_alive}, system prompt KV cached: {prompt_eval_count} tok)."
+            ),
+        }
+
+    # OpenAI-compatible warm-up ping
+    body = {
+        "model": model,
+        "temperature": 0,
+        "max_tokens": 1,
+        "messages": [
+            {"role": "system", "content": _SYSTEM_PROMPT},
+            {"role": "user", "content": "ping"},
+        ],
+    }
+    caller(
+        f"{llm_url}/v1/chat/completions",
+        method="POST",
+        payload=body,
+        headers=headers,
+        timeout=timeout,
+    )
+    elapsed_sec = round(time.monotonic() - t0, 2)
+    return {
+        "ok": True,
+        "skipped": False,
+        "provider": provider,
+        "model": model,
+        "keep_alive": "",
+        "elapsed_sec": elapsed_sec,
+        "prompt_eval_count": 0,
+        "load_duration_ms": 0.0,
+        "error": None,
+        "message": f"Warmed up '{model}' ({provider}) in {elapsed_sec:.1f}s.",
+    }
 
 
 def test_connections(
@@ -2032,7 +2429,13 @@ def _store_folder_decision_cache(
         _release_lock(fp)
 
 
-def _check_vm_blocks_ai(cfg: Mapping[str, Any], vm_name: str, run_as_user: str) -> str | None:
+def _check_vm_blocks_ai(
+    cfg: Mapping[str, Any],
+    vm_name: str,
+    run_as_user: str,
+    *,
+    vm_state_cache: dict[str, Any] | None = None,
+) -> str | None:
     if not cfg.get("skip_when_vm_running", True):
         return None
     if cfg.get("provider") != "ollama":
@@ -2042,12 +2445,200 @@ def _check_vm_blocks_ai(cfg: Mapping[str, Any], vm_name: str, run_as_user: str) 
     host = (parsed.hostname or "").lower()
     if host not in ("127.0.0.1", "localhost", "::1"):
         return None
-    try:
-        vm_state = nc.get_incus_vm_state(vm_name, run_as_user)
-    except Exception:
-        return None
+
+    cache_key = (vm_name, run_as_user)
+    now = time.monotonic()
+    vm_state: str | None = None
+    if (
+        isinstance(vm_state_cache, dict)
+        and vm_state_cache.get("key") == cache_key
+        and (now - float(vm_state_cache.get("checked_at") or 0.0)) <= _VM_STATE_CACHE_TTL_SEC
+    ):
+        vm_state = str(vm_state_cache.get("state") or "")
+    else:
+        try:
+            vm_state = nc.get_incus_vm_state(vm_name, run_as_user)
+        except Exception:
+            return None
+        if isinstance(vm_state_cache, dict):
+            vm_state_cache["key"] = cache_key
+            vm_state_cache["state"] = vm_state
+            vm_state_cache["checked_at"] = now
+
     if not nc.is_vm_quiescent_state(vm_state):
         return f"Skipped local LLM inference while VM '{vm_name}' is '{vm_state}' (8 GB RAM protection)."
+    return None
+
+
+def _extract_game_rel_subpath(target_path: str) -> str:
+    """Return the folder path relative to the game's install root, or '' if at root."""
+    parts = [p for p in PurePosixPath(str(target_path or "").replace("\\", "/")).parts if p not in ("", ".")]
+    if not parts:
+        return ""
+    folded = [p.casefold() for p in parts]
+    if folded[0] == "steamlibrary":
+        if len(parts) >= 5 and folded[1] == "steamapps" and folded[2] == "common":
+            return "/".join(parts[4:])
+        return "/".join(parts[2:]) if len(parts) > 2 else ""
+    if folded[0] == "hoyo":
+        return "/".join(parts[2:]) if len(parts) > 2 else ""
+    return "/".join(parts[1:]) if len(parts) > 1 else ""
+
+
+def _classify_folder_fast_rules(
+    *,
+    target_path: str,
+    extensions: Sequence[str],
+    sample_files: Sequence[str],
+    total_bytes: int,
+    has_blocked_binaries: bool,
+    ludusavi: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, Any], str] | None:
+    """
+    Stage 1 deterministic fast-path classifier (< 1 ms, zero network/LLM calls).
+
+    Handles high-certainty security guards, shader caches, exact Ludusavi
+    PCGamingWiki install-dir config/save matches, ephemeral telemetry/logs/auth
+    junk, and standard in-folder config directories. Ambiguous folders and
+    shared game assets always return ``None`` so Stage 2 (SearXNG + LLM) decides.
+    """
+    import merge_clone_changes as mcc
+
+    norm_exts = {str(e or "").strip().lower() for e in extensions if str(e or "").strip()}
+    sample_names = [
+        PurePosixPath(str(f).replace("\\", "/")).name.casefold()
+        for f in sample_files
+        if str(f or "").strip() and not str(f).startswith("(")
+    ]
+    for fn in sample_names:
+        ext = Path(fn).suffix.lower()
+        if ext:
+            norm_exts.add(ext)
+
+    # Rule 1: Hard deterministic executable / binary security guard (highest priority)
+    if has_blocked_binaries or any(e in mcc.BLOCKED_EXTENSIONS for e in norm_exts):
+        return (
+            {
+                "category": "suspicious_review",
+                "action": "manual_review",
+                "confidence": 1.0,
+                "redirect_kind": "none",
+                "reason": "Deterministic security guard: folder contains blocked executable or binary files.",
+            },
+            "deterministic_rule:blocked_binary",
+        )
+
+    rel_sub = _extract_game_rel_subpath(target_path)
+    rel_sub_parts = [p.casefold() for p in rel_sub.split("/") if p]
+    rel_sub_fold = "/".join(rel_sub_parts)
+    leaf = rel_sub_parts[-1] if rel_sub_parts else PurePosixPath(target_path).name.casefold()
+
+    # Rule 2: GPU-specific shader / pipeline caches
+    if any(seg in _FAST_SHADER_DIR_NAMES for seg in rel_sub_parts) or any(
+        e in _FAST_SHADER_EXTENSIONS for e in norm_exts
+    ):
+        return (
+            {
+                "category": "shader_cache",
+                "action": "add_win_redirect",
+                "confidence": 0.96,
+                "redirect_kind": "shader_cache",
+                "reason": "Deterministic rule: GPU-specific shader or pipeline cache folder/files.",
+            },
+            "deterministic_rule:shader_cache",
+        )
+
+    has_shared_asset_ext = any(e in _FAST_SHARED_ASSET_EXTENSIONS for e in norm_exts)
+
+    # Rule 3: Exact Ludusavi PCGamingWiki install-dir config/save match
+    if (
+        not has_shared_asset_ext
+        and isinstance(ludusavi, Mapping)
+        and ludusavi.get("matched")
+        and rel_sub_fold
+    ):
+        for lp in ludusavi.get("install_dir_paths") or []:
+            if not isinstance(lp, Mapping):
+                continue
+            lp_tags = {str(t).strip().lower() for t in (lp.get("tags") or []) if str(t).strip()}
+            matched_tags = lp_tags & {"config", "save"}
+            if not matched_tags:
+                continue
+            lp_raw = str(lp.get("path") or "").replace("\\", "/").strip("/")
+            lp_parts = [p.casefold() for p in lp_raw.split("/") if p and "*" not in p and "?" not in p]
+            if not lp_parts:
+                continue
+            clean_lp = "/".join(lp_parts)
+            parent_lp = ""
+            if len(lp_parts) >= 2 and "." in lp_parts[-1]:
+                parent_lp = "/".join(lp_parts[:-1])
+            if (
+                rel_sub_fold == clean_lp
+                or rel_sub_fold.startswith(clean_lp + "/")
+                or (parent_lp and rel_sub_fold == parent_lp)
+            ):
+                tag_label = "/".join(sorted(matched_tags))
+                return (
+                    {
+                        "category": "user_config",
+                        "action": "add_win_redirect",
+                        "confidence": 0.97,
+                        "redirect_kind": "config",
+                        "reason": f"Matched Ludusavi PCGamingWiki install-dir {tag_label} path '{lp_raw}'.",
+                    },
+                    "deterministic_rule:ludusavi_config",
+                )
+
+    # Rule 4: Ephemeral junk (logs, telemetry/APM DBs, crash dumps, webcaches, per-user auth)
+    if not has_shared_asset_ext:
+        matched_junk_dir = next((seg for seg in rel_sub_parts if seg in _FAST_JUNK_DIR_NAMES), "")
+        matched_junk_exts = bool(norm_exts) and norm_exts.issubset(_FAST_JUNK_EXTENSIONS)
+        matched_junk_files = bool(sample_names) and all(
+            any(fn.startswith(pfx) for pfx in _FAST_JUNK_FILENAME_PREFIXES)
+            for fn in sample_names
+        )
+        if matched_junk_dir or matched_junk_exts or matched_junk_files:
+            if matched_junk_dir:
+                detail = f"folder '{matched_junk_dir}'"
+            elif matched_junk_exts:
+                detail = f"extensions {', '.join(sorted(norm_exts)[:4])}"
+            else:
+                detail = "telemetry/log database files"
+            return (
+                {
+                    "category": "ephemeral_junk",
+                    "action": "ignore",
+                    "confidence": 0.95,
+                    "redirect_kind": "none",
+                    "reason": f"Deterministic rule: ephemeral telemetry/log/cache data ({detail}).",
+                },
+                "deterministic_rule:ephemeral_junk",
+            )
+
+    # Rule 5: Standard in-folder user config/save directories (small, config-like extensions only)
+    is_config_dir = leaf in _FAST_CONFIG_DIR_NAMES or (
+        len(rel_sub_parts) >= 2
+        and rel_sub_parts[-2] in _FAST_CONFIG_DIR_NAMES
+        and leaf in _FAST_CONFIG_PLATFORM_SUBDIRS
+    )
+    if (
+        not has_shared_asset_ext
+        and is_config_dir
+        and bool(norm_exts)
+        and norm_exts.issubset(_FAST_CONFIG_EXTENSIONS)
+        and int(total_bytes or 0) < _FAST_CONFIG_MAX_BYTES
+    ):
+        return (
+            {
+                "category": "user_config",
+                "action": "add_win_redirect",
+                "confidence": 0.92,
+                "redirect_kind": "config",
+                "reason": f"Deterministic rule: per-PC in-folder config/save directory ('{leaf}').",
+            },
+            "deterministic_rule:user_config",
+        )
+
     return None
 
 
@@ -2063,17 +2654,21 @@ def classify_folder_with_ai(
     sample_files: Sequence[str] = (),
     has_blocked_binaries: bool = False,
     force_refresh: bool = False,
+    use_fast_rules: bool = True,
     cfg: Mapping[str, Any] | None = None,
     base: Path | str | None = None,
     vm_name: str = nc.DEFAULT_VM_NAME,
     run_as_user: str | None = None,
+    vm_state_cache: dict[str, Any] | None = None,
+    prefetched_searches: Mapping[str, Mapping[str, Any]] | None = None,
     llm_fn: Callable[..., dict[str, Any]] | None = None,
     searxng_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """
-    Ground one folder with Ludusavi Manifest + SearXNG, then invoke the dynamic LLM.
+    Classify one folder via Stage 1 deterministic fast-path rules (rules +
+    Ludusavi exact match), then Stage 2 disk cache / SearXNG + dynamic LLM.
 
-    Successful verdicts are cached in ``<state_dir>/ai_cache/folder_decisions.json``
+    Successful LLM verdicts are cached in ``<state_dir>/ai_cache/folder_decisions.json``
     keyed by provider, model, folder path, and observed file extensions so repeated
     clone disconnects skip redundant LLM inference. Error verdicts are never cached.
 
@@ -2082,6 +2677,41 @@ def classify_folder_with_ai(
     """
     root = state_dir(base)
     active_cfg = dict(cfg or get_config(root))
+
+    # Stage 1: Deterministic fast-path (< 1 ms, skips SearXNG, VM guard, and Ollama)
+    ludu: dict[str, Any] | None = None
+    if use_fast_rules and active_cfg.get("enable_fast_rules", True):
+        ludu = lookup_ludusavi(game_name, appid=appid, cfg=active_cfg, base=root, auto_sync=False)
+        fast = _classify_folder_fast_rules(
+            target_path=target_path,
+            extensions=extensions,
+            sample_files=sample_files,
+            total_bytes=total_bytes,
+            has_blocked_binaries=has_blocked_binaries,
+            ludusavi=ludu,
+        )
+        if fast is not None:
+            verdict, rule_source = fast
+            return {
+                "verdict": verdict,
+                "grounding": {
+                    "decision_source": rule_source,
+                    "fast_rule": True,
+                    "ludusavi_matched": bool(ludu.get("matched")),
+                    "ludusavi_source": str(ludu.get("source") or ""),
+                    "ludusavi_install_paths": [
+                        p.get("path") for p in (ludu.get("install_dir_paths") or [])[:8]
+                    ],
+                    "searxng_ok": False,
+                    "searxng_cached": False,
+                    "searxng_query": "",
+                    "searxng_error": None,
+                    "searxng_hits": [],
+                    "llm_cached": False,
+                },
+                "error": None,
+            }
+
     ttl_sec = float(active_cfg.get("search_cache_ttl_hours") or DEFAULT_CACHE_TTL_HOURS) * 3600.0
     cache_key = _folder_cache_key(
         provider=str(active_cfg.get("provider") or "ollama"),
@@ -2096,14 +2726,20 @@ def classify_folder_with_ai(
         if cached is not None:
             return cached
 
-    ludu = lookup_ludusavi(game_name, appid=appid, cfg=active_cfg, base=root, auto_sync=False)
+    if ludu is None:
+        ludu = lookup_ludusavi(game_name, appid=appid, cfg=active_cfg, base=root, auto_sync=False)
     folder_leaf = PurePosixPath(target_path).name
     search_query = build_game_search_query(game_name, folder_hint=folder_leaf)
-    search_caller = searxng_fn or query_searxng
-    search_res = search_caller(search_query, active_cfg, root)
+    if isinstance(prefetched_searches, Mapping) and search_query in prefetched_searches:
+        search_res = dict(prefetched_searches[search_query])
+    else:
+        search_caller = searxng_fn or query_searxng
+        search_res = search_caller(search_query, active_cfg, root)
     hits = list(search_res.get("results") or [])
 
     grounding = {
+        "decision_source": "llm",
+        "fast_rule": False,
         "ludusavi_matched": bool(ludu.get("matched")),
         "ludusavi_source": str(ludu.get("source") or ""),
         "ludusavi_install_paths": [p.get("path") for p in (ludu.get("install_dir_paths") or [])[:8]],
@@ -2115,7 +2751,12 @@ def classify_folder_with_ai(
         "llm_cached": False,
     }
 
-    vm_guard = _check_vm_blocks_ai(active_cfg, vm_name, run_as_user or nc.resolve_default_run_as())
+    vm_guard = _check_vm_blocks_ai(
+        active_cfg,
+        vm_name,
+        run_as_user or nc.resolve_default_run_as(),
+        vm_state_cache=vm_state_cache,
+    )
     if vm_guard:
         return {
             "verdict": {
@@ -2417,7 +3058,11 @@ def reevaluate_decision_by_id(
                 item["confidence"] = round(outcome["confidence"], 4)
                 item["redirect_kind"] = outcome["redirect_kind"]
                 item["reason"] = _sanitize_text(outcome["reason"], max_len=600)
-                item["model"] = str(cfg.get("model") or DEFAULT_AI_MODEL)
+                item["model"] = (
+                    "fast-rule"
+                    if outcome["grounding"].get("fast_rule")
+                    else str(cfg.get("model") or DEFAULT_AI_MODEL)
+                )
                 item["provider"] = str(cfg.get("provider") or "ollama")
                 item["grounding"] = outcome["grounding"]
                 item["status"] = outcome["status"]
@@ -2692,6 +3337,7 @@ def detect_new_games_on_mount(
         return {"mode": mode, "new_games": [], "decisions": []}
 
     decisions_out: list[dict[str, Any]] = []
+    vm_state_cache: dict[str, Any] = {}
     for scope_id in new_scopes:
         ginfo = known[scope_id]
         gname = str(ginfo.get("name") or scope_id)
@@ -2778,6 +3424,7 @@ def detect_new_games_on_mount(
                 base=root,
                 vm_name=vm_name,
                 run_as_user=run_as_user,
+                vm_state_cache=vm_state_cache,
                 llm_fn=llm_fn,
                 searxng_fn=searxng_fn,
             )
@@ -2880,7 +3527,9 @@ def _compute_decision_outcome(
         status = "error"
         applied = False
         applied_summary = f"AI unavailable: {err}"
-    elif has_blocked_binaries and action in ("merge_and_whitelist", "merge_once"):
+    elif (has_blocked_binaries and action in ("merge_and_whitelist", "merge_once")) or (
+        str(grounding.get("decision_source") or "") == "deterministic_rule:blocked_binary"
+    ):
         status = "blocked_by_policy"
         applied = False
         applied_summary = "Blocked by deterministic security policy: folder contains executable/blocked binaries."
@@ -3001,7 +3650,11 @@ def _finalize_and_log_decision(
             "confidence": round(confidence, 4),
             "redirect_kind": outcome["redirect_kind"],
             "reason": outcome["reason"],
-            "model": str(cfg.get("model") or DEFAULT_AI_MODEL),
+            "model": (
+                "fast-rule"
+                if outcome["grounding"].get("fast_rule")
+                else str(cfg.get("model") or DEFAULT_AI_MODEL)
+            ),
             "provider": str(cfg.get("provider") or "ollama"),
             "grounding": outcome["grounding"],
             "status": status,
@@ -3118,8 +3771,69 @@ def evaluate_clone_changes(
     redirects_added: list[str] = []
     whitelisted_added: list[str] = []
 
+    # Pre-resolve game metadata and concurrently pre-fetch SearXNG only for
+    # folders that miss both Stage 1 fast rules and the folder decision cache.
+    resolved_items: list[tuple[dict[str, Any], str, str, list[str]]] = []
+    queries_to_prefetch: list[str] = []
+    seen_prefetch_queries: set[str] = set()
+    ttl_sec = float(cfg.get("search_cache_ttl_hours") or DEFAULT_CACHE_TTL_HOURS) * 3600.0
+    fast_rules_on = bool(cfg.get("enable_fast_rules", True))
+
     for grp in ordered_groups:
         gname, appid = _game_name_from_scope(grp["game_scope"], known_games)
+        sorted_exts = sorted(grp["extensions"])
+        resolved_items.append((grp, gname, appid, sorted_exts))
+        if not cfg.get("searxng_enabled", True):
+            continue
+        if fast_rules_on:
+            ludu = lookup_ludusavi(gname, appid=appid, cfg=cfg, base=root, auto_sync=False)
+            if (
+                _classify_folder_fast_rules(
+                    target_path=grp["target_path"],
+                    extensions=sorted_exts,
+                    sample_files=grp["sample_files"],
+                    total_bytes=grp["total_bytes"],
+                    has_blocked_binaries=grp["has_blocked_binaries"],
+                    ludusavi=ludu,
+                )
+                is not None
+            ):
+                continue
+        if not force_refresh:
+            ckey = _folder_cache_key(
+                provider=str(cfg.get("provider") or "ollama"),
+                model=str(cfg.get("model") or DEFAULT_AI_MODEL),
+                game_scope=grp["game_scope"],
+                target_path=grp["target_path"],
+                extensions=sorted_exts,
+                has_blocked_binaries=grp["has_blocked_binaries"],
+            )
+            if _lookup_folder_decision_cache(ckey, ttl_sec, root) is not None:
+                continue
+        q = build_game_search_query(gname, folder_hint=PurePosixPath(grp["target_path"]).name)
+        if q not in seen_prefetch_queries:
+            seen_prefetch_queries.add(q)
+            queries_to_prefetch.append(q)
+
+    prefetched_searches: dict[str, dict[str, Any]] = {}
+    if len(queries_to_prefetch) >= 2:
+        search_caller = searxng_fn or query_searxng
+
+        def _fetch_one(query_str: str) -> tuple[str, dict[str, Any]]:
+            try:
+                return (query_str, dict(search_caller(query_str, cfg, root)))
+            except Exception as exc:
+                return (
+                    query_str,
+                    {"ok": False, "cached": False, "query": query_str, "results": [], "error": str(exc)},
+                )
+
+        with ThreadPoolExecutor(max_workers=min(4, len(queries_to_prefetch))) as pool:
+            for q_str, q_res in pool.map(_fetch_one, queries_to_prefetch):
+                prefetched_searches[q_str] = q_res
+
+    vm_state_cache: dict[str, Any] = {}
+    for grp, gname, appid, sorted_exts in resolved_items:
         classification = classify_folder_with_ai(
             game_name=gname,
             game_scope=grp["game_scope"],
@@ -3127,7 +3841,7 @@ def evaluate_clone_changes(
             appid=appid,
             file_count=len(grp["records"]),
             total_bytes=grp["total_bytes"],
-            extensions=sorted(grp["extensions"]),
+            extensions=sorted_exts,
             sample_files=grp["sample_files"],
             has_blocked_binaries=grp["has_blocked_binaries"],
             force_refresh=force_refresh,
@@ -3135,6 +3849,8 @@ def evaluate_clone_changes(
             base=root,
             vm_name=vm_name,
             run_as_user=run_as_user,
+            vm_state_cache=vm_state_cache,
+            prefetched_searches=prefetched_searches,
             llm_fn=llm_fn,
             searxng_fn=searxng_fn,
         )
@@ -3150,7 +3866,7 @@ def evaluate_clone_changes(
             file_count=len(grp["records"]),
             total_bytes=grp["total_bytes"],
             sample_files=grp["sample_files"],
-            extensions=sorted(grp["extensions"]),
+            extensions=sorted_exts,
             classification=classification,
             base=root,
             logger=logger,
@@ -3425,6 +4141,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_pull = sub.add_parser("pull-model", help="Pull/download an Ollama model using 'ollama pull'.")
     p_pull.add_argument("--model", required=True)
     sub.add_parser("test", help="Test LLM, SearXNG, and Ludusavi connectivity.")
+    sub.add_parser("warmup", help="Pre-load the configured LLM into RAM and prime its system-prompt KV cache.")
 
     p_dec = sub.add_parser("decisions", help="List logged AI decisions.")
     p_dec.add_argument("--limit", type=int, default=50)
@@ -3480,6 +4197,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "test":
             print(json.dumps(test_connections(base=base), indent=2))
             return 0
+        if args.command == "warmup":
+            res = warmup_llm(base=base)
+            print(json.dumps(res, indent=2))
+            return 0 if res.get("ok") else 1
         if args.command == "decisions":
             print(json.dumps({"ok": True, "decisions": get_decisions(base, status=args.status, limit=args.limit)}, indent=2))
             return 0

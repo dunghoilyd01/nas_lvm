@@ -168,6 +168,7 @@
         aiReevaluatingIds: new Set(),
         aiBulkReevaluating: false,
         aiBulkReevalProgress: "",
+        aiWarmingUp: false,
         aiPullProc: null,
         aiPulling: false,
         aiPullBuffer: "",
@@ -204,11 +205,11 @@
             "ai-pull-status", "ai-llm-url",
             "ai-min-confidence", "ai-keep-alive", "ai-num-thread", "ai-num-ctx",
             "ai-llm-timeout", "ai-num-batch", "ai-num-predict",
-            "ai-disable-thinking", "ai-skip-vm",
+            "ai-enable-fast-rules", "ai-disable-thinking", "ai-skip-vm",
             "ai-ludusavi-enabled", "ai-ludusavi-url", "btn-ai-sync-ludusavi", "ai-ludusavi-status",
             "ai-searxng-enabled", "ai-searxng-url", "ai-searxng-max", "ai-search-ttl",
             "ai-enable-new-games", "ai-enable-redirects", "ai-enable-merge",
-            "btn-ai-save-config", "btn-ai-test", "ai-config-msg", "ai-test-results",
+            "btn-ai-save-config", "btn-ai-test", "btn-ai-warmup", "ai-config-msg", "ai-test-results",
             "btn-ai-analyze-new", "btn-ai-analyze-all", "ai-triage-clone-select", "btn-ai-triage-clone",
             "ai-known-games-summary", "ai-known-games-tbody",
             "btn-ai-reevaluate-errors", "btn-ai-reload", "btn-ai-clear-log", "ai-stats-pills",
@@ -1042,7 +1043,7 @@
             dom["hdr-ai-badge"].className = `pill pill-${aiPill.variant} hdr-ai-pill-btn`;
             dom["hdr-ai-text"].textContent = aiMode === "off"
                 ? aiPill.text
-                : `${aiPill.text} (${aiSummary.model || "qwen3:1.7b"})`;
+                : `${aiPill.text} (${aiSummary.model || "qwen3.5:2b"})`;
         }
         if (dom["tab-ai-badge"]) {
             const decStats = aiSummary.decisions || {};
@@ -11893,12 +11894,12 @@
         state.aiFormPopulatedStamp = stamp;
         updateAiModeSwitchVisual(cfg.mode || "off");
         dom["ai-provider"].value = cfg.provider || "ollama";
-        dom["ai-model"].value = cfg.model || "qwen3:1.7b";
+        dom["ai-model"].value = cfg.model || "qwen3.5:2b";
         syncAiModelSelectValue();
         syncAiModelPullButtonState();
         dom["ai-llm-url"].value = cfg.llm_url || "http://127.0.0.1:11434";
         dom["ai-min-confidence"].value = String(cfg.min_confidence ?? 0.85);
-        dom["ai-keep-alive"].value = cfg.keep_alive || "2m";
+        dom["ai-keep-alive"].value = cfg.keep_alive || "-1";
         dom["ai-num-thread"].value = String(cfg.num_thread ?? 3);
         dom["ai-num-ctx"].value = String(cfg.num_ctx ?? 2048);
         if (dom["ai-llm-timeout"]) {
@@ -11909,6 +11910,9 @@
         }
         if (dom["ai-num-predict"]) {
             dom["ai-num-predict"].value = String(cfg.num_predict ?? 256);
+        }
+        if (dom["ai-enable-fast-rules"]) {
+            dom["ai-enable-fast-rules"].checked = cfg.enable_fast_rules !== false;
         }
         dom["ai-disable-thinking"].checked = cfg.disable_thinking !== false;
         dom["ai-skip-vm"].checked = cfg.skip_when_vm_running !== false;
@@ -11930,12 +11934,15 @@
             model: dom["ai-model"].value.trim(),
             llm_url: dom["ai-llm-url"].value.trim(),
             min_confidence: Number(dom["ai-min-confidence"].value),
-            keep_alive: dom["ai-keep-alive"].value.trim() || "2m",
+            keep_alive: dom["ai-keep-alive"].value.trim() || "-1",
             num_thread: Number.parseInt(dom["ai-num-thread"].value, 10),
             num_ctx: Number.parseInt(dom["ai-num-ctx"].value, 10),
             llm_timeout_sec: dom["ai-llm-timeout"] ? Number(dom["ai-llm-timeout"].value) : 180,
             num_batch: dom["ai-num-batch"] ? Number.parseInt(dom["ai-num-batch"].value, 10) : 128,
             num_predict: dom["ai-num-predict"] ? Number.parseInt(dom["ai-num-predict"].value, 10) : 256,
+            enable_fast_rules: dom["ai-enable-fast-rules"]
+                ? Boolean(dom["ai-enable-fast-rules"].checked)
+                : true,
             disable_thinking: Boolean(dom["ai-disable-thinking"].checked),
             skip_when_vm_running: Boolean(dom["ai-skip-vm"].checked),
             ludusavi_enabled: Boolean(dom["ai-ludusavi-enabled"].checked),
@@ -11956,12 +11963,10 @@
             return;
         }
         const defaults = [
-            "qwen3:0.6b",
+            "qwen3.5:2b",
+            "qwen3.5:0.8b",
             "qwen3:1.7b",
             "qwen3:4b",
-            "gemma3:1b",
-            "granite4:350m-h",
-            "lfm2.5:1.2b",
             "phi4-mini",
             "gemma4:e2b",
         ];
@@ -12286,6 +12291,9 @@
             const g = item.grounding || {};
             const gRow = document.createElement("div");
             gRow.className = "ai-grounding-list";
+            if (g.fast_rule || String(g.decision_source || "").startsWith("deterministic_rule:")) {
+                gRow.appendChild(createPill("Fast Rule", "ok"));
+            }
             if (g.ludusavi_matched) {
                 gRow.appendChild(createPill("Ludusavi Hit", "ok"));
             }
@@ -12395,12 +12403,12 @@
 
         for (const id of [
             "btn-ai-mode-off", "btn-ai-mode-advisory", "btn-ai-mode-on",
-            "btn-ai-save-config", "btn-ai-sync-ludusavi",
+            "btn-ai-save-config", "btn-ai-warmup", "btn-ai-sync-ludusavi",
             "btn-ai-analyze-new", "btn-ai-analyze-all", "btn-ai-triage-clone",
             "btn-ai-clear-log", "btn-ai-client-paths-save",
         ]) {
             if (dom[id]) {
-                dom[id].disabled = !canEdit;
+                dom[id].disabled = !canEdit || (id === "btn-ai-warmup" && Boolean(state.aiWarmingUp));
             }
         }
         syncAiModelPullButtonState();
@@ -12867,6 +12875,54 @@
         }
     }
 
+    async function runAiWarmup() {
+        if (state.aiWarmingUp) {
+            return;
+        }
+        if (!hasAdminAccess()) {
+            showToast("Enable Administrative Access in Cockpit to warm up the AI model.", "warn");
+            return;
+        }
+        const btn = dom["btn-ai-warmup"];
+        const box = dom["ai-test-results"];
+        state.aiWarmingUp = true;
+        if (btn) {
+            btn.disabled = true;
+            btn.textContent = "Warming up...";
+        }
+        try {
+            const draft = collectAiConfigDraft();
+            const res = await runApi(["ai-warmup", "--config-stdin"], {
+                requireAdmin: true,
+                stdinText: JSON.stringify(draft),
+            });
+            const ok = Boolean(res && res.ok);
+            const detail =
+                (res && (res.message || res.error)) ||
+                (ok ? "Model warmed up." : "Warm-up did not complete.");
+            if (box) {
+                box.hidden = false;
+                box.textContent = "";
+                const row = document.createElement("div");
+                row.appendChild(createPill(ok ? "WARM" : (res && res.skipped ? "SKIP" : "FAIL"), ok ? "ok" : (res && res.skipped ? "warn" : "danger")));
+                const txt = document.createElement("span");
+                txt.textContent = ` ${detail}`;
+                row.appendChild(txt);
+                box.appendChild(row);
+            }
+            showToast(detail, ok ? "ok" : (res && res.skipped ? "warn" : "error"));
+        } catch (err) {
+            const msg = H.formatCockpitError(err);
+            showToast(`Model warm-up failed: ${msg}`, "error");
+        } finally {
+            state.aiWarmingUp = false;
+            if (btn) {
+                btn.textContent = "Warm Up Model";
+                btn.disabled = !hasAdminAccess();
+            }
+        }
+    }
+
     async function syncAiLudusavi() {
         const btn = dom["btn-ai-sync-ludusavi"];
         if (btn) {
@@ -13113,6 +13169,9 @@
             dom["btn-ai-cancel-pull"].addEventListener("click", cancelAiModelPull);
         }
         dom["btn-ai-test"].addEventListener("click", testAiConnections);
+        if (dom["btn-ai-warmup"]) {
+            dom["btn-ai-warmup"].addEventListener("click", runAiWarmup);
+        }
         dom["btn-ai-sync-ludusavi"].addEventListener("click", syncAiLudusavi);
         dom["btn-ai-analyze-new"].addEventListener("click", () => runAiAnalyzeGames(false));
         dom["btn-ai-analyze-all"].addEventListener("click", () => runAiAnalyzeGames(true));

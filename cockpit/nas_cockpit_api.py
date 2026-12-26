@@ -2505,6 +2505,27 @@ def cmd_ai_test(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
     return aia.test_connections(cfg, paths.clone_state_dir)
 
 
+def cmd_ai_warmup(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    require_privileged("warm up the AI model in RAM")
+    cfg = aia.get_config(paths.clone_state_dir, env_file=paths.env_file)
+    if getattr(args, "config_stdin", False):
+        overrides = _read_json_object_stdin("AI config")
+        try:
+            cfg = aia.normalize_config({**cfg, **overrides}, base_defaults=cfg)
+        except aia.AiAdvisorError as exc:
+            raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+    try:
+        res = aia.warmup_llm(
+            cfg,
+            paths.clone_state_dir,
+            vm_name=paths.vm_name,
+            run_as_user=paths.run_as_user,
+        )
+    except aia.AiAdvisorError as exc:
+        raise ApiError("AI_WARMUP_FAILED", str(exc)) from exc
+    return res
+
+
 def cmd_ai_sync_ludusavi(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
     require_privileged("sync the Ludusavi PCGamingWiki manifest")
     cfg = aia.get_config(paths.clone_state_dir, env_file=paths.env_file)
@@ -8353,6 +8374,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_ai_test = subparsers.add_parser("ai-test", help="Test LLM, SearXNG, and Ludusavi connectivity")
     p_ai_test.add_argument("--config-stdin", action="store_true")
 
+    p_ai_warmup = subparsers.add_parser(
+        "ai-warmup",
+        help="Pre-load the configured LLM into RAM and prime its system-prompt KV cache",
+    )
+    p_ai_warmup.add_argument("--config-stdin", action="store_true")
+
     p_ai_ludu = subparsers.add_parser("ai-sync-ludusavi", help="Download and index the Ludusavi PCGamingWiki manifest")
     p_ai_ludu.add_argument("--url", default=None)
 
@@ -8531,6 +8558,8 @@ def dispatch(args: argparse.Namespace, paths: ApiPaths) -> dict[str, Any]:
         return cmd_ai_pull_model(paths, args)
     if cmd == "ai-test":
         return cmd_ai_test(paths, args)
+    if cmd == "ai-warmup":
+        return cmd_ai_warmup(paths, args)
     if cmd == "ai-sync-ludusavi":
         return cmd_ai_sync_ludusavi(paths, args)
     if cmd == "ai-triage-scan":
