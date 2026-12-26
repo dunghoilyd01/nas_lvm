@@ -58,7 +58,10 @@ class AiConfigAndGroundingTests(unittest.TestCase):
             self.assertEqual(cfg["model"], "qwen3:1.7b")
             self.assertEqual(cfg["provider"], "ollama")
             self.assertEqual(cfg["num_thread"], 3)
-            self.assertEqual(cfg["num_ctx"], 4096)
+            self.assertEqual(cfg["num_ctx"], 2048)
+            self.assertEqual(cfg["num_batch"], 128)
+            self.assertEqual(cfg["num_predict"], 256)
+            self.assertEqual(cfg["llm_timeout_sec"], 180.0)
             self.assertFalse(aia.is_ai_active(base))
 
             updated = aia.set_config(
@@ -101,6 +104,12 @@ class AiConfigAndGroundingTests(unittest.TestCase):
                 aia.set_config({"min_confidence": 0.2}, base)
             with self.assertRaises(aia.AiAdvisorError):
                 aia.set_config({"keep_alive": "forever"}, base)
+            with self.assertRaises(aia.AiAdvisorError):
+                aia.set_config({"llm_timeout_sec": 2.0}, base)
+            with self.assertRaises(aia.AiAdvisorError):
+                aia.set_config({"num_batch": 8}, base)
+            with self.assertRaises(aia.AiAdvisorError):
+                aia.set_config({"num_predict": 32}, base)
 
     def test_ludusavi_yaml_parser_and_lookup_filters_install_vs_client_local(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -205,7 +214,9 @@ class AiConfigAndGroundingTests(unittest.TestCase):
         self.assertFalse(sent["think"])
         self.assertEqual(sent["keep_alive"], "2m")
         self.assertEqual(sent["options"]["num_thread"], 3)
-        self.assertEqual(sent["options"]["num_ctx"], 4096)
+        self.assertEqual(sent["options"]["num_ctx"], 2048)
+        self.assertEqual(sent["options"]["num_batch"], 128)
+        self.assertEqual(sent["options"]["num_predict"], 256)
 
 
 class AiModesAndSecurityTests(unittest.TestCase):

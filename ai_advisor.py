@@ -99,9 +99,11 @@ DEFAULT_LUDUSAVI_URL = (
     "https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/master/data/manifest.yaml"
 )
 DEFAULT_KEEP_ALIVE = "2m"
-DEFAULT_NUM_CTX = 4096
+DEFAULT_NUM_CTX = 2048
 DEFAULT_NUM_THREAD = 3
-DEFAULT_LLM_TIMEOUT_SEC = 60.0
+DEFAULT_NUM_BATCH = 128
+DEFAULT_NUM_PREDICT = 256
+DEFAULT_LLM_TIMEOUT_SEC = 180.0
 DEFAULT_SEARXNG_TIMEOUT_SEC = 10.0
 DEFAULT_SEARXNG_MAX_RESULTS = 5
 DEFAULT_MIN_CONFIDENCE = 0.85
@@ -371,6 +373,8 @@ def default_config(*, env_file: Path | None = None) -> dict[str, Any]:
         "keep_alive": _env("NAS_AI_KEEP_ALIVE", DEFAULT_KEEP_ALIVE),
         "num_ctx": DEFAULT_NUM_CTX,
         "num_thread": DEFAULT_NUM_THREAD,
+        "num_batch": DEFAULT_NUM_BATCH,
+        "num_predict": DEFAULT_NUM_PREDICT,
         "disable_thinking": True,
         "llm_timeout_sec": DEFAULT_LLM_TIMEOUT_SEC,
         "skip_when_vm_running": True,
@@ -465,6 +469,12 @@ def normalize_config(
     num_thread = _coerce_int(
         merged.get("num_thread"), DEFAULT_NUM_THREAD, low=1, high=64, label="num_thread"
     )
+    num_batch = _coerce_int(
+        merged.get("num_batch"), DEFAULT_NUM_BATCH, low=16, high=2048, label="num_batch"
+    )
+    num_predict = _coerce_int(
+        merged.get("num_predict"), DEFAULT_NUM_PREDICT, low=64, high=2048, label="num_predict"
+    )
     llm_timeout_sec = _coerce_float(
         merged.get("llm_timeout_sec"), DEFAULT_LLM_TIMEOUT_SEC, low=5.0, high=600.0, label="llm_timeout_sec"
     )
@@ -525,6 +535,8 @@ def normalize_config(
         "keep_alive": keep_alive,
         "num_ctx": num_ctx,
         "num_thread": num_thread,
+        "num_batch": num_batch,
+        "num_predict": num_predict,
         "disable_thinking": _coerce_bool(merged.get("disable_thinking"), True),
         "llm_timeout_sec": llm_timeout_sec,
         "skip_when_vm_running": _coerce_bool(merged.get("skip_when_vm_running"), True),
@@ -1353,9 +1365,14 @@ def query_searxng(
 # Dynamic LLM Client (Ollama / OpenAI-Compatible)
 # ---------------------------------------------------------------------------
 
+# Emit `reason` first so small non-thinking models (think=false) summarize the
+# folder evidence before committing to `category` and `action`.
 DECISION_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
+        "reason": {
+            "type": "string",
+        },
         "category": {
             "type": "string",
             "enum": list(VALID_CATEGORIES),
@@ -1364,18 +1381,15 @@ DECISION_JSON_SCHEMA: dict[str, Any] = {
             "type": "string",
             "enum": list(VALID_ACTIONS),
         },
-        "confidence": {
-            "type": "number",
-        },
         "redirect_kind": {
             "type": "string",
             "enum": ["none", "shader_cache", "config"],
         },
-        "reason": {
-            "type": "string",
+        "confidence": {
+            "type": "number",
         },
     },
-    "required": ["category", "action", "confidence", "redirect_kind", "reason"],
+    "required": ["reason", "category", "action", "redirect_kind", "confidence"],
 }
 
 
@@ -1535,6 +1549,8 @@ def query_llm_decision(
                 "temperature": 0,
                 "num_ctx": int(cfg.get("num_ctx") or DEFAULT_NUM_CTX),
                 "num_thread": int(cfg.get("num_thread") or DEFAULT_NUM_THREAD),
+                "num_batch": int(cfg.get("num_batch") or DEFAULT_NUM_BATCH),
+                "num_predict": int(cfg.get("num_predict") or DEFAULT_NUM_PREDICT),
             },
             "messages": [
                 {"role": "system", "content": system_prompt},
@@ -1557,6 +1573,7 @@ def query_llm_decision(
     body = {
         "model": model,
         "temperature": 0,
+        "max_tokens": int(cfg.get("num_predict") or DEFAULT_NUM_PREDICT),
         "response_format": {"type": "json_object"},
         "messages": [
             {"role": "system", "content": system_prompt},
@@ -1631,30 +1648,22 @@ def test_connections(
 # ---------------------------------------------------------------------------
 
 _SYSTEM_PROMPT = (
-    "You are an expert Windows/Linux NAS game-storage classifier for an iSCSI thin-clone "
-    "gaming server. Multiple gaming PCs with different GPUs share one read-only master NTFS "
-    "game volume via thin clones. Your job is to classify a changed or detected folder inside "
-    "a game installation directory using the provided Ludusavi (PCGamingWiki) manifest data, "
-    "SearXNG search snippets, and directory/file evidence.\n"
-    "Categories:\n"
-    "- shared_game_asset: Shared game content safe for ALL PCs (voice packs, language packs, "
-    "in-game hotfix/patch .pak/.blk/.pck assets, launcher resource downloads, DLC data). "
-    "Action: merge_and_whitelist (for recurring resource/hotfix folders) or merge_once.\n"
-    "- shader_cache: Hardware/GPU-specific compiled shaders (PSO, D3DSCache, ShaderCache, "
-    ".upipelinecache, .ushaderprecache, .dxvk-cache, GPUCache). Action: add_win_redirect "
-    "(redirect_kind='shader_cache') so each PC keeps shaders on its own local C: SSD.\n"
-    "- user_config: Per-PC user graphics/keybind/profile configs or local save files stored "
-    "INSIDE the game install folder (e.g. Saved/Config, UserSettings.ini, SaveGames). "
-    "Action: add_win_redirect (redirect_kind='config'). Prefer redirecting the dedicated "
-    "config or shader subfolder rather than an individual file inside it, since Windows "
-    "directory junctions redirect folders cleanly. Note: paths in %APPDATA% or Documents "
-    "are already on local C: and do not apply.\n"
-    "- ephemeral_junk: Logs, crash dumps, temp/downloading files, browser/CEF webcaches. "
-    "Action: ignore.\n"
-    "- suspicious_review: Ambiguous, unexpected executables/scripts, or unclear purpose. "
-    "Action: manual_review.\n"
-    "Be conservative: if unsure, lower confidence below 0.70 and pick manual_review. "
-    "Respond ONLY with valid JSON matching the requested schema."
+    "Classify a changed folder on a shared read-only NTFS NAS game volume used by multiple PCs "
+    "(different GPUs). First briefly state in `reason` (<=20 words) what the files are and which "
+    "category matches, then set category, action, redirect_kind, and confidence.\n"
+    "Categories & actions:\n"
+    "1. shader_cache -> action='add_win_redirect', redirect_kind='shader_cache': GPU-specific "
+    "compiled shaders (PSO, D3DSCache, ShaderCache, .upipelinecache, .ushaderprecache, .dxvk-cache, GPUCache).\n"
+    "2. user_config -> action='add_win_redirect', redirect_kind='config': per-PC graphics/keybind "
+    "configs or local saves INSIDE the install folder (prefer folder over single file; ignore %APPDATA%/Documents).\n"
+    "3. ephemeral_junk -> action='ignore', redirect_kind='none': logs, telemetry/analytics/APM DBs "
+    "(telemetry.db, KibanaService, LogUploadService, GameLogPlugin), crash dumps, temp/download caches, "
+    "CEF/webcaches, per-user auth/session caches (HoYoPass).\n"
+    "4. shared_game_asset -> action='merge_and_whitelist' or 'merge_once', redirect_kind='none': "
+    "shared game patches/hotfixes, voice/lang packs, DLC, .pak/.block/.bytes/.pck/.blk assets safe for all PCs.\n"
+    "5. suspicious_review -> action='manual_review', redirect_kind='none': unexpected executables/scripts "
+    "or unclear purpose (confidence < 0.70).\n"
+    "Return strict JSON only."
 )
 
 
@@ -1672,35 +1681,39 @@ def _build_folder_prompt(
     searxng_hits: Sequence[Mapping[str, Any]],
 ) -> str:
     ludu_install = [
-        f"{p.get('path')} (tags={','.join(p.get('tags') or []) or 'none'})"
-        for p in (ludusavi.get("install_dir_paths") or [])[:12]
+        f"{p.get('path')} ({','.join(p.get('tags') or []) or 'none'})"
+        for p in (ludusavi.get("install_dir_paths") or [])[:8]
     ]
     ludu_client = [
-        f"{p.get('path')} (tags={','.join(p.get('tags') or []) or 'none'})"
-        for p in (ludusavi.get("client_local_paths") or [])[:8]
+        f"{p.get('path')} ({','.join(p.get('tags') or []) or 'none'})"
+        for p in (ludusavi.get("client_local_paths") or [])[:4]
     ]
     search_lines = [
-        f"- {h.get('title', '')}: {h.get('snippet', '')}"
-        for h in list(searxng_hits)[:5]
+        f"{_sanitize_text(h.get('title', ''), max_len=80)}: {_sanitize_text(h.get('snippet', ''), max_len=160)}"
+        for h in list(searxng_hits)[:3]
     ]
-    payload = {
-        "game_name": game_name,
-        "game_scope": game_scope,
-        "steam_appid": appid or None,
+    samples = [_sanitize_text(name, max_len=60) for name in list(sample_files)[:6]]
+    payload: dict[str, Any] = {
+        "game": game_name,
+        "scope": game_scope,
         "folder_path_on_master": target_path,
-        "file_count": file_count,
-        "total_bytes": total_bytes,
-        "extensions": list(extensions)[:15],
-        "sample_files": list(sample_files)[:12],
-        "ludusavi_install_dir_paths": ludu_install,
-        "ludusavi_client_local_C_drive_paths": ludu_client,
-        "web_search_snippets": search_lines,
+        "files": file_count,
+        "bytes": total_bytes,
     }
-    return (
-        "Classify this folder inside the game volume and return strict JSON with keys "
-        "{category, action, confidence, redirect_kind, reason}:\n"
-        + json.dumps(payload, indent=2)
-    )
+    if appid:
+        payload["appid"] = appid
+    exts = list(extensions)[:10]
+    if exts:
+        payload["ext"] = exts
+    if samples:
+        payload["samples"] = samples
+    if ludu_install:
+        payload["ludusavi_install"] = ludu_install
+    if ludu_client:
+        payload["ludusavi_client_local"] = ludu_client
+    if search_lines:
+        payload["web_hits"] = search_lines
+    return "Classify folder JSON:\n" + json.dumps(payload, separators=(",", ":"))
 
 
 def _check_vm_blocks_ai(cfg: Mapping[str, Any], vm_name: str, run_as_user: str) -> str | None:

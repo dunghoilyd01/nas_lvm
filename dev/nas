@@ -28,6 +28,7 @@ NAS_STEAM_USER="${NAS_STEAM_USER:-steamuser}"
 
 DEFAULT_TEST_MODULES=(
   test_nas_common
+  test_ai_advisor
   test_update_all_games
   test_manage_games
   test_cockpit_api
