@@ -366,11 +366,13 @@ class CloneDisconnectWatcher:
         clock_fn: Callable[[], float] = time.monotonic,
         logger_fn: Callable[[str], None] = log_msg,
         wall_clock_fn: Callable[[], float] | None = None,
+        ai_triage_fn: Callable[[WatcherConfig, str], str] | None = None,
     ) -> None:
         self.cfg = cfg
         self.query_fn = query_fn
         self.refresh_fn = refresh_fn
         self.auto_merge_fn = auto_merge_fn
+        self.ai_triage_fn = ai_triage_fn
         self.clock_fn = clock_fn
         self.wall_clock_fn = wall_clock_fn
         self.log = logger_fn
@@ -430,6 +432,33 @@ class CloneDisconnectWatcher:
         )
         return True
 
+    def _enter_protection_hold_or_refresh(
+        self,
+        clone_lv: str,
+        st: CloneWatchState,
+        now: float,
+        outcomes: list[tuple[str, str]],
+        *,
+        reason: str = "AI triage completed; review remaining changes",
+    ) -> None:
+        if mcc.protection_enabled(clone_lv, self.cfg.clone_state_dir):
+            hold = mcc.ensure_hold(
+                clone_lv,
+                self.cfg.hold_seconds,
+                base=self.cfg.clone_state_dir,
+                reason=reason,
+            )
+            st.state = "HOLD_WAIT"
+            st.hold_until = hold.get("hold_until")
+            st.next_retry_at = None
+            st.pending_action = "refresh"
+            until = hold.get("hold_until_iso") or "unknown"
+            self.log(
+                f"[WATCH] {clone_lv} holding until {until} for review before refresh."
+            )
+            return
+        self._attempt_refresh(clone_lv, st, now, outcomes)
+
     def _attempt_ai_triage_then_refresh(
         self,
         clone_lv: str,
@@ -437,16 +466,28 @@ class CloneDisconnectWatcher:
         now: float,
         outcomes: list[tuple[str, str]],
     ) -> None:
-        """Run disconnect AI triage (respecting maintenance mounts/locks), then refresh."""
+        """Run disconnect AI triage (respecting maintenance mounts/locks/VM schedule), then hold or refresh."""
         if self._defer_for_maintenance(clone_lv, st, now, "ai-triage"):
             return
-        ai_outcome = trigger_clone_ai_triage(self.cfg, clone_lv)
+        vm_sched_block = aia.check_vm_schedule_blocks_ai(base=self.cfg.clone_state_dir)
+        if vm_sched_block:
+            self.log(f"[WATCH] {clone_lv}: {vm_sched_block}")
+            self._enter_protection_hold_or_refresh(
+                clone_lv,
+                st,
+                now,
+                outcomes,
+                reason="client disconnected; AI triage skipped near VM update window",
+            )
+            return
+        triage_runner = self.ai_triage_fn or trigger_clone_ai_triage
+        ai_outcome = triage_runner(self.cfg, clone_lv)
         if ai_outcome == "LOCK_BUSY":
             st.state = "RETRY_WAIT"
             st.pending_action = "ai_triage"
             st.next_retry_at = now + self.cfg.lock_retry_sec
             return
-        self._attempt_refresh(clone_lv, st, now, outcomes)
+        self._enter_protection_hold_or_refresh(clone_lv, st, now, outcomes)
 
     def _attempt_refresh(
         self,
@@ -679,7 +720,23 @@ class CloneDisconnectWatcher:
                         f"{format_duration_sec(self.cfg.debounce_sec)} to confirm the "
                         "client is gone before scanning the whitelist."
                     )
+                elif aia.should_run_disconnect_triage(self.cfg.clone_state_dir):
+                    st.state = "DISCONNECTING"
+                    st.disconnected_at = now
+                    st.next_retry_at = None
+                    st.hold_until = None
+                    self.log(
+                        f"[WATCH] {clone_lv} disconnected; AI triage is active. Waiting "
+                        f"{format_duration_sec(self.cfg.debounce_sec)} to confirm the "
+                        "client is gone before running AI triage."
+                    )
                 elif mcc.protection_enabled(clone_lv, self.cfg.clone_state_dir):
+                    if aia.is_ai_active(self.cfg.clone_state_dir):
+                        vm_sched_block = aia.check_vm_schedule_blocks_ai(
+                            base=self.cfg.clone_state_dir
+                        )
+                        if vm_sched_block:
+                            self.log(f"[WATCH] {clone_lv}: {vm_sched_block}")
                     hold = mcc.ensure_hold(
                         clone_lv,
                         self.cfg.hold_seconds,
@@ -695,6 +752,12 @@ class CloneDisconnectWatcher:
                         f"({format_duration_sec(self.cfg.hold_seconds)}), a scan, or Discard."
                     )
                 else:
+                    if aia.is_ai_active(self.cfg.clone_state_dir):
+                        vm_sched_block = aia.check_vm_schedule_blocks_ai(
+                            base=self.cfg.clone_state_dir
+                        )
+                        if vm_sched_block:
+                            self.log(f"[WATCH] {clone_lv}: {vm_sched_block}")
                     st.state = "DISCONNECTING"
                     st.disconnected_at = now
                     st.next_retry_at = None
@@ -711,7 +774,19 @@ class CloneDisconnectWatcher:
                     elif aia.should_run_disconnect_triage(self.cfg.clone_state_dir):
                         self._attempt_ai_triage_then_refresh(clone_lv, st, now, outcomes)
                     else:
-                        self._attempt_refresh(clone_lv, st, now, outcomes)
+                        if aia.is_ai_active(self.cfg.clone_state_dir):
+                            vm_sched_block = aia.check_vm_schedule_blocks_ai(
+                                base=self.cfg.clone_state_dir
+                            )
+                            if vm_sched_block:
+                                self.log(f"[WATCH] {clone_lv}: {vm_sched_block}")
+                        self._enter_protection_hold_or_refresh(
+                            clone_lv,
+                            st,
+                            now,
+                            outcomes,
+                            reason="client disconnected; review changes before refresh",
+                        )
             elif st.state == "HOLD_WAIT":
                 hold = mcc.get_hold(clone_lv, self.cfg.clone_state_dir, now=hold_now)
                 if not mcc.protection_enabled(clone_lv, self.cfg.clone_state_dir):
@@ -756,6 +831,20 @@ class CloneDisconnectWatcher:
                         self._attempt_auto_merge(clone_lv, st, now, outcomes)
                     elif st.pending_action == "ai_triage" and aia.should_run_disconnect_triage(self.cfg.clone_state_dir):
                         self._attempt_ai_triage_then_refresh(clone_lv, st, now, outcomes)
+                    elif st.pending_action == "ai_triage":
+                        if aia.is_ai_active(self.cfg.clone_state_dir):
+                            vm_sched_block = aia.check_vm_schedule_blocks_ai(
+                                base=self.cfg.clone_state_dir
+                            )
+                            if vm_sched_block:
+                                self.log(f"[WATCH] {clone_lv}: {vm_sched_block}")
+                        self._enter_protection_hold_or_refresh(
+                            clone_lv,
+                            st,
+                            now,
+                            outcomes,
+                            reason="client disconnected; review changes before refresh",
+                        )
                     else:
                         self._attempt_refresh(clone_lv, st, now, outcomes)
 

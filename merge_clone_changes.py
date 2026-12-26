@@ -3115,11 +3115,65 @@ def ai_triage_clone(
     if ai_mode == "off":
         return {"clone": clone_lv, "mode": "off", "decisions": [], "merged": [], "failed": [], "skipped": True}
 
+    vm_sched_block = aia.check_vm_schedule_blocks_ai(ai_cfg, cfg.state_dir_path)
+    if vm_sched_block:
+        logger.log(f"[AI] {clone_lv}: {vm_sched_block}")
+        return {
+            "clone": clone_lv,
+            "mode": ai_mode,
+            "decisions": [],
+            "merged": [],
+            "failed": [],
+            "skipped": True,
+            "reason": vm_sched_block,
+        }
+
     lv_info = nc.get_lv_info(cfg.vg, clone_lv)
     if lv_info is None or not lv_info.is_active:
         raise CloneChangesError(f"Clone LV {cfg.vg}/{clone_lv} is missing or inactive.")
 
     master_state = get_master_state(cfg.state_dir_path)
+    lineage = get_clone_lineage(clone_lv, cfg.state_dir_path)
+    clone_base_gen: int | None = None
+    if lineage is not None:
+        uuid_ok = (
+            not lineage["clone_lv_uuid"]
+            or not lv_info.lv_uuid
+            or lineage["clone_lv_uuid"] == lv_info.lv_uuid
+        )
+        if uuid_ok:
+            clone_base_gen = int(lineage["base_gen"])
+
+    # Tier 0: Zero-mount thin_delta fast exit when clone has no block writes vs master.
+    if (
+        not cfg.dry_run
+        and clone_base_gen is not None
+        and clone_base_gen == int(master_state["master_gen"])
+        and lv_info.thin_id is not None
+    ):
+        master_info = nc.get_lv_info(cfg.vg, cfg.master_lv)
+        if master_info is not None and master_info.thin_id is not None:
+            changed_blocks = nc.query_thin_delta_changed_blocks(
+                cfg.vg,
+                cfg.thinpool_lv,
+                master_info.thin_id,
+                lv_info.thin_id,
+            )
+            if changed_blocks == 0:
+                logger.log(
+                    f"[AI] {clone_lv}: thin_delta reports 0 changed blocks vs "
+                    f"{cfg.master_lv} (gen {clone_base_gen}); skipping mount and AI triage."
+                )
+                return {
+                    "clone": clone_lv,
+                    "mode": ai_mode,
+                    "decisions": [],
+                    "merged": [],
+                    "failed": [],
+                    "skipped": True,
+                    "reason": "no block writes detected (thin_delta=0)",
+                    "master_gen_before": int(master_state["master_gen"]),
+                }
     wl_info = get_whitelist(cfg.state_dir_path)
     compiled_whitelist = _compile_whitelist(wl_info["entries"])
     vendor_hashes = _load_vendor_hashes(cfg.state_dir_path)
@@ -3242,11 +3296,31 @@ def ai_triage_clone(
                         if changed_records and not report.get("cancelled"):
                             trigger_name = "first_play_watch" if awaiting_scopes else "auto_merge"
                             if ai_mode == "advisory":
-                                pending_advisory_eval = {
-                                    "records": list(changed_records),
-                                    "trigger": trigger_name,
-                                    "awaiting_scopes": list(awaiting_scopes),
-                                }
+                                fast_res = aia.resolve_fast_and_cached_advisory(
+                                    changed_records,
+                                    clone_lv=clone_lv,
+                                    trigger=trigger_name,
+                                    base=cfg.state_dir_path,
+                                    logger=logger,
+                                )
+                                ai_res["decisions"] = list(fast_res.get("resolved_decisions") or [])
+                                unrecognized = list(fast_res.get("unrecognized_records") or [])
+                                if unrecognized:
+                                    pending_advisory_eval = {
+                                        "records": unrecognized,
+                                        "trigger": trigger_name,
+                                        "awaiting_scopes": list(awaiting_scopes),
+                                    }
+                                else:
+                                    logger.log(
+                                        f"[AI:ADVISORY] {clone_lv}: all {len(ai_res['decisions'])} "
+                                        "changed folder(s) recognized by manifest/fast-rules/cache; "
+                                        "skipping LLM triage."
+                                    )
+                                    if awaiting_scopes:
+                                        aia.mark_games_first_play_reviewed(
+                                            awaiting_scopes, cfg.state_dir_path
+                                        )
                             else:
                                 ai_res = aia.evaluate_clone_changes(
                                     changed_records,
@@ -3379,6 +3453,11 @@ def auto_merge_clone(
     ai_cfg = aia.get_config(cfg.state_dir_path)
     ai_mode = ai_cfg.get("mode", "off")
     ai_active = ai_mode in ("advisory", "on")
+    if ai_active:
+        ai_vm_sched_block = aia.check_vm_schedule_blocks_ai(ai_cfg, cfg.state_dir_path)
+        if ai_vm_sched_block:
+            logger.log(f"[AI] {clone_lv}: {ai_vm_sched_block}")
+            ai_active = False
 
     wl_info = get_whitelist(cfg.state_dir_path)
     entries = list(wl_info["entries"])
@@ -3838,11 +3917,31 @@ def auto_merge_clone(
                             if ai_mode == "advisory":
                                 if ai_eval_inputs:
                                     ai_trigger = "first_play_watch" if ai_awaiting_scopes else "auto_merge"
-                                    pending_advisory_eval = {
-                                        "records": list(ai_eval_inputs),
-                                        "trigger": ai_trigger,
-                                        "awaiting_scopes": list(ai_awaiting_scopes),
-                                    }
+                                    fast_res = aia.resolve_fast_and_cached_advisory(
+                                        ai_eval_inputs,
+                                        clone_lv=clone_lv,
+                                        trigger=ai_trigger,
+                                        base=cfg.state_dir_path,
+                                        logger=logger,
+                                    )
+                                    unrecognized = list(fast_res.get("unrecognized_records") or [])
+                                    if unrecognized:
+                                        pending_advisory_eval = {
+                                            "records": unrecognized,
+                                            "trigger": ai_trigger,
+                                            "awaiting_scopes": list(ai_awaiting_scopes),
+                                        }
+                                    else:
+                                        logger.log(
+                                            f"[AI:ADVISORY] {clone_lv}: all "
+                                            f"{len(fast_res.get('resolved_decisions') or [])} "
+                                            "changed folder(s) recognized by manifest/fast-rules/cache; "
+                                            "skipping LLM triage."
+                                        )
+                                        if ai_awaiting_scopes:
+                                            aia.mark_games_first_play_reviewed(
+                                                ai_awaiting_scopes, cfg.state_dir_path
+                                            )
                                 elif ai_awaiting_scopes:
                                     aia.mark_games_first_play_reviewed(ai_awaiting_scopes, cfg.state_dir_path)
                             elif ai_eval_inputs:
@@ -4438,6 +4537,12 @@ def main(argv: list[str] | None = None) -> int:
         # advisory AI evaluation without blocking refresh or scheduled updaters.
         for item in deferred_advisory:
             recs = item.get("records") or []
+            if not recs:
+                continue
+            vm_sched_block = aia.check_vm_schedule_blocks_ai(base=cfg.state_dir_path)
+            if vm_sched_block:
+                logger.log(f"[AI:ADVISORY] {args.clone}: {vm_sched_block}")
+                continue
             try:
                 payload_path = aia.spawn_background_advisory_triage(
                     recs,

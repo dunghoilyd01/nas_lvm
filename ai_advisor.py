@@ -37,10 +37,11 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -117,6 +118,9 @@ DEFAULT_LUDUSAVI_URL = (
 )
 DEFAULT_KEEP_ALIVE = "5m"
 DEFAULT_AI_SCHEDULE_TIMES = "03:15"
+DEFAULT_VM_SCHEDULE_GUARD_MINUTES = 30
+VM_TIMER_UNITS: tuple[str, ...] = ("nas-game-updater-vm.timer", "nas-game-updater.timer")
+DEFAULT_SCHEDULE_CONFIG_PATH = Path("/etc/default/nas-game-updater")
 DEFAULT_NUM_CTX = 2048
 DEFAULT_NUM_THREAD = 3
 DEFAULT_NUM_BATCH = 128
@@ -534,11 +538,12 @@ def default_config(*, env_file: Path | None = None) -> dict[str, Any]:
         "num_predict": DEFAULT_NUM_PREDICT,
         "disable_thinking": True,
         "enable_fast_rules": True,
-        "defer_llm_to_schedule": True,
+        "defer_llm_to_schedule": False,
         "schedule_times": _env("NAS_AI_SCHEDULE_TIMES", DEFAULT_AI_SCHEDULE_TIMES),
         "unload_after_batch": True,
         "llm_timeout_sec": DEFAULT_LLM_TIMEOUT_SEC,
         "skip_when_vm_running": True,
+        "vm_schedule_guard_minutes": DEFAULT_VM_SCHEDULE_GUARD_MINUTES,
         "min_confidence": DEFAULT_MIN_CONFIDENCE,
         "ludusavi_enabled": True,
         "ludusavi_url": _env("NAS_AI_LUDUSAVI_URL", DEFAULT_LUDUSAVI_URL),
@@ -648,6 +653,13 @@ def normalize_config(
     min_confidence = _coerce_float(
         merged.get("min_confidence"), DEFAULT_MIN_CONFIDENCE, low=0.50, high=0.99, label="min_confidence"
     )
+    vm_schedule_guard_minutes = _coerce_int(
+        merged.get("vm_schedule_guard_minutes"),
+        DEFAULT_VM_SCHEDULE_GUARD_MINUTES,
+        low=0,
+        high=180,
+        label="vm_schedule_guard_minutes",
+    )
 
     ludusavi_enabled = _coerce_bool(merged.get("ludusavi_enabled"), True)
     ludusavi_url = validate_http_url(
@@ -706,11 +718,12 @@ def normalize_config(
         "num_predict": num_predict,
         "disable_thinking": _coerce_bool(merged.get("disable_thinking"), True),
         "enable_fast_rules": _coerce_bool(merged.get("enable_fast_rules"), True),
-        "defer_llm_to_schedule": _coerce_bool(merged.get("defer_llm_to_schedule"), True),
+        "defer_llm_to_schedule": _coerce_bool(merged.get("defer_llm_to_schedule"), False),
         "schedule_times": schedule_times,
         "unload_after_batch": _coerce_bool(merged.get("unload_after_batch"), True),
         "llm_timeout_sec": llm_timeout_sec,
         "skip_when_vm_running": _coerce_bool(merged.get("skip_when_vm_running"), True),
+        "vm_schedule_guard_minutes": vm_schedule_guard_minutes,
         "min_confidence": round(min_confidence, 4),
         "ludusavi_enabled": ludusavi_enabled,
         "ludusavi_url": ludusavi_url,
@@ -1099,13 +1112,29 @@ def mark_games_first_play_reviewed(
         _release_lock(fp)
 
 
-def should_run_disconnect_triage(base: Path | str | None = None) -> bool:
+def should_run_disconnect_triage(
+    base: Path | str | None = None,
+    *,
+    now_ts: float | None = None,
+    schedule_config: Path | str | None = None,
+    systemd_dir: Path | str = Path("/etc/systemd/system"),
+    query_timer_fn: Callable[[str], Mapping[str, str] | None] | None = None,
+) -> bool:
     """True when `watch_clones.py` should invoke AI clone triage even if auto-merge is OFF."""
     cfg = get_config(base)
     mode = cfg.get("mode", "off")
     if mode == "off":
         return False
-    if mode == "on" and (
+    if check_vm_schedule_blocks_ai(
+        cfg,
+        base,
+        now_ts=now_ts,
+        schedule_config=schedule_config,
+        systemd_dir=systemd_dir,
+        query_timer_fn=query_timer_fn,
+    ):
+        return False
+    if mode in ("advisory", "on") and (
         cfg.get("enable_resource_merge", True) or cfg.get("enable_local_folder_redirects", True)
     ):
         return True
@@ -2221,6 +2250,19 @@ def warmup_llm(
     llm_url = _llm_base_url(active_cfg.get("llm_url"), provider)
     timeout = float(active_cfg.get("llm_timeout_sec") or DEFAULT_LLM_TIMEOUT_SEC)
 
+    vm_sched_guard = check_vm_schedule_blocks_ai(active_cfg, root)
+    if vm_sched_guard:
+        return {
+            "ok": False,
+            "skipped": True,
+            "provider": provider,
+            "model": model,
+            "keep_alive": keep_alive,
+            "elapsed_sec": 0.0,
+            "error": vm_sched_guard,
+            "message": vm_sched_guard,
+        }
+
     vm_guard = _check_vm_blocks_ai(
         active_cfg, vm_name, run_as_user or nc.resolve_default_run_as()
     )
@@ -2632,6 +2674,257 @@ def _store_folder_decision_cache(
         _release_lock(fp)
 
 
+def _parse_systemd_timestamp_epoch(raw: str | None) -> float | None:
+    """Parse a systemd timestamp (``@<sec>.<usec>``, integer usec/sec, or date string) to Unix epoch."""
+    cleaned = str(raw or "").strip()
+    if not cleaned or cleaned.lower() in {"n/a", "0", "infinity"}:
+        return None
+    if cleaned.startswith("@"):
+        try:
+            sec = float(cleaned[1:])
+            return sec if sec > 0 else None
+        except ValueError:
+            return None
+    if cleaned.isdigit():
+        num = int(cleaned)
+        if num <= 0:
+            return None
+        return (num / 1_000_000.0) if num >= 10**12 else float(num)
+    if cleaned.endswith((" UTC", " GMT")):
+        trimmed = cleaned[:-4].strip()
+        for fmt in ("%a %Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+            try:
+                return datetime.strptime(trimmed, fmt).replace(tzinfo=timezone.utc).timestamp()
+            except ValueError:
+                continue
+    for fmt in (
+        "%a %Y-%m-%d %H:%M:%S %z",
+        "%Y-%m-%d %H:%M:%S %z",
+        "%a %Y-%m-%d %H:%M:%S %Z",
+        "%Y-%m-%d %H:%M:%S %Z",
+        "%Y-%m-%d %H:%M:%S",
+    ):
+        try:
+            dt = datetime.strptime(cleaned, fmt)
+            if dt.tzinfo is None:
+                dt = dt.astimezone()
+            return dt.timestamp()
+        except ValueError:
+            continue
+    return None
+
+
+def _query_systemd_timer_props(unit_name: str) -> dict[str, str] | None:
+    """Query basic properties of a systemd timer unit via ``systemctl show``."""
+    if not shutil.which("systemctl"):
+        return None
+    for extra in (["--timestamp=unix"], []):
+        cmd = [
+            "systemctl",
+            "show",
+            unit_name,
+            "--property=LoadState,ActiveState,UnitFileState,NextElapseUSecRealtime",
+            *extra,
+            "--no-pager",
+        ]
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if res.returncode == 0 and res.stdout.strip():
+            props: dict[str, str] = {}
+            for line in res.stdout.splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    props[k.strip()] = v.strip()
+            return props
+    return None
+
+
+def get_next_vm_update_schedule(
+    *,
+    now_ts: float | None = None,
+    schedule_config: Path | str | None = None,
+    systemd_dir: Path | str = Path("/etc/systemd/system"),
+    timer_units: Sequence[str] = VM_TIMER_UNITS,
+    query_timer_fn: Callable[[str], Mapping[str, str] | None] | None = None,
+) -> dict[str, Any]:
+    """
+    Determine the next scheduled VM (``tiny10``) update run time.
+
+    Checks active systemd timers (``nas-game-updater-vm.timer`` and legacy
+    ``nas-game-updater.timer``) first; if a timer unit is installed and
+    explicitly disabled/inactive, reports ``scheduled=False``. Otherwise falls
+    back to ``VM_UPDATE_TIMES`` (or ``UPDATE_TIMES``) in the schedule config
+    file (``/etc/default/nas-game-updater`` or ``NAS_SCHEDULE_CONFIG``).
+    """
+    now = float(_now() if now_ts is None else now_ts)
+    sysd = Path(systemd_dir)
+    if schedule_config is not None:
+        cfg_path = Path(schedule_config)
+    else:
+        cfg_path = Path(nc.resolve_env_value("NAS_SCHEDULE_CONFIG", str(DEFAULT_SCHEDULE_CONFIG_PATH)))
+
+    saw_installed_timer = False
+    saw_active_timer = False
+    active_unit = ""
+
+    for unit in timer_units:
+        unit_file_exists = (sysd / unit).is_file()
+        if query_timer_fn is not None:
+            props = query_timer_fn(unit)
+        elif sysd != Path("/etc/systemd/system") and not unit_file_exists:
+            props = None
+        else:
+            props = _query_systemd_timer_props(unit)
+
+        load_state = str((props or {}).get("LoadState") or "").strip().lower()
+        active_state = str((props or {}).get("ActiveState") or "").strip().lower()
+        installed = unit_file_exists or (load_state not in ("", "not-found", "unknown"))
+        if not installed:
+            continue
+        saw_installed_timer = True
+        if active_state in ("active", "waiting"):
+            saw_active_timer = True
+            active_unit = unit
+            next_ts = _parse_systemd_timestamp_epoch((props or {}).get("NextElapseUSecRealtime"))
+            if next_ts is not None and next_ts >= now - 60.0:
+                next_dt = datetime.fromtimestamp(next_ts).astimezone()
+                return {
+                    "scheduled": True,
+                    "source": f"systemd:{unit}",
+                    "timer_unit": unit,
+                    "next_ts": next_ts,
+                    "next_iso": _iso(next_ts),
+                    "next_time": next_dt.strftime("%H:%M"),
+                    "remaining_sec": max(0.0, next_ts - now),
+                }
+            break
+
+    if saw_installed_timer and not saw_active_timer:
+        return {
+            "scheduled": False,
+            "source": "systemd_disabled",
+            "timer_unit": None,
+            "next_ts": None,
+            "next_iso": None,
+            "next_time": None,
+            "remaining_sec": None,
+        }
+
+    if cfg_path.is_file():
+        env_map = nc.parse_env_file(cfg_path)
+        raw_times = (env_map.get("VM_UPDATE_TIMES") or env_map.get("UPDATE_TIMES") or "").strip()
+        if raw_times:
+            try:
+                parsed_times = nc.parse_schedule_times(raw_times)
+            except ValueError:
+                parsed_times = ()
+            if parsed_times:
+                now_dt = datetime.fromtimestamp(now).astimezone()
+                best_ts: float | None = None
+                best_hhmm = ""
+                for hhmm in parsed_times:
+                    hh, mm = (int(x) for x in hhmm.split(":", 1))
+                    cand = now_dt.replace(hour=hh, minute=mm, second=0, microsecond=0)
+                    if cand.timestamp() < now:
+                        next_day = now_dt.date() + timedelta(days=1)
+                        cand = datetime(
+                            next_day.year, next_day.month, next_day.day, hh, mm, 0
+                        ).astimezone()
+                    cand_ts = cand.timestamp()
+                    if best_ts is None or cand_ts < best_ts:
+                        best_ts = cand_ts
+                        best_hhmm = hhmm
+                if best_ts is not None:
+                    src = (
+                        f"systemd:{active_unit}+config"
+                        if saw_active_timer
+                        else f"config:{cfg_path}"
+                    )
+                    return {
+                        "scheduled": True,
+                        "source": src,
+                        "timer_unit": active_unit or None,
+                        "next_ts": best_ts,
+                        "next_iso": _iso(best_ts),
+                        "next_time": best_hhmm,
+                        "times": list(parsed_times),
+                        "remaining_sec": max(0.0, best_ts - now),
+                    }
+
+    return {
+        "scheduled": False,
+        "source": "none",
+        "timer_unit": None,
+        "next_ts": None,
+        "next_iso": None,
+        "next_time": None,
+        "remaining_sec": None,
+    }
+
+
+def check_vm_schedule_blocks_ai(
+    cfg: Mapping[str, Any] | None = None,
+    base: Path | str | None = None,
+    *,
+    now_ts: float | None = None,
+    schedule_config: Path | str | None = None,
+    systemd_dir: Path | str = Path("/etc/systemd/system"),
+    query_timer_fn: Callable[[str], Mapping[str, str] | None] | None = None,
+    vm_schedule_cache: dict[str, Any] | None = None,
+) -> str | None:
+    """
+    Return a human-readable block reason when a VM update is scheduled within
+    the next ``vm_schedule_guard_minutes`` (default 30 minutes), else ``None``.
+    """
+    active_cfg = dict(cfg) if isinstance(cfg, Mapping) else get_config(base)
+    try:
+        guard_min = int(active_cfg.get("vm_schedule_guard_minutes", DEFAULT_VM_SCHEDULE_GUARD_MINUTES))
+    except (TypeError, ValueError):
+        guard_min = DEFAULT_VM_SCHEDULE_GUARD_MINUTES
+    if guard_min <= 0:
+        return None
+
+    mono_now = time.monotonic()
+    sched: dict[str, Any] | None = None
+    if (
+        isinstance(vm_schedule_cache, dict)
+        and now_ts is None
+        and schedule_config is None
+        and query_timer_fn is None
+        and (mono_now - float(vm_schedule_cache.get("checked_at") or 0.0)) <= _VM_STATE_CACHE_TTL_SEC
+        and isinstance(vm_schedule_cache.get("sched"), dict)
+    ):
+        sched = vm_schedule_cache["sched"]
+    else:
+        try:
+            sched = get_next_vm_update_schedule(
+                now_ts=now_ts,
+                schedule_config=schedule_config,
+                systemd_dir=systemd_dir,
+                query_timer_fn=query_timer_fn,
+            )
+        except Exception:
+            return None
+        if isinstance(vm_schedule_cache, dict) and now_ts is None and schedule_config is None and query_timer_fn is None:
+            vm_schedule_cache["sched"] = sched
+            vm_schedule_cache["checked_at"] = mono_now
+
+    if not sched.get("scheduled") or sched.get("remaining_sec") is None:
+        return None
+    remaining_sec = float(sched["remaining_sec"])
+    if 0.0 <= remaining_sec <= float(guard_min) * 60.0:
+        rem_min = 0 if remaining_sec <= 0.0 else max(1, int(math.ceil(remaining_sec / 60.0)))
+        next_label = str(sched.get("next_time") or sched.get("next_iso") or "soon")
+        rem_text = "now" if rem_min == 0 else f"in {rem_min}m"
+        return (
+            f"Skipped AI triage: VM update scheduled at {next_label} "
+            f"({rem_text}, within {guard_min}m guard window)."
+        )
+    return None
+
+
 def _check_vm_blocks_ai(
     cfg: Mapping[str, Any],
     vm_name: str,
@@ -2696,6 +2989,7 @@ def _classify_folder_fast_rules(
     total_bytes: int,
     has_blocked_binaries: bool,
     ludusavi: Mapping[str, Any] | None = None,
+    win_redirects: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], str] | None:
     """
     Stage 1 deterministic fast-path classifier (< 1 ms, zero network/LLM calls).
@@ -2764,23 +3058,32 @@ def _classify_folder_fast_rules(
             if not isinstance(lp, Mapping):
                 continue
             lp_tags = {str(t).strip().lower() for t in (lp.get("tags") or []) if str(t).strip()}
-            matched_tags = lp_tags & {"config", "save"}
-            if not matched_tags:
-                continue
+            if lp_tags:
+                matched_tags = lp_tags & {"config", "save"}
+                if not matched_tags:
+                    continue
+                tag_label = "/".join(sorted(matched_tags))
+            else:
+                tag_label = "save/config"
             lp_raw = str(lp.get("path") or "").replace("\\", "/").strip("/")
             lp_parts = [p.casefold() for p in lp_raw.split("/") if p and "*" not in p and "?" not in p]
             if not lp_parts:
                 continue
             clean_lp = "/".join(lp_parts)
+            dir_parts = list(lp_parts)
             parent_lp = ""
-            if len(lp_parts) >= 2 and "." in lp_parts[-1]:
-                parent_lp = "/".join(lp_parts[:-1])
+            if len(dir_parts) >= 2 and "." in dir_parts[-1]:
+                dir_parts = dir_parts[:-1]
+                parent_lp = "/".join(dir_parts)
+            platform_parent_lp = ""
+            if len(dir_parts) >= 2 and dir_parts[-1] in _FAST_CONFIG_PLATFORM_SUBDIRS:
+                platform_parent_lp = "/".join(dir_parts[:-1])
             if (
                 rel_sub_fold == clean_lp
                 or rel_sub_fold.startswith(clean_lp + "/")
-                or (parent_lp and rel_sub_fold == parent_lp)
+                or (parent_lp and (rel_sub_fold == parent_lp or rel_sub_fold.startswith(parent_lp + "/")))
+                or (platform_parent_lp and rel_sub_fold == platform_parent_lp)
             ):
-                tag_label = "/".join(sorted(matched_tags))
                 return (
                     {
                         "category": "user_config",
@@ -2842,7 +3145,48 @@ def _classify_folder_fast_rules(
             "deterministic_rule:user_config",
         )
 
+    # Rule 6: Already recognized in win_redirects.json / .nas_redirects.json manifest
+    if not has_shared_asset_ext and win_redirects:
+        norm_target = str(target_path or "").replace("\\", "/").strip("/").casefold()
+        if norm_target:
+            for red in win_redirects:
+                if not isinstance(red, Mapping) or not red.get("enabled", True):
+                    continue
+                red_rel = str(red.get("master_rel_path") or "").replace("\\", "/").strip("/").casefold()
+                if not red_rel:
+                    continue
+                if norm_target == red_rel or norm_target.startswith(red_rel + "/"):
+                    kind = str(red.get("kind") or "config").strip().lower()
+                    category = "shader_cache" if kind == "shader_cache" else "user_config"
+                    redirect_kind = (
+                        "shader_cache"
+                        if kind == "shader_cache"
+                        else ("client_only" if kind == "client_only" else "config")
+                    )
+                    return (
+                        {
+                            "category": category,
+                            "action": "add_win_redirect",
+                            "confidence": 0.99,
+                            "redirect_kind": redirect_kind,
+                            "reason": (
+                                f"Matched existing redirect manifest entry "
+                                f"'{red.get('id') or red.get('master_rel_path')}' ({kind})."
+                            ),
+                        },
+                        "deterministic_rule:win_redirects_manifest",
+                    )
+
     return None
+
+
+def _load_win_redirect_entries(root: Path) -> list[dict[str, Any]]:
+    try:
+        import win_redirects as wr
+
+        return list(wr.get_redirects(root).get("entries") or [])
+    except Exception:
+        return []
 
 
 def classify_folder_with_ai(
@@ -2864,13 +3208,15 @@ def classify_folder_with_ai(
     vm_name: str = nc.DEFAULT_VM_NAME,
     run_as_user: str | None = None,
     vm_state_cache: dict[str, Any] | None = None,
+    vm_schedule_cache: dict[str, Any] | None = None,
+    win_redirects: Sequence[Mapping[str, Any]] | None = None,
     prefetched_searches: Mapping[str, Mapping[str, Any]] | None = None,
     llm_fn: Callable[..., dict[str, Any]] | None = None,
     searxng_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """
     Classify one folder via Stage 1 deterministic fast-path rules (rules +
-    Ludusavi exact match), then Stage 2 disk cache / SearXNG + dynamic LLM.
+    Ludusavi exact match + redirect manifest), then Stage 2 disk cache / SearXNG + dynamic LLM.
 
     Successful LLM verdicts are cached in ``<state_dir>/ai_cache/folder_decisions.json``
     keyed by provider, model, folder path, and observed file extensions so repeated
@@ -2886,6 +3232,7 @@ def classify_folder_with_ai(
     ludu: dict[str, Any] | None = None
     if use_fast_rules and active_cfg.get("enable_fast_rules", True):
         ludu = lookup_ludusavi(game_name, appid=appid, cfg=active_cfg, base=root, auto_sync=False)
+        red_entries = _load_win_redirect_entries(root) if win_redirects is None else win_redirects
         fast = _classify_folder_fast_rules(
             target_path=target_path,
             extensions=extensions,
@@ -2893,6 +3240,7 @@ def classify_folder_with_ai(
             total_bytes=total_bytes,
             has_blocked_binaries=has_blocked_binaries,
             ludusavi=ludu,
+            win_redirects=red_entries,
         )
         if fast is not None:
             verdict, rule_source = fast
@@ -2930,7 +3278,7 @@ def classify_folder_with_ai(
         if cached is not None:
             return cached
 
-    if allow_defer and active_cfg.get("defer_llm_to_schedule", True):
+    if allow_defer and active_cfg.get("defer_llm_to_schedule", False):
         sched = str(active_cfg.get("schedule_times") or DEFAULT_AI_SCHEDULE_TIMES)
         return {
             "verdict": {
@@ -2967,6 +3315,72 @@ def classify_folder_with_ai(
 
     if ludu is None:
         ludu = lookup_ludusavi(game_name, appid=appid, cfg=active_cfg, base=root, auto_sync=False)
+
+    vm_sched_guard = check_vm_schedule_blocks_ai(
+        active_cfg,
+        root,
+        vm_schedule_cache=vm_schedule_cache,
+    )
+    if vm_sched_guard:
+        return {
+            "verdict": {
+                "category": "suspicious_review",
+                "action": "manual_review",
+                "confidence": 0.0,
+                "redirect_kind": "none",
+                "reason": vm_sched_guard,
+            },
+            "grounding": {
+                "decision_source": "vm_schedule_guard",
+                "fast_rule": False,
+                "ludusavi_matched": bool(ludu.get("matched")),
+                "ludusavi_source": str(ludu.get("source") or ""),
+                "ludusavi_install_paths": [
+                    p.get("path") for p in (ludu.get("install_dir_paths") or [])[:8]
+                ],
+                "searxng_ok": False,
+                "searxng_cached": False,
+                "searxng_query": "",
+                "searxng_error": None,
+                "searxng_hits": [],
+                "llm_cached": False,
+            },
+            "error": vm_sched_guard,
+        }
+
+    vm_guard = _check_vm_blocks_ai(
+        active_cfg,
+        vm_name,
+        run_as_user or nc.resolve_default_run_as(),
+        vm_state_cache=vm_state_cache,
+    )
+    if vm_guard:
+        return {
+            "verdict": {
+                "category": "suspicious_review",
+                "action": "manual_review",
+                "confidence": 0.0,
+                "redirect_kind": "none",
+                "reason": vm_guard,
+            },
+            "grounding": {
+                "decision_source": "vm_running_guard",
+                "fast_rule": False,
+                "ludusavi_matched": bool(ludu.get("matched")),
+                "ludusavi_source": str(ludu.get("source") or ""),
+                "ludusavi_install_paths": [
+                    p.get("path") for p in (ludu.get("install_dir_paths") or [])[:8]
+                ],
+                "searxng_ok": False,
+                "searxng_cached": False,
+                "searxng_query": "",
+                "searxng_error": None,
+                "searxng_hits": [],
+                "llm_cached": False,
+            },
+            "error": vm_guard,
+        }
+
     folder_leaf = PurePosixPath(target_path).name
     search_query = build_game_search_query(game_name, folder_hint=folder_leaf)
     if isinstance(prefetched_searches, Mapping) and search_query in prefetched_searches:
@@ -2989,25 +3403,6 @@ def classify_folder_with_ai(
         "searxng_hits": [{"title": h.get("title", ""), "url": h.get("url", "")} for h in hits[:5]],
         "llm_cached": False,
     }
-
-    vm_guard = _check_vm_blocks_ai(
-        active_cfg,
-        vm_name,
-        run_as_user or nc.resolve_default_run_as(),
-        vm_state_cache=vm_state_cache,
-    )
-    if vm_guard:
-        return {
-            "verdict": {
-                "category": "suspicious_review",
-                "action": "manual_review",
-                "confidence": 0.0,
-                "redirect_kind": "none",
-                "reason": vm_guard,
-            },
-            "grounding": grounding,
-            "error": vm_guard,
-        }
 
     prompt = _build_folder_prompt(
         game_name=game_name,
@@ -4088,6 +4483,8 @@ def detect_new_games_on_mount(
 
     decisions_out: list[dict[str, Any]] = []
     vm_state_cache: dict[str, Any] = {}
+    vm_schedule_cache: dict[str, Any] = {}
+    win_redirects = _load_win_redirect_entries(root)
     for scope_id in new_scopes:
         ginfo = known[scope_id]
         gname = str(ginfo.get("name") or scope_id)
@@ -4175,6 +4572,8 @@ def detect_new_games_on_mount(
                 vm_name=vm_name,
                 run_as_user=run_as_user,
                 vm_state_cache=vm_state_cache,
+                vm_schedule_cache=vm_schedule_cache,
+                win_redirects=win_redirects,
                 llm_fn=llm_fn,
                 searxng_fn=searxng_fn,
             )
@@ -4492,56 +4891,14 @@ def _finalize_and_log_decision(
     return record
 
 
-def evaluate_clone_changes(
+def _group_clone_change_records(
     changed_records: Sequence[Mapping[str, Any]],
     *,
-    clone_lv: str,
-    trigger: str = "auto_merge",
-    base: Path | str | None = None,
-    vm_name: str = nc.DEFAULT_VM_NAME,
-    run_as_user: str | None = None,
     max_folders: int = 25,
-    force_refresh: bool = False,
-    allow_defer: bool = False,
-    logger: Any = None,
-    llm_fn: Callable[..., dict[str, Any]] | None = None,
-    searxng_fn: Callable[..., dict[str, Any]] | None = None,
-) -> dict[str, Any]:
-    """
-    Evaluate changed files from a clone diff, grouping by ``(game_scope, folder)``.
-
-    Returns:
-      - ``mode``: active AI mode
-      - ``decisions``: list of logged decision records
-      - ``merge_approved_paths``: file paths AI approved for merging (non-empty ONLY in ``on`` mode,
-        and strictly excluding policy-blocked/executable files!)
-      - ``merge_decision_id_by_path``: mapping ``rel_path -> decision_id`` for backup tracking
-      - ``exclude_from_merge_paths``: file paths AI classified as shader_cache / user_config /
-        ephemeral_junk (non-empty ONLY in ``on`` mode)
-      - ``redirects_added``: list of target folders added to ``win_redirects.json``
-      - ``whitelisted_added``: list of target folders added to ``clone_whitelist.json``
-      - ``deferred_count``: number of unknown folders queued as ``pending_llm``
-    """
+) -> list[dict[str, Any]]:
+    """Group clone diff records by target folder, ordered largest first."""
     import merge_clone_changes as mcc
 
-    root = state_dir(base)
-    cfg = get_config(root)
-    mode = cfg.get("mode", "off")
-    if mode == "off" or not changed_records:
-        return {
-            "mode": mode,
-            "decisions": [],
-            "merge_approved_paths": [],
-            "merge_decision_id_by_path": {},
-            "exclude_from_merge_paths": [],
-            "redirects_added": [],
-            "whitelisted_added": [],
-            "deferred_count": 0,
-        }
-
-    known_games = get_known_games(root)
-
-    # Group changed files by folder
     groups: dict[str, dict[str, Any]] = {}
     for rec in changed_records:
         rel = str(rec.get("path") or "").strip()
@@ -4584,12 +4941,178 @@ def evaluate_clone_changes(
         ):
             grp["safe_paths"].append(rel)
 
-    # Prioritize larger / multi-file groups first, capped to bound CPU time on 4-core NAS
-    ordered_groups = sorted(
+    return sorted(
         groups.values(),
         key=lambda g: (len(g["records"]), g["total_bytes"]),
         reverse=True,
     )[:max_folders]
+
+
+def resolve_fast_and_cached_advisory(
+    changed_records: Sequence[Mapping[str, Any]],
+    *,
+    clone_lv: str,
+    trigger: str = "auto_merge",
+    base: Path | str | None = None,
+    max_folders: int = 25,
+    logger: Any = None,
+) -> dict[str, Any]:
+    """
+    Run Stage 1 deterministic rules (Ludusavi manifest JSON, redirect manifest,
+    fast rules) and folder-decision cache lookup in < 1 ms with zero network/LLM
+    calls, logging resolved advisory decisions immediately and returning ONLY
+    records whose folders are NOT recognized and still need LLM triage.
+    """
+    root = state_dir(base)
+    cfg = get_config(root)
+    mode = cfg.get("mode", "off")
+    if mode == "off" or not changed_records:
+        return {
+            "resolved_decisions": [],
+            "unrecognized_records": [],
+            "unrecognized_folders": [],
+        }
+
+    known_games = get_known_games(root)
+    win_redirects = _load_win_redirect_entries(root)
+    ordered_groups = _group_clone_change_records(changed_records, max_folders=max_folders)
+    ttl_sec = float(cfg.get("search_cache_ttl_hours") or DEFAULT_CACHE_TTL_HOURS) * 3600.0
+    fast_rules_on = bool(cfg.get("enable_fast_rules", True))
+
+    resolved_decisions: list[dict[str, Any]] = []
+    unrecognized_records: list[dict[str, Any]] = []
+    unrecognized_folders: list[str] = []
+
+    for grp in ordered_groups:
+        gname, appid = _game_name_from_scope(grp["game_scope"], known_games)
+        sorted_exts = sorted(grp["extensions"])
+        classification: dict[str, Any] | None = None
+
+        if fast_rules_on:
+            ludu = lookup_ludusavi(gname, appid=appid, cfg=cfg, base=root, auto_sync=False)
+            fast = _classify_folder_fast_rules(
+                target_path=grp["target_path"],
+                extensions=sorted_exts,
+                sample_files=grp["sample_files"],
+                total_bytes=grp["total_bytes"],
+                has_blocked_binaries=grp["has_blocked_binaries"],
+                ludusavi=ludu,
+                win_redirects=win_redirects,
+            )
+            if fast is not None:
+                verdict, rule_source = fast
+                classification = {
+                    "verdict": verdict,
+                    "grounding": {
+                        "decision_source": rule_source,
+                        "fast_rule": True,
+                        "ludusavi_matched": bool(ludu.get("matched")),
+                        "ludusavi_source": str(ludu.get("source") or ""),
+                        "ludusavi_install_paths": [
+                            p.get("path") for p in (ludu.get("install_dir_paths") or [])[:8]
+                        ],
+                        "searxng_ok": False,
+                        "searxng_cached": False,
+                        "searxng_query": "",
+                        "searxng_error": None,
+                        "searxng_hits": [],
+                        "llm_cached": False,
+                    },
+                    "error": None,
+                }
+
+        if classification is None:
+            ckey = _folder_cache_key(
+                provider=str(cfg.get("provider") or "ollama"),
+                model=str(cfg.get("model") or DEFAULT_AI_MODEL),
+                game_scope=grp["game_scope"],
+                target_path=grp["target_path"],
+                extensions=sorted_exts,
+                has_blocked_binaries=grp["has_blocked_binaries"],
+            )
+            classification = _lookup_folder_decision_cache(ckey, ttl_sec, root)
+
+        if classification is not None:
+            rec = _finalize_and_log_decision(
+                mode=mode,
+                cfg=cfg,
+                trigger=trigger,
+                clone_lv=clone_lv,
+                game_scope=grp["game_scope"],
+                game_name=gname,
+                appid=appid,
+                target_path=grp["target_path"],
+                file_count=len(grp["records"]),
+                total_bytes=grp["total_bytes"],
+                sample_files=grp["sample_files"],
+                extensions=sorted_exts,
+                classification=classification,
+                base=root,
+                logger=logger,
+                has_blocked_binaries=grp["has_blocked_binaries"],
+            )
+            resolved_decisions.append(rec)
+        else:
+            unrecognized_folders.append(grp["target_path"])
+            unrecognized_records.extend(dict(r) for r in grp["records"])
+
+    return {
+        "resolved_decisions": resolved_decisions,
+        "unrecognized_records": unrecognized_records,
+        "unrecognized_folders": unrecognized_folders,
+    }
+
+
+def evaluate_clone_changes(
+    changed_records: Sequence[Mapping[str, Any]],
+    *,
+    clone_lv: str,
+    trigger: str = "auto_merge",
+    base: Path | str | None = None,
+    vm_name: str = nc.DEFAULT_VM_NAME,
+    run_as_user: str | None = None,
+    max_folders: int = 25,
+    force_refresh: bool = False,
+    allow_defer: bool = False,
+    logger: Any = None,
+    llm_fn: Callable[..., dict[str, Any]] | None = None,
+    searxng_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """
+    Evaluate changed files from a clone diff, grouping by ``(game_scope, folder)``.
+
+    Returns:
+      - ``mode``: active AI mode
+      - ``decisions``: list of logged decision records
+      - ``merge_approved_paths``: file paths AI approved for merging (non-empty ONLY in ``on`` mode,
+        and strictly excluding policy-blocked/executable files!)
+      - ``merge_decision_id_by_path``: mapping ``rel_path -> decision_id`` for backup tracking
+      - ``exclude_from_merge_paths``: file paths AI classified as shader_cache / user_config /
+        ephemeral_junk (non-empty ONLY in ``on`` mode)
+      - ``redirects_added``: list of target folders added to ``win_redirects.json``
+      - ``whitelisted_added``: list of target folders added to ``clone_whitelist.json``
+      - ``deferred_count``: number of unknown folders queued as ``pending_llm``
+    """
+    root = state_dir(base)
+    cfg = get_config(root)
+    mode = cfg.get("mode", "off")
+    if mode == "off" or not changed_records:
+        return {
+            "mode": mode,
+            "decisions": [],
+            "merge_approved_paths": [],
+            "merge_decision_id_by_path": {},
+            "exclude_from_merge_paths": [],
+            "redirects_added": [],
+            "whitelisted_added": [],
+            "deferred_count": 0,
+        }
+
+    known_games = get_known_games(root)
+    win_redirects = _load_win_redirect_entries(root)
+
+    # Prioritize larger / multi-file groups first, capped to bound CPU time on 4-core NAS
+    ordered_groups = _group_clone_change_records(changed_records, max_folders=max_folders)
 
     decisions: list[dict[str, Any]] = []
     merge_approved: list[str] = []
@@ -4599,11 +5122,15 @@ def evaluate_clone_changes(
     whitelisted_added: list[str] = []
     deferred_count = 0
 
-    defer_now = bool(allow_defer and cfg.get("defer_llm_to_schedule", True))
+    defer_now = bool(allow_defer and cfg.get("defer_llm_to_schedule", False))
+    vm_schedule_cache: dict[str, Any] = {}
+    vm_sched_blocked = bool(
+        check_vm_schedule_blocks_ai(cfg, root, vm_schedule_cache=vm_schedule_cache)
+    )
 
     # Pre-resolve game metadata and concurrently pre-fetch SearXNG only for
     # folders that miss both Stage 1 fast rules and the folder decision cache
-    # (and are NOT being deferred to the nightly schedule).
+    # (and are NOT being deferred to the nightly schedule or blocked by VM schedule).
     resolved_items: list[tuple[dict[str, Any], str, str, list[str]]] = []
     queries_to_prefetch: list[str] = []
     seen_prefetch_queries: set[str] = set()
@@ -4614,7 +5141,7 @@ def evaluate_clone_changes(
         gname, appid = _game_name_from_scope(grp["game_scope"], known_games)
         sorted_exts = sorted(grp["extensions"])
         resolved_items.append((grp, gname, appid, sorted_exts))
-        if defer_now or not cfg.get("searxng_enabled", True):
+        if defer_now or vm_sched_blocked or not cfg.get("searxng_enabled", True):
             continue
         if fast_rules_on:
             ludu = lookup_ludusavi(gname, appid=appid, cfg=cfg, base=root, auto_sync=False)
@@ -4626,6 +5153,7 @@ def evaluate_clone_changes(
                     total_bytes=grp["total_bytes"],
                     has_blocked_binaries=grp["has_blocked_binaries"],
                     ludusavi=ludu,
+                    win_redirects=win_redirects,
                 )
                 is not None
             ):
@@ -4682,6 +5210,8 @@ def evaluate_clone_changes(
             vm_name=vm_name,
             run_as_user=run_as_user,
             vm_state_cache=vm_state_cache,
+            vm_schedule_cache=vm_schedule_cache,
+            win_redirects=win_redirects,
             prefetched_searches=prefetched_searches,
             llm_fn=llm_fn,
             searxng_fn=searxng_fn,
@@ -4812,7 +5342,8 @@ def triage_payload_file(
         vm_name = str(raw.get("vm_name") or nc.DEFAULT_VM_NAME)
         run_as_user = str(raw.get("run_as_user") or "").strip() or None
         expected_mode = str(raw.get("expected_mode") or "").strip().lower()
-        active_mode = get_ai_mode(root)
+        cfg = get_config(root)
+        active_mode = str(cfg.get("mode") or "off")
         if expected_mode and active_mode != expected_mode:
             if logger and hasattr(logger, "log"):
                 logger.log(
@@ -4824,6 +5355,18 @@ def triage_payload_file(
                 "clone": clone_lv,
                 "mode": active_mode,
                 "skipped": True,
+                "decisions_logged": 0,
+            }
+        vm_sched_block = check_vm_schedule_blocks_ai(cfg, root)
+        if vm_sched_block:
+            if logger and hasattr(logger, "log"):
+                logger.log(f"[AI] {clone_lv}: {vm_sched_block}")
+            return {
+                "ok": True,
+                "clone": clone_lv,
+                "mode": active_mode,
+                "skipped": True,
+                "reason": vm_sched_block,
                 "decisions_logged": 0,
             }
         res = evaluate_clone_changes(
@@ -4994,6 +5537,23 @@ def process_pending_decisions(
         }
 
     should_unload = bool(cfg.get("unload_after_batch", True)) if unload_after is None else bool(unload_after)
+    vm_sched_guard = check_vm_schedule_blocks_ai(cfg, root)
+    if vm_sched_guard:
+        if logger and hasattr(logger, "log"):
+            logger.log(f"[AI:SCHEDULE] {vm_sched_guard}")
+        return {
+            "ok": False,
+            "mode": mode,
+            "skipped": True,
+            "processed": 0,
+            "succeeded": 0,
+            "failed": 0,
+            "redirects_added": [],
+            "whitelisted_added": [],
+            "unloaded": False,
+            "error": vm_sched_guard,
+            "message": vm_sched_guard,
+        }
     vm_guard = _check_vm_blocks_ai(cfg, vm_name, run_as_user or nc.resolve_default_run_as())
     if vm_guard:
         if logger and hasattr(logger, "log"):
@@ -5371,6 +5931,7 @@ def status_summary(base: Path | str | None = None, *, env_file: Path | None = No
     games = get_known_games(root)
     awaiting = sum(1 for g in games.values() if g.get("status") == "awaiting_first_play")
     ludu = ludusavi_cache_status(root)
+    vm_sched_reason = check_vm_schedule_blocks_ai(cfg, root)
     return {
         "mode": cfg["mode"],
         "provider": cfg["provider"],
@@ -5378,6 +5939,9 @@ def status_summary(base: Path | str | None = None, *, env_file: Path | None = No
         "llm_url": cfg["llm_url"],
         "defer_llm_to_schedule": cfg["defer_llm_to_schedule"],
         "schedule_times": cfg["schedule_times"],
+        "vm_schedule_guard_minutes": cfg["vm_schedule_guard_minutes"],
+        "vm_schedule_blocked": bool(vm_sched_reason),
+        "vm_schedule_block_reason": vm_sched_reason,
         "searxng_enabled": cfg["searxng_enabled"],
         "searxng_url": cfg["searxng_url"],
         "ludusavi_enabled": cfg["ludusavi_enabled"],

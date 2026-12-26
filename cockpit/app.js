@@ -207,7 +207,7 @@
             "ai-model", "ai-model-datalist", "btn-ai-fetch-models", "btn-ai-cancel-pull",
             "ai-pull-status", "ai-llm-url",
             "ai-min-confidence", "ai-keep-alive", "ai-num-thread", "ai-num-ctx",
-            "ai-llm-timeout", "ai-num-batch", "ai-num-predict",
+            "ai-llm-timeout", "ai-num-batch", "ai-num-predict", "ai-vm-schedule-guard-min",
             "ai-enable-fast-rules", "ai-defer-llm-schedule", "ai-disable-thinking", "ai-skip-vm",
             "ai-ludusavi-enabled", "ai-ludusavi-url", "btn-ai-sync-ludusavi", "ai-ludusavi-status",
             "ai-searxng-enabled", "ai-searxng-url", "ai-searxng-max", "ai-search-ttl",
@@ -11917,11 +11917,14 @@
         if (dom["ai-num-predict"]) {
             dom["ai-num-predict"].value = String(cfg.num_predict ?? 256);
         }
+        if (dom["ai-vm-schedule-guard-min"]) {
+            dom["ai-vm-schedule-guard-min"].value = String(cfg.vm_schedule_guard_minutes ?? 30);
+        }
         if (dom["ai-enable-fast-rules"]) {
             dom["ai-enable-fast-rules"].checked = cfg.enable_fast_rules !== false;
         }
         if (dom["ai-defer-llm-schedule"]) {
-            dom["ai-defer-llm-schedule"].checked = cfg.defer_llm_to_schedule !== false;
+            dom["ai-defer-llm-schedule"].checked = Boolean(cfg.defer_llm_to_schedule);
         }
         dom["ai-disable-thinking"].checked = cfg.disable_thinking !== false;
         dom["ai-skip-vm"].checked = cfg.skip_when_vm_running !== false;
@@ -11949,12 +11952,15 @@
             llm_timeout_sec: dom["ai-llm-timeout"] ? Number(dom["ai-llm-timeout"].value) : 180,
             num_batch: dom["ai-num-batch"] ? Number.parseInt(dom["ai-num-batch"].value, 10) : 128,
             num_predict: dom["ai-num-predict"] ? Number.parseInt(dom["ai-num-predict"].value, 10) : 256,
+            vm_schedule_guard_minutes: dom["ai-vm-schedule-guard-min"]
+                ? Number.parseInt(dom["ai-vm-schedule-guard-min"].value, 10)
+                : 30,
             enable_fast_rules: dom["ai-enable-fast-rules"]
                 ? Boolean(dom["ai-enable-fast-rules"].checked)
                 : true,
             defer_llm_to_schedule: dom["ai-defer-llm-schedule"]
                 ? Boolean(dom["ai-defer-llm-schedule"].checked)
-                : true,
+                : false,
             disable_thinking: Boolean(dom["ai-disable-thinking"].checked),
             skip_when_vm_running: Boolean(dom["ai-skip-vm"].checked),
             ludusavi_enabled: Boolean(dom["ai-ludusavi-enabled"].checked),

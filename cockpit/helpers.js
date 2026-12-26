@@ -2613,6 +2613,12 @@
                 throw new Error("Max output tokens (num_predict) must be an integer between 64 and 2048.");
             }
         }
+        if (d.vm_schedule_guard_minutes !== undefined) {
+            const guardMin = Number(d.vm_schedule_guard_minutes);
+            if (!Number.isInteger(guardMin) || guardMin < 0 || guardMin > 180) {
+                throw new Error("VM schedule guard (vm_schedule_guard_minutes) must be an integer between 0 and 180.");
+            }
+        }
         if (d.searxng_enabled) {
             const sx = String(d.searxng_url || "").trim();
             if (!/^https?:\/\/[^/\s]+/i.test(sx)) {

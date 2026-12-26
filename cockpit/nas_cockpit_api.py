@@ -2235,10 +2235,26 @@ def _build_ai_schedule_info(paths: ApiPaths, cfg: Mapping[str, Any]) -> dict[str
         on_cals = nc.format_systemd_on_calendar(parsed)
     units = query_systemd_units((aia.AI_TIMER_UNIT, aia.AI_SERVICE_UNIT), paths.systemd_dir)
     stats = aia.decision_stats(paths.clone_state_dir)
+    vm_sched = aia.get_next_vm_update_schedule(
+        schedule_config=paths.schedule_config,
+        systemd_dir=paths.systemd_dir,
+    )
+    vm_guard_reason = aia.check_vm_schedule_blocks_ai(
+        cfg,
+        paths.clone_state_dir,
+        schedule_config=paths.schedule_config,
+        systemd_dir=paths.systemd_dir,
+    )
     return {
         "times": ",".join(parsed),
         "on_calendar": on_cals,
-        "defer_llm_to_schedule": bool(cfg.get("defer_llm_to_schedule", True)),
+        "defer_llm_to_schedule": bool(cfg.get("defer_llm_to_schedule", False)),
+        "vm_schedule_guard_minutes": int(
+            cfg.get("vm_schedule_guard_minutes", aia.DEFAULT_VM_SCHEDULE_GUARD_MINUTES)
+        ),
+        "vm_schedule_blocked": bool(vm_guard_reason),
+        "vm_schedule_block_reason": vm_guard_reason,
+        "next_vm_update": vm_sched,
         "unload_after_batch": bool(cfg.get("unload_after_batch", True)),
         "pending_count": int(stats.get("pending_llm", 0)),
         "timer_unit": aia.AI_TIMER_UNIT,

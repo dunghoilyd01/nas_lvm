@@ -2224,13 +2224,18 @@
               </div>
 
               <div class="form-row">
+                <label for="ai-vm-schedule-guard-min" class="form-label">Block AI Triage Before Scheduled VM Update (minutes, 0 = off)</label>
+                <input id="ai-vm-schedule-guard-min" type="number" min="0" max="180" step="5" value="30" class="form-control">
+              </div>
+
+              <div class="form-row">
                 <label class="check-label">
                   <input id="ai-enable-fast-rules" type="checkbox" checked>
                   <span>Stage 1 fast-path rules &amp; Ludusavi exact match (skip LLM for obvious shaders, configs, telemetry, and binaries)</span>
                 </label>
                 <label class="check-label">
-                  <input id="ai-defer-llm-schedule" type="checkbox" checked>
-                  <span>Defer unknown folders to nightly AI schedule (0 MB Ollama RAM during daytime; fast-path &amp; cache still run live)</span>
+                  <input id="ai-defer-llm-schedule" type="checkbox">
+                  <span>Defer unrecognized folders to nightly AI schedule instead of starting AI triage immediately on disconnect</span>
                 </label>
                 <label class="check-label">
                   <input id="ai-disable-thinking" type="checkbox" checked>

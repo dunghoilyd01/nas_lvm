@@ -1150,5 +1150,117 @@ class SmartAutoMergeFanoutTests(unittest.TestCase):
         self.assertEqual(refreshed, ["lv_game_pc1", "lv_game_pc3"])
 
 
+class AiDisconnectTriageWatcherTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_dir = Path(self.tmp.name) / "clone-state"
+        self.maint_dir = Path(self.tmp.name) / "maint-state"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _make_cfg(self, debounce: float = 5.0) -> wc.WatcherConfig:
+        return wc.WatcherConfig(
+            clones=("lv_game_pc1",),
+            poll_interval=2.0,
+            debounce_sec=debounce,
+            lock_retry_sec=15.0,
+            clone_state_dir=self.state_dir,
+            maintenance_state_dir=self.maint_dir,
+            hold_seconds=1800.0,
+        )
+
+    def test_advisory_disconnect_starts_ai_triage_immediately_then_refreshes_or_holds(self) -> None:
+        import ai_advisor as aia
+
+        aia.set_config({"mode": "advisory", "skip_when_vm_running": False}, self.state_dir)
+
+        # Case 1: auto-merge OFF, protection OFF -> runs ai-triage right after debounce, then refreshes
+        clock = FakeClock()
+        current = {"lv_game_pc1": ["iqn.pc1/tpg1 (dynamic:iqn.win1)"]}
+        triage_calls: list[str] = []
+        refreshes: list[str] = []
+        watcher = wc.CloneDisconnectWatcher(
+            self._make_cfg(),
+            query_fn=lambda _c: dict(current),
+            refresh_fn=lambda _c, lv: (refreshes.append(lv) or "OK"),
+            ai_triage_fn=lambda _c, lv: (triage_calls.append(lv) or "OK"),
+            clock_fn=clock,
+            logger_fn=lambda _m: None,
+        )
+        with mock.patch.object(aia, "check_vm_schedule_blocks_ai", return_value=None):
+            watcher.step()
+            current["lv_game_pc1"] = []
+            clock.advance(2.0)
+            watcher.step()
+            self.assertEqual(watcher.states["lv_game_pc1"].state, "DISCONNECTING")
+            clock.advance(5.0)
+            watcher.step()
+        self.assertEqual(triage_calls, ["lv_game_pc1"])
+        self.assertEqual(refreshes, ["lv_game_pc1"])
+        self.assertEqual(watcher.states["lv_game_pc1"].state, "IDLE")
+
+        # Case 2: auto-merge OFF, protection ON -> runs ai-triage right after debounce, then holds (no refresh!)
+        mcc.set_protection("lv_game_pc1", True, self.state_dir)
+        clock2 = FakeClock()
+        current2 = {"lv_game_pc1": ["iqn.pc1/tpg1 (dynamic:iqn.win1)"]}
+        triage_calls2: list[str] = []
+        refreshes2: list[str] = []
+        watcher2 = wc.CloneDisconnectWatcher(
+            self._make_cfg(),
+            query_fn=lambda _c: dict(current2),
+            refresh_fn=lambda _c, lv: (refreshes2.append(lv) or "OK"),
+            ai_triage_fn=lambda _c, lv: (triage_calls2.append(lv) or "OK"),
+            clock_fn=clock2,
+            logger_fn=lambda _m: None,
+        )
+        with (
+            mock.patch.object(mcc, "_now", clock2),
+            mock.patch.object(aia, "check_vm_schedule_blocks_ai", return_value=None),
+        ):
+            watcher2.step()
+            current2["lv_game_pc1"] = []
+            clock2.advance(2.0)
+            watcher2.step()
+            clock2.advance(5.0)
+            watcher2.step()
+        self.assertEqual(triage_calls2, ["lv_game_pc1"])
+        self.assertEqual(refreshes2, [])
+        self.assertEqual(watcher2.states["lv_game_pc1"].state, "HOLD_WAIT")
+
+    def test_disconnect_skips_ai_triage_when_vm_update_scheduled_within_30_min(self) -> None:
+        import ai_advisor as aia
+
+        aia.set_config({"mode": "on", "skip_when_vm_running": True}, self.state_dir)
+        clock = FakeClock()
+        current = {"lv_game_pc1": ["iqn.pc1/tpg1 (dynamic:iqn.win1)"]}
+        triage_calls: list[str] = []
+        refreshes: list[str] = []
+        logs: list[str] = []
+        watcher = wc.CloneDisconnectWatcher(
+            self._make_cfg(),
+            query_fn=lambda _c: dict(current),
+            refresh_fn=lambda _c, lv: (refreshes.append(lv) or "OK"),
+            ai_triage_fn=lambda _c, lv: (triage_calls.append(lv) or "OK"),
+            clock_fn=clock,
+            logger_fn=logs.append,
+        )
+        with mock.patch.object(
+            aia,
+            "check_vm_schedule_blocks_ai",
+            return_value="Skipped AI triage: VM update scheduled at 04:00 (in 15m, within 30m guard window).",
+        ):
+            watcher.step()
+            current["lv_game_pc1"] = []
+            clock.advance(2.0)
+            watcher.step()
+            clock.advance(5.0)
+            watcher.step()
+
+        self.assertEqual(triage_calls, [])
+        self.assertEqual(refreshes, ["lv_game_pc1"])
+        self.assertTrue(any("VM update scheduled at 04:00" in line for line in logs))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -59,8 +59,9 @@ class AiConfigAndGroundingTests(unittest.TestCase):
             self.assertEqual(cfg["provider"], "ollama")
             self.assertEqual(cfg["keep_alive"], "5m")
             self.assertTrue(cfg["enable_fast_rules"])
-            self.assertTrue(cfg["defer_llm_to_schedule"])
+            self.assertFalse(cfg["defer_llm_to_schedule"])
             self.assertEqual(cfg["schedule_times"], "03:15")
+            self.assertEqual(cfg["vm_schedule_guard_minutes"], 30)
             self.assertTrue(cfg["unload_after_batch"])
             self.assertEqual(cfg["num_thread"], 3)
             self.assertEqual(cfg["num_ctx"], 2048)
@@ -496,6 +497,15 @@ class AiModesAndSecurityTests(unittest.TestCase):
             )
             self.assertEqual(res2["new_games"], [])
 
+            # In advisory mode with default flags, disconnect triage stays enabled
+            self.assertTrue(aia.should_run_disconnect_triage(base))
+
+            # When resource merge & redirect automation are off, only awaiting_first_play arms triage
+            aia.set_config(
+                {"enable_resource_merge": False, "enable_local_folder_redirects": False},
+                base,
+            )
+            self.assertTrue(aia.should_run_disconnect_triage(base))
             aia.mark_games_first_play_reviewed(["steam:wuthering waves", "hoyo:zenlesszonezero"], base)
             self.assertFalse(aia.should_run_disconnect_triage(base))
 
@@ -1495,6 +1505,319 @@ class AiModesAndSecurityTests(unittest.TestCase):
             self.assertIn(["systemctl", "daemon-reload"], cmds)
             self.assertIn(["systemctl", "enable", "--now", aia.AI_TIMER_UNIT], cmds)
 
+    def test_immediate_disconnect_triage_manifest_recognition_and_30min_vm_schedule_guard(self) -> None:
+        from datetime import datetime
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "state"
+            sched_cfg = root / "nas-game-updater.env"
+            sysd = root / "systemd"
+            sysd.mkdir()
+
+            manifest_yaml = (
+                SAMPLE_LUDUSAVI_YAML
+                + '\n"Untagged Game":\n  files:\n    "<base>/SaveSlot": {}\n'
+                + '\n"Deep Platform Game":\n  files:\n    "<base>/Client/Saved/Settings/WindowsNoEditor/user.ini":\n      tags:\n        - config\n'
+            )
+            aia.sync_ludusavi_manifest(
+                {"ludusavi_url": "https://example.invalid/manifest.yaml"},
+                base,
+                fetch_fn=lambda _u, _t: manifest_yaml.encode("utf-8"),
+            )
+            # Also add a custom win_redirects.json entry (synced to /.nas_redirects.json)
+            existing_reds = list(wr.get_redirects(base)["entries"])
+            existing_reds.append(
+                {
+                    "id": "custom_manifest_dir",
+                    "kind": "config",
+                    "master_rel_path": "SteamLibrary/steamapps/common/MyApp/ProfileStore",
+                    "windows_target": r"C:\GameData\MyApp\ProfileStore",
+                    "seed_defaults": True,
+                    "enabled": True,
+                }
+            )
+            wr.set_redirects(existing_reds, base)
+            aia.set_config({"mode": "advisory", "skip_when_vm_running": False}, base)
+
+            # 1) All changed files recognized by Ludusavi manifest JSON or win_redirects manifest
+            #    -> resolve_fast_and_cached_advisory returns 0 unrecognized records (no LLM worker needed!)
+            recognized_records = [
+                {
+                    "path": "SteamLibrary/steamapps/common/Untagged Game/SaveSlot/slot1.sav",
+                    "status": "eligible",
+                    "size": 2048,
+                    "game_scope": "steam:untagged game",
+                },
+                {
+                    "path": "SteamLibrary/steamapps/common/Deep Platform Game/Client/Saved/Settings/WindowsNoEditor/user.ini",
+                    "status": "eligible",
+                    "size": 1024,
+                    "game_scope": "steam:deep platform game",
+                },
+                {
+                    "path": "SteamLibrary/steamapps/common/MyApp/ProfileStore/profile.bin",
+                    "status": "eligible",
+                    "size": 4096,
+                    "game_scope": "steam:myapp",
+                },
+            ]
+            fast_only = aia.resolve_fast_and_cached_advisory(
+                recognized_records,
+                clone_lv="lv_game_pc1",
+                trigger="auto_merge",
+                base=base,
+            )
+            self.assertEqual(fast_only["unrecognized_records"], [])
+            self.assertEqual(len(fast_only["resolved_decisions"]), 3)
+            sources = {
+                d["target_path"]: d["grounding"]["decision_source"]
+                for d in fast_only["resolved_decisions"]
+            }
+            self.assertEqual(
+                sources["SteamLibrary/steamapps/common/Untagged Game/SaveSlot"],
+                "deterministic_rule:ludusavi_config",
+            )
+            self.assertEqual(
+                sources["SteamLibrary/steamapps/common/Deep Platform Game/Client/Saved/Settings"],
+                "deterministic_rule:ludusavi_config",
+            )
+            self.assertEqual(
+                sources["SteamLibrary/steamapps/common/MyApp/ProfileStore"],
+                "deterministic_rule:win_redirects_manifest",
+            )
+
+            # 2) Unrecognized file mixed with recognized file -> ONLY unrecognized file sent to LLM
+            unknown_rec = {
+                "path": "hoyo/Star Rail Games/StarRail_Data/Persistent/MysteryPack/p01.block",
+                "status": "eligible",
+                "size": 16384,
+                "game_scope": "hoyo:star rail games",
+            }
+            mixed = aia.resolve_fast_and_cached_advisory(
+                [*recognized_records[:1], unknown_rec],
+                clone_lv="lv_game_pc1",
+                trigger="auto_merge",
+                base=base,
+            )
+            self.assertEqual(len(mixed["unrecognized_records"]), 1)
+            self.assertEqual(mixed["unrecognized_records"][0]["path"], unknown_rec["path"])
+
+            # 3) By default (defer_llm_to_schedule=False), allow_defer=True still runs LLM immediately!
+            llm_calls: list[str] = []
+
+            def ok_llm(_s: str, user: str, _c):
+                llm_calls.append(user)
+                return {
+                    "category": "shared_game_asset",
+                    "action": "merge_and_whitelist",
+                    "confidence": 0.94,
+                    "redirect_kind": "none",
+                    "reason": "Shared HoYo asset pack.",
+                }
+
+            with mock.patch.object(aia, "check_vm_schedule_blocks_ai", return_value=None):
+                eval_res = aia.evaluate_clone_changes(
+                    mixed["unrecognized_records"],
+                    clone_lv="lv_game_pc1",
+                    base=base,
+                    allow_defer=True,
+                    llm_fn=ok_llm,
+                    searxng_fn=self._fake_searxng,
+                )
+            self.assertEqual(eval_res["deferred_count"], 0)
+            self.assertEqual(len(llm_calls), 1)
+            self.assertEqual(eval_res["decisions"][0]["status"], "advisory_logged")
+
+            # 4) 30-minute VM update schedule guard boundary checks (config file)
+            sched_cfg.write_text("VM_UPDATE_TIMES=04:00,06:00,08:00\n", encoding="utf-8")
+
+            def _local_ts(hour: int, minute: int, second: int = 0) -> float:
+                return datetime(2026, 12, 26, hour, minute, second).astimezone().timestamp()
+
+            # 03:29:59 -> 30m01s before 04:00 -> ALLOWED
+            self.assertIsNone(
+                aia.check_vm_schedule_blocks_ai(
+                    base=base,
+                    now_ts=_local_ts(3, 29, 59),
+                    schedule_config=sched_cfg,
+                    systemd_dir=sysd,
+                )
+            )
+            # 03:30:00 -> exactly 30m before 04:00 -> BLOCKED
+            blk_30 = aia.check_vm_schedule_blocks_ai(
+                base=base,
+                now_ts=_local_ts(3, 30, 0),
+                schedule_config=sched_cfg,
+                systemd_dir=sysd,
+            )
+            self.assertIsNotNone(blk_30)
+            self.assertIn("04:00", blk_30)
+            # 03:45:00 -> 15m before 04:00 -> BLOCKED
+            blk_15 = aia.check_vm_schedule_blocks_ai(
+                base=base,
+                now_ts=_local_ts(3, 45, 0),
+                schedule_config=sched_cfg,
+                systemd_dir=sysd,
+            )
+            self.assertIsNotNone(blk_15)
+            # 04:00:00 -> 0m before 04:00 -> BLOCKED
+            self.assertIsNotNone(
+                aia.check_vm_schedule_blocks_ai(
+                    base=base,
+                    now_ts=_local_ts(4, 0, 0),
+                    schedule_config=sched_cfg,
+                    systemd_dir=sysd,
+                )
+            )
+            # 04:05:00 -> next is 06:00 (115m away) -> ALLOWED
+            self.assertIsNone(
+                aia.check_vm_schedule_blocks_ai(
+                    base=base,
+                    now_ts=_local_ts(4, 5, 0),
+                    schedule_config=sched_cfg,
+                    systemd_dir=sysd,
+                )
+            )
+            # Midnight wrap-around: VM_UPDATE_TIMES=00:15 at 23:50:00 -> 25m away -> BLOCKED
+            sched_cfg.write_text("VM_UPDATE_TIMES=00:15\n", encoding="utf-8")
+            blk_midnight = aia.check_vm_schedule_blocks_ai(
+                base=base,
+                now_ts=_local_ts(23, 50, 0),
+                schedule_config=sched_cfg,
+                systemd_dir=sysd,
+            )
+            self.assertIsNotNone(blk_midnight)
+            self.assertIn("00:15", blk_midnight)
+
+            # 5) Systemd timer checks (active within 30m -> BLOCKED; active >30m -> ALLOWED; disabled -> ALLOWED)
+            now_fixed = _local_ts(12, 0, 0)
+            blk_sd = aia.check_vm_schedule_blocks_ai(
+                base=base,
+                now_ts=now_fixed,
+                schedule_config=sched_cfg,
+                systemd_dir=sysd,
+                query_timer_fn=lambda u: (
+                    {
+                        "LoadState": "loaded",
+                        "ActiveState": "active",
+                        "UnitFileState": "enabled",
+                        "NextElapseUSecRealtime": f"@{now_fixed + 15 * 60:.6f}",
+                    }
+                    if u == "nas-game-updater-vm.timer"
+                    else {"LoadState": "not-found", "ActiveState": "inactive"}
+                ),
+            )
+            self.assertIsNotNone(blk_sd)
+
+            ok_sd_far = aia.check_vm_schedule_blocks_ai(
+                base=base,
+                now_ts=now_fixed,
+                schedule_config=sched_cfg,
+                systemd_dir=sysd,
+                query_timer_fn=lambda u: (
+                    {
+                        "LoadState": "loaded",
+                        "ActiveState": "active",
+                        "UnitFileState": "enabled",
+                        "NextElapseUSecRealtime": f"@{now_fixed + 45 * 60:.6f}",
+                    }
+                    if u == "nas-game-updater-vm.timer"
+                    else {"LoadState": "not-found", "ActiveState": "inactive"}
+                ),
+            )
+            self.assertIsNone(ok_sd_far)
+
+            # Installed & disabled timer must NOT fall back to stale config times
+            sched_cfg.write_text("VM_UPDATE_TIMES=12:10\n", encoding="utf-8")
+            ok_sd_disabled = aia.check_vm_schedule_blocks_ai(
+                base=base,
+                now_ts=now_fixed,
+                schedule_config=sched_cfg,
+                systemd_dir=sysd,
+                query_timer_fn=lambda u: (
+                    {
+                        "LoadState": "loaded",
+                        "ActiveState": "inactive",
+                        "UnitFileState": "disabled",
+                        "NextElapseUSecRealtime": "n/a",
+                    }
+                    if u == "nas-game-updater-vm.timer"
+                    else {"LoadState": "not-found", "ActiveState": "inactive"}
+                ),
+            )
+            self.assertIsNone(ok_sd_disabled)
+
+            # 6) When VM update is within 30m, ALL AI triage entry points refuse to start SearXNG/LLM
+            def fail_never(*_a, **_kw):
+                raise AssertionError("AI triage must NOT start within 30m of a scheduled VM update")
+
+            self.assertFalse(
+                aia.should_run_disconnect_triage(
+                    base,
+                    now_ts=_local_ts(12, 0, 0),
+                    schedule_config=sched_cfg,
+                    systemd_dir=sysd,
+                )
+            )
+            with mock.patch.object(
+                aia,
+                "check_vm_schedule_blocks_ai",
+                return_value="Skipped AI triage: VM update scheduled at 12:10 (in 10m, within 30m guard window).",
+            ):
+                cls_res = aia.classify_folder_with_ai(
+                    game_name="UnknownGame",
+                    game_scope="steam:unknowngame",
+                    target_path="SteamLibrary/steamapps/common/UnknownGame/UnseenDir",
+                    extensions=[".dat"],
+                    sample_files=["x.dat"],
+                    base=base,
+                    llm_fn=fail_never,
+                    searxng_fn=fail_never,
+                )
+                self.assertIsNotNone(cls_res["error"])
+                self.assertEqual(cls_res["grounding"]["decision_source"], "vm_schedule_guard")
+
+                # Warmup skips cleanly without touching Ollama
+                warm_res = aia.warmup_llm(base=base, http_json_fn=fail_never)
+                self.assertTrue(warm_res["skipped"])
+
+                # Detached payload worker skips cleanly without calling LLM
+                payload_p = root / "p.json"
+                payload_p.write_text(
+                    json.dumps(
+                        {
+                            "clone_lv": "lv_game_pc1",
+                            "trigger": "auto_merge",
+                            "expected_mode": "advisory",
+                            "records": [unknown_rec],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                tp_res = aia.triage_payload_file(
+                    payload_p,
+                    base=base,
+                    llm_fn=fail_never,
+                    searxng_fn=fail_never,
+                )
+                self.assertTrue(tp_res["skipped"])
+                self.assertEqual(tp_res["decisions_logged"], 0)
+
+                # ai_triage_clone skips immediately without mounting
+                class _SilentLog:
+                    def log(self, _m: str) -> None:
+                        pass
+
+                triage_cfg = mcc.CloneChangeConfig(
+                    state_dir_path=base,
+                    log_dir=root / "logs",
+                    lock_file=root / "lock",
+                )
+                t_res = mcc.ai_triage_clone(triage_cfg, "lv_game_pc1", _SilentLog())
+                self.assertTrue(t_res["skipped"])
+                self.assertIn("VM update scheduled", t_res["reason"])
+
 
 class CockpitAiApiTests(unittest.TestCase):
     def _make_paths(self, tmp: Path) -> api.ApiPaths:
@@ -1529,7 +1852,8 @@ class CockpitAiApiTests(unittest.TestCase):
             self.assertEqual(st["config"]["model"], "qwen3.5:2b")
             self.assertEqual(st["config"]["keep_alive"], "5m")
             self.assertTrue(st["config"]["enable_fast_rules"])
-            self.assertTrue(st["config"]["defer_llm_to_schedule"])
+            self.assertFalse(st["config"]["defer_llm_to_schedule"])
+            self.assertEqual(st["config"]["vm_schedule_guard_minutes"], 30)
             self.assertEqual(st["ai_schedule"]["times"], "03:15")
 
             with mock.patch.object(api, "require_privileged", return_value=None):
