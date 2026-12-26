@@ -2181,12 +2181,27 @@
 
               <div class="cards-grid cards-grid-2">
                 <div class="form-row">
-                  <label for="ai-num-thread" class="form-label">CPU Threads (leave 1 core for iSCSI)</label>
+                  <label for="ai-num-thread" class="form-label">CPU Threads (match physical cores, leave 1 for iSCSI)</label>
                   <input id="ai-num-thread" type="number" min="1" max="64" step="1" value="3" class="form-control">
                 </div>
                 <div class="form-row">
                   <label for="ai-num-ctx" class="form-label">Context Window (num_ctx)</label>
-                  <input id="ai-num-ctx" type="number" min="512" max="65536" step="512" value="4096" class="form-control">
+                  <input id="ai-num-ctx" type="number" min="512" max="65536" step="512" value="2048" class="form-control">
+                </div>
+              </div>
+
+              <div class="cards-grid cards-grid-3">
+                <div class="form-row">
+                  <label for="ai-llm-timeout" class="form-label">LLM Timeout (seconds)</label>
+                  <input id="ai-llm-timeout" type="number" min="5" max="600" step="5" value="180" class="form-control">
+                </div>
+                <div class="form-row">
+                  <label for="ai-num-batch" class="form-label">Prompt Batch (num_batch)</label>
+                  <input id="ai-num-batch" type="number" min="16" max="2048" step="16" value="128" class="form-control">
+                </div>
+                <div class="form-row">
+                  <label for="ai-num-predict" class="form-label">Max Output Tokens (num_predict)</label>
+                  <input id="ai-num-predict" type="number" min="64" max="2048" step="32" value="256" class="form-control">
                 </div>
               </div>
 

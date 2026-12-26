@@ -940,14 +940,53 @@ test("AI Mode tab routing, badge classifiers, decision filtering, and config val
             llm_url: "http://127.0.0.1:11434",
             keep_alive: "2m",
             min_confidence: 0.85,
-            num_ctx: 4096,
+            num_ctx: 2048,
             num_thread: 3,
+            llm_timeout_sec: 180,
+            num_batch: 128,
+            num_predict: 256,
             searxng_enabled: true,
             searxng_url: "http://127.0.0.1:8080",
             ludusavi_enabled: true,
             ludusavi_url: "https://raw.githubusercontent.com/mtkennerly/ludusavi-manifest/master/data/manifest.yaml",
         }),
         true
+    );
+    assert.throws(() =>
+        H.validateAiConfigDraft({
+            mode: "advisory",
+            model: "qwen3:1.7b",
+            llm_url: "http://127.0.0.1:11434",
+            keep_alive: "2m",
+            min_confidence: 0.85,
+            num_ctx: 2048,
+            num_thread: 3,
+            llm_timeout_sec: 2,
+        })
+    );
+    assert.throws(() =>
+        H.validateAiConfigDraft({
+            mode: "advisory",
+            model: "qwen3:1.7b",
+            llm_url: "http://127.0.0.1:11434",
+            keep_alive: "2m",
+            min_confidence: 0.85,
+            num_ctx: 2048,
+            num_thread: 3,
+            num_batch: 8,
+        })
+    );
+    assert.throws(() =>
+        H.validateAiConfigDraft({
+            mode: "advisory",
+            model: "qwen3:1.7b",
+            llm_url: "http://127.0.0.1:11434",
+            keep_alive: "2m",
+            min_confidence: 0.85,
+            num_ctx: 2048,
+            num_thread: 3,
+            num_predict: 16,
+        })
     );
     assert.throws(() =>
         H.validateAiConfigDraft({

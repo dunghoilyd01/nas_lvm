@@ -2512,6 +2512,24 @@
         if (!Number.isInteger(numThread) || numThread < 1 || numThread > 64) {
             throw new Error("CPU threads (num_thread) must be an integer between 1 and 64.");
         }
+        if (d.llm_timeout_sec !== undefined) {
+            const timeoutSec = Number(d.llm_timeout_sec);
+            if (!Number.isFinite(timeoutSec) || timeoutSec < 5 || timeoutSec > 600) {
+                throw new Error("LLM timeout (llm_timeout_sec) must be between 5 and 600 seconds.");
+            }
+        }
+        if (d.num_batch !== undefined) {
+            const numBatch = Number(d.num_batch);
+            if (!Number.isInteger(numBatch) || numBatch < 16 || numBatch > 2048) {
+                throw new Error("Prompt batch (num_batch) must be an integer between 16 and 2048.");
+            }
+        }
+        if (d.num_predict !== undefined) {
+            const numPredict = Number(d.num_predict);
+            if (!Number.isInteger(numPredict) || numPredict < 64 || numPredict > 2048) {
+                throw new Error("Max output tokens (num_predict) must be an integer between 64 and 2048.");
+            }
+        }
         if (d.searxng_enabled) {
             const sx = String(d.searxng_url || "").trim();
             if (!/^https?:\/\/[^/\s]+/i.test(sx)) {

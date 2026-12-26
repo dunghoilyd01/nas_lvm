@@ -192,6 +192,7 @@
             "ai-mode-desc", "ai-mode-on-warn",
             "ai-provider", "ai-model", "ai-model-datalist", "btn-ai-fetch-models", "ai-llm-url",
             "ai-min-confidence", "ai-keep-alive", "ai-num-thread", "ai-num-ctx",
+            "ai-llm-timeout", "ai-num-batch", "ai-num-predict",
             "ai-disable-thinking", "ai-skip-vm",
             "ai-ludusavi-enabled", "ai-ludusavi-url", "btn-ai-sync-ludusavi", "ai-ludusavi-status",
             "ai-searxng-enabled", "ai-searxng-url", "ai-searxng-max", "ai-search-ttl",
@@ -11886,7 +11887,16 @@
         dom["ai-min-confidence"].value = String(cfg.min_confidence ?? 0.85);
         dom["ai-keep-alive"].value = cfg.keep_alive || "2m";
         dom["ai-num-thread"].value = String(cfg.num_thread ?? 3);
-        dom["ai-num-ctx"].value = String(cfg.num_ctx ?? 4096);
+        dom["ai-num-ctx"].value = String(cfg.num_ctx ?? 2048);
+        if (dom["ai-llm-timeout"]) {
+            dom["ai-llm-timeout"].value = String(cfg.llm_timeout_sec ?? 180);
+        }
+        if (dom["ai-num-batch"]) {
+            dom["ai-num-batch"].value = String(cfg.num_batch ?? 128);
+        }
+        if (dom["ai-num-predict"]) {
+            dom["ai-num-predict"].value = String(cfg.num_predict ?? 256);
+        }
         dom["ai-disable-thinking"].checked = cfg.disable_thinking !== false;
         dom["ai-skip-vm"].checked = cfg.skip_when_vm_running !== false;
         dom["ai-ludusavi-enabled"].checked = cfg.ludusavi_enabled !== false;
@@ -11910,6 +11920,9 @@
             keep_alive: dom["ai-keep-alive"].value.trim() || "2m",
             num_thread: Number.parseInt(dom["ai-num-thread"].value, 10),
             num_ctx: Number.parseInt(dom["ai-num-ctx"].value, 10),
+            llm_timeout_sec: dom["ai-llm-timeout"] ? Number(dom["ai-llm-timeout"].value) : 180,
+            num_batch: dom["ai-num-batch"] ? Number.parseInt(dom["ai-num-batch"].value, 10) : 128,
+            num_predict: dom["ai-num-predict"] ? Number.parseInt(dom["ai-num-predict"].value, 10) : 256,
             disable_thinking: Boolean(dom["ai-disable-thinking"].checked),
             skip_when_vm_running: Boolean(dom["ai-skip-vm"].checked),
             ludusavi_enabled: Boolean(dom["ai-ludusavi-enabled"].checked),
@@ -12159,6 +12172,9 @@
             }
             if (g.searxng_error && g.searxng_error !== "SearXNG disabled") {
                 gRow.appendChild(createPill("SearXNG offline", "warn"));
+            }
+            if (g.llm_cached) {
+                gRow.appendChild(createPill("Cached", "neutral"));
             }
             if (gRow.childNodes.length) {
                 tdReason.appendChild(gRow);
