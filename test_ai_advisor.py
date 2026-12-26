@@ -610,6 +610,55 @@ class AiModesAndSecurityTests(unittest.TestCase):
             self.assertFalse(r_after_clear["grounding"].get("llm_cached"))
             self.assertEqual(len(calls), 5)
 
+    def test_deferred_advisory_triage_payload_and_background_spawn(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            aia.set_config({"mode": "advisory", "skip_when_vm_running": False}, base)
+            records = [
+                {
+                    "path": "hoyo/Star Rail Games/StarRail_Data/Persistent/Asb/Windows/a.block",
+                    "status": "eligible",
+                    "size": 4096,
+                    "game_scope": "hoyo:star rail games",
+                }
+            ]
+
+            with mock.patch("subprocess.Popen") as popen_mock:
+                payload_path = aia.spawn_background_advisory_triage(
+                    records,
+                    clone_lv="lv_game_pc1",
+                    trigger="auto_merge",
+                    awaiting_scopes=["hoyo:star rail games"],
+                    base=base,
+                )
+            self.assertIsNotNone(payload_path)
+            assert payload_path is not None
+            self.assertTrue(payload_path.exists())
+            popen_mock.assert_called_once()
+            _, kw = popen_mock.call_args
+            self.assertTrue(kw["close_fds"])
+            self.assertTrue(kw["start_new_session"])
+
+            res = aia.triage_payload_file(
+                payload_path,
+                base=base,
+                delete_payload=True,
+                llm_fn=lambda _s, _u, _c: {
+                    "category": "shared_game_asset",
+                    "action": "merge_and_whitelist",
+                    "confidence": 0.91,
+                    "redirect_kind": "none",
+                    "reason": "Shared game asset block.",
+                },
+                searxng_fn=self._fake_searxng,
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["decisions_logged"], 1)
+            self.assertFalse(payload_path.exists())
+            decs = aia.get_decisions(base)
+            self.assertEqual(len(decs), 1)
+            self.assertEqual(decs[0]["status"], "advisory_logged")
+
 
 class CockpitAiApiTests(unittest.TestCase):
     def _make_paths(self, tmp: Path) -> api.ApiPaths:

@@ -112,6 +112,7 @@ MAX_DECISIONS_LOG = 500
 MAX_FOLDER_CACHE_ENTRIES = 1000
 MAX_HTTP_JSON_BYTES = 4 * 1024 * 1024
 MAX_MANIFEST_BYTES = 64 * 1024 * 1024
+AI_TRIAGE_LOCK_FILENAME = ".ai_triage.lock"
 _PROMPT_CACHE_VERSION = "v2"
 
 _MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$")
@@ -2837,6 +2838,160 @@ def triage_saved_clone_report(
     }
 
 
+def triage_payload_file(
+    payload_path: Path | str,
+    *,
+    base: Path | str | None = None,
+    delete_payload: bool = False,
+    logger: Any = None,
+    llm_fn: Callable[..., dict[str, Any]] | None = None,
+    searxng_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """
+    Evaluate a deferred clone-diff payload JSON file without holding the LVM/updater lock.
+
+    Uses a dedicated ``<state_dir>/.ai_triage.lock`` so overlapping background triage
+    jobs serialize cleanly against the local LLM without blocking clone refreshes or
+    scheduled game updaters.
+    """
+    p = Path(payload_path)
+    root = state_dir(base)
+    root.mkdir(parents=True, exist_ok=True)
+    triage_lock_path = root / AI_TRIAGE_LOCK_FILENAME
+    lock_fp = open(triage_lock_path, "a+", encoding="utf-8")
+    try:
+        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_EX)
+        raw = _read_json(p)
+        if not isinstance(raw, Mapping):
+            raise AiAdvisorError(f"AI triage payload {p} is missing or invalid JSON.")
+        clone_lv = str(raw.get("clone_lv") or "").strip() or "unknown"
+        trigger = str(raw.get("trigger") or "auto_merge").strip() or "auto_merge"
+        records = raw.get("records")
+        if not isinstance(records, list):
+            records = []
+        awaiting_scopes = [str(s) for s in (raw.get("awaiting_scopes") or []) if str(s).strip()]
+        vm_name = str(raw.get("vm_name") or nc.DEFAULT_VM_NAME)
+        run_as_user = str(raw.get("run_as_user") or "").strip() or None
+        expected_mode = str(raw.get("expected_mode") or "").strip().lower()
+        active_mode = get_ai_mode(root)
+        if expected_mode and active_mode != expected_mode:
+            if logger and hasattr(logger, "log"):
+                logger.log(
+                    f"[AI] Skipping deferred {expected_mode.upper()} triage for {clone_lv}: "
+                    f"AI mode is now '{active_mode}'."
+                )
+            return {
+                "ok": True,
+                "clone": clone_lv,
+                "mode": active_mode,
+                "skipped": True,
+                "decisions_logged": 0,
+            }
+        res = evaluate_clone_changes(
+            records,
+            clone_lv=clone_lv,
+            trigger=trigger,
+            base=root,
+            vm_name=vm_name,
+            run_as_user=run_as_user,
+            logger=logger,
+            llm_fn=llm_fn,
+            searxng_fn=searxng_fn,
+        )
+        if awaiting_scopes:
+            mark_games_first_play_reviewed(awaiting_scopes, root)
+        return {
+            "ok": True,
+            "clone": clone_lv,
+            "mode": res["mode"],
+            "decisions_logged": len(res["decisions"]),
+            "decisions": res["decisions"],
+        }
+    finally:
+        try:
+            fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_fp.close()
+        if delete_payload:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def spawn_background_advisory_triage(
+    changed_records: Sequence[Mapping[str, Any]],
+    *,
+    clone_lv: str,
+    trigger: str = "auto_merge",
+    awaiting_scopes: Sequence[str] = (),
+    base: Path | str | None = None,
+    vm_name: str = nc.DEFAULT_VM_NAME,
+    run_as_user: str | None = None,
+    log_dir: Path | str | None = None,
+    python_bin: str | None = None,
+) -> Path | None:
+    """
+    Persist changed-file metadata and launch a detached ``ai_advisor.py triage-payload``
+    worker so ``advisory`` AI classification runs after mounts/locks are released.
+
+    Closes all inherited file descriptors (``stdin/stdout/stderr=DEVNULL``,
+    ``close_fds=True``, ``start_new_session=True``) so callers using
+    ``subprocess.run(..., capture_output=True)`` return immediately.
+    """
+    import subprocess
+
+    if not changed_records:
+        return None
+    root = state_dir(base)
+    cdir = cache_dir(root)
+    cdir.mkdir(parents=True, exist_ok=True)
+    safe_clone = _slugify(clone_lv, max_len=32)
+    payload_path = cdir / f"pending-triage-{safe_clone}-{int(_now() * 1000)}-{os.getpid()}.json"
+    _atomic_write_json(
+        payload_path,
+        {
+            "version": 1,
+            "created_at": _now(),
+            "clone_lv": clone_lv,
+            "trigger": trigger,
+            "expected_mode": "advisory",
+            "vm_name": vm_name,
+            "run_as_user": run_as_user or "",
+            "awaiting_scopes": list(awaiting_scopes),
+            "records": [dict(r) for r in changed_records],
+        },
+        mode=0o600,
+    )
+    cmd = [
+        python_bin or sys.executable,
+        str(Path(__file__).resolve()),
+        "--state-dir",
+        str(root),
+        "triage-payload",
+        "--payload-file",
+        str(payload_path),
+        "--delete-payload",
+    ]
+    if log_dir:
+        cmd.extend(["--log-dir", str(log_dir)])
+    if run_as_user:
+        cmd.extend(["--run-as", str(run_as_user)])
+    try:
+        subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            start_new_session=True,
+        )
+    except OSError:
+        payload_path.unlink(missing_ok=True)
+        raise
+    return payload_path
+
+
 def status_summary(base: Path | str | None = None, *, env_file: Path | None = None) -> dict[str, Any]:
     root = state_dir(base)
     cfg = get_config(root, env_file=env_file)
@@ -2891,6 +3046,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     p_triage = sub.add_parser("triage-report", help="Run AI triage on a saved clone scan report.")
     p_triage.add_argument("--clone", required=True)
+
+    p_payload = sub.add_parser(
+        "triage-payload",
+        help="Run serialized AI triage from a saved payload JSON (used by detached advisory workers).",
+    )
+    p_payload.add_argument("--payload-file", required=True)
+    p_payload.add_argument("--delete-payload", action="store_true")
+    p_payload.add_argument("--log-dir", default=None)
+    p_payload.add_argument("--run-as", default=None)
     return parser
 
 
@@ -2926,6 +3090,27 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "triage-report":
             print(json.dumps(triage_saved_clone_report(args.clone, base=base), indent=2))
+            return 0
+        if args.command == "triage-payload":
+            run_logger = None
+            if args.log_dir:
+                run_logger = nc.RunLogger(
+                    Path(args.log_dir),
+                    owner_user=(args.run_as or nc.resolve_default_run_as()),
+                    file_prefix="clone-ai-advisory",
+                )
+                run_logger.open()
+            try:
+                res = triage_payload_file(
+                    args.payload_file,
+                    base=base,
+                    delete_payload=bool(args.delete_payload),
+                    logger=run_logger,
+                )
+            finally:
+                if run_logger is not None:
+                    run_logger.close()
+            print(json.dumps(res, indent=2))
             return 0
     except AiAdvisorError as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, indent=2), file=sys.stderr)
