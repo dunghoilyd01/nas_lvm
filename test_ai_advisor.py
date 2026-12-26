@@ -659,6 +659,55 @@ class AiModesAndSecurityTests(unittest.TestCase):
             self.assertEqual(len(decs), 1)
             self.assertEqual(decs[0]["status"], "advisory_logged")
 
+    def test_merge_cli_spawns_advisory_triage_only_after_lock_released(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            events: list[str] = []
+
+            def fake_run_with_lock(_cfg, _cmd, _clone, _logger, operation):
+                events.append("lock_acquired")
+                ok = operation()
+                events.append("lock_released")
+                return 0 if ok else 1
+
+            def fake_auto_merge(_cfg, _clone, _logger, *, defer_advisory_ai: bool = False):
+                self.assertTrue(defer_advisory_ai)
+                events.append("auto_merge")
+                return {
+                    "failed": [],
+                    "pending_advisory_ai": {
+                        "records": [{"path": "hoyo/Star Rail Games/a.bytes", "status": "eligible"}],
+                        "trigger": "auto_merge",
+                        "awaiting_scopes": [],
+                    },
+                }
+
+            def fake_spawn(records, **_kwargs):
+                events.append(f"spawn:{len(records)}")
+                return root / "payload.json"
+
+            with (
+                mock.patch("os.geteuid", return_value=0),
+                mock.patch.object(mcc, "_run_with_lock", side_effect=fake_run_with_lock),
+                mock.patch.object(mcc, "auto_merge_clone", side_effect=fake_auto_merge),
+                mock.patch.object(aia, "spawn_background_advisory_triage", side_effect=fake_spawn),
+            ):
+                rc = mcc.main(
+                    [
+                        "--state-dir",
+                        str(root / "state"),
+                        "--log-dir",
+                        str(root / "logs"),
+                        "--lock-file",
+                        str(root / "updater.lock"),
+                        "auto-merge",
+                        "--clone",
+                        "lv_game_pc1",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(events, ["lock_acquired", "auto_merge", "lock_released", "spawn:1"])
+
 
 class CockpitAiApiTests(unittest.TestCase):
     def _make_paths(self, tmp: Path) -> api.ApiPaths:

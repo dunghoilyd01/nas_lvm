@@ -3080,6 +3080,8 @@ def ai_triage_clone(
     cfg: CloneChangeConfig,
     clone_lv: str,
     logger: nc.RunLogger,
+    *,
+    defer_advisory_ai: bool = False,
 ) -> dict[str, Any]:
     """
     Targeted AI triage on a disconnected clone (used when per-clone auto-merge is OFF
@@ -3134,6 +3136,7 @@ def ai_triage_clone(
     merged: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
     awaiting_scopes: list[str] = []
+    pending_advisory_eval: dict[str, Any] | None = None
 
     try:
         with scan_run(clone_lv, cfg.state_dir_path) as token:
@@ -3217,58 +3220,81 @@ def ai_triage_clone(
 
                         if changed_records and not report.get("cancelled"):
                             trigger_name = "first_play_watch" if awaiting_scopes else "auto_merge"
-                            ai_res = aia.evaluate_clone_changes(
-                                changed_records,
-                                clone_lv=clone_lv,
-                                trigger=trigger_name,
-                                base=cfg.state_dir_path,
-                                vm_name=cfg.vm_name,
-                                run_as_user=cfg.run_as_user,
-                                logger=logger,
-                            )
-                            if awaiting_scopes:
-                                aia.mark_games_first_play_reviewed(awaiting_scopes, cfg.state_dir_path)
-
-                            approved_paths = list(ai_res.get("merge_approved_paths") or [])
-                            redirects_added = list(ai_res.get("redirects_added") or [])
-                            if ai_mode == "on" and (approved_paths or redirects_added) and not cfg.dry_run:
-                                compiled_whitelist = _compile_whitelist(
-                                    get_whitelist(cfg.state_dir_path)["entries"]
+                            if ai_mode == "advisory":
+                                pending_advisory_eval = {
+                                    "records": list(changed_records),
+                                    "trigger": trigger_name,
+                                    "awaiting_scopes": list(awaiting_scopes),
+                                }
+                            else:
+                                ai_res = aia.evaluate_clone_changes(
+                                    changed_records,
+                                    clone_lv=clone_lv,
+                                    trigger=trigger_name,
+                                    base=cfg.state_dir_path,
+                                    vm_name=cfg.vm_name,
+                                    run_as_user=cfg.run_as_user,
+                                    logger=logger,
                                 )
-                                client_local_compiled = _compiled_client_local_paths(cfg.state_dir_path)
-                                approved_paths = [
-                                    p for p in approved_paths
-                                    if not _matches_compiled_whitelist(p, client_local_compiled)
-                                ]
-                                approved_set = set(approved_paths)
-                                for rec in changed_records:
-                                    if rec.get("path") in approved_set and not _is_binary_consistency_blocker(rec):
-                                        rec["status"] = "eligible"
-                                        rec["reason"] = "AI ON mode approved shared resource"
-                                chosen = _expand_selection(report, approved_paths) if approved_paths else []
-                                with MountClass(merge_master_mount, logger, read_only=False) as master_rw_root:
-                                    if redirects_added:
-                                        wr.sync_master_manifest(
-                                            master_rw_root,
-                                            wr.get_redirects(cfg.state_dir_path)["entries"],
-                                            logger=logger,
-                                        )
-                                    if chosen:
-                                        merged, failed = _merge_mounted_selection(
-                                            clone_root,
-                                            master_rw_root,
-                                            chosen,
-                                            logger,
-                                            compiled_whitelist=compiled_whitelist,
-                                            vendor_hashes=vendor_hashes,
-                                            allow_overwrite=True,
-                                        )
+                                if awaiting_scopes:
+                                    aia.mark_games_first_play_reviewed(awaiting_scopes, cfg.state_dir_path)
+
+                                approved_paths = list(ai_res.get("merge_approved_paths") or [])
+                                redirects_added = list(ai_res.get("redirects_added") or [])
+                                if ai_mode == "on" and (approved_paths or redirects_added) and not cfg.dry_run:
+                                    compiled_whitelist = _compile_whitelist(
+                                        get_whitelist(cfg.state_dir_path)["entries"]
+                                    )
+                                    client_local_compiled = _compiled_client_local_paths(cfg.state_dir_path)
+                                    approved_paths = [
+                                        p for p in approved_paths
+                                        if not _matches_compiled_whitelist(p, client_local_compiled)
+                                    ]
+                                    approved_set = set(approved_paths)
+                                    for rec in changed_records:
+                                        if rec.get("path") in approved_set and not _is_binary_consistency_blocker(rec):
+                                            rec["status"] = "eligible"
+                                            rec["reason"] = "AI ON mode approved shared resource"
+                                    chosen = _expand_selection(report, approved_paths) if approved_paths else []
+                                    with MountClass(merge_master_mount, logger, read_only=False) as master_rw_root:
+                                        if redirects_added:
+                                            wr.sync_master_manifest(
+                                                master_rw_root,
+                                                wr.get_redirects(cfg.state_dir_path)["entries"],
+                                                logger=logger,
+                                            )
+                                        if chosen:
+                                            merged, failed = _merge_mounted_selection(
+                                                clone_root,
+                                                master_rw_root,
+                                                chosen,
+                                                logger,
+                                                compiled_whitelist=compiled_whitelist,
+                                                vendor_hashes=vendor_hashes,
+                                                allow_overwrite=True,
+                                            )
                         elif awaiting_scopes:
                             aia.mark_games_first_play_reviewed(awaiting_scopes, cfg.state_dir_path)
                     if master_iscsi.has_detached:
                         master_iscsi.mark_lio_save_needed()
     finally:
         _cleanup_empty_mount_dirs(cleanup_dirs)
+
+    if pending_advisory_eval and not defer_advisory_ai:
+        ai_res = aia.evaluate_clone_changes(
+            pending_advisory_eval["records"],
+            clone_lv=clone_lv,
+            trigger=pending_advisory_eval["trigger"],
+            base=cfg.state_dir_path,
+            vm_name=cfg.vm_name,
+            run_as_user=cfg.run_as_user,
+            logger=logger,
+        )
+        if pending_advisory_eval["awaiting_scopes"]:
+            aia.mark_games_first_play_reviewed(
+                pending_advisory_eval["awaiting_scopes"], cfg.state_dir_path
+            )
+        pending_advisory_eval = None
 
     if merged:
         bump_master_for_paths(
@@ -3279,7 +3305,7 @@ def ai_triage_clone(
         )
         _finalize_merge_report(cfg, clone_lv, report, merged, failed, logger)
 
-    return {
+    out: dict[str, Any] = {
         "clone": clone_lv,
         "mode": ai_mode,
         "decisions": ai_res.get("decisions") or [],
@@ -3288,12 +3314,17 @@ def ai_triage_clone(
         "skipped": not bool(merged),
         "master_gen_before": int(master_state["master_gen"]),
     }
+    if pending_advisory_eval and defer_advisory_ai:
+        out["pending_advisory_ai"] = pending_advisory_eval
+    return out
 
 
 def auto_merge_clone(
     cfg: CloneChangeConfig,
     clone_lv: str,
     logger: nc.RunLogger,
+    *,
+    defer_advisory_ai: bool = False,
 ) -> dict[str, Any]:
     """Smart disconnect auto-merge with lineage first-winner dedup & safety guards.
 
@@ -3746,8 +3777,10 @@ def auto_merge_clone(
                                         r["reason"] = "excluded: client-local config/shader path (client_local_paths.txt)"
                                 approved_paths = filtered_approved
 
-                        # AI Mode evaluation (ADVISORY logs only; ON can approve safe assets & exclude shaders/configs)
+                        # AI Mode evaluation (ADVISORY defers LLM calls until after mounts/clone detach release;
+                        # ON runs inline so it can approve safe assets & exclude shaders/configs before merge)
                         ai_redirects_added: list[str] = []
+                        pending_advisory_eval: dict[str, Any] | None = None
                         if ai_active and not report.get("cancelled"):
                             seen_whitelisted = {str(r.get("path") or "") for r in changed_records}
                             ai_eval_inputs: list[dict[str, Any]] = list(changed_records)
@@ -3762,7 +3795,17 @@ def auto_merge_clone(
                                     extra_copy["reason"] = "AI advisory scan (outside static whitelist)"
                                     changed_records.append(extra_copy)
 
-                            if ai_eval_inputs:
+                            if ai_mode == "advisory":
+                                if ai_eval_inputs:
+                                    ai_trigger = "first_play_watch" if ai_awaiting_scopes else "auto_merge"
+                                    pending_advisory_eval = {
+                                        "records": list(ai_eval_inputs),
+                                        "trigger": ai_trigger,
+                                        "awaiting_scopes": list(ai_awaiting_scopes),
+                                    }
+                                elif ai_awaiting_scopes:
+                                    aia.mark_games_first_play_reviewed(ai_awaiting_scopes, cfg.state_dir_path)
+                            elif ai_eval_inputs:
                                 ai_trigger = "first_play_watch" if ai_awaiting_scopes else "auto_merge"
                                 ai_res = aia.evaluate_clone_changes(
                                     ai_eval_inputs,
@@ -3883,7 +3926,7 @@ def auto_merge_clone(
                                                         r["status"] = "skipped"
                                                         r["reason"] = "excluded: client-local config/shader path (client_local_paths.txt)"
                                                 approved_paths = filtered_after_ai
-                            if ai_awaiting_scopes:
+                            if ai_mode != "advisory" and ai_awaiting_scopes:
                                 aia.mark_games_first_play_reviewed(ai_awaiting_scopes, cfg.state_dir_path)
 
                         report["files"] = changed_records
@@ -3943,6 +3986,22 @@ def auto_merge_clone(
             "auto-merge scan was stopped; holding the clone for review"
         )
 
+    if pending_advisory_eval and not defer_advisory_ai:
+        aia.evaluate_clone_changes(
+            pending_advisory_eval["records"],
+            clone_lv=clone_lv,
+            trigger=pending_advisory_eval["trigger"],
+            base=cfg.state_dir_path,
+            vm_name=cfg.vm_name,
+            run_as_user=cfg.run_as_user,
+            logger=logger,
+        )
+        if pending_advisory_eval["awaiting_scopes"]:
+            aia.mark_games_first_play_reviewed(
+                pending_advisory_eval["awaiting_scopes"], cfg.state_dir_path
+            )
+        pending_advisory_eval = None
+
     merged_scopes: list[str] = []
     master_gen_after = int(master_state["master_gen"])
     if merged:
@@ -3989,7 +4048,7 @@ def auto_merge_clone(
         if protection_enabled(clone_lv, cfg.state_dir_path):
             extend_hold(clone_lv, cfg.hold_seconds, base=cfg.state_dir_path)
         logger.log(f"[AUTO-MERGE] {clone_lv}: {reason}.")
-        return {
+        skipped_out: dict[str, Any] = {
             "clone": clone_lv,
             "merged": [],
             "failed": [],
@@ -3999,6 +4058,9 @@ def auto_merge_clone(
             "merged_scopes": [],
             "skipped_scopes": skipped_scopes,
         }
+        if pending_advisory_eval and defer_advisory_ai:
+            skipped_out["pending_advisory_ai"] = pending_advisory_eval
+        return skipped_out
 
     result = _finalize_merge_report(cfg, clone_lv, report, merged, failed, logger)
     save_last_auto_merge(
@@ -4019,6 +4081,8 @@ def auto_merge_clone(
     result["skipped"] = False
     result["merged_scopes"] = merged_scopes
     result["skipped_scopes"] = skipped_scopes
+    if pending_advisory_eval and defer_advisory_ai:
+        result["pending_advisory_ai"] = pending_advisory_eval
     return result
 
 
@@ -4271,6 +4335,8 @@ def main(argv: list[str] | None = None) -> int:
         file_prefix=f"clone-{args.command}",
     )
 
+    deferred_advisory: list[dict[str, Any]] = []
+
     def operation() -> bool:
         if args.command == "scan":
             report = scan_clone(cfg, args.clone, logger)
@@ -4282,10 +4348,14 @@ def main(argv: list[str] | None = None) -> int:
             result = merge_selection(cfg, args.clone, selected_paths, logger)
             return bool(result["merged"]) or bool(result.get("dry_run"))
         if args.command == "auto-merge":
-            result = auto_merge_clone(cfg, args.clone, logger)
+            result = auto_merge_clone(cfg, args.clone, logger, defer_advisory_ai=not cfg.dry_run)
+            if isinstance(result, Mapping) and result.get("pending_advisory_ai"):
+                deferred_advisory.append(dict(result["pending_advisory_ai"]))
             return not result.get("failed")
         if args.command == "ai-triage":
-            result = ai_triage_clone(cfg, args.clone, logger)
+            result = ai_triage_clone(cfg, args.clone, logger, defer_advisory_ai=not cfg.dry_run)
+            if isinstance(result, Mapping) and result.get("pending_advisory_ai"):
+                deferred_advisory.append(dict(result["pending_advisory_ai"]))
             return not result.get("failed")
         return False
 
@@ -4305,7 +4375,30 @@ def main(argv: list[str] | None = None) -> int:
     if log_path is not None:
         logger.log(f"[LOG] Writing full output to {log_path}")
     try:
-        return _run_with_lock(cfg, args.command, args.clone, logger, operation)
+        rc = _run_with_lock(cfg, args.command, args.clone, logger, operation)
+        # Lock is now released and the clone is reattached; launch detached
+        # advisory AI evaluation without blocking refresh or scheduled updaters.
+        for item in deferred_advisory:
+            recs = item.get("records") or []
+            try:
+                payload_path = aia.spawn_background_advisory_triage(
+                    recs,
+                    clone_lv=args.clone,
+                    trigger=str(item.get("trigger") or "auto_merge"),
+                    awaiting_scopes=item.get("awaiting_scopes") or (),
+                    base=cfg.state_dir_path,
+                    vm_name=cfg.vm_name,
+                    run_as_user=cfg.run_as_user,
+                    log_dir=cfg.log_dir,
+                )
+                if payload_path is not None:
+                    logger.log(
+                        f"[AI:ADVISORY] Queued detached background triage for {args.clone} "
+                        f"({len(recs)} changed file(s)) after releasing lock & clone."
+                    )
+            except OSError as exc:
+                logger.log(f"[AI][WARN] Failed to spawn background advisory triage: {exc}")
+        return rc
     finally:
         signal.signal(signal.SIGTERM, prev_sigterm)
         if install_sighup and prev_sighup is not None:
