@@ -109,8 +109,10 @@ DEFAULT_SEARXNG_MAX_RESULTS = 5
 DEFAULT_MIN_CONFIDENCE = 0.85
 DEFAULT_CACHE_TTL_HOURS = 168.0  # 7 days
 MAX_DECISIONS_LOG = 500
+MAX_FOLDER_CACHE_ENTRIES = 1000
 MAX_HTTP_JSON_BYTES = 4 * 1024 * 1024
 MAX_MANIFEST_BYTES = 64 * 1024 * 1024
+_PROMPT_CACHE_VERSION = "v2"
 
 _MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/+-]{0,127}$")
 _KEEP_ALIVE_RE = re.compile(r"^(?:-1|0|\d+(?:ms|s|m|h))$")
@@ -726,8 +728,23 @@ def update_decision_status(
         _release_lock(fp)
 
 
+def clear_folder_decision_cache(base: Path | str | None = None) -> int:
+    root = state_dir(base)
+    cache_file = cache_dir(root) / FOLDER_DECISION_CACHE_FILENAME
+    fp = _state_lock_fd(root)
+    try:
+        raw = _read_json(cache_file)
+        prev = len(raw.get("entries") or {}) if isinstance(raw, Mapping) else 0
+        if cache_file.exists():
+            _atomic_write_json(cache_file, {"version": 1, "entries": {}})
+        return prev
+    finally:
+        _release_lock(fp)
+
+
 def clear_decisions(base: Path | str | None = None) -> int:
     root = state_dir(base)
+    cache_file = cache_dir(root) / FOLDER_DECISION_CACHE_FILENAME
     fp = _state_lock_fd(root)
     try:
         raw = _read_json(decisions_path(root))
@@ -736,6 +753,8 @@ def clear_decisions(base: Path | str | None = None) -> int:
             decisions_path(root),
             {"version": 1, "updated_at": _now(), "decisions": []},
         )
+        if cache_file.exists():
+            _atomic_write_json(cache_file, {"version": 1, "entries": {}})
         return prev
     finally:
         _release_lock(fp)
@@ -1716,6 +1735,98 @@ def _build_folder_prompt(
     return "Classify folder JSON:\n" + json.dumps(payload, separators=(",", ":"))
 
 
+def _folder_cache_key(
+    *,
+    provider: str,
+    model: str,
+    game_scope: str,
+    target_path: str,
+    extensions: Sequence[str],
+    has_blocked_binaries: bool,
+) -> str:
+    norm_exts = sorted({str(e or "").strip().lower() for e in extensions if str(e or "").strip()})
+    raw = json.dumps(
+        {
+            "v": _PROMPT_CACHE_VERSION,
+            "provider": str(provider or "").lower(),
+            "model": str(model or ""),
+            "scope": str(game_scope or "").casefold(),
+            "path": str(target_path or "").casefold(),
+            "exts": norm_exts,
+            "bin": bool(has_blocked_binaries),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def _lookup_folder_decision_cache(
+    cache_key: str,
+    ttl_sec: float,
+    root: Path,
+) -> dict[str, Any] | None:
+    cache_file = cache_dir(root) / FOLDER_DECISION_CACHE_FILENAME
+    data = _read_json(cache_file)
+    entries = data.get("entries") if isinstance(data, Mapping) else None
+    if not isinstance(entries, Mapping):
+        return None
+    item = entries.get(cache_key)
+    if not isinstance(item, Mapping):
+        return None
+    ts = item.get("cached_at")
+    if not isinstance(ts, (int, float)) or (_now() - float(ts)) > ttl_sec:
+        return None
+    verdict = item.get("verdict")
+    if not isinstance(verdict, Mapping):
+        return None
+    grounding = dict(item.get("grounding") or {})
+    grounding["llm_cached"] = True
+    return {
+        "verdict": _validate_llm_verdict(verdict),
+        "grounding": grounding,
+        "error": None,
+    }
+
+
+def _store_folder_decision_cache(
+    cache_key: str,
+    *,
+    target_path: str,
+    model: str,
+    verdict: Mapping[str, Any],
+    grounding: Mapping[str, Any],
+    root: Path,
+) -> None:
+    cache_file = cache_dir(root) / FOLDER_DECISION_CACHE_FILENAME
+    fp = _state_lock_fd(root)
+    try:
+        data = _read_json(cache_file)
+        entries = dict(data.get("entries") or {}) if isinstance(data, Mapping) else {}
+        stored_grounding = dict(grounding)
+        stored_grounding.pop("llm_cached", None)
+        entries[cache_key] = {
+            "cached_at": _now(),
+            "target_path": target_path,
+            "model": model,
+            "verdict": dict(verdict),
+            "grounding": stored_grounding,
+        }
+        if len(entries) > MAX_FOLDER_CACHE_ENTRIES:
+            oldest = sorted(
+                entries.keys(),
+                key=lambda k: float(entries[k].get("cached_at") or 0.0),
+            )
+            for old_k in oldest[: len(entries) - MAX_FOLDER_CACHE_ENTRIES]:
+                entries.pop(old_k, None)
+        cache_dir(root).mkdir(parents=True, exist_ok=True)
+        _atomic_write_json(cache_file, {"version": 1, "entries": entries})
+    except OSError:
+        pass
+    finally:
+        _release_lock(fp)
+
+
 def _check_vm_blocks_ai(cfg: Mapping[str, Any], vm_name: str, run_as_user: str) -> str | None:
     if not cfg.get("skip_when_vm_running", True):
         return None
@@ -1745,6 +1856,8 @@ def classify_folder_with_ai(
     total_bytes: int = 0,
     extensions: Sequence[str] = (),
     sample_files: Sequence[str] = (),
+    has_blocked_binaries: bool = False,
+    force_refresh: bool = False,
     cfg: Mapping[str, Any] | None = None,
     base: Path | str | None = None,
     vm_name: str = nc.DEFAULT_VM_NAME,
@@ -1755,11 +1868,28 @@ def classify_folder_with_ai(
     """
     Ground one folder with Ludusavi Manifest + SearXNG, then invoke the dynamic LLM.
 
+    Successful verdicts are cached in ``<state_dir>/ai_cache/folder_decisions.json``
+    keyed by provider, model, folder path, and observed file extensions so repeated
+    clone disconnects skip redundant LLM inference. Error verdicts are never cached.
+
     Returns ``{verdict, grounding, error}`` without raising on network/LLM outages
     so callers fail closed gracefully.
     """
     root = state_dir(base)
     active_cfg = dict(cfg or get_config(root))
+    ttl_sec = float(active_cfg.get("search_cache_ttl_hours") or DEFAULT_CACHE_TTL_HOURS) * 3600.0
+    cache_key = _folder_cache_key(
+        provider=str(active_cfg.get("provider") or "ollama"),
+        model=str(active_cfg.get("model") or DEFAULT_AI_MODEL),
+        game_scope=game_scope,
+        target_path=target_path,
+        extensions=extensions,
+        has_blocked_binaries=has_blocked_binaries,
+    )
+    if not force_refresh:
+        cached = _lookup_folder_decision_cache(cache_key, ttl_sec, root)
+        if cached is not None:
+            return cached
 
     ludu = lookup_ludusavi(game_name, appid=appid, cfg=active_cfg, base=root, auto_sync=False)
     folder_leaf = PurePosixPath(target_path).name
@@ -1777,6 +1907,7 @@ def classify_folder_with_ai(
         "searxng_query": search_query,
         "searxng_error": search_res.get("error"),
         "searxng_hits": [{"title": h.get("title", ""), "url": h.get("url", "")} for h in hits[:5]],
+        "llm_cached": False,
     }
 
     vm_guard = _check_vm_blocks_ai(active_cfg, vm_name, run_as_user or nc.resolve_default_run_as())
@@ -1809,6 +1940,14 @@ def classify_folder_with_ai(
     caller = llm_fn or query_llm_decision
     try:
         verdict = caller(_SYSTEM_PROMPT, prompt, active_cfg)
+        _store_folder_decision_cache(
+            cache_key,
+            target_path=target_path,
+            model=str(active_cfg.get("model") or DEFAULT_AI_MODEL),
+            verdict=verdict,
+            grounding=grounding,
+            root=root,
+        )
         return {"verdict": verdict, "grounding": grounding, "error": None}
     except Exception as exc:
         err = _sanitize_text(str(exc), max_len=300)
@@ -2504,6 +2643,7 @@ def evaluate_clone_changes(
     vm_name: str = nc.DEFAULT_VM_NAME,
     run_as_user: str | None = None,
     max_folders: int = 25,
+    force_refresh: bool = False,
     logger: Any = None,
     llm_fn: Callable[..., dict[str, Any]] | None = None,
     searxng_fn: Callable[..., dict[str, Any]] | None = None,
@@ -2605,6 +2745,8 @@ def evaluate_clone_changes(
             total_bytes=grp["total_bytes"],
             extensions=sorted(grp["extensions"]),
             sample_files=grp["sample_files"],
+            has_blocked_binaries=grp["has_blocked_binaries"],
+            force_refresh=force_refresh,
             cfg=cfg,
             base=root,
             vm_name=vm_name,

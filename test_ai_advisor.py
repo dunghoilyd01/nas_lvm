@@ -500,6 +500,116 @@ class AiModesAndSecurityTests(unittest.TestCase):
             self.assertIn("8 GB RAM protection", res["error"])
             self.assertEqual(res["verdict"]["action"], "manual_review")
 
+    def test_folder_decision_cache_reuses_success_invalidates_on_change_and_never_caches_errors(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            aia.set_config({"mode": "advisory", "skip_when_vm_running": False}, base)
+            calls: list[str] = []
+
+            def flaky_then_ok(_sys: str, user: str, _cfg):
+                calls.append(user)
+                if len(calls) == 1:
+                    raise TimeoutError("timed out")
+                return {
+                    "category": "ephemeral_junk",
+                    "action": "ignore",
+                    "confidence": 0.92,
+                    "redirect_kind": "none",
+                    "reason": "Telemetry database files.",
+                }
+
+            # 1) First call times out -> NOT cached
+            r_err = aia.classify_folder_with_ai(
+                game_name="Star Rail Games",
+                game_scope="hoyo:star rail games",
+                target_path="hoyo/Star Rail Games/StarRail_Data/SDKCaches/telemetry",
+                extensions=[".db"],
+                sample_files=["telemetry.db"],
+                base=base,
+                llm_fn=flaky_then_ok,
+                searxng_fn=self._fake_searxng,
+            )
+            self.assertIsNotNone(r_err["error"])
+            self.assertEqual(len(calls), 1)
+
+            # 2) Retry succeeds and writes folder_decisions.json cache
+            r_ok = aia.classify_folder_with_ai(
+                game_name="Star Rail Games",
+                game_scope="hoyo:star rail games",
+                target_path="hoyo/Star Rail Games/StarRail_Data/SDKCaches/telemetry",
+                extensions=[".db"],
+                sample_files=["telemetry.db"],
+                base=base,
+                llm_fn=flaky_then_ok,
+                searxng_fn=self._fake_searxng,
+            )
+            self.assertIsNone(r_ok["error"])
+            self.assertFalse(r_ok["grounding"].get("llm_cached"))
+            self.assertEqual(len(calls), 2)
+
+            # 3) Identical lookup hits disk cache without calling LLM
+            r_hit = aia.classify_folder_with_ai(
+                game_name="Star Rail Games",
+                game_scope="hoyo:star rail games",
+                target_path="hoyo/Star Rail Games/StarRail_Data/SDKCaches/telemetry",
+                extensions=[".db"],
+                sample_files=["telemetry.db"],
+                base=base,
+                llm_fn=flaky_then_ok,
+                searxng_fn=self._fake_searxng,
+            )
+            self.assertIsNone(r_hit["error"])
+            self.assertTrue(r_hit["grounding"].get("llm_cached"))
+            self.assertEqual(r_hit["verdict"]["category"], "ephemeral_junk")
+            self.assertEqual(len(calls), 2)
+
+            # 4) Extension change (.exe appears) busts cache and re-queries LLM
+            r_ext = aia.classify_folder_with_ai(
+                game_name="Star Rail Games",
+                game_scope="hoyo:star rail games",
+                target_path="hoyo/Star Rail Games/StarRail_Data/SDKCaches/telemetry",
+                extensions=[".db", ".exe"],
+                sample_files=["telemetry.db", "helper.exe"],
+                has_blocked_binaries=True,
+                base=base,
+                llm_fn=flaky_then_ok,
+                searxng_fn=self._fake_searxng,
+            )
+            self.assertFalse(r_ext["grounding"].get("llm_cached"))
+            self.assertEqual(len(calls), 3)
+
+            # 5) Switching model busts cache
+            aia.set_config({"model": "qwen3:0.6b"}, base)
+            r_mod = aia.classify_folder_with_ai(
+                game_name="Star Rail Games",
+                game_scope="hoyo:star rail games",
+                target_path="hoyo/Star Rail Games/StarRail_Data/SDKCaches/telemetry",
+                extensions=[".db"],
+                sample_files=["telemetry.db"],
+                base=base,
+                llm_fn=flaky_then_ok,
+                searxng_fn=self._fake_searxng,
+            )
+            self.assertFalse(r_mod["grounding"].get("llm_cached"))
+            self.assertEqual(len(calls), 4)
+
+            # 6) clear_decisions also clears folder_decisions.json cache
+            aia.clear_decisions(base)
+            r_after_clear = aia.classify_folder_with_ai(
+                game_name="Star Rail Games",
+                game_scope="hoyo:star rail games",
+                target_path="hoyo/Star Rail Games/StarRail_Data/SDKCaches/telemetry",
+                extensions=[".db"],
+                sample_files=["telemetry.db"],
+                base=base,
+                llm_fn=flaky_then_ok,
+                searxng_fn=self._fake_searxng,
+            )
+            self.assertFalse(r_after_clear["grounding"].get("llm_cached"))
+            self.assertEqual(len(calls), 5)
+
 
 class CockpitAiApiTests(unittest.TestCase):
     def _make_paths(self, tmp: Path) -> api.ApiPaths:
