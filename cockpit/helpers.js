@@ -2445,6 +2445,19 @@
         return { label: st || "-", variant: "neutral" };
     }
 
+    function canReevaluateAiDecision(decision) {
+        if (!decision || typeof decision !== "object") {
+            return false;
+        }
+        if (decision.applied) {
+            return false;
+        }
+        if (String(decision.status || "").trim().toLowerCase() !== "error") {
+            return false;
+        }
+        return Boolean(String(decision.target_path || "").trim());
+    }
+
     function filterAiDecisions(decisions, filters) {
         const items = Array.isArray(decisions) ? decisions : [];
         const f = filters || {};
@@ -2687,6 +2700,7 @@
         classifyAiModePill,
         classifyAiCategoryBadge,
         classifyAiStatusBadge,
+        canReevaluateAiDecision,
         filterAiDecisions,
         validateAiConfigDraft,
         shouldOfferForceMaintenanceUnmount,

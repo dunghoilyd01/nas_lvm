@@ -162,6 +162,9 @@
         aiFormPopulatedStamp: "",
         aiClientPathsStamp: "",
         aiAvailableModels: [],
+        aiReevaluatingIds: new Set(),
+        aiBulkReevaluating: false,
+        aiBulkReevalProgress: "",
     };
 
     const dom = {};
@@ -200,7 +203,7 @@
             "btn-ai-save-config", "btn-ai-test", "ai-config-msg", "ai-test-results",
             "btn-ai-analyze-new", "btn-ai-analyze-all", "ai-triage-clone-select", "btn-ai-triage-clone",
             "ai-known-games-summary", "ai-known-games-tbody",
-            "btn-ai-reload", "btn-ai-clear-log", "ai-stats-pills",
+            "btn-ai-reevaluate-errors", "btn-ai-reload", "btn-ai-clear-log", "ai-stats-pills",
             "ai-client-paths-count", "ai-client-paths-text", "btn-ai-client-paths-save", "ai-client-paths-msg",
             "ai-filter-status", "ai-filter-category", "ai-filter-search", "ai-decisions-tbody",
             "clone-whitelist-list", "clone-whitelist-source", "clone-whitelist-input",
@@ -12190,6 +12193,8 @@
             // Col 6: Actions
             const tdAct = document.createElement("td");
             tdAct.className = "col-actions";
+            const isReevalRow = state.aiReevaluatingIds.has(item.id);
+            const canReevaluate = canEdit && H.canReevaluateAiDecision(item);
             const canApprove =
                 canEdit &&
                 !item.applied &&
@@ -12202,14 +12207,25 @@
                 !item.applied &&
                 !["dismissed", "approved_by_user", "applied"].includes(String(item.status || ""));
 
-            if (canApprove || canDismiss) {
+            if (canReevaluate || canApprove || canDismiss) {
                 const rowBtns = document.createElement("div");
                 rowBtns.className = "btn-row";
+                if (canReevaluate) {
+                    const retryBtn = document.createElement("button");
+                    retryBtn.type = "button";
+                    retryBtn.className = "btn btn-sm btn-secondary";
+                    retryBtn.textContent = isReevalRow ? "Re-evaluating..." : "Re-evaluate";
+                    retryBtn.disabled = isReevalRow || state.aiBulkReevaluating;
+                    retryBtn.title = "Retry LLM classification for this failed entry";
+                    retryBtn.addEventListener("click", () => handleAiDecisionAction(item.id, "reevaluate"));
+                    rowBtns.appendChild(retryBtn);
+                }
                 if (canApprove) {
                     const appBtn = document.createElement("button");
                     appBtn.type = "button";
                     appBtn.className = "btn btn-sm btn-primary";
                     appBtn.textContent = "Approve & Apply";
+                    appBtn.disabled = state.aiBulkReevaluating;
                     appBtn.addEventListener("click", () => handleAiDecisionAction(item.id, "approve"));
                     rowBtns.appendChild(appBtn);
                 }
@@ -12218,6 +12234,7 @@
                     disBtn.type = "button";
                     disBtn.className = "btn btn-sm btn-ghost";
                     disBtn.textContent = "Dismiss";
+                    disBtn.disabled = isReevalRow || state.aiBulkReevaluating;
                     disBtn.addEventListener("click", () => handleAiDecisionAction(item.id, "dismiss"));
                     rowBtns.appendChild(disBtn);
                 }
@@ -12287,6 +12304,22 @@
             statsEl.appendChild(createPill(`Approved: ${d.approved_by_user || 0}`, "ok"));
             statsEl.appendChild(createPill(`Low Conf: ${d.skipped_low_confidence || 0}`, "warn"));
             statsEl.appendChild(createPill(`Blocked: ${d.blocked_by_policy || 0}`, "danger"));
+            if ((d.error || 0) > 0) {
+                statsEl.appendChild(createPill(`Errors: ${d.error}`, "danger"));
+            }
+        }
+
+        const retryAllBtn = dom["btn-ai-reevaluate-errors"];
+        if (retryAllBtn) {
+            const retryableCount = (data.decisions || []).filter((item) =>
+                H.canReevaluateAiDecision(item)
+            ).length;
+            retryAllBtn.hidden = retryableCount === 0 && !state.aiBulkReevaluating;
+            retryAllBtn.textContent = state.aiBulkReevaluating
+                ? (state.aiBulkReevalProgress || "Re-evaluating...")
+                : `Re-evaluate Errors (${retryableCount})`;
+            retryAllBtn.disabled =
+                !canEdit || state.aiBulkReevaluating || state.aiReevaluatingIds.size > 0 || retryableCount === 0;
         }
 
         renderAiKnownGamesTable(data.known_games || []);
@@ -12581,17 +12614,89 @@
     }
 
     async function handleAiDecisionAction(decisionId, action) {
+        const isReeval = action === "reevaluate";
+        if (isReeval) {
+            if (state.aiReevaluatingIds.has(decisionId) || state.aiBulkReevaluating) {
+                return;
+            }
+            state.aiReevaluatingIds.add(decisionId);
+            renderTabAiAdvisor(state.status);
+        }
         try {
             const res = await runApi(
                 ["ai-decision-action", "--id", decisionId, "--action", action],
                 { requireAdmin: true }
             );
-            showToast(res.message || `Decision ${action}d.`, "ok");
+            const stillError = isReeval && res.decision && res.decision.status === "error";
+            showToast(res.message || `Decision ${action}d.`, stillError ? "warn" : "ok");
             state.winRedirectsLoaded = false;
             await loadAiStatus({ quiet: true });
             await refreshStatus({ quiet: true });
         } catch (err) {
             showToast(`Action failed: ${H.formatCockpitError(err)}`, "error");
+        } finally {
+            if (isReeval) {
+                state.aiReevaluatingIds.delete(decisionId);
+                renderTabAiAdvisor(state.status);
+            }
+        }
+    }
+
+    async function handleAiReevaluateAllErrors() {
+        if (!hasAdminAccess()) {
+            showToast("Enable Administrative Access in Cockpit to re-evaluate AI errors.", "warn");
+            return;
+        }
+        if (state.aiBulkReevaluating || state.aiReevaluatingIds.size > 0) {
+            return;
+        }
+        const decisions = (state.aiData && Array.isArray(state.aiData.decisions))
+            ? state.aiData.decisions
+            : [];
+        const targetIds = decisions
+            .filter((item) => H.canReevaluateAiDecision(item))
+            .map((item) => item.id);
+        if (!targetIds.length) {
+            showToast("No AI error entries to re-evaluate.", "info");
+            return;
+        }
+        state.aiBulkReevaluating = true;
+        let succeeded = 0;
+        let failed = 0;
+        try {
+            for (let i = 0; i < targetIds.length; i += 1) {
+                const id = targetIds[i];
+                state.aiBulkReevalProgress = `Re-evaluating ${i + 1}/${targetIds.length}...`;
+                state.aiReevaluatingIds.add(id);
+                renderTabAiAdvisor(state.status);
+                try {
+                    const res = await runApi(
+                        ["ai-decision-action", "--id", id, "--action", "reevaluate"],
+                        { requireAdmin: true }
+                    );
+                    if (res.decision && res.decision.status === "error") {
+                        failed += 1;
+                    } else {
+                        succeeded += 1;
+                    }
+                } catch (_err) {
+                    failed += 1;
+                } finally {
+                    state.aiReevaluatingIds.delete(id);
+                }
+                await loadAiStatus({ quiet: true });
+            }
+            state.winRedirectsLoaded = false;
+            const summary = failed > 0
+                ? `Re-evaluated ${targetIds.length} error(s): ${succeeded} resolved, ${failed} still errored.`
+                : `Re-evaluated ${targetIds.length} AI error(s): all resolved.`;
+            showToast(summary, failed > 0 ? "warn" : "ok");
+            await refreshStatus({ quiet: true });
+        } finally {
+            state.aiBulkReevaluating = false;
+            state.aiBulkReevalProgress = "";
+            state.aiReevaluatingIds.clear();
+            renderTabAiAdvisor(state.status);
         }
     }
 
@@ -12663,6 +12768,9 @@
             state.aiClientPathsStamp = "";
             loadAiStatus({ quiet: false, forceForm: true });
         });
+        if (dom["btn-ai-reevaluate-errors"]) {
+            dom["btn-ai-reevaluate-errors"].addEventListener("click", handleAiReevaluateAllErrors);
+        }
         dom["btn-ai-clear-log"].addEventListener("click", handleAiClearDecisions);
         if (dom["btn-ai-client-paths-save"]) {
             dom["btn-ai-client-paths-save"].addEventListener("click", saveAiClientPathsText);

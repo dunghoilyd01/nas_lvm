@@ -2330,6 +2330,25 @@ def cmd_ai_decision_action(paths: ApiPaths, args: argparse.Namespace) -> dict[st
         elif action == "dismiss":
             updated = aia.dismiss_decision_by_id(decision_id, paths.clone_state_dir)
             msg = "Decision dismissed."
+        elif action == "reevaluate":
+            updated = aia.reevaluate_decision_by_id(
+                decision_id,
+                paths.clone_state_dir,
+                vm_name=paths.vm_name,
+                run_as_user=paths.run_as_user,
+            )
+            if updated.get("status") == "error":
+                msg = (
+                    updated.get("applied_summary")
+                    or updated.get("reason")
+                    or "Re-evaluation failed."
+                )
+            else:
+                conf_pct = round(float(updated.get("confidence") or 0.0) * 100)
+                msg = (
+                    f"Re-evaluated '{updated.get('target_path')}': "
+                    f"{updated.get('category')} / {updated.get('action')} ({conf_pct}%)."
+                )
         else:
             raise ApiError("VALIDATION_ERROR", f"Unsupported action: {action!r}", exit_code=2)
     except aia.AiAdvisorError as exc:
@@ -8212,9 +8231,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_ai_dec.add_argument("--category", default=None)
     p_ai_dec.add_argument("--limit", type=int, default=200)
 
-    p_ai_act = subparsers.add_parser("ai-decision-action", help="Approve or dismiss a logged AI decision")
+    p_ai_act = subparsers.add_parser("ai-decision-action", help="Approve, dismiss, or re-evaluate a logged AI decision")
     p_ai_act.add_argument("--id", required=True)
-    p_ai_act.add_argument("--action", required=True, choices=("approve", "dismiss"))
+    p_ai_act.add_argument("--action", required=True, choices=("approve", "dismiss", "reevaluate"))
 
     subparsers.add_parser("ai-clear-decisions", help="Clear all entries in the AI decision log")
 

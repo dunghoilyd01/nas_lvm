@@ -924,8 +924,51 @@ class CockpitAiApiTests(unittest.TestCase):
                     mcc.get_whitelist(paths.clone_state_dir)["entries"],
                 )
 
+                # Re-evaluate an AI error decision via Cockpit API
+                err_dec = aia.record_decision(
+                    {
+                        "mode": "advisory",
+                        "trigger": "auto_merge",
+                        "game_scope": "steam:mygame",
+                        "game_name": "MyGame",
+                        "target_path": "SteamLibrary/steamapps/common/MyGame/Logs",
+                        "sample_files": ["crash.log"],
+                        "category": "suspicious_review",
+                        "action": "manual_review",
+                        "confidence": 0.0,
+                        "reason": "LLM unavailable (timed out)",
+                        "status": "error",
+                        "applied": False,
+                    },
+                    paths.clone_state_dir,
+                )
+                with mock.patch.object(
+                    aia,
+                    "classify_folder_with_ai",
+                    return_value={
+                        "verdict": {
+                            "category": "ephemeral_junk",
+                            "action": "ignore",
+                            "confidence": 0.93,
+                            "redirect_kind": "none",
+                            "reason": "Crash log files.",
+                        },
+                        "grounding": {"ludusavi_matched": False, "searxng_ok": False, "searxng_hits": []},
+                        "error": None,
+                    },
+                ):
+                    reeval = api.cmd_ai_decision_action(
+                        paths,
+                        argparse.Namespace(id=err_dec["id"], action="reevaluate"),
+                    )
+                self.assertTrue(reeval["ok"])
+                self.assertEqual(reeval["decision"]["id"], err_dec["id"])
+                self.assertEqual(reeval["decision"]["status"], "advisory_logged")
+                self.assertEqual(reeval["decision"]["category"], "ephemeral_junk")
+                self.assertEqual(reeval["stats"]["error"], 0)
+
                 cleared = api.cmd_ai_clear_decisions(paths, argparse.Namespace())
-                self.assertEqual(cleared["cleared"], 1)
+                self.assertEqual(cleared["cleared"], 2)
 
                 # Plain-text client_local_paths.txt Cockpit endpoints
                 txt_in = "shader_cache | SteamLibrary/steamapps/common/MyGame/Saved/PSO\n"

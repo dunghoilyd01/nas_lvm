@@ -907,6 +907,42 @@ test("AI Mode tab routing, badge classifiers, decision filtering, and config val
     assert.equal(H.classifyAiCategoryBadge("shared_game_asset").variant, "ok");
     assert.equal(H.classifyAiStatusBadge("blocked_by_policy").variant, "danger");
     assert.equal(H.classifyAiStatusBadge("advisory_logged").variant, "info");
+    assert.equal(
+        H.canReevaluateAiDecision({
+            id: "e1",
+            status: "error",
+            applied: false,
+            target_path: "hoyo/Star Rail Games/StarRail_Data/Persistent/Asb",
+        }),
+        true
+    );
+    assert.equal(
+        H.canReevaluateAiDecision({
+            id: "e2",
+            status: "advisory_logged",
+            applied: false,
+            target_path: "hoyo/Star Rail Games/StarRail_Data/Persistent/Asb",
+        }),
+        false
+    );
+    assert.equal(
+        H.canReevaluateAiDecision({
+            id: "e3",
+            status: "error",
+            applied: true,
+            target_path: "hoyo/Star Rail Games/StarRail_Data/Persistent/Asb",
+        }),
+        false
+    );
+    assert.equal(
+        H.canReevaluateAiDecision({
+            id: "e4",
+            status: "error",
+            applied: false,
+            target_path: "",
+        }),
+        false
+    );
 
     const sampleDecisions = [
         {
