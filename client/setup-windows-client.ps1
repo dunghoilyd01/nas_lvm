@@ -7,7 +7,7 @@
   on this PC's thin clone without ever editing this script again.
 
   Usage:
-    .\setup-windows-client.ps1 -InstallTask                               # Interactive prompts
+    .\setup-windows-client.ps1 -InstallTask                               # Interactive File Explorer picker
     .\setup-windows-client.ps1 -GameDrive E: -InstallTask                 # Explicit game drive
     .\setup-windows-client.ps1 -GameDrive D: -InstallDir D:\GameData -InstallTask
 #>
@@ -95,6 +95,265 @@ function Normalize-WindowsMountPath([string]$Raw, [string]$Label) {
     return $val.Substring(0, 1).ToUpperInvariant() + $val.Substring(1)
 }
 
+function Show-ExplorerFolderPicker([string]$Title, [string]$InitialPath) {
+    if (-not [Environment]::UserInteractive) { return @{ Supported = $false; Cancelled = $false; Path = $null } }
+    if ($env:SSH_CONNECTION -or $env:SSH_TTY) { return @{ Supported = $false; Cancelled = $false; Path = $null } }
+
+    # Primary: native Windows File Explorer folder picker (IFileOpenDialog + FOS_PICKFOLDERS).
+    try {
+        if (-not ('NasClientUi.ExplorerFolderPicker' -as [type])) {
+            $pickerCs = @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+namespace NasClientUi
+{
+    [ComImport]
+    [Guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")]
+    internal class FileOpenDialogRCW { }
+
+    [ComImport]
+    [Guid("42f85136-db7e-439c-85f1-e4075d135fc8")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IFileDialog
+    {
+        [PreserveSig] int Show([In] IntPtr hwndOwner);
+        void SetFileTypes([In] uint cFileTypes, [In] IntPtr rgFilterSpec);
+        void SetFileTypeIndex([In] uint iFileType);
+        void GetFileTypeIndex(out uint piFileType);
+        void Advise([In] IntPtr pfde, out uint pdwCookie);
+        void Unadvise([In] uint dwCookie);
+        void SetOptions([In] uint fos);
+        void GetOptions(out uint pfos);
+        void SetDefaultFolder([In, MarshalAs(UnmanagedType.Interface)] IShellItem psi);
+        void SetFolder([In, MarshalAs(UnmanagedType.Interface)] IShellItem psi);
+        void GetFolder([MarshalAs(UnmanagedType.Interface)] out IShellItem ppsi);
+        void GetCurrentSelection([MarshalAs(UnmanagedType.Interface)] out IShellItem ppsi);
+        void SetFileName([In, MarshalAs(UnmanagedType.LPWStr)] string pszName);
+        void GetFileName([MarshalAs(UnmanagedType.LPWStr)] out string pszName);
+        void SetTitle([In, MarshalAs(UnmanagedType.LPWStr)] string pszTitle);
+        void SetOkButtonLabel([In, MarshalAs(UnmanagedType.LPWStr)] string pszText);
+        void SetFileNameLabel([In, MarshalAs(UnmanagedType.LPWStr)] string pszLabel);
+        void GetResult([MarshalAs(UnmanagedType.Interface)] out IShellItem ppsi);
+        void AddPlace([In, MarshalAs(UnmanagedType.Interface)] IShellItem psi, [In] int fdap);
+        void SetDefaultExtension([In, MarshalAs(UnmanagedType.LPWStr)] string pszDefaultExtension);
+        void Close([In] int hr);
+        void SetClientGuid([In] ref Guid guid);
+        void ClearClientData();
+        void SetFilter([In] IntPtr pFilter);
+    }
+
+    [ComImport]
+    [Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe")]
+    [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IShellItem
+    {
+        void BindToHandler([In] IntPtr pbc, [In] ref Guid bhid, [In] ref Guid riid, out IntPtr ppv);
+        void GetParent([MarshalAs(UnmanagedType.Interface)] out IShellItem ppsi);
+        void GetDisplayName([In] uint sigdnName, out IntPtr ppszName);
+        void GetAttributes([In] uint sfgaoMask, out uint psfgaoAttribs);
+        void Compare([In, MarshalAs(UnmanagedType.Interface)] IShellItem psi, [In] uint hint, out int piOrder);
+    }
+
+    public static class ExplorerFolderPicker
+    {
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("kernel32.dll")]
+        private static extern IntPtr GetConsoleWindow();
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = true)]
+        private static extern int SHCreateItemFromParsingName(
+            [MarshalAs(UnmanagedType.LPWStr)] string pszPath,
+            IntPtr pbc,
+            [In] ref Guid riid,
+            [MarshalAs(UnmanagedType.Interface)] out IShellItem ppv);
+
+        private const uint FOS_NOCHANGEDIR = 0x00000008;
+        private const uint FOS_PICKFOLDERS = 0x00000020;
+        private const uint FOS_FORCEFILESYSTEM = 0x00000040;
+        private const uint FOS_PATHMUSTEXIST = 0x00000800;
+        private const uint SIGDN_FILESYSPATH = 0x80058000;
+        private const int ERROR_CANCELLED = unchecked((int)0x800704C7);
+
+        private static string ResolveExistingFolder(string initialPath)
+        {
+            if (string.IsNullOrWhiteSpace(initialPath)) return null;
+            string p = initialPath.Trim();
+            if (p.Length == 2 && p[1] == ':') p = p + "\\";
+            try
+            {
+                while (!string.IsNullOrEmpty(p))
+                {
+                    if (Directory.Exists(p)) return p;
+                    string parent = Path.GetDirectoryName(p);
+                    if (string.IsNullOrEmpty(parent) || string.Equals(parent, p, StringComparison.OrdinalIgnoreCase)) break;
+                    p = parent;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        private static string ShowOnCurrentThread(string title, string initialPath)
+        {
+            IFileDialog dialog = (IFileDialog)new FileOpenDialogRCW();
+            IShellItem initItem = null;
+            IShellItem resultItem = null;
+            try
+            {
+                uint options;
+                dialog.GetOptions(out options);
+                dialog.SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR);
+                if (!string.IsNullOrEmpty(title)) dialog.SetTitle(title);
+                dialog.SetOkButtonLabel("Select Folder");
+
+                string startDir = ResolveExistingFolder(initialPath);
+                if (!string.IsNullOrEmpty(startDir))
+                {
+                    Guid shellItemIid = new Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe");
+                    if (SHCreateItemFromParsingName(startDir, IntPtr.Zero, ref shellItemIid, out initItem) == 0 && initItem != null)
+                    {
+                        dialog.SetFolder(initItem);
+                    }
+                }
+
+                IntPtr owner = GetForegroundWindow();
+                if (owner == IntPtr.Zero) owner = GetConsoleWindow();
+                int hr = dialog.Show(owner);
+                if (hr == ERROR_CANCELLED) return null;
+                if (hr != 0) Marshal.ThrowExceptionForHR(hr);
+
+                dialog.GetResult(out resultItem);
+                if (resultItem == null) return null;
+                IntPtr pszPath;
+                resultItem.GetDisplayName(SIGDN_FILESYSPATH, out pszPath);
+                try
+                {
+                    return Marshal.PtrToStringUni(pszPath);
+                }
+                finally
+                {
+                    if (pszPath != IntPtr.Zero) Marshal.FreeCoTaskMem(pszPath);
+                }
+            }
+            finally
+            {
+                if (resultItem != null) Marshal.ReleaseComObject(resultItem);
+                if (initItem != null) Marshal.ReleaseComObject(initItem);
+                if (dialog != null) Marshal.ReleaseComObject(dialog);
+            }
+        }
+
+        public static string PickFolder(string title, string initialPath)
+        {
+            if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA)
+            {
+                return ShowOnCurrentThread(title, initialPath);
+            }
+            string picked = null;
+            Exception err = null;
+            Thread t = new Thread(delegate()
+            {
+                try { picked = ShowOnCurrentThread(title, initialPath); }
+                catch (Exception ex) { err = ex; }
+            });
+            t.SetApartmentState(ApartmentState.STA);
+            t.Start();
+            t.Join();
+            if (err != null) throw err;
+            return picked;
+        }
+    }
+}
+'@
+            Add-Type -TypeDefinition $pickerCs -Language CSharp -ErrorAction Stop
+        }
+        $picked = [NasClientUi.ExplorerFolderPicker]::PickFolder($Title, $InitialPath)
+        return @{ Supported = $true; Cancelled = ([string]::IsNullOrWhiteSpace($picked)); Path = $picked }
+    } catch {
+        # Fall back to WinForms FolderBrowserDialog if C# Add-Type or COM dialog is unavailable.
+    }
+
+    if ([Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') {
+        return @{ Supported = $false; Cancelled = $false; Path = $null }
+    }
+    try {
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction Stop
+        $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+        $dlg.Description = $Title
+        $dlg.ShowNewFolderButton = $true
+        $seed = $InitialPath
+        if ($seed -match '^[A-Za-z]:$') { $seed = "$seed\" }
+        while ($seed -and -not (Test-Path -LiteralPath $seed -PathType Container)) {
+            $parent = Split-Path -Parent $seed
+            if (-not $parent -or $parent -eq $seed) { $seed = ''; break }
+            $seed = $parent
+        }
+        if ($seed) { $dlg.SelectedPath = $seed }
+        $owner = New-Object System.Windows.Forms.Form
+        $owner.TopMost = $true
+        try {
+            $res = $dlg.ShowDialog($owner)
+            if ($res -eq [System.Windows.Forms.DialogResult]::OK -and -not [string]::IsNullOrWhiteSpace($dlg.SelectedPath)) {
+                return @{ Supported = $true; Cancelled = $false; Path = $dlg.SelectedPath }
+            }
+            return @{ Supported = $true; Cancelled = $true; Path = $null }
+        } finally {
+            $owner.Dispose()
+            $dlg.Dispose()
+        }
+    } catch {
+        return @{ Supported = $false; Cancelled = $false; Path = $null }
+    }
+}
+
+function Request-InteractiveFolderPath(
+    [string]$Label,
+    [string]$DialogTitle,
+    [string]$SuggestedPath,
+    [string]$HintText,
+    [switch]$DisallowDriveRoot,
+    [string]$NoOverlapWith = ''
+) {
+    $canUseGui = [Environment]::UserInteractive -and (-not $env:SSH_CONNECTION) -and (-not $env:SSH_TTY)
+    while ($true) {
+        if ($canUseGui) {
+            Write-Host "Opening Windows File Explorer: $DialogTitle [$HintText]" -ForegroundColor Cyan
+        }
+        $pick = Show-ExplorerFolderPicker $DialogTitle $SuggestedPath
+        $candidate = $null
+        if ($pick -and $pick.Supported) {
+            if (-not $pick.Cancelled -and $pick.Path) {
+                $candidate = $pick.Path
+            } else {
+                $entered = Read-Host "File Explorer cancelled. Enter $Label [$HintText] (press Enter to accept, or Ctrl+C to abort)"
+                $candidate = if ([string]::IsNullOrWhiteSpace($entered)) { $SuggestedPath } else { $entered }
+            }
+        } else {
+            $entered = Read-Host "Enter $Label [$HintText] (press Enter to accept)"
+            $candidate = if ([string]::IsNullOrWhiteSpace($entered)) { $SuggestedPath } else { $entered }
+        }
+        try {
+            $norm = Normalize-WindowsMountPath $candidate $Label
+            if ($DisallowDriveRoot -and ($norm -match '^[A-Za-z]:$')) {
+                throw "Invalid $Label '$norm'. Please choose a subfolder (e.g. C:\GameData), not a drive root."
+            }
+            if ($NoOverlapWith -and (Test-PathsOverlap $NoOverlapWith $norm)) {
+                throw "$Label ('$norm') cannot be the same as or inside the mounted NAS game path ('$NoOverlapWith'). Pick a separate local SSD folder (e.g. C:\LocalGameData)."
+            }
+            Write-Host "Selected ${Label}: $norm" -ForegroundColor Green
+            return $norm
+        } catch {
+            Write-Warning "$_"
+            Write-Host "Please choose a valid folder (or press Ctrl+C to abort)." -ForegroundColor Yellow
+        }
+    }
+}
+
 # Prompt for mounted NAS game drive/path if caller did not pass -GameDrive.
 $driveWasPassed = $PSBoundParameters.ContainsKey('GameDrive') -and (-not [string]::IsNullOrWhiteSpace($GameDrive))
 if (-not $driveWasPassed) {
@@ -102,8 +361,7 @@ if (-not $driveWasPassed) {
     $suggestedDrive = if ($detectedDrive) { $detectedDrive } else { $DefaultGameDrive }
     if ([Environment]::UserInteractive) {
         $hint = if ($detectedDrive) { "auto-detected: $detectedDrive" } else { "default: $suggestedDrive" }
-        $entered = Read-Host "Enter mounted NAS game drive or path [$hint] (press Enter to accept)"
-        $GameDrive = if ([string]::IsNullOrWhiteSpace($entered)) { $suggestedDrive } else { $entered }
+        $GameDrive = Request-InteractiveFolderPath -Label 'GameDrive' -DialogTitle "Select mounted NAS game drive or folder ($hint)" -SuggestedPath $suggestedDrive -HintText $hint
     } else {
         $GameDrive = $suggestedDrive
     }
@@ -115,8 +373,7 @@ $GameDriveRoot = if ($GameDrive -match '^[A-Za-z]:$') { "$GameDrive\" } else { $
 $installDirWasPassed = $PSBoundParameters.ContainsKey('InstallDir') -and (-not [string]::IsNullOrWhiteSpace($InstallDir))
 if (-not $installDirWasPassed) {
     if ($InstallTask -and [Environment]::UserInteractive) {
-        $enteredDir = Read-Host "Enter local install path for script & GameData [default: $DefaultInstallDir] (press Enter to accept)"
-        $InstallDir = if ([string]::IsNullOrWhiteSpace($enteredDir)) { $DefaultInstallDir } else { $enteredDir }
+        $InstallDir = Request-InteractiveFolderPath -Label 'InstallDir' -DialogTitle "Select local SSD folder for script & GameData (default: $DefaultInstallDir)" -SuggestedPath $DefaultInstallDir -HintText "default: $DefaultInstallDir" -DisallowDriveRoot -NoOverlapWith $GameDriveRoot
     } else {
         $InstallDir = $DefaultInstallDir
     }

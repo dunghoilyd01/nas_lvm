@@ -298,12 +298,22 @@ class WinLinkSwapperTests(unittest.TestCase):
         self.assertTrue((self.mnt / wr.MASTER_CLIENT_LOCAL_FILENAME).is_file())
         self.assertIn("NewRPG/Saved/PSO", (self.mnt / wr.MASTER_CLIENT_LOCAL_FILENAME).read_text(encoding="utf-8"))
 
-        # Windows client script includes .nas_client_local_paths.txt dynamic parser, interactive prompt, and Junction creation
-        win_script = (Path(__file__).resolve().parent / "client" / "setup-windows-client.ps1").read_text(encoding="utf-8")
+        # Windows client script includes .nas_client_local_paths.txt dynamic parser, File Explorer picker, and Junction creation
+        win_script = (Path(__file__).resolve().parent / "client" / "setup-windows-client.ps1").read_text(encoding="utf-8-sig")
+        self.assertEqual(
+            win_script,
+            wr.generate_windows_client_bootstrap_ps1(wr.DEFAULT_WIN_REDIRECTS),
+            "client/setup-windows-client.ps1 must stay in sync with generate_windows_client_bootstrap_ps1()",
+        )
         self.assertIn(".nas_client_local_paths.txt", win_script)
         self.assertIn("Parse-ClientLocalPathsFile", win_script)
         self.assertIn("New-Item -ItemType Junction", win_script)
         self.assertIn("Find-MountedNasGameDrive", win_script)
+        self.assertIn("Show-ExplorerFolderPicker", win_script)
+        self.assertIn("Request-InteractiveFolderPath", win_script)
+        self.assertIn("FOS_PICKFOLDERS", win_script)
+        self.assertIn("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7", win_script)
+        self.assertIn("System.Windows.Forms.FolderBrowserDialog", win_script)
         self.assertIn("Read-Host", win_script)
         self.assertIn("$PSBoundParameters.ContainsKey('GameDrive')", win_script)
         self.assertIn("[string]$InstallDir = ''", win_script)
