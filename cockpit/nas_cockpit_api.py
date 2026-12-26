@@ -2391,6 +2391,109 @@ def cmd_ai_models(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def cmd_ai_pull_model(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any] | None:
+    require_privileged("pull an Ollama model")
+    cfg = aia.get_config(paths.clone_state_dir, env_file=paths.env_file)
+    if getattr(args, "provider", None):
+        cfg["provider"] = args.provider
+    if getattr(args, "llm_url", None):
+        try:
+            cfg["llm_url"] = aia.validate_http_url(args.llm_url, label="LLM URL")
+        except aia.AiAdvisorError as exc:
+            raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+
+    raw_model = str(getattr(args, "model", "") or "").strip()
+    try:
+        provider = aia.normalize_provider(cfg.get("provider", "ollama"))
+        if provider != "ollama":
+            raise aia.AiAdvisorError(
+                "Pulling models with 'ollama pull' is only supported when LLM Provider is Ollama."
+            )
+        model_name = aia.normalize_model(raw_model)
+    except aia.AiAdvisorError as exc:
+        raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+
+    stream_mode = bool(getattr(args, "stream", False))
+    if not stream_mode:
+        try:
+            res = aia.pull_ollama_model(model_name, cfg, paths.clone_state_dir)
+        except aia.AiAdvisorError as exc:
+            raise ApiError("OLLAMA_PULL_FAILED", str(exc)) from exc
+        return {
+            **res,
+            "message": (
+                f"Pulled Ollama model '{res['model']}' "
+                f"({len(res.get('models') or [])} model(s) installed)."
+            ),
+        }
+
+    def _emit(payload: dict[str, Any]) -> None:
+        print(json.dumps(payload, separators=(",", ":")), flush=True)
+
+    def _handle_term(_signum: int, _frame: Any) -> None:
+        raise KeyboardInterrupt("Cancelled")
+
+    prev_term = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, _handle_term)
+    try:
+        _emit(
+            {
+                "event": "start",
+                "ok": True,
+                "model": model_name,
+                "command": f"ollama pull {model_name}",
+            }
+        )
+        res = aia.pull_ollama_model(
+            model_name,
+            cfg,
+            paths.clone_state_dir,
+            progress_cb=lambda line: _emit(
+                {"event": "progress", "ok": True, "model": model_name, "line": line}
+            ),
+        )
+        _emit(
+            {
+                "event": "done",
+                **res,
+                "message": (
+                    f"Pulled Ollama model '{res['model']}' "
+                    f"({len(res.get('models') or [])} model(s) installed)."
+                ),
+            }
+        )
+    except KeyboardInterrupt:
+        _emit(
+            {
+                "event": "error",
+                "ok": False,
+                "code": "CANCELLED",
+                "message": f"Cancelled 'ollama pull {model_name}'.",
+            }
+        )
+    except aia.AiAdvisorError as exc:
+        _emit(
+            {
+                "event": "error",
+                "ok": False,
+                "code": "OLLAMA_PULL_FAILED",
+                "message": str(exc),
+            }
+        )
+    except Exception as exc:
+        _emit(
+            {
+                "event": "error",
+                "ok": False,
+                "code": "OLLAMA_PULL_FAILED",
+                "message": f"Failed to pull Ollama model '{model_name}': {exc}",
+            }
+        )
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+    return None
+
+
 def cmd_ai_test(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
     cfg = aia.get_config(paths.clone_state_dir, env_file=paths.env_file)
     if getattr(args, "config_stdin", False):
@@ -8241,6 +8344,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_ai_models.add_argument("--provider", choices=aia.VALID_AI_PROVIDERS, default=None)
     p_ai_models.add_argument("--llm-url", default=None)
 
+    p_ai_pull = subparsers.add_parser("ai-pull-model", help="Pull/download an Ollama model using 'ollama pull'")
+    p_ai_pull.add_argument("--model", required=True)
+    p_ai_pull.add_argument("--provider", choices=aia.VALID_AI_PROVIDERS, default=None)
+    p_ai_pull.add_argument("--llm-url", default=None)
+    p_ai_pull.add_argument("--stream", action="store_true")
+
     p_ai_test = subparsers.add_parser("ai-test", help="Test LLM, SearXNG, and Ludusavi connectivity")
     p_ai_test.add_argument("--config-stdin", action="store_true")
 
@@ -8418,6 +8527,8 @@ def dispatch(args: argparse.Namespace, paths: ApiPaths) -> dict[str, Any]:
         return cmd_ai_clear_decisions(paths, args)
     if cmd == "ai-models":
         return cmd_ai_models(paths, args)
+    if cmd == "ai-pull-model":
+        return cmd_ai_pull_model(paths, args)
     if cmd == "ai-test":
         return cmd_ai_test(paths, args)
     if cmd == "ai-sync-ludusavi":

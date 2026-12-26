@@ -1066,6 +1066,67 @@ class CockpitAiApiTests(unittest.TestCase):
                 )
             self.assertIn("file does not exist", str(ctx.exception))
 
+            # Cockpit API endpoint (non-stream + stream)
+            with mock.patch.object(api, "require_privileged", return_value=None):
+                with mock.patch.object(aia, "pull_ollama_model") as mock_pull:
+                    def fake_pull_side_effect(model, cfg, base, progress_cb=None, **_kw):
+                        if progress_cb:
+                            progress_cb("pulling manifest")
+                            progress_cb("success")
+                        return {
+                            "ok": True,
+                            "model": model,
+                            "command": f"ollama pull {model}",
+                            "ollama_host": "http://127.0.0.1:11434",
+                            "models": [{"name": model, "size_bytes": 548405248}],
+                            "models_connected": True,
+                            "output_tail": ["success"],
+                        }
+
+                    mock_pull.side_effect = fake_pull_side_effect
+
+                    out = api.cmd_ai_pull_model(
+                        paths,
+                        argparse.Namespace(
+                            model="qwen3:0.6b",
+                            provider="ollama",
+                            llm_url="http://127.0.0.1:11434",
+                            stream=False,
+                        ),
+                    )
+                    assert out is not None
+                    self.assertTrue(out["ok"])
+                    self.assertEqual(out["model"], "qwen3:0.6b")
+                    self.assertIn("Pulled Ollama model 'qwen3:0.6b'", out["message"])
+
+                    buf = io.StringIO()
+                    with mock.patch.object(sys, "stdout", buf):
+                        ret = api.cmd_ai_pull_model(
+                            paths,
+                            argparse.Namespace(
+                                model="gemma3:1b",
+                                provider="ollama",
+                                llm_url="http://127.0.0.1:11434",
+                                stream=True,
+                            ),
+                        )
+                    self.assertIsNone(ret)
+                    events = [json.loads(line) for line in buf.getvalue().splitlines() if line.strip()]
+                    self.assertEqual([e["event"] for e in events], ["start", "progress", "progress", "done"])
+                    self.assertEqual(events[-1]["model"], "gemma3:1b")
+
+                with self.assertRaises(api.ApiError) as err_ctx:
+                    api.cmd_ai_pull_model(
+                        paths,
+                        argparse.Namespace(
+                            model="qwen3:0.6b",
+                            provider="openai_compatible",
+                            llm_url="http://127.0.0.1:11434",
+                            stream=False,
+                        ),
+                    )
+                self.assertEqual(err_ctx.exception.code, "VALIDATION_ERROR")
+
 
 if __name__ == "__main__":
     unittest.main()
