@@ -2104,6 +2104,21 @@ select:focus-visible {
   gap: 6px;
 }
 
+.ai-pull-status {
+  margin-top: 6px;
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+  word-break: break-word;
+}
+
+.ai-pull-status.is-error {
+  color: var(--danger-fg, #c62828);
+}
+
+.ai-pull-status.is-ok {
+  color: var(--ok-fg, #2e7d32);
+}
+
 .ai-stats-row {
   margin-bottom: 10px;
   flex-wrap: wrap;

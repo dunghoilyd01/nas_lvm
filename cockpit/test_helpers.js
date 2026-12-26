@@ -1046,6 +1046,29 @@ test("AI Mode tab routing, badge classifiers, decision filtering, and config val
             num_thread: 3,
         })
     );
+
+    assert.equal(H.validateAiModelName(" qwen3:0.6b "), "qwen3:0.6b");
+    assert.equal(H.validateAiModelName("hf.co/LiquidAI/LFM2.5-1.2B-GGUF:Q4_K_M"), "hf.co/LiquidAI/LFM2.5-1.2B-GGUF:Q4_K_M");
+    assert.throws(() => H.validateAiModelName(""));
+    assert.throws(() => H.validateAiModelName("-badflag"));
+    assert.throws(() => H.validateAiModelName("qwen3; rm -rf /"));
+
+    assert.equal(
+        H.formatAiModelOptionLabel({ name: "qwen3:0.6b", size_bytes: 548405248 }),
+        "qwen3:0.6b (523.0 MiB)"
+    );
+    assert.equal(H.formatAiModelOptionLabel({ name: "gemma3:1b", size_bytes: null }), "gemma3:1b");
+    assert.equal(H.formatAiModelOptionLabel("granite4:350m-h"), "granite4:350m-h");
+
+    const installed = [
+        { name: "qwen3:0.6b", size_bytes: 548405248 },
+        { name: "phi4-mini:latest", size_bytes: 2500000000 },
+        { name: "gemma3:1b", size_bytes: 845152256 },
+    ];
+    assert.equal(H.findMatchingInstalledAiModel("qwen3:0.6b", installed), "qwen3:0.6b");
+    assert.equal(H.findMatchingInstalledAiModel("QWEN3:0.6B", installed), "qwen3:0.6b");
+    assert.equal(H.findMatchingInstalledAiModel("phi4-mini", installed), "phi4-mini:latest");
+    assert.equal(H.findMatchingInstalledAiModel("lfm2.5:1.2b", installed), "");
 });
 
 test("maintenance force-unmount dialog decision and formatting helpers", () => {

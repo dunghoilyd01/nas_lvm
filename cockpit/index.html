@@ -2126,27 +2126,47 @@
                   </select>
                 </div>
                 <div class="form-row">
-                  <label for="ai-model" class="form-label">Model (Dynamic)</label>
+                  <label for="ai-model-select" class="form-label">Installed Models (Pulled)</label>
                   <div class="inline-input-row">
-                    <input
-                      id="ai-model"
-                      type="text"
-                      class="form-control"
-                      list="ai-model-datalist"
-                      value="qwen3:1.7b"
-                      placeholder="e.g. qwen3:1.7b, qwen3:4b, phi4-mini"
-                    >
-                    <datalist id="ai-model-datalist">
-                      <option value="qwen3:1.7b"></option>
-                      <option value="qwen3:4b"></option>
-                      <option value="phi4-mini"></option>
-                      <option value="gemma4:e2b"></option>
-                    </datalist>
-                    <button id="btn-ai-fetch-models" type="button" class="btn btn-sm btn-secondary">
-                      Fetch Models
+                    <select id="ai-model-select" class="form-control" aria-label="Installed pulled AI models">
+                      <option value="">-- Loading pulled models... --</option>
+                    </select>
+                    <button id="btn-ai-refresh-models" type="button" class="btn btn-sm btn-secondary">
+                      Refresh
                     </button>
                   </div>
                 </div>
+              </div>
+
+              <div class="form-row">
+                <label for="ai-model" class="form-label">Model (Dynamic / Pull via <code>ollama pull</code>)</label>
+                <div class="inline-input-row">
+                  <input
+                    id="ai-model"
+                    type="text"
+                    class="form-control"
+                    list="ai-model-datalist"
+                    value="qwen3:1.7b"
+                    placeholder="e.g. qwen3:0.6b, qwen3:1.7b, gemma3:1b, lfm2.5:1.2b"
+                  >
+                  <datalist id="ai-model-datalist">
+                    <option value="qwen3:0.6b"></option>
+                    <option value="qwen3:1.7b"></option>
+                    <option value="qwen3:4b"></option>
+                    <option value="gemma3:1b"></option>
+                    <option value="granite4:350m-h"></option>
+                    <option value="lfm2.5:1.2b"></option>
+                    <option value="phi4-mini"></option>
+                    <option value="gemma4:e2b"></option>
+                  </datalist>
+                  <button id="btn-ai-fetch-models" type="button" class="btn btn-sm btn-secondary">
+                    Fetch Model
+                  </button>
+                  <button id="btn-ai-cancel-pull" type="button" class="btn btn-sm btn-ghost" hidden>
+                    Cancel
+                  </button>
+                </div>
+                <p id="ai-pull-status" class="helper-text ai-pull-status" hidden></p>
               </div>
 
               <div class="form-row">

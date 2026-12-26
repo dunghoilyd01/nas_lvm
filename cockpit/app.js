@@ -162,9 +162,15 @@
         aiFormPopulatedStamp: "",
         aiClientPathsStamp: "",
         aiAvailableModels: [],
+        aiModelsConnected: null,
+        aiModelsLoading: false,
+        aiModelSelectSignature: "",
         aiReevaluatingIds: new Set(),
         aiBulkReevaluating: false,
         aiBulkReevalProgress: "",
+        aiPullProc: null,
+        aiPulling: false,
+        aiPullBuffer: "",
     };
 
     const dom = {};
@@ -193,7 +199,9 @@
             "tab-ai-advisor", "tab-ai-badge", "panel-ai-advisor",
             "ai-current-mode-pill", "btn-ai-mode-off", "btn-ai-mode-advisory", "btn-ai-mode-on",
             "ai-mode-desc", "ai-mode-on-warn",
-            "ai-provider", "ai-model", "ai-model-datalist", "btn-ai-fetch-models", "ai-llm-url",
+            "ai-provider", "ai-model-select", "btn-ai-refresh-models",
+            "ai-model", "ai-model-datalist", "btn-ai-fetch-models", "btn-ai-cancel-pull",
+            "ai-pull-status", "ai-llm-url",
             "ai-min-confidence", "ai-keep-alive", "ai-num-thread", "ai-num-ctx",
             "ai-llm-timeout", "ai-num-batch", "ai-num-predict",
             "ai-disable-thinking", "ai-skip-vm",
@@ -11886,6 +11894,8 @@
         updateAiModeSwitchVisual(cfg.mode || "off");
         dom["ai-provider"].value = cfg.provider || "ollama";
         dom["ai-model"].value = cfg.model || "qwen3:1.7b";
+        syncAiModelSelectValue();
+        syncAiModelPullButtonState();
         dom["ai-llm-url"].value = cfg.llm_url || "http://127.0.0.1:11434";
         dom["ai-min-confidence"].value = String(cfg.min_confidence ?? 0.85);
         dom["ai-keep-alive"].value = cfg.keep_alive || "2m";
@@ -11945,7 +11955,16 @@
         if (!dl) {
             return;
         }
-        const defaults = ["qwen3:1.7b", "qwen3:4b", "phi4-mini", "gemma4:e2b"];
+        const defaults = [
+            "qwen3:0.6b",
+            "qwen3:1.7b",
+            "qwen3:4b",
+            "gemma3:1b",
+            "granite4:350m-h",
+            "lfm2.5:1.2b",
+            "phi4-mini",
+            "gemma4:e2b",
+        ];
         const names = [];
         const seen = new Set();
         for (const item of models || []) {
@@ -11969,6 +11988,108 @@
         }
     }
 
+    function syncAiModelSelectValue() {
+        const sel = dom["ai-model-select"];
+        if (!sel || !dom["ai-model"]) {
+            return;
+        }
+        const matched = H.findMatchingInstalledAiModel(
+            dom["ai-model"].value,
+            state.aiAvailableModels
+        );
+        sel.value = matched || "";
+    }
+
+    function renderAiModelSelect() {
+        const sel = dom["ai-model-select"];
+        if (!sel) {
+            return;
+        }
+        const models = Array.isArray(state.aiAvailableModels) ? state.aiAvailableModels : [];
+        const sig = JSON.stringify({
+            c: state.aiModelsConnected,
+            l: state.aiModelsLoading,
+            m: models.map((item) =>
+                typeof item === "string"
+                    ? item
+                    : `${(item && item.name) || ""}:${(item && item.size_bytes) || ""}`
+            ),
+        });
+        if (state.aiModelSelectSignature === sig && sel.options.length > 0) {
+            return;
+        }
+        state.aiModelSelectSignature = sig;
+        sel.textContent = "";
+
+        const placeholder = document.createElement("option");
+        placeholder.value = "";
+        if (state.aiModelsLoading && state.aiModelsConnected === null) {
+            placeholder.textContent = "-- Loading pulled models... --";
+        } else if (state.aiModelsConnected === false) {
+            placeholder.textContent = "-- LLM endpoint unreachable (click Refresh) --";
+        } else if (models.length === 0) {
+            placeholder.textContent = "-- No pulled models yet (use Fetch Model below) --";
+        } else {
+            placeholder.textContent = `-- Select pulled model (${models.length} available) --`;
+        }
+        sel.appendChild(placeholder);
+
+        const seen = new Set();
+        for (const item of models) {
+            const name = typeof item === "string" ? item.trim() : String((item && item.name) || "").trim();
+            if (!name || seen.has(name)) {
+                continue;
+            }
+            seen.add(name);
+            const opt = document.createElement("option");
+            opt.value = name;
+            opt.textContent = H.formatAiModelOptionLabel(item) || name;
+            sel.appendChild(opt);
+        }
+
+        syncAiModelSelectValue();
+    }
+
+    function setAiPullStatus(text, variant) {
+        const el = dom["ai-pull-status"];
+        if (!el) {
+            return;
+        }
+        const cleaned = String(text || "").trim();
+        el.hidden = !cleaned;
+        el.textContent = cleaned;
+        el.classList.remove("is-error", "is-ok");
+        if (variant === "error") {
+            el.classList.add("is-error");
+        } else if (variant === "ok") {
+            el.classList.add("is-ok");
+        }
+    }
+
+    function syncAiModelPullButtonState() {
+        const fetchBtn = dom["btn-ai-fetch-models"];
+        const cancelBtn = dom["btn-ai-cancel-pull"];
+        const provider = dom["ai-provider"] ? dom["ai-provider"].value : "ollama";
+        const isOllama = provider === "ollama";
+        const canEdit = hasAdminAccess();
+
+        if (fetchBtn) {
+            fetchBtn.textContent = state.aiPulling ? "Pulling..." : "Fetch Model";
+            fetchBtn.disabled = !canEdit || state.aiPulling || !isOllama;
+            if (!isOllama) {
+                fetchBtn.title = "Model download via 'ollama pull' requires LLM Provider = Ollama.";
+            } else if (!canEdit) {
+                fetchBtn.title = "Enable Administrative Access in Cockpit to run 'ollama pull'.";
+            } else {
+                fetchBtn.title = "Download the model named in the input field using 'ollama pull'.";
+            }
+        }
+        if (cancelBtn) {
+            cancelBtn.hidden = !state.aiPulling;
+            cancelBtn.disabled = !state.aiPulling;
+        }
+    }
+
     async function loadAiStatus(opts) {
         const options = opts || {};
         if (state.aiLoading) {
@@ -11981,6 +12102,9 @@
             state.aiLoaded = true;
             populateAiConfigForm(payload.config, Boolean(options.forceForm));
             renderTabAiAdvisor(state.status);
+            if (!state.aiModelsLoading && (state.aiModelsConnected === null || options.refreshModels)) {
+                loadAvailableAiModels({ quiet: true });
+            }
         } catch (err) {
             if (!options.quiet) {
                 showToast(`Failed to load AI status: ${H.formatCockpitError(err)}`, "error");
@@ -12279,6 +12403,8 @@
                 dom[id].disabled = !canEdit;
             }
         }
+        syncAiModelPullButtonState();
+        renderAiModelSelect();
 
         const data = state.aiData;
         if (!data) {
@@ -12427,10 +12553,18 @@
         saveAiConfig({ mode: norm });
     }
 
-    async function fetchAiModels() {
-        const btn = dom["btn-ai-fetch-models"];
-        if (btn) {
-            btn.disabled = true;
+    async function loadAvailableAiModels(opts) {
+        const options = opts || {};
+        if (state.aiModelsLoading) {
+            return;
+        }
+        state.aiModelsLoading = true;
+        const refreshBtn = dom["btn-ai-refresh-models"];
+        if (refreshBtn) {
+            refreshBtn.disabled = true;
+        }
+        if (state.aiModelsConnected === null) {
+            renderAiModelSelect();
         }
         try {
             const payload = await runApi(
@@ -12443,29 +12577,219 @@
                 ],
                 { requireAdmin: false }
             );
+            state.aiModelsConnected = Boolean(payload.connected);
             if (!payload.connected) {
-                showToast(`Could not list models: ${payload.error || "endpoint unreachable"}`, "warn");
+                state.aiAvailableModels = [];
+                renderAiModelSelect();
+                if (!options.quiet) {
+                    showToast(`Could not list models: ${payload.error || "endpoint unreachable"}`, "warn");
+                }
                 return;
             }
-            state.aiAvailableModels = payload.models || [];
+            state.aiAvailableModels = Array.isArray(payload.models) ? payload.models : [];
             updateAiModelDatalist(state.aiAvailableModels);
-            if (state.aiAvailableModels.length === 0) {
-                const hint =
-                    payload.provider === "ollama"
-                        ? "Run 'ollama pull qwen3:1.7b' on the NAS to download a model."
-                        : "Make sure a model is loaded in your server (or switch Provider to Ollama).";
-                showToast(`Connected to ${payload.provider}, but 0 models found. ${hint}`, "warn");
-            } else {
-                showToast(
-                    `Found ${state.aiAvailableModels.length} model(s) on ${payload.provider}.`,
-                    "ok"
-                );
+            renderAiModelSelect();
+            if (!options.quiet) {
+                if (state.aiAvailableModels.length === 0) {
+                    const hint =
+                        payload.provider === "ollama"
+                            ? "Enter a model name below and click 'Fetch Model' to run 'ollama pull'."
+                            : "Make sure a model is loaded in your server (or switch Provider to Ollama).";
+                    showToast(`Connected to ${payload.provider}, but 0 models found. ${hint}`, "warn");
+                } else {
+                    showToast(
+                        `Loaded ${state.aiAvailableModels.length} pulled model(s) from ${payload.provider}.`,
+                        "ok"
+                    );
+                }
             }
         } catch (err) {
-            showToast(`Fetch models failed: ${H.formatCockpitError(err)}`, "error");
+            state.aiModelsConnected = false;
+            renderAiModelSelect();
+            if (!options.quiet) {
+                showToast(`Refresh models failed: ${H.formatCockpitError(err)}`, "error");
+            }
         } finally {
-            if (btn) {
-                btn.disabled = false;
+            state.aiModelsLoading = false;
+            if (refreshBtn) {
+                refreshBtn.disabled = false;
+            }
+        }
+    }
+
+    function cancelAiModelPull() {
+        if (!state.aiPullProc) {
+            return;
+        }
+        const proc = state.aiPullProc;
+        state.aiPullProc = null;
+        state.aiPulling = false;
+        state.aiPullBuffer = "";
+        try {
+            proc.close("terminated");
+        } catch (_err) {
+            // ignore close races
+        }
+        syncAiModelPullButtonState();
+        setAiPullStatus("Cancelled ollama pull.", "error");
+        showToast("Cancelled model download.", "warn");
+    }
+
+    async function pullAiModel() {
+        if (state.aiPulling) {
+            return;
+        }
+        if (!hasAdminAccess()) {
+            showToast("Enable Administrative Access in Cockpit to pull an Ollama model.", "warn");
+            return;
+        }
+        const provider = dom["ai-provider"].value || "ollama";
+        if (provider !== "ollama") {
+            showToast("Fetch Model uses 'ollama pull' and requires LLM Provider set to Ollama.", "warn");
+            return;
+        }
+
+        let modelName;
+        try {
+            modelName = H.validateAiModelName(dom["ai-model"].value);
+        } catch (err) {
+            setValidationMessage(dom["ai-config-msg"], err.message, "error");
+            showToast(err.message, "warn");
+            return;
+        }
+        const llmUrl = dom["ai-llm-url"].value.trim();
+        if (!/^https?:\/\/[^/\s]+/i.test(llmUrl)) {
+            const msg = "LLM endpoint URL must start with http:// or https://.";
+            setValidationMessage(dom["ai-config-msg"], msg, "error");
+            showToast(msg, "warn");
+            return;
+        }
+        setValidationMessage(dom["ai-config-msg"], "", "");
+
+        state.aiPulling = true;
+        state.aiPullBuffer = "";
+        syncAiModelPullButtonState();
+        setAiPullStatus(`Running: ollama pull ${modelName} ...`, "");
+
+        const cmd = [
+            state.config.pythonBin,
+            state.config.apiScript,
+            "--cockpit",
+            "ai-pull-model",
+            "--model",
+            modelName,
+            "--provider",
+            provider,
+            "--llm-url",
+            llmUrl,
+            "--stream",
+        ];
+
+        const proc = cockpit.spawn(cmd, {
+            superuser: "require",
+            err: "message",
+            environ: ["PYTHONDONTWRITEBYTECODE=1", "PYTHONUNBUFFERED=1"],
+        });
+        state.aiPullProc = proc;
+
+        let finalEvent = null;
+
+        const handleLine = (rawLine) => {
+            const line = rawLine.trim();
+            if (!line) {
+                return;
+            }
+            let parsed;
+            try {
+                parsed = JSON.parse(line);
+            } catch (_parseErr) {
+                return;
+            }
+            if (!parsed || typeof parsed !== "object") {
+                return;
+            }
+            if (parsed.event === "start") {
+                setAiPullStatus(`Running: ${parsed.command || `ollama pull ${modelName}`} ...`, "");
+            } else if (parsed.event === "progress" && parsed.line) {
+                setAiPullStatus(`ollama pull ${modelName}: ${parsed.line}`, "");
+            } else if (parsed.event === "done") {
+                finalEvent = parsed;
+            } else if (parsed.event === "error") {
+                finalEvent = parsed;
+            } else if (parsed.ok === false && parsed.message) {
+                finalEvent = { event: "error", ...parsed };
+            }
+        };
+
+        proc.stream((chunk) => {
+            if (state.aiPullProc !== proc) {
+                return;
+            }
+            state.aiPullBuffer += chunk;
+            if (state.aiPullBuffer.length > 262144) {
+                state.aiPullBuffer = state.aiPullBuffer.slice(-65536);
+            }
+            let nlIdx = state.aiPullBuffer.indexOf("\n");
+            while (nlIdx !== -1) {
+                const seg = state.aiPullBuffer.slice(0, nlIdx);
+                state.aiPullBuffer = state.aiPullBuffer.slice(nlIdx + 1);
+                handleLine(seg);
+                nlIdx = state.aiPullBuffer.indexOf("\n");
+            }
+        });
+
+        try {
+            await proc;
+            if (state.aiPullProc !== proc) {
+                return;
+            }
+            if (state.aiPullBuffer.trim()) {
+                handleLine(state.aiPullBuffer);
+                state.aiPullBuffer = "";
+            }
+            if (finalEvent && finalEvent.event === "error") {
+                const errMsg = finalEvent.message || `Failed to pull '${modelName}'.`;
+                setAiPullStatus(errMsg, "error");
+                showToast(`Pull model failed: ${errMsg}`, "error");
+                return;
+            }
+            if (finalEvent && finalEvent.event === "done") {
+                if (Array.isArray(finalEvent.models) && finalEvent.models.length > 0) {
+                    state.aiAvailableModels = finalEvent.models;
+                    state.aiModelsConnected = true;
+                    updateAiModelDatalist(state.aiAvailableModels);
+                    renderAiModelSelect();
+                } else {
+                    await loadAvailableAiModels({ quiet: true });
+                }
+                const matched = H.findMatchingInstalledAiModel(modelName, state.aiAvailableModels);
+                if (matched) {
+                    dom["ai-model"].value = matched;
+                    syncAiModelSelectValue();
+                }
+                const doneMsg =
+                    finalEvent.message ||
+                    `Pulled '${modelName}' via ollama pull.`;
+                setAiPullStatus(`${doneMsg} Click 'Save AI Settings' to use it.`, "ok");
+                showToast(doneMsg, "ok");
+            } else {
+                await loadAvailableAiModels({ quiet: true });
+                setAiPullStatus(`Finished pulling '${modelName}'.`, "ok");
+                showToast(`Pulled '${modelName}'.`, "ok");
+            }
+        } catch (err) {
+            if (state.aiPullProc !== proc) {
+                return;
+            }
+            const errMsg = H.formatCockpitError(err);
+            setAiPullStatus(`Pull failed: ${errMsg}`, "error");
+            showToast(`Pull model failed: ${errMsg}`, "error");
+        } finally {
+            if (state.aiPullProc === proc) {
+                state.aiPullProc = null;
+                state.aiPulling = false;
+                state.aiPullBuffer = "";
+                syncAiModelPullButtonState();
             }
         }
     }
@@ -12531,6 +12855,7 @@
                 }
                 if (llm.ok && Array.isArray(llm.installed_models)) {
                     updateAiModelDatalist(llm.installed_models);
+                    loadAvailableAiModels({ quiet: true });
                 }
             }
         } catch (err) {
@@ -12758,7 +13083,35 @@
             }
         }
         dom["btn-ai-save-config"].addEventListener("click", () => saveAiConfig());
-        dom["btn-ai-fetch-models"].addEventListener("click", fetchAiModels);
+        if (dom["ai-model-select"]) {
+            dom["ai-model-select"].addEventListener("change", () => {
+                const chosen = dom["ai-model-select"].value;
+                if (chosen) {
+                    dom["ai-model"].value = chosen;
+                    setValidationMessage(dom["ai-config-msg"], "", "");
+                }
+            });
+        }
+        if (dom["ai-model"]) {
+            dom["ai-model"].addEventListener("input", () => {
+                syncAiModelSelectValue();
+            });
+        }
+        if (dom["ai-provider"]) {
+            dom["ai-provider"].addEventListener("change", () => {
+                syncAiModelPullButtonState();
+                loadAvailableAiModels({ quiet: true });
+            });
+        }
+        if (dom["btn-ai-refresh-models"]) {
+            dom["btn-ai-refresh-models"].addEventListener("click", () =>
+                loadAvailableAiModels({ quiet: false })
+            );
+        }
+        dom["btn-ai-fetch-models"].addEventListener("click", pullAiModel);
+        if (dom["btn-ai-cancel-pull"]) {
+            dom["btn-ai-cancel-pull"].addEventListener("click", cancelAiModelPull);
+        }
         dom["btn-ai-test"].addEventListener("click", testAiConnections);
         dom["btn-ai-sync-ludusavi"].addEventListener("click", syncAiLudusavi);
         dom["btn-ai-analyze-new"].addEventListener("click", () => runAiAnalyzeGames(false));
@@ -12766,7 +13119,7 @@
         dom["btn-ai-triage-clone"].addEventListener("click", runAiTriageSelectedClone);
         dom["btn-ai-reload"].addEventListener("click", () => {
             state.aiClientPathsStamp = "";
-            loadAiStatus({ quiet: false, forceForm: true });
+            loadAiStatus({ quiet: false, forceForm: true, refreshModels: true });
         });
         if (dom["btn-ai-reevaluate-errors"]) {
             dom["btn-ai-reevaluate-errors"].addEventListener("click", handleAiReevaluateAllErrors);

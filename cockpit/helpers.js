@@ -2495,6 +2495,53 @@
         });
     }
 
+    function validateAiModelName(raw) {
+        const model = String(raw || "").trim();
+        if (!model || !AI_MODEL_NAME_RE.test(model)) {
+            throw new Error("Invalid model name. Example: qwen3:0.6b, qwen3:1.7b, or gemma3:1b.");
+        }
+        return model;
+    }
+
+    function formatAiModelOptionLabel(item) {
+        const name = typeof item === "string" ? item.trim() : String((item && item.name) || "").trim();
+        if (!name) {
+            return "";
+        }
+        const sizeBytes = item && typeof item === "object" ? Number(item.size_bytes) : NaN;
+        if (Number.isFinite(sizeBytes) && sizeBytes > 0) {
+            return `${name} (${formatBytes(sizeBytes)})`;
+        }
+        return name;
+    }
+
+    function findMatchingInstalledAiModel(typedName, models) {
+        const needle = String(typedName || "").trim().toLowerCase();
+        if (!needle || !Array.isArray(models) || !models.length) {
+            return "";
+        }
+        const names = models
+            .map((item) => (typeof item === "string" ? item : item && item.name))
+            .map((n) => String(n || "").trim())
+            .filter(Boolean);
+        for (const n of names) {
+            if (n.toLowerCase() === needle) {
+                return n;
+            }
+        }
+        const needleHasTag = needle.includes(":");
+        for (const n of names) {
+            const lower = n.toLowerCase();
+            if (!needleHasTag && lower === `${needle}:latest`) {
+                return n;
+            }
+            if (needleHasTag && needle.endsWith(":latest") && `${lower}:latest` === needle) {
+                return n;
+            }
+        }
+        return "";
+    }
+
     function validateAiConfigDraft(draft) {
         const d = draft || {};
         const mode = String(d.mode || "off").trim().toLowerCase();
@@ -2702,6 +2749,9 @@
         classifyAiStatusBadge,
         canReevaluateAiDecision,
         filterAiDecisions,
+        validateAiModelName,
+        formatAiModelOptionLabel,
+        findMatchingInstalledAiModel,
         validateAiConfigDraft,
         shouldOfferForceMaintenanceUnmount,
         buildForceMaintenanceUnmountDialog,
