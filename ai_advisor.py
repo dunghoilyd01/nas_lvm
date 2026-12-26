@@ -37,6 +37,9 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import select
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -120,6 +123,11 @@ _KEEP_ALIVE_RE = re.compile(r"^(?:-1|0|\d+(?:ms|s|m|h))$")
 _ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
+)
+_SPINNER_RE = re.compile(r"[\u2800-\u28ff]+")
+DEFAULT_OLLAMA_PULL_TIMEOUT_SEC = 1800.0
 
 # Standard PCGamingWiki / Ludusavi placeholders
 _INSTALL_DIR_PLACEHOLDERS = ("<base>/", "<game>/", "<root>/")
@@ -1486,6 +1494,202 @@ def list_available_models(
         return {"ok": True, "provider": provider, "models": models, "error": None}
     except Exception as exc:
         return {"ok": False, "provider": provider, "models": [], "error": str(exc)}
+
+
+def _find_ollama_binary(explicit: str | None = None) -> str | None:
+    if explicit:
+        return explicit
+    found = shutil.which("ollama")
+    if found:
+        return found
+    for cand in ("/usr/local/bin/ollama", "/usr/bin/ollama", "/snap/bin/ollama"):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _clean_ollama_pull_line(raw: str) -> str:
+    txt = _ANSI_ESCAPE_RE.sub("", str(raw or ""))
+    txt = _SPINNER_RE.sub(" ", txt)
+    txt = _CONTROL_CHARS_RE.sub(" ", txt)
+    txt = re.sub(r"\s+", " ", txt).strip()
+    if len(txt) > 220:
+        return txt[:219].rstrip() + "…"
+    return txt
+
+
+def pull_ollama_model(
+    model: str,
+    cfg: Mapping[str, Any] | None = None,
+    base: Path | str | None = None,
+    *,
+    progress_cb: Callable[[str], None] | None = None,
+    timeout_sec: float = DEFAULT_OLLAMA_PULL_TIMEOUT_SEC,
+    ollama_bin: str | None = None,
+    popen_fn: Callable[..., Any] | None = None,
+    http_json_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Download a model onto the NAS using ``ollama pull <model>``.
+
+    Validates the model name strictly (no shell execution), sets ``OLLAMA_HOST``
+    from the configured ``llm_url``, streams cleaned progress updates via
+    ``progress_cb``, and returns the refreshed installed model list on success.
+    """
+    root = state_dir(base)
+    active_cfg = dict(cfg or get_config(root))
+    provider = normalize_provider(active_cfg.get("provider", "ollama"))
+    if provider != "ollama":
+        raise AiAdvisorError(
+            "Pulling models with 'ollama pull' is only supported when LLM Provider is set to Ollama."
+        )
+
+    model_name = normalize_model(model)
+    raw_url = validate_http_url(
+        str(active_cfg.get("llm_url") or DEFAULT_OLLAMA_URL),
+        label="LLM URL",
+    )
+    ollama_host = _llm_base_url(raw_url, "ollama")
+
+    binary = _find_ollama_binary(ollama_bin)
+    if not binary:
+        raise AiAdvisorError(
+            "The 'ollama' CLI binary was not found on this host. Install Ollama first."
+        )
+
+    env = dict(os.environ)
+    env["OLLAMA_HOST"] = ollama_host
+    env["NO_COLOR"] = "1"
+    env["TERM"] = "dumb"
+
+    spawner = popen_fn or subprocess.Popen
+    try:
+        proc = spawner(
+            [binary, "pull", model_name],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            env=env,
+        )
+    except OSError as exc:
+        raise AiAdvisorError(f"Failed to start 'ollama pull {model_name}': {exc}") from exc
+
+    deadline = time.monotonic() + max(10.0, float(timeout_sec or DEFAULT_OLLAMA_PULL_TIMEOUT_SEC))
+    tail_lines: list[str] = []
+    last_emitted = ""
+    last_emit_ts = 0.0
+    pending = ""
+
+    def _handle_segment(seg: str) -> None:
+        nonlocal last_emitted, last_emit_ts
+        cleaned = _clean_ollama_pull_line(seg)
+        if not cleaned or cleaned == last_emitted:
+            return
+        if not tail_lines or tail_lines[-1] != cleaned:
+            tail_lines.append(cleaned)
+            if len(tail_lines) > 40:
+                del tail_lines[:-40]
+        now_t = time.monotonic()
+        is_pct_bar = "%" in cleaned
+        if progress_cb is not None and (not is_pct_bar or (now_t - last_emit_ts) >= 0.25):
+            last_emitted = cleaned
+            last_emit_ts = now_t
+            progress_cb(cleaned)
+
+    stream = getattr(proc, "stdout", None)
+    fd: int | None = None
+    if stream is not None and hasattr(stream, "fileno"):
+        try:
+            fd = int(stream.fileno())
+        except (OSError, ValueError, TypeError):
+            fd = None
+
+    timed_out = False
+    try:
+        while stream is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            if fd is not None:
+                ready, _, _ = select.select([fd], [], [], min(1.0, remaining))
+                if not ready:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                chunk_bytes = os.read(fd, 4096)
+            else:
+                chunk_bytes = stream.read(4096)
+            if not chunk_bytes:
+                break
+            text = (
+                chunk_bytes.decode("utf-8", errors="replace")
+                if isinstance(chunk_bytes, (bytes, bytearray))
+                else str(chunk_bytes)
+            )
+            pending += text
+            if "\r" in pending or "\n" in pending:
+                parts = re.split(r"[\r\n]+", pending)
+                pending = parts.pop()
+                for part in parts:
+                    _handle_segment(part)
+
+        if pending:
+            _handle_segment(pending)
+
+        if timed_out:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                pass
+            raise AiAdvisorError(
+                f"'ollama pull {model_name}' timed out after {int(timeout_sec)}s."
+            )
+
+        remaining = max(1.0, deadline - time.monotonic())
+        rc = proc.wait(timeout=remaining)
+    except AiAdvisorError:
+        raise
+    except Exception as exc:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        raise AiAdvisorError(f"Error while running 'ollama pull {model_name}': {exc}") from exc
+    finally:
+        if hasattr(proc, "poll") and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        if stream is not None and hasattr(stream, "close"):
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+    if rc != 0:
+        detail = tail_lines[-1] if tail_lines else f"exit status {rc}"
+        raise AiAdvisorError(f"'ollama pull {model_name}' failed (exit {rc}): {detail}")
+
+    listed = list_available_models(active_cfg, root, http_json_fn=http_json_fn)
+    return {
+        "ok": True,
+        "model": model_name,
+        "command": f"ollama pull {model_name}",
+        "ollama_host": ollama_host,
+        "models": listed.get("models") or [],
+        "models_connected": bool(listed.get("ok")),
+        "output_tail": tail_lines[-10:],
+    }
 
 
 def _extract_json_object(raw_text: str) -> dict[str, Any]:
@@ -3218,6 +3422,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--url", default=None)
 
     sub.add_parser("models", help="List available models from configured LLM endpoint.")
+    p_pull = sub.add_parser("pull-model", help="Pull/download an Ollama model using 'ollama pull'.")
+    p_pull.add_argument("--model", required=True)
     sub.add_parser("test", help="Test LLM, SearXNG, and Ludusavi connectivity.")
 
     p_dec = sub.add_parser("decisions", help="List logged AI decisions.")
@@ -3267,6 +3473,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "models":
             print(json.dumps(list_available_models(base=base), indent=2))
+            return 0
+        if args.command == "pull-model":
+            print(json.dumps(pull_ollama_model(args.model, base=base), indent=2))
             return 0
         if args.command == "test":
             print(json.dumps(test_connections(base=base), indent=2))

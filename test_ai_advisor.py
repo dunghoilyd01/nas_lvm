@@ -981,6 +981,91 @@ class CockpitAiApiTests(unittest.TestCase):
                 fetched_txt = api.cmd_ai_client_paths(paths, argparse.Namespace())
                 self.assertIn("MyGame/Saved/PSO", fetched_txt["client_local_paths"]["text"])
 
+    def test_pull_ollama_model_and_cockpit_endpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = self._make_paths(Path(tmp))
+            captured: dict[str, object] = {}
+            progress_lines: list[str] = []
+
+            class FakeProc:
+                def __init__(self, output_bytes: bytes, returncode: int = 0) -> None:
+                    self.stdout = io.BytesIO(output_bytes)
+                    self._rc = returncode
+                    self._polled: int | None = None
+
+                def poll(self) -> int | None:
+                    return self._polled
+
+                def wait(self, timeout=None) -> int:
+                    self._polled = self._rc
+                    return self._rc
+
+                def terminate(self) -> None:
+                    self._polled = -15
+
+                def kill(self) -> None:
+                    self._polled = -9
+
+            def fake_popen(cmd, **kwargs):
+                captured["cmd"] = cmd
+                captured["env"] = kwargs.get("env") or {}
+                return FakeProc(
+                    b"\x1b[?25lpulling manifest \r"
+                    b"pulling abc123...  50% 250 MB/500 MB\r"
+                    b"verifying sha256 digest\n"
+                    b"writing manifest\n"
+                    b"success\n",
+                    returncode=0,
+                )
+
+            def fake_http(url: str, **_kwargs):
+                self.assertTrue(url.endswith("/api/tags"))
+                return {
+                    "models": [
+                        {"name": "qwen3:0.6b", "size": 548405248},
+                        {"name": "qwen3:1.7b", "size": 1400000000},
+                    ]
+                }
+
+            res = aia.pull_ollama_model(
+                "qwen3:0.6b",
+                {"provider": "ollama", "llm_url": "http://127.0.0.1:11434/api/chat"},
+                paths.clone_state_dir,
+                progress_cb=progress_lines.append,
+                ollama_bin="/usr/local/bin/ollama",
+                popen_fn=fake_popen,
+                http_json_fn=fake_http,
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["model"], "qwen3:0.6b")
+            self.assertEqual(captured["cmd"], ["/usr/local/bin/ollama", "pull", "qwen3:0.6b"])
+            self.assertEqual(captured["env"]["OLLAMA_HOST"], "http://127.0.0.1:11434")
+            self.assertEqual(len(res["models"]), 2)
+            self.assertTrue(any("pulling manifest" in line for line in progress_lines))
+            self.assertTrue(any("success" in line for line in progress_lines))
+
+            # Reject bad model name & non-ollama provider
+            with self.assertRaises(aia.AiAdvisorError):
+                aia.pull_ollama_model("bad; rm -rf /", {"provider": "ollama"}, paths.clone_state_dir)
+            with self.assertRaises(aia.AiAdvisorError):
+                aia.pull_ollama_model(
+                    "qwen3:0.6b", {"provider": "openai_compatible"}, paths.clone_state_dir
+                )
+
+            # Non-zero exit raises AiAdvisorError with error tail
+            def fail_popen(_cmd, **_kwargs):
+                return FakeProc(b"Error: pull model manifest: file does not exist\n", returncode=1)
+
+            with self.assertRaises(aia.AiAdvisorError) as ctx:
+                aia.pull_ollama_model(
+                    "nonexistent:latest",
+                    {"provider": "ollama", "llm_url": "http://127.0.0.1:11434"},
+                    paths.clone_state_dir,
+                    ollama_bin="/usr/local/bin/ollama",
+                    popen_fn=fail_popen,
+                )
+            self.assertIn("file does not exist", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
