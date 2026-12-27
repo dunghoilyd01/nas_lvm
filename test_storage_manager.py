@@ -541,9 +541,10 @@ class TestStorageManager(unittest.TestCase):
                 "pvcreate -y /dev/nvme0n1p2",
                 "vgextend -y vg_raid0 /dev/nvme0n1p2",
                 "lvcreate -y -L 100G -n cache_thinpool_raid5 vg_raid0 /dev/nvme0n1p2",
-                "lvconvert -y --type cache --cachevol vg_raid0/cache_thinpool_raid5 --cachemode writethrough vg_raid0/thinpool_raid5",
+                "lvconvert -y --type cache --cachevol vg_raid0/cache_thinpool_raid5 --cachemode writethrough --chunksize 128k vg_raid0/thinpool_raid5",
             ],
         )
+        self.assertEqual(cache_plan["chunk_size"], "128k")
 
         # Detach cache falls back cleanly to `_tdata` if older lvm2 rejects pool name
         cached_lvs = [{**lvs[0], "cached": True}]
@@ -2154,6 +2155,266 @@ class TestDiskActivityAndHealth(unittest.TestCase):
             )
             self.assertFalse(r5["cached"])
             self.assertEqual(len(calls), 8)
+
+    def test_lvm_cache_auto_chunksize_hdd_metadata_detection_and_live_tuning(self) -> None:
+        # 1. Auto chunk-size stays safely below LVM's 1,000,000 max-chunks default
+        self.assertEqual(sm.recommend_lvm_cache_chunk_size(40 * 1024**3), "64k")
+        self.assertEqual(sm.recommend_lvm_cache_chunk_size(100 * 1024**3), "128k")
+        self.assertEqual(sm.recommend_lvm_cache_chunk_size(120 * 1024**3), "256k")
+        self.assertEqual(sm.recommend_lvm_cache_chunk_size(300 * 1024**3), "512k")
+        self.assertEqual(sm.recommend_lvm_cache_chunk_size(600 * 1024**3), "1m")
+        self.assertEqual(sm.recommend_lvm_cache_chunk_size(1500 * 1024**3), "2m")
+        self.assertEqual(sm.recommend_lvm_cache_chunk_size(None), "256k")
+
+        # 2. attach_lvm_cache with 100%PVS on a 120 GiB SSD PV auto-selects 256k + optional migration_threshold
+        pvs = [
+            {
+                "pv_name": "/dev/sda4",
+                "vg_name": "vg_raid0",
+                "pv_size_bytes": 120 * 1024**3,
+                "pv_free_bytes": 120 * 1024**3,
+            }
+        ]
+        lvs = [
+            {
+                "vg_name": "vg_raid0",
+                "lv_name": "thinpool_game",
+                "role": "thin-pool",
+                "cached": False,
+                "is_active": True,
+                "is_open": True,
+            }
+        ]
+        plan = sm.attach_lvm_cache(
+            "vg_raid0",
+            "thinpool_game",
+            "/dev/sda4",
+            cache_size="100%PVS",
+            cache_mode="writethrough",
+            chunk_size="auto",
+            migration_threshold=512,
+            dry_run=True,
+            pvs=pvs,
+            lvs=lvs,
+        )
+        self.assertEqual(plan["chunk_size"], "256k")
+        self.assertEqual(plan["migration_threshold"], "512")
+        self.assertEqual(
+            plan["commands"],
+            [
+                "lvcreate -y -l 100%PVS -n cache_thinpool_game vg_raid0 /dev/sda4",
+                "lvconvert -y --type cache --cachevol vg_raid0/cache_thinpool_game --cachemode writethrough --chunksize 256k vg_raid0/thinpool_game",
+                "lvchange --cachesettings migration_threshold=512 vg_raid0/thinpool_game_tdata",
+            ],
+        )
+
+        # 3. tune_lvm_cache targets `<pool>_tdata` for thin pools and supports passthrough/migration_threshold
+        cached_pool = {
+            "vg_name": "vg_raid0",
+            "lv_name": "thinpool_game",
+            "role": "thin-pool",
+            "cached": True,
+            "cache": {
+                "type": "cache",
+                "mode": "writethrough",
+                "dirty_blocks": 0,
+            },
+        }
+        tune_preview = sm.tune_lvm_cache(
+            "vg_raid0",
+            "thinpool_game",
+            cache_mode="passthrough",
+            migration_threshold="512",
+            dry_run=True,
+            lvs=[cached_pool],
+        )
+        self.assertEqual(tune_preview["lvchange_target"], "vg_raid0/thinpool_game_tdata")
+        self.assertEqual(
+            tune_preview["commands"],
+            [
+                "lvchange --cachemode passthrough vg_raid0/thinpool_game_tdata",
+                "lvchange --cachesettings migration_threshold=512 vg_raid0/thinpool_game_tdata",
+            ],
+        )
+
+        # Thick LV targets the LV directly (not _tdata) and supports 'default' reset
+        cached_thick = {
+            "vg_name": "vg_raid0",
+            "lv_name": "lv_media",
+            "role": "thick",
+            "cached": True,
+            "cache": {"type": "cache", "mode": "writethrough", "dirty_blocks": 0},
+        }
+        lvchange_calls: list[list[str]] = []
+
+        def fake_lvchange(cmd, env=None, timeout=None):
+            lvchange_calls.append(list(cmd))
+            return _cp(0, "")
+
+        with (
+            patch.object(sm.shutil, "which", return_value="/usr/sbin/lvchange"),
+            patch.object(nc, "run_capture", side_effect=fake_lvchange),
+        ):
+            tune_exec = sm.tune_lvm_cache(
+                "vg_raid0",
+                "lv_media",
+                migration_threshold="default",
+                dry_run=False,
+                lvs=[cached_thick],
+            )
+        self.assertFalse(tune_exec["dry_run"])
+        self.assertEqual(lvchange_calls, [["lvchange", "--cachesettings", "migration_threshold=default", "vg_raid0/lv_media"]])
+
+        # Dirty blocks guard prevents direct transition into passthrough
+        dirty_pool = {
+            **cached_pool,
+            "cache": {"type": "cache", "mode": "writeback", "dirty_blocks": 42},
+        }
+        with self.assertRaises(sm.StorageError) as dirty_err:
+            sm.tune_lvm_cache("vg_raid0", "thinpool_game", cache_mode="passthrough", lvs=[dirty_pool])
+        self.assertEqual(dirty_err.exception.code, "CACHE_DIRTY")
+
+        # dm-writecache rejects dm-cache tuning
+        wc_lv = {
+            **cached_thick,
+            "cache": {"type": "writecache", "mode": "writeback", "dirty_blocks": 0},
+        }
+        with self.assertRaises(sm.StorageError) as wc_err:
+            sm.tune_lvm_cache("vg_raid0", "lv_media", cache_mode="writethrough", lvs=[wc_lv])
+        self.assertEqual(wc_err.exception.code, "VALIDATION_ERROR")
+
+        # 4. collect_storage_inventory flags metadata_on_hdd when legacy cache-pool `_cmeta` spills onto HDD
+        lvs_json = json.dumps(
+            {
+                "report": [
+                    {
+                        "lv": [
+                            {
+                                "lv_name": "thinpool_game",
+                                "vg_name": "vg_raid0",
+                                "lv_size": str(2 * 1024**4),
+                                "lv_attr": "twi-aotz--",
+                                "segtype": "thin-pool",
+                                "pool_lv": "",
+                                "origin": "",
+                                "chunk_size": "262144",
+                                "devices": "thinpool_game_tdata(0)",
+                            },
+                            {
+                                "lv_name": "[thinpool_game_tdata]",
+                                "vg_name": "vg_raid0",
+                                "lv_size": str(2 * 1024**4),
+                                "lv_attr": "Cwi-aoC---",
+                                "segtype": "cache",
+                                "pool_lv": "[cache_thinpool_game_cpool]",
+                                "origin": "[thinpool_game_tdata_corig]",
+                                "chunk_size": "131072",
+                                "cache_mode": "writethrough",
+                                "cache_policy": "smq",
+                                "cache_settings": "migration_threshold=512",
+                                "cache_total_blocks": "983008",
+                                "cache_used_blocks": "982965",
+                                "cache_dirty_blocks": "0",
+                                "cache_read_hits": "6344649",
+                                "cache_read_misses": "3811456",
+                                "cache_write_hits": "2594778",
+                                "cache_write_misses": "19526330",
+                                "devices": "thinpool_game_tdata_corig(0)",
+                            },
+                            {
+                                "lv_name": "[cache_thinpool_game_cpool_cdata]",
+                                "vg_name": "vg_raid0",
+                                "lv_size": str(120 * 1024**3),
+                                "lv_attr": "Cwi-ao----",
+                                "segtype": "linear",
+                                "devices": "/dev/sda4(0)",
+                            },
+                            {
+                                "lv_name": "[cache_thinpool_game_cpool_cmeta]",
+                                "vg_name": "vg_raid0",
+                                "lv_size": str(48 * 1024**2),
+                                "lv_attr": "ewi-ao----",
+                                "segtype": "linear",
+                                "devices": "/dev/sdb(0)",
+                            },
+                        ]
+                    }
+                ]
+            }
+        )
+        pvs_json = json.dumps(
+            {
+                "report": [
+                    {
+                        "pv": [
+                            {"pv_name": "/dev/sda4", "vg_name": "vg_raid0", "pv_size": str(120 * 1024**3), "pv_free": "0", "pv_attr": "a--"},
+                            {"pv_name": "/dev/sdb", "vg_name": "vg_raid0", "pv_size": str(1000 * 1024**3), "pv_free": "0", "pv_attr": "a--"},
+                        ]
+                    }
+                ]
+            }
+        )
+        vgs_json = json.dumps(
+            {
+                "report": [
+                    {
+                        "vg": [
+                            {"vg_name": "vg_raid0", "vg_size": str(1120 * 1024**3), "vg_free": "0", "pv_count": "2", "lv_count": "1", "snap_count": "0", "vg_attr": "wz--n-", "vg_extent_size": "4194304"}
+                        ]
+                    }
+                ]
+            }
+        )
+        lsblk_nodes = [
+            {
+                "name": "/dev/sda",
+                "type": "disk",
+                "size": 250 * 1024**3,
+                "rota": False,
+                "tran": "sata",
+                "model": "Samsung SSD 860",
+                "children": [{"name": "/dev/sda4", "type": "part", "size": 120 * 1024**3, "fstype": "LVM2_member"}],
+            },
+            {
+                "name": "/dev/sdb",
+                "type": "disk",
+                "size": 1000 * 1024**3,
+                "rota": True,
+                "tran": "sata",
+                "model": "ST1000DM010",
+                "children": [],
+            },
+        ]
+
+        def fake_inv_capture(cmd, env=None, timeout=None):
+            if cmd[0] == "lvs":
+                return _cp(0, lvs_json)
+            if cmd[0] == "pvs":
+                return _cp(0, pvs_json)
+            if cmd[0] == "vgs":
+                return _cp(0, vgs_json)
+            return _cp(0, "")
+
+        with (
+            tempfile.TemporaryDirectory() as td,
+            patch.object(sm.shutil, "which", return_value="/usr/sbin/lvs"),
+            patch.object(nc, "run_capture", side_effect=fake_inv_capture),
+            patch.object(sm, "_query_lsblk_raw", return_value=lsblk_nodes),
+            patch.object(sm, "parse_proc_mounts", return_value=[]),
+            patch.object(sm, "query_md_arrays", return_value=[]),
+        ):
+            inv = sm.collect_storage_inventory(mdstat_path=Path(td) / "missing_mdstat")
+
+        pool_lv = next(lv for lv in inv["lvs"] if lv["lv_name"] == "thinpool_game")
+        cinfo = pool_lv["cache"]
+        self.assertEqual(cinfo["policy"], "smq")
+        self.assertEqual(cinfo["chunk_size_bytes"], 131072)
+        self.assertEqual(cinfo["migration_threshold"], 512)
+        self.assertEqual(cinfo["data_devices"], ["/dev/sda4"])
+        self.assertEqual(cinfo["meta_devices"], ["/dev/sdb"])
+        self.assertFalse(cinfo["data_on_hdd"])
+        self.assertTrue(cinfo["metadata_on_hdd"])
+        self.assertEqual(cinfo["hdd_devices"], ["/dev/sdb"])
 
 
 if __name__ == "__main__":

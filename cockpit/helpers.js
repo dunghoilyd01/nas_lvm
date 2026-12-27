@@ -1502,6 +1502,166 @@
         return parts.join(" · ");
     }
 
+    function formatCacheChunkSize(chunkBytes) {
+        const n = Number(chunkBytes);
+        if (!Number.isFinite(n) || n <= 0) {
+            return "";
+        }
+        if (n >= 1024 * 1024 && n % (1024 * 1024) === 0) {
+            return `${n / (1024 * 1024)}m`;
+        }
+        if (n >= 1024 && n % 1024 === 0) {
+            return `${n / 1024}k`;
+        }
+        return `${n}B`;
+    }
+
+    function formatCachePolicyMeta(cache) {
+        if (!cache) {
+            return "";
+        }
+        const parts = [];
+        if (cache.policy) {
+            parts.push(String(cache.policy));
+        }
+        const chunkStr = formatCacheChunkSize(cache.chunk_size_bytes);
+        if (chunkStr) {
+            parts.push(`chunk ${chunkStr}`);
+        }
+        if (cache.settings) {
+            parts.push(String(cache.settings));
+        } else if (cache.type !== "writecache") {
+            parts.push("migration_threshold=2048 (default)");
+        }
+        return parts.join(" · ");
+    }
+
+    function describeCacheModeTooltip(mode, engine) {
+        const normEngine = String(engine || "cache").toLowerCase();
+        const normMode = String(mode || "writethrough").toLowerCase();
+        if (normEngine === "writecache") {
+            return (
+                "dm-writecache (Write-Only Cache)\n" +
+                "• Good: absorbs bursty random/small writes onto SSD first.\n" +
+                "• Caution: ALL writes (including huge files) go to SSD before flushing to HDD, and unflushed dirty blocks are at risk if the single cache SSD fails."
+            );
+        }
+        if (normMode === "passthrough") {
+            return (
+                "Passthrough Mode (SSD Bypass Active)\n" +
+                "• Good for temporary huge bulk copies: new reads & writes skip the SSD completely (0 new cache promotions).\n" +
+                "• Caution: game reads are NOT accelerated while in passthrough — switch back to writethrough when your bulk copy finishes."
+            );
+        }
+        if (normMode === "writeback") {
+            return (
+                "Writeback Mode (Higher Risk / Faster Writes)\n" +
+                "• Good: absorbs bursts of writes on the SSD before flushing to HDD.\n" +
+                "• Bad/Risk: unflushed dirty blocks live only on the cache SSD (data corruption if a single cache SSD fails) and causes higher SSD write wear."
+            );
+        }
+        return (
+            "Writethrough Mode (Recommended Default)\n" +
+            "• Good: zero dirty blocks (safe if the cache SSD fails) and strong read acceleration.\n" +
+            "• With smq policy, most one-off large sequential writes automatically bypass the SSD."
+        );
+    }
+
+    function describeCacheHitTooltip(cache) {
+        if (!cache) {
+            return "";
+        }
+        const lines = [];
+        const r = cache.read_hit_percent;
+        const w = cache.write_hit_percent;
+        if (r !== null && r !== undefined && Number.isFinite(Number(r))) {
+            const rn = Number(r);
+            if (rn >= 40) {
+                lines.push(`Read Hit ${rn.toFixed(1)}% — Good: hot game files are actively served from SSD.`);
+            } else if (rn >= 15) {
+                lines.push(`Read Hit ${rn.toFixed(1)}% — Warming up: hit rate climbs as games are launched repeatedly.`);
+            } else {
+                lines.push(`Read Hit ${rn.toFixed(1)}% — Low (normal on a freshly attached cache or after large cold reads).`);
+            }
+        }
+        if (w !== null && w !== undefined && Number.isFinite(Number(w))) {
+            const wn = Number(w);
+            if (wn <= 30) {
+                lines.push(`Write Hit ${wn.toFixed(1)}% — Good for SSD wear: most new/bulk writes are bypassing the SSD and going straight to HDD.`);
+            } else if (wn <= 70) {
+                lines.push(`Write Hit ${wn.toFixed(1)}% — Moderate: updating already-cached blocks on SSD.`);
+            } else {
+                lines.push(`Write Hit ${wn.toFixed(1)}% — High: many writes are hitting cached blocks; consider lowering migration_threshold (e.g. 512) if SSD wear is a concern.`);
+            }
+        }
+        if (!lines.length) {
+            return "Hit rates populate automatically as reads and writes flow through the cached volume.";
+        }
+        return lines.join("\n");
+    }
+
+    function describeCacheTuneImpact(opts) {
+        const o = opts || {};
+        const curMode = String(o.currentMode || "writethrough").toLowerCase();
+        const nextMode = String(o.nextMode || curMode).toLowerCase();
+        const curMigRaw = o.currentThreshold;
+        const curMig = curMigRaw !== null && curMigRaw !== undefined && curMigRaw !== "" ? Number(curMigRaw) : 2048;
+        const nextMigStr = String(o.nextThreshold === undefined || o.nextThreshold === null ? "" : o.nextThreshold).trim().toLowerCase();
+        const dirty = Number(o.dirtyBlocks || 0);
+
+        const lines = [];
+        let level = "info";
+
+        if (nextMode === "passthrough" && dirty > 0) {
+            level = "danger";
+            lines.push(`Blocked while ${dirty} dirty blocks remain: switch to writethrough first and wait until dirty blocks drop to 0.`);
+        } else if (nextMode !== curMode) {
+            if (nextMode === "passthrough") {
+                level = "warn";
+                lines.push("Switching to passthrough: new reads & writes bypass the SSD (great for a huge bulk copy, but pauses SSD read acceleration until switched back).");
+            } else if (nextMode === "writeback") {
+                level = "warn";
+                lines.push("Switching to writeback: faster writes, but unflushed dirty blocks live on the cache SSD (risk of data loss if a single SSD fails).");
+            } else if (nextMode === "writethrough") {
+                level = "ok";
+                if (curMode === "writeback") {
+                    lines.push("Switching to writethrough: safe default; existing dirty blocks will flush cleanly to HDD.");
+                } else {
+                    lines.push("Switching to writethrough: restores normal SSD read acceleration with zero dirty-block risk.");
+                }
+            }
+        }
+
+        if (nextMigStr === "default") {
+            if (curMig !== 2048) {
+                lines.push("Resetting migration_threshold to kernel default (2048 sectors = 1 MiB balanced promotion rate).");
+            } else {
+                lines.push("migration_threshold will stay at kernel default (2048 sectors).");
+            }
+        } else if (nextMigStr !== "") {
+            const nextNum = Number(nextMigStr);
+            if (!Number.isInteger(nextNum) || nextNum < 64 || nextNum > 1048576) {
+                level = "danger";
+                lines.push("migration_threshold must be an integer between 64 and 1048576 (or 'default').");
+            } else if (nextNum !== curMig) {
+                if (nextNum <= 1024) {
+                    if (level === "info") level = "ok";
+                    lines.push(`Lowering migration_threshold to ${nextNum}: slower SSD promotion → less SSD wear & less big-file churn during large downloads.`);
+                } else if (nextNum >= 4096) {
+                    if (level === "info") level = "warn";
+                    lines.push(`Raising migration_threshold to ${nextNum}: faster cache warmup, but causes more SSD write wear during bursts.`);
+                } else {
+                    lines.push(`Setting migration_threshold to ${nextNum}: balanced promotion rate (kernel default is 2048).`);
+                }
+            }
+        }
+
+        if (!lines.length) {
+            lines.push("No changes selected yet. Changes take effect live via lvchange without unmounting or disconnecting PCs.");
+        }
+        return { level, lines };
+    }
+
     const RAID_MIN_PVS = {
         linear: 1,
         striped: 2,
@@ -2751,6 +2911,11 @@
         MD_RAID_MIN_DEVICES,
         formatRaidBadgeLabel,
         formatCacheSummary,
+        formatCacheChunkSize,
+        formatCachePolicyMeta,
+        describeCacheModeTooltip,
+        describeCacheHitTooltip,
+        describeCacheTuneImpact,
         estimateRaidUsableBytes,
         suggestNextMdName,
         isVmQuiescentState,

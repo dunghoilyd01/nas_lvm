@@ -138,6 +138,7 @@
         storageIoStreamVg: "",
         storageIoBuffer: "",
         storageIoPaused: false,
+        cacheTuneTarget: null,
         storageIoVgFilter: "",
         storageIoVgInitialized: false,
         storageIoLastSample: null,
@@ -376,9 +377,16 @@
             "btn-storage-lv-cancel", "btn-storage-lv-ok",
             "storage-cache-modal", "storage-cache-target", "storage-cache-fast-dev",
             "storage-cache-size", "storage-cache-lv", "storage-cache-type",
-            "storage-cache-mode-row", "storage-cache-mode", "storage-cache-wb-warn",
+            "storage-cache-mode-row", "storage-cache-mode", "storage-cache-tuning-row",
+            "storage-cache-chunk", "storage-cache-mig", "storage-cache-wb-warn",
             "storage-cache-auto-extend", "btn-storage-cache-preview", "storage-cache-preview",
             "storage-cache-msg", "btn-storage-cache-cancel", "btn-storage-cache-ok",
+            "storage-cache-tune-modal", "storage-cache-tune-target-label",
+            "storage-cache-tune-current", "storage-cache-tune-mode",
+            "storage-cache-tune-mig", "storage-cache-tune-impact",
+            "btn-storage-cache-tune-preview", "storage-cache-tune-preview",
+            "storage-cache-tune-msg", "btn-storage-cache-tune-cancel",
+            "btn-storage-cache-tune-ok", "floating-tooltip",
             "storage-mount-modal", "storage-mnt-device", "storage-mnt-point",
             "storage-mnt-fstab", "storage-mnt-set-staging", "storage-mnt-msg",
             "btn-storage-mnt-cancel", "btn-storage-mnt-ok",
@@ -8941,21 +8949,65 @@
             tdVol.appendChild(code);
 
             const tdEngine = document.createElement("td");
-            tdEngine.appendChild(
-                createPill(
-                    `${c.type === "writecache" ? "dm-writecache" : "dm-cache"} · ${c.mode}`,
-                    c.mode === "writeback" ? "warn" : "ok"
-                )
+            const modePillVariant =
+                c.mode === "writeback" || c.mode === "passthrough" ? "warn" : "ok";
+            const modePill = createPill(
+                `${c.type === "writecache" ? "dm-writecache" : "dm-cache"} · ${c.mode}`,
+                modePillVariant
             );
+            modePill.classList.add("has-tip");
+            modePill.dataset.tip = H.describeCacheModeTooltip(c.mode, c.type);
+            tdEngine.appendChild(modePill);
+            const policyMeta = H.formatCachePolicyMeta(c);
+            if (policyMeta) {
+                const sub = document.createElement("div");
+                sub.className = "cache-meta-sub";
+                sub.textContent = policyMeta;
+                tdEngine.appendChild(sub);
+            }
 
             const tdCacheLv = document.createElement("td");
-            tdCacheLv.textContent = c.cache_lv || "-";
+            const lvNameWrap = document.createElement("div");
+            lvNameWrap.className = "cache-pill-stack";
+            const lvText = document.createElement("span");
+            lvText.textContent = c.cache_lv || "-";
+            lvNameWrap.appendChild(lvText);
+            if (c.metadata_on_hdd || c.data_on_hdd) {
+                const hddDevs = Array.isArray(c.hdd_devices) && c.hdd_devices.length
+                    ? c.hdd_devices.join(", ")
+                    : "HDD";
+                const warnLabel = c.data_on_hdd ? "Cache on HDD" : "Metadata on HDD";
+                const warnPill = createPill(warnLabel, "danger");
+                warnPill.classList.add("has-tip");
+                warnPill.dataset.tip =
+                    `Performance warning: cache ${c.data_on_hdd ? "data/metadata" : "metadata (_cmeta)"} is on spinning disk (${hddDevs}), slowing every cache lookup.\n` +
+                    "Fix: click 'Flush & Detach', then re-attach with Chunk Size set to 'Auto' so both data and metadata live strictly on your SSD/NVMe.";
+                lvNameWrap.appendChild(warnPill);
+            }
+            tdCacheLv.appendChild(lvNameWrap);
+            const allCacheDevs = Array.from(
+                new Set([...(c.data_devices || []), ...(c.meta_devices || [])].filter(Boolean))
+            );
+            if (allCacheDevs.length) {
+                const devSub = document.createElement("div");
+                devSub.className = "cache-meta-sub";
+                devSub.textContent = allCacheDevs.join(", ");
+                tdCacheLv.appendChild(devSub);
+            }
 
             const tdUsage = document.createElement("td");
-            tdUsage.textContent =
-                c.used_percent !== null && c.used_percent !== undefined
-                    ? `${Number(c.used_percent).toFixed(1)}% (${c.used_blocks || 0}/${c.total_blocks || 0} blocks)`
-                    : "-";
+            if (c.used_percent !== null && c.used_percent !== undefined) {
+                const uSpan = document.createElement("span");
+                uSpan.className = "has-tip";
+                uSpan.textContent = `${Number(c.used_percent).toFixed(1)}% (${c.used_blocks || 0}/${c.total_blocks || 0} blocks)`;
+                uSpan.dataset.tip =
+                    Number(c.used_percent) >= 90
+                        ? "Healthy & normal: a warmed-up dm-cache stays ~95–100% full with your hottest blocks and automatically evicts cold blocks when needed."
+                        : "Cache is warming up — usage will climb toward ~100% as hot game blocks are promoted onto the SSD.";
+                tdUsage.appendChild(uSpan);
+            } else {
+                tdUsage.textContent = "-";
+            }
 
             const tdHits = document.createElement("td");
             const hitParts = [];
@@ -8965,17 +9017,54 @@
             if (c.write_hit_percent !== null && c.write_hit_percent !== undefined) {
                 hitParts.push(`W ${Number(c.write_hit_percent).toFixed(1)}%`);
             }
-            tdHits.textContent = hitParts.join(" · ") || "-";
+            if (hitParts.length) {
+                const hSpan = document.createElement("span");
+                hSpan.className = "has-tip";
+                hSpan.textContent = hitParts.join(" · ");
+                hSpan.dataset.tip = H.describeCacheHitTooltip(c);
+                tdHits.appendChild(hSpan);
+            } else {
+                tdHits.textContent = "-";
+            }
 
             const tdDirty = document.createElement("td");
-            tdDirty.textContent =
-                c.dirty_blocks !== null && c.dirty_blocks !== undefined
-                    ? String(c.dirty_blocks)
-                    : "-";
+            if (c.dirty_blocks !== null && c.dirty_blocks !== undefined) {
+                const dirtyNum = Number(c.dirty_blocks);
+                if (dirtyNum > 0) {
+                    const dPill = createPill(String(dirtyNum), "warn");
+                    dPill.classList.add("has-tip");
+                    dPill.dataset.tip =
+                        `${dirtyNum} blocks are buffered on SSD and not yet flushed to HDD. Switch mode to writethrough and wait for 0 before detaching or enabling passthrough.`;
+                    tdDirty.appendChild(dPill);
+                } else {
+                    const dSpan = document.createElement("span");
+                    dSpan.className = "has-tip";
+                    dSpan.textContent = "0";
+                    dSpan.dataset.tip = "Clean (0 dirty blocks): all writes are safely committed to the backing array.";
+                    tdDirty.appendChild(dSpan);
+                }
+            } else {
+                tdDirty.textContent = "-";
+            }
 
             const lvLocked = H.isStorageLvLockedByGameJob(lv, inv.paths, inv.host_mounts);
             const tdAct = document.createElement("td");
             tdAct.className = "col-actions";
+            const btnRow = document.createElement("div");
+            btnRow.className = "btn-row";
+            if (c.type !== "writecache") {
+                const tuneBtn = document.createElement("button");
+                tuneBtn.type = "button";
+                tuneBtn.className = "btn btn-sm btn-secondary";
+                tuneBtn.textContent = "Tune...";
+                tuneBtn.disabled = !canEdit || actionBusy;
+                tuneBtn.dataset.tip =
+                    "Tune cache mode (writethrough / passthrough / writeback) or migration_threshold live with zero downtime.";
+                tuneBtn.addEventListener("click", () => {
+                    openStorageCacheTuneModal(lv);
+                });
+                btnRow.appendChild(tuneBtn);
+            }
             const btn = document.createElement("button");
             btn.type = "button";
             btn.className = "btn btn-sm btn-secondary";
@@ -8987,7 +9076,8 @@
             btn.addEventListener("click", () => {
                 confirmDetachCache(lv.vg_name, lv.lv_name);
             });
-            tdAct.appendChild(btn);
+            btnRow.appendChild(btn);
+            tdAct.appendChild(btnRow);
 
             tr.append(tdVol, tdEngine, tdCacheLv, tdUsage, tdHits, tdDirty, tdAct);
             return tr;
@@ -10326,6 +10416,8 @@
         dom["storage-cache-lv"].value = "";
         dom["storage-cache-type"].value = "cache";
         dom["storage-cache-mode"].value = "writethrough";
+        dom["storage-cache-chunk"].value = "auto";
+        dom["storage-cache-mig"].value = "";
         dom["storage-cache-auto-extend"].checked = true;
         dom["storage-cache-preview"].hidden = true;
         syncStorageCacheModalState();
@@ -10386,7 +10478,9 @@
     function syncStorageCacheModalState() {
         const ctype = dom["storage-cache-type"].value;
         const cmode = dom["storage-cache-mode"].value;
-        dom["storage-cache-mode-row"].hidden = ctype !== "cache";
+        const isDmCache = ctype === "cache";
+        dom["storage-cache-mode-row"].hidden = !isDmCache;
+        dom["storage-cache-tuning-row"].hidden = !isDmCache;
         dom["storage-cache-wb-warn"].hidden = !(ctype === "writecache" || cmode === "writeback");
     }
 
@@ -10406,6 +10500,7 @@
             );
             return;
         }
+        const ctype = dom["storage-cache-type"].value || "cache";
         const args = [
             "storage-cache-attach",
             "--vg",
@@ -10417,10 +10512,18 @@
             "--cache-size",
             String(dom["storage-cache-size"].value || "100%PVS").trim() || "100%PVS",
             "--cache-type",
-            dom["storage-cache-type"].value || "cache",
+            ctype,
             "--cache-mode",
             dom["storage-cache-mode"].value || "writethrough",
         ];
+        if (ctype === "cache") {
+            const chunkSize = String(dom["storage-cache-chunk"].value || "auto").trim() || "auto";
+            args.push("--chunk-size", chunkSize);
+            const migVal = String(dom["storage-cache-mig"].value || "").trim();
+            if (migVal) {
+                args.push("--migration-threshold", migVal);
+            }
+        }
         const cacheLv = String(dom["storage-cache-lv"].value || "").trim();
         if (cacheLv) {
             args.push("--cache-lv", cacheLv);
@@ -10450,6 +10553,134 @@
             }
         } catch (err) {
             setValidationMessage(dom["storage-cache-msg"], H.formatCockpitError(err), "error");
+        } finally {
+            state.busyAction = false;
+        }
+    }
+
+    function openStorageCacheTuneModal(lv) {
+        if (!lv || !lv.cache) {
+            return;
+        }
+        const c = lv.cache;
+        const lvchangeTarget =
+            lv.role === "thin-pool"
+                ? `${lv.vg_name}/${lv.lv_name}_tdata`
+                : `${lv.vg_name}/${lv.lv_name}`;
+        state.cacheTuneTarget = {
+            vg_name: lv.vg_name,
+            lv_name: lv.lv_name,
+            role: lv.role,
+            lvchange_target: lvchangeTarget,
+            mode: c.mode || "writethrough",
+            policy: c.policy || "smq",
+            chunk_size_bytes: c.chunk_size_bytes,
+            migration_threshold: c.migration_threshold,
+            dirty_blocks: Number(c.dirty_blocks || 0),
+        };
+        dom["storage-cache-tune-target-label"].textContent = lvchangeTarget;
+        const curSummaryParts = [
+            `Mode: ${state.cacheTuneTarget.mode}`,
+            `Policy: ${state.cacheTuneTarget.policy}`,
+        ];
+        const chunkStr = H.formatCacheChunkSize(c.chunk_size_bytes);
+        if (chunkStr) {
+            curSummaryParts.push(`Chunk: ${chunkStr}`);
+        }
+        curSummaryParts.push(
+            `migration_threshold: ${c.migration_threshold !== null && c.migration_threshold !== undefined ? c.migration_threshold : "2048 (default)"}`
+        );
+        curSummaryParts.push(`Dirty blocks: ${state.cacheTuneTarget.dirty_blocks}`);
+        dom["storage-cache-tune-current"].textContent = `Current: ${curSummaryParts.join(" · ")}`;
+
+        dom["storage-cache-tune-mode"].value = state.cacheTuneTarget.mode;
+        dom["storage-cache-tune-mig"].value =
+            c.migration_threshold !== null && c.migration_threshold !== undefined
+                ? String(c.migration_threshold)
+                : "";
+        dom["storage-cache-tune-preview"].hidden = true;
+        setValidationMessage(dom["storage-cache-tune-msg"], "");
+        syncStorageCacheTuneModalState();
+        dom["storage-cache-tune-modal"].hidden = false;
+    }
+
+    function syncStorageCacheTuneModalState() {
+        const tgt = state.cacheTuneTarget;
+        if (!tgt) {
+            return;
+        }
+        const nextMode = dom["storage-cache-tune-mode"].value || tgt.mode;
+        const nextMig = String(dom["storage-cache-tune-mig"].value || "").trim();
+        const impact = H.describeCacheTuneImpact({
+            currentMode: tgt.mode,
+            nextMode,
+            currentThreshold: tgt.migration_threshold,
+            nextThreshold: nextMig,
+            dirtyBlocks: tgt.dirty_blocks,
+        });
+        const box = dom["storage-cache-tune-impact"];
+        box.className = `alert alert-${impact.level === "warn" ? "warning" : impact.level === "ok" ? "info" : impact.level}`;
+        const title = document.createElement("strong");
+        title.textContent =
+            impact.level === "danger"
+                ? "Cannot apply:"
+                : impact.level === "warn"
+                    ? "Trade-off / Caution:"
+                    : "What this change will do:";
+        const ul = document.createElement("ul");
+        ul.className = "cache-impact-list";
+        for (const line of impact.lines) {
+            const li = document.createElement("li");
+            li.textContent = line;
+            ul.appendChild(li);
+        }
+        box.replaceChildren(title, ul);
+        dom["btn-storage-cache-tune-ok"].disabled = impact.level === "danger";
+    }
+
+    function closeStorageCacheTuneModal() {
+        dom["storage-cache-tune-modal"].hidden = true;
+        state.cacheTuneTarget = null;
+    }
+
+    async function runStorageCacheTune(dryRun) {
+        const tgt = state.cacheTuneTarget;
+        if (!tgt) {
+            return;
+        }
+        const nextMode = String(dom["storage-cache-tune-mode"].value || "").trim();
+        const nextMig = String(dom["storage-cache-tune-mig"].value || "").trim();
+        const args = [
+            "storage-cache-tune",
+            "--vg",
+            tgt.vg_name,
+            "--target-lv",
+            tgt.lv_name,
+        ];
+        if (nextMode && (nextMode !== tgt.mode || !nextMig)) {
+            args.push("--cache-mode", nextMode);
+        }
+        if (nextMig) {
+            args.push("--migration-threshold", nextMig);
+        }
+        if (dryRun) {
+            args.push("--dry-run");
+        }
+        state.busyAction = true;
+        try {
+            const res = await runApi(args, { requireAdmin: !dryRun });
+            if (dryRun) {
+                dom["storage-cache-tune-preview"].textContent = (res.commands || []).join("\n");
+                dom["storage-cache-tune-preview"].hidden = false;
+                setValidationMessage(dom["storage-cache-tune-msg"], "Dry-run preview ready.", "ok");
+            } else {
+                closeStorageCacheTuneModal();
+                showToast(res.detail || `Updated cache settings on ${tgt.vg_name}/${tgt.lv_name}.`, "ok");
+                await loadStorageStatus({ quiet: true });
+                await refreshStatus({ quiet: true });
+            }
+        } catch (err) {
+            setValidationMessage(dom["storage-cache-tune-msg"], H.formatCockpitError(err), "error");
         } finally {
             state.busyAction = false;
         }
@@ -14568,6 +14799,22 @@
         });
         dom["btn-storage-cache-cancel"].addEventListener("click", closeStorageCacheModal);
 
+        dom["storage-cache-tune-mode"].addEventListener("change", syncStorageCacheTuneModalState);
+        dom["storage-cache-tune-mig"].addEventListener("input", syncStorageCacheTuneModalState);
+        for (const presetBtn of document.querySelectorAll(".js-cache-tune-mig-preset")) {
+            presetBtn.addEventListener("click", () => {
+                dom["storage-cache-tune-mig"].value = presetBtn.dataset.mig || "";
+                syncStorageCacheTuneModalState();
+            });
+        }
+        dom["btn-storage-cache-tune-preview"].addEventListener("click", () => {
+            runStorageCacheTune(true);
+        });
+        dom["btn-storage-cache-tune-ok"].addEventListener("click", () => {
+            runStorageCacheTune(false);
+        });
+        dom["btn-storage-cache-tune-cancel"].addEventListener("click", closeStorageCacheTuneModal);
+
         dom["btn-storage-mount-open"].addEventListener("click", () => {
             openStorageMountModal("");
         });
@@ -14753,6 +15000,8 @@
                     closeStorageDelPtableModal();
                 } else if (!dom["storage-setup-mode-modal"].hidden) {
                     closeStorageSetupModeModal();
+                } else if (!dom["storage-cache-tune-modal"].hidden) {
+                    closeStorageCacheTuneModal();
                 }
             }
         });
@@ -14782,9 +15031,87 @@
     // Bootstrap
     // -----------------------------------------------------------------------
 
+    function setupFloatingTooltips() {
+        const tipEl = dom["floating-tooltip"];
+        if (!tipEl) {
+            return;
+        }
+        let activeAnchor = null;
+
+        function hideTip() {
+            activeAnchor = null;
+            tipEl.hidden = true;
+            tipEl.textContent = "";
+        }
+
+        function showTip(anchor) {
+            const text = anchor && anchor.dataset ? anchor.dataset.tip : "";
+            if (!text) {
+                hideTip();
+                return;
+            }
+            activeAnchor = anchor;
+            tipEl.textContent = text;
+            tipEl.hidden = false;
+
+            const rect = anchor.getBoundingClientRect();
+            const tipRect = tipEl.getBoundingClientRect();
+            const margin = 8;
+            let top = rect.top - tipRect.height - margin;
+            if (top < margin) {
+                top = rect.bottom + margin;
+            }
+            let left = rect.left + (rect.width - tipRect.width) / 2;
+            const maxLeft = window.innerWidth - tipRect.width - margin;
+            if (left > maxLeft) {
+                left = maxLeft;
+            }
+            if (left < margin) {
+                left = margin;
+            }
+            tipEl.style.top = `${Math.round(top)}px`;
+            tipEl.style.left = `${Math.round(left)}px`;
+        }
+
+        document.addEventListener("mouseover", (ev) => {
+            const target = ev.target && ev.target.closest ? ev.target.closest("[data-tip]") : null;
+            if (target) {
+                showTip(target);
+            } else if (activeAnchor) {
+                hideTip();
+            }
+        });
+        document.addEventListener("mouseout", (ev) => {
+            if (!activeAnchor) {
+                return;
+            }
+            const rel = ev.relatedTarget;
+            if (!rel || !rel.closest || rel.closest("[data-tip]") !== activeAnchor) {
+                hideTip();
+            }
+        });
+        document.addEventListener("focusin", (ev) => {
+            const target = ev.target && ev.target.closest ? ev.target.closest("[data-tip]") : null;
+            if (target) {
+                showTip(target);
+            }
+        });
+        document.addEventListener("focusout", () => {
+            hideTip();
+        });
+        window.addEventListener("scroll", hideTip, true);
+        window.addEventListener("resize", hideTip);
+        document.addEventListener("keydown", (ev) => {
+            if (ev.key === "Escape") {
+                hideTip();
+            }
+        });
+    }
+
     function init() {
         cacheDom();
         setupThemeSync();
+        setupFloatingTooltips();
         bindEvents();
 
         if (typeof cockpit === "undefined") {

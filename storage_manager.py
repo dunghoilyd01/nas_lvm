@@ -641,6 +641,103 @@ def query_vgs() -> list[dict[str, Any]]:
     return out
 
 
+SUPPORTED_CACHE_CHUNK_SIZES = ("32k", "64k", "128k", "256k", "512k", "1m", "2m")
+_CACHE_CHUNK_BYTES_MAP: dict[str, int] = {
+    "32k": 32 * 1024,
+    "64k": 64 * 1024,
+    "128k": 128 * 1024,
+    "256k": 256 * 1024,
+    "512k": 512 * 1024,
+    "1m": 1024 * 1024,
+    "2m": 2 * 1024 * 1024,
+}
+_CACHE_AUTO_CHUNK_ORDER = ("64k", "128k", "256k", "512k", "1m", "2m")
+_CACHE_SAFE_MAX_CHUNKS = 850_000  # Margin below LVM's 1,000,000 max_chunks default
+DEFAULT_CACHE_MIGRATION_THRESHOLD = 2048
+MIN_CACHE_MIGRATION_THRESHOLD = 64
+MAX_CACHE_MIGRATION_THRESHOLD = 1_048_576
+_DEV_EXTENT_SUFFIX_RE = re.compile(r"\(\d+\)$")
+
+
+def _parse_cache_settings(raw: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for token in (raw or "").split(","):
+        part = token.strip()
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        k_clean = k.strip()
+        v_clean = v.strip()
+        if k_clean:
+            out[k_clean] = v_clean
+    return out
+
+
+def _extract_pv_paths_from_devices(dev_entries: Sequence[str]) -> list[str]:
+    paths: list[str] = []
+    for entry in dev_entries:
+        for tok in str(entry or "").split(","):
+            cleaned = _DEV_EXTENT_SUFFIX_RE.sub("", tok.strip())
+            if cleaned.startswith("/dev/") and cleaned not in paths:
+                paths.append(cleaned)
+    return paths
+
+
+def recommend_lvm_cache_chunk_size(cache_bytes: int | None) -> str:
+    """
+    Pick the smallest dm-cache chunk size (64k..2m) that stays safely below
+    LVM's 1,000,000 max-chunks limit so `--cachevol` never fails on large SSDs.
+    """
+    if cache_bytes is None or cache_bytes <= 0:
+        return "256k"
+    for label in _CACHE_AUTO_CHUNK_ORDER:
+        if (cache_bytes // _CACHE_CHUNK_BYTES_MAP[label]) <= _CACHE_SAFE_MAX_CHUNKS:
+            return label
+    return "2m"
+
+
+def normalize_cache_chunk_size(raw: str | None, *, cache_bytes: int | None = None) -> str:
+    cleaned = (raw or "").strip().lower()
+    if not cleaned or cleaned == "auto":
+        return recommend_lvm_cache_chunk_size(cache_bytes)
+    if cleaned.endswith("ib"):
+        cleaned = cleaned[:-2]
+    elif cleaned.endswith("b") and len(cleaned) > 1:
+        cleaned = cleaned[:-1]
+    if cleaned not in _CACHE_CHUNK_BYTES_MAP:
+        raise StorageError(
+            "VALIDATION_ERROR",
+            f"Invalid dm-cache chunk size {raw!r}.",
+            f"Choose 'auto' or one of: {', '.join(SUPPORTED_CACHE_CHUNK_SIZES)}.",
+        )
+    return cleaned
+
+
+def normalize_migration_threshold(raw: str | int | None) -> str | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise StorageError("VALIDATION_ERROR", f"Invalid migration_threshold {raw!r}.")
+    cleaned = str(raw).strip().lower()
+    if not cleaned:
+        return None
+    if cleaned == "default":
+        return "default"
+    try:
+        val = int(cleaned)
+    except ValueError as exc:
+        raise StorageError(
+            "VALIDATION_ERROR",
+            f"Invalid migration_threshold {raw!r} (expected integer {MIN_CACHE_MIGRATION_THRESHOLD}..{MAX_CACHE_MIGRATION_THRESHOLD} or 'default').",
+        ) from exc
+    if val < MIN_CACHE_MIGRATION_THRESHOLD or val > MAX_CACHE_MIGRATION_THRESHOLD:
+        raise StorageError(
+            "VALIDATION_ERROR",
+            f"migration_threshold {val} out of range ({MIN_CACHE_MIGRATION_THRESHOLD}..{MAX_CACHE_MIGRATION_THRESHOLD} sectors).",
+        )
+    return str(val)
+
+
 def _extract_cache_metrics(row: Mapping[str, Any]) -> dict[str, Any] | None:
     total_blocks = _parse_int_safe(row.get("cache_total_blocks"))
     used_blocks = _parse_int_safe(row.get("cache_used_blocks"))
@@ -650,6 +747,11 @@ def _extract_cache_metrics(row: Mapping[str, Any]) -> dict[str, Any] | None:
     write_hits = _parse_int_safe(row.get("cache_write_hits"))
     write_misses = _parse_int_safe(row.get("cache_write_misses"))
     cache_mode = str(row.get("cache_mode") or "").strip()
+    cache_policy = str(row.get("cache_policy") or "").strip()
+    cache_settings = str(row.get("cache_settings") or "").strip()
+    chunk_size_bytes = _parse_int_safe(row.get("chunk_size"))
+    if chunk_size_bytes is not None and chunk_size_bytes <= 0:
+        chunk_size_bytes = None
     segtype = str(row.get("segtype") or "").strip()
 
     if segtype not in {"cache", "writecache"} and not cache_mode and total_blocks is None:
@@ -667,9 +769,17 @@ def _extract_cache_metrics(row: Mapping[str, Any]) -> dict[str, Any] | None:
     if write_hits is not None and write_misses is not None and (write_hits + write_misses) > 0:
         write_hit_pct = round((write_hits / (write_hits + write_misses)) * 100.0, 2)
 
+    settings_map = _parse_cache_settings(cache_settings)
+    mig_thresh = _parse_int_safe(settings_map.get("migration_threshold"))
+
     return {
         "type": "writecache" if segtype == "writecache" else "cache",
         "mode": cache_mode or ("writeback" if segtype == "writecache" else "writethrough"),
+        "policy": cache_policy or ("smq" if segtype != "writecache" else None),
+        "settings": cache_settings,
+        "settings_map": settings_map,
+        "migration_threshold": mig_thresh,
+        "chunk_size_bytes": chunk_size_bytes,
         "total_blocks": total_blocks,
         "used_blocks": used_blocks,
         "used_percent": used_pct,
@@ -680,6 +790,12 @@ def _extract_cache_metrics(row: Mapping[str, Any]) -> dict[str, Any] | None:
         "write_hits": write_hits,
         "write_misses": write_misses,
         "write_hit_percent": write_hit_pct,
+        "data_devices": [],
+        "meta_devices": [],
+        "is_cachevol": True,
+        "metadata_on_hdd": False,
+        "data_on_hdd": False,
+        "hdd_devices": [],
     }
 
 
@@ -697,8 +813,8 @@ def query_lvs() -> list[dict[str, Any]]:
             (
                 "lv_name,vg_name,lv_size,lv_attr,segtype,pool_lv,origin,"
                 "data_percent,metadata_percent,copy_percent,raid_sync_action,"
-                "raid_mismatch_count,lv_health_status,stripes,stripe_size,"
-                "cache_mode,cache_total_blocks,cache_used_blocks,cache_dirty_blocks,"
+                "raid_mismatch_count,lv_health_status,stripes,stripe_size,chunk_size,"
+                "cache_mode,cache_policy,cache_settings,cache_total_blocks,cache_used_blocks,cache_dirty_blocks,"
                 "cache_read_hits,cache_read_misses,cache_write_hits,cache_write_misses,devices"
             ),
         ],
@@ -729,6 +845,9 @@ def query_lvs() -> list[dict[str, Any]]:
             if not existing.get("cache_mode") and r.get("cache_mode"):
                 for ck in (
                     "cache_mode",
+                    "cache_policy",
+                    "cache_settings",
+                    "chunk_size",
                     "cache_total_blocks",
                     "cache_used_blocks",
                     "cache_dirty_blocks",
@@ -829,6 +948,23 @@ def query_lvs() -> list[dict[str, Any]]:
             if not cache_pool_lv:
                 cache_pool_lv = pool_lv if primary_seg in {"cache", "writecache"} else ""
             cache_info["cache_lv"] = cache_pool_lv
+            if cache_pool_lv:
+                cdata_sub = internal_by_key.get((vg_name, f"{cache_pool_lv}_cdata"))
+                cmeta_sub = internal_by_key.get((vg_name, f"{cache_pool_lv}_cmeta"))
+                cvol_sub = internal_by_key.get((vg_name, cache_pool_lv))
+                if cdata_sub is not None or cmeta_sub is not None:
+                    cache_info["is_cachevol"] = False
+                    cache_info["data_devices"] = _extract_pv_paths_from_devices(
+                        (cdata_sub or {}).get("_devices_list") or []
+                    )
+                    cache_info["meta_devices"] = _extract_pv_paths_from_devices(
+                        (cmeta_sub or {}).get("_devices_list") or []
+                    )
+                elif cvol_sub is not None:
+                    cvol_devs = _extract_pv_paths_from_devices(cvol_sub.get("_devices_list") or [])
+                    cache_info["is_cachevol"] = True
+                    cache_info["data_devices"] = list(cvol_devs)
+                    cache_info["meta_devices"] = list(cvol_devs)
 
         role = "thin-pool" if is_thinpool else ("thin" if is_thin else "thick")
         visible.append(
@@ -2287,6 +2423,47 @@ def collect_storage_inventory(
         pv["_disk_protected"] = pv_disk_prot
         if pv.get("vg_name"):
             pvs_by_vg.setdefault(pv["vg_name"], []).append(pv)
+
+    # Enrich cached LVs with HDD placement detection (data/metadata on rotational HDD or HDD MD array)
+    for lv in lvs:
+        if not lv.get("cached") or not isinstance(lv.get("cache"), dict):
+            continue
+        cinfo = lv["cache"]
+        hdd_devs: list[str] = []
+        data_on_hdd = False
+        meta_on_hdd = False
+        for dpath in cinfo.get("data_devices") or []:
+            d_media = next(
+                (media_by_canon[a][0] for a in nc.canonical_dev_identities(dpath) if a in media_by_canon),
+                "",
+            )
+            if d_media in {"hdd", "mixed"}:
+                data_on_hdd = True
+                if dpath not in hdd_devs:
+                    hdd_devs.append(dpath)
+        for mpath in cinfo.get("meta_devices") or []:
+            m_media = next(
+                (media_by_canon[a][0] for a in nc.canonical_dev_identities(mpath) if a in media_by_canon),
+                "",
+            )
+            if m_media in {"hdd", "mixed"}:
+                meta_on_hdd = True
+                if mpath not in hdd_devs:
+                    hdd_devs.append(mpath)
+        cinfo["data_on_hdd"] = data_on_hdd
+        cinfo["metadata_on_hdd"] = meta_on_hdd
+        cinfo["hdd_devices"] = hdd_devs
+
+    pool_cache_enriched: dict[tuple[str, str], dict[str, Any]] = {
+        (lv["vg_name"], lv["lv_name"]): dict(lv["cache"])
+        for lv in lvs
+        if lv.get("role") == "thin-pool" and lv.get("cached") and isinstance(lv.get("cache"), Mapping)
+    }
+    for lv in lvs:
+        if lv.get("role") == "thin" and lv.get("pool_lv"):
+            pcache = pool_cache_enriched.get((lv["vg_name"], lv["pool_lv"]))
+            if pcache is not None:
+                lv["pool_cache"] = dict(pcache)
 
     vg_raid_lvs_map: dict[str, list[str]] = {}
     vg_active_map: dict[str, bool] = {}
@@ -5118,6 +5295,8 @@ def setup_raid_lvm_stack(
             "cache_lv_name": c_lv,
             "cache_type": str(cache_config.get("cache_type") or "cache"),
             "cache_mode": str(cache_config.get("cache_mode") or "writethrough"),
+            "chunk_size": str(cache_config.get("chunk_size") or "auto"),
+            "migration_threshold": cache_config.get("migration_threshold"),
             "wipe_signatures": bool(cache_config.get("wipe_signatures", False)),
         }
 
@@ -5402,6 +5581,8 @@ def setup_raid_lvm_stack(
                 cache_lv_name=validated_cache["cache_lv_name"],
                 cache_type=validated_cache["cache_type"],
                 cache_mode=validated_cache["cache_mode"],
+                chunk_size=validated_cache.get("chunk_size", "auto"),
+                migration_threshold=validated_cache.get("migration_threshold"),
                 auto_extend_vg=True,
                 wipe_signatures=validated_cache["wipe_signatures"],
                 dry_run=dry_run,
@@ -5533,6 +5714,8 @@ def attach_lvm_cache(
     cache_lv_name: str = "",
     cache_type: str = "cache",
     cache_mode: str = "writethrough",
+    chunk_size: str = "auto",
+    migration_threshold: str | int | None = None,
     auto_extend_vg: bool = True,
     wipe_signatures: bool = False,
     dry_run: bool = False,
@@ -5559,6 +5742,7 @@ def attach_lvm_cache(
             "VALIDATION_ERROR",
             f"Invalid cache mode {cache_mode!r} (expected 'writethrough' or 'writeback').",
         )
+    norm_mig = normalize_migration_threshold(migration_threshold) if norm_type == "cache" else None
 
     lv_list = list(lvs) if lvs is not None else query_lvs()
     vg_lvs = {item["lv_name"]: item for item in lv_list if item["vg_name"] == norm_vg}
@@ -5612,9 +5796,14 @@ def attach_lvm_cache(
     needs_vgextend = False
     fast_pv_arg = fast_dev
     fast_child_parts: list[str] = []
+    fast_dev_size_bytes: int | None = None
 
     if matched_pv is not None:
         fast_pv_arg = matched_pv["pv_name"]
+        fast_dev_size_bytes = (
+            _parse_int_safe(matched_pv.get("pv_free_bytes"))
+            or _parse_int_safe(matched_pv.get("pv_size_bytes"))
+        )
         pv_vg = str(matched_pv.get("vg_name") or "").strip()
         if pv_vg and pv_vg != norm_vg:
             raise StorageError(
@@ -5636,6 +5825,7 @@ def attach_lvm_cache(
             )
         disk_list = list(disks) if disks is not None else query_block_devices(pvs=pv_list)
         target_fast = verify_device_safe_for_destructive_op(fast_dev, allow_lvm_lv=False, disks=disk_list)
+        fast_dev_size_bytes = _parse_int_safe((target_fast.get("info") or {}).get("size_bytes"))
         if target_fast["kind"] == "disk":
             fast_child_parts = [
                 str(p.get("name") or "")
@@ -5644,6 +5834,21 @@ def attach_lvm_cache(
             ]
         needs_pvcreate = True
         needs_vgextend = True
+
+    est_cache_bytes: int | None = None
+    m_pct = _EXTENT_PCT_RE.match(cache_size or "100%PVS")
+    if m_pct:
+        pct = int(m_pct.group(1))
+        if fast_dev_size_bytes and fast_dev_size_bytes > 0:
+            est_cache_bytes = int((fast_dev_size_bytes * pct) // 100)
+    else:
+        est_cache_bytes = _parse_size_to_bytes(cache_size or "")
+
+    eff_chunk_size = (
+        normalize_cache_chunk_size(chunk_size, cache_bytes=est_cache_bytes)
+        if norm_type == "cache"
+        else ""
+    )
 
     if needs_pvcreate:
         if wipe_signatures and (shutil.which("wipefs") or dry_run):
@@ -5675,6 +5880,8 @@ def attach_lvm_cache(
             f"{norm_vg}/{eff_cache_lv}",
             "--cachemode",
             norm_mode,
+            "--chunksize",
+            eff_chunk_size,
             f"{norm_vg}/{norm_target}",
         ]
     else:
@@ -5689,6 +5896,21 @@ def attach_lvm_cache(
         ]
     commands.append(format_cmd(convert_cmd))
 
+    lvchange_target = (
+        f"{norm_vg}/{norm_target}_tdata"
+        if target_entry.get("role") == "thin-pool"
+        else f"{norm_vg}/{norm_target}"
+    )
+    tune_cmd: list[str] | None = None
+    if norm_type == "cache" and norm_mig:
+        tune_cmd = [
+            "lvchange",
+            "--cachesettings",
+            f"migration_threshold={norm_mig}",
+            lvchange_target,
+        ]
+        commands.append(format_cmd(tune_cmd))
+
     if dry_run:
         return {
             "dry_run": True,
@@ -5698,8 +5920,15 @@ def attach_lvm_cache(
             "fast_device": fast_pv_arg,
             "cache_type": norm_type,
             "cache_mode": norm_mode if norm_type == "cache" else "writeback",
+            "chunk_size": eff_chunk_size or None,
+            "migration_threshold": norm_mig,
             "commands": commands,
-            "detail": f"Dry-run preview to attach {norm_type} ({eff_cache_lv} on {fast_pv_arg}) to {norm_vg}/{norm_target}.",
+            "detail": (
+                f"Dry-run preview to attach {norm_type} ({eff_cache_lv} on {fast_pv_arg}"
+                + (f", chunksize {eff_chunk_size}" if eff_chunk_size else "")
+                + (f", migration_threshold={norm_mig}" if norm_mig else "")
+                + f") to {norm_vg}/{norm_target}."
+            ),
         }
 
     _require_tool("lvcreate", "lvm2")
@@ -5732,7 +5961,8 @@ def attach_lvm_cache(
                 raise
             # Compatibility fallback across lvm2 releases for thin-pool caching:
             # 1) attach cachevol directly to `<vg>/<pool>_tdata`;
-            # 2) fall back to classic `--type cache-pool` -> `--cachepool` for older kernels/lvm2.
+            # 2) fall back to classic `--type cache-pool` -> `--cachepool` for older kernels/lvm2,
+            #    keeping `_cmeta` strictly on `fast_pv_arg` so metadata never spills onto HDDs.
             tdata_target = f"{norm_vg}/{norm_target}_tdata"
             if norm_type == "cache":
                 fallback_tdata = [
@@ -5744,6 +5974,8 @@ def attach_lvm_cache(
                     f"{norm_vg}/{eff_cache_lv}",
                     "--cachemode",
                     norm_mode,
+                    "--chunksize",
+                    eff_chunk_size,
                     tdata_target,
                 ]
             else:
@@ -5761,6 +5993,9 @@ def attach_lvm_cache(
             except StorageError:
                 if norm_type != "cache":
                     raise primary_err
+                # Reserve 64M on fast_pv_arg when cache_size filled 100%PVS so _cmeta fits on the SSD
+                if m_pct and int(m_pct.group(1)) >= 99:
+                    nc.run_capture(["lvreduce", "-y", "-L", "-64M", f"{norm_vg}/{eff_cache_lv}"], timeout=60)
                 _run_checked(
                     [
                         "lvconvert",
@@ -5769,7 +6004,10 @@ def attach_lvm_cache(
                         "cache-pool",
                         "--cachemode",
                         norm_mode,
+                        "--chunksize",
+                        eff_chunk_size,
                         f"{norm_vg}/{eff_cache_lv}",
+                        fast_pv_arg,
                     ],
                     timeout=180,
                     error_code="LVCONVERT_CACHE_FAILED",
@@ -5790,6 +6028,8 @@ def attach_lvm_cache(
         if deactivated_for_writecache:
             _run_checked(["lvchange", "-ay", f"{norm_vg}/{norm_target}"], timeout=60, error_code="LVCHANGE_FAILED")
             deactivated_for_writecache = False
+        if tune_cmd is not None:
+            _run_checked(tune_cmd, timeout=60, error_code="LVCHANGE_FAILED")
     except BaseException:
         if deactivated_for_writecache:
             nc.run_capture(["lvchange", "-ay", f"{norm_vg}/{norm_target}"], timeout=60)
@@ -5805,8 +6045,119 @@ def attach_lvm_cache(
         "fast_device": fast_pv_arg,
         "cache_type": norm_type,
         "cache_mode": norm_mode if norm_type == "cache" else "writeback",
+        "chunk_size": eff_chunk_size or None,
+        "migration_threshold": norm_mig,
         "commands": commands,
-        "detail": f"Attached {norm_type} ({norm_mode if norm_type == 'cache' else 'writeback'}) using {fast_pv_arg} to {norm_vg}/{norm_target}.",
+        "detail": (
+            f"Attached {norm_type} ({norm_mode if norm_type == 'cache' else 'writeback'}"
+            + (f", chunksize {eff_chunk_size}" if eff_chunk_size else "")
+            + (f", migration_threshold={norm_mig}" if norm_mig else "")
+            + f") using {fast_pv_arg} to {norm_vg}/{norm_target}."
+        ),
+    }
+
+
+def tune_lvm_cache(
+    vg_name: str,
+    target_lv: str,
+    *,
+    cache_mode: str | None = None,
+    migration_threshold: str | int | None = None,
+    dry_run: bool = False,
+    lvs: Sequence[Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """
+    Tune live `dm-cache` parameters (`--cachemode` and/or `migration_threshold`)
+    via `lvchange`, automatically targeting `<pool>_tdata` for cached thin pools.
+    """
+    norm_vg = validate_lvm_name(vg_name, "Volume Group")
+    norm_target = validate_lvm_name(target_lv, "Target LV")
+
+    norm_mode: str | None = None
+    if cache_mode is not None and str(cache_mode).strip():
+        norm_mode = str(cache_mode).strip().lower()
+        if norm_mode not in {"writethrough", "writeback", "passthrough"}:
+            raise StorageError(
+                "VALIDATION_ERROR",
+                f"Invalid cache mode {cache_mode!r} (expected 'writethrough', 'writeback', or 'passthrough').",
+            )
+    norm_mig = normalize_migration_threshold(migration_threshold)
+    if norm_mode is None and norm_mig is None:
+        raise StorageError(
+            "VALIDATION_ERROR",
+            "Specify at least one cache setting to change (cache_mode or migration_threshold).",
+        )
+
+    lv_list = list(lvs) if lvs is not None else query_lvs()
+    target_entry = next(
+        (item for item in lv_list if item["vg_name"] == norm_vg and item["lv_name"] == norm_target),
+        None,
+    )
+    if target_entry is None:
+        raise StorageError("LV_NOT_FOUND", f"Logical Volume {norm_vg}/{norm_target} was not found.")
+    if not target_entry.get("cached"):
+        raise StorageError("NOT_CACHED", f"Logical Volume {norm_vg}/{norm_target} does not have a cache attached.")
+
+    cinfo = target_entry.get("cache") if isinstance(target_entry.get("cache"), Mapping) else {}
+    if str(cinfo.get("type") or "cache") == "writecache":
+        raise StorageError(
+            "VALIDATION_ERROR",
+            f"{norm_vg}/{norm_target} uses dm-writecache; cache mode and migration_threshold tuning only apply to dm-cache.",
+        )
+
+    dirty_blocks = _parse_int_safe(cinfo.get("dirty_blocks")) or 0
+    if norm_mode == "passthrough" and dirty_blocks > 0:
+        raise StorageError(
+            "CACHE_DIRTY",
+            f"Cannot switch {norm_vg}/{norm_target} directly to passthrough while {dirty_blocks} dirty cache blocks remain.",
+            "Switch to 'writethrough' first and wait for dirty blocks to reach 0 before enabling passthrough.",
+        )
+
+    lvchange_target = (
+        f"{norm_vg}/{norm_target}_tdata"
+        if target_entry.get("role") == "thin-pool"
+        else f"{norm_vg}/{norm_target}"
+    )
+
+    cmd_list: list[list[str]] = []
+    if norm_mode is not None:
+        cmd_list.append(["lvchange", "--cachemode", norm_mode, lvchange_target])
+    if norm_mig is not None:
+        cmd_list.append(["lvchange", "--cachesettings", f"migration_threshold={norm_mig}", lvchange_target])
+    commands = [format_cmd(c) for c in cmd_list]
+
+    changes_desc: list[str] = []
+    if norm_mode is not None:
+        changes_desc.append(f"mode={norm_mode}")
+    if norm_mig is not None:
+        changes_desc.append(f"migration_threshold={norm_mig}")
+    summary = ", ".join(changes_desc)
+
+    if dry_run:
+        return {
+            "dry_run": True,
+            "vg": norm_vg,
+            "target_lv": norm_target,
+            "lvchange_target": lvchange_target,
+            "cache_mode": norm_mode,
+            "migration_threshold": norm_mig,
+            "commands": commands,
+            "detail": f"Dry-run preview to tune dm-cache on {lvchange_target} ({summary}).",
+        }
+
+    _require_tool("lvchange", "lvm2")
+    for cmd in cmd_list:
+        _run_checked(cmd, timeout=120, error_code="LVCHANGE_FAILED")
+
+    return {
+        "dry_run": False,
+        "vg": norm_vg,
+        "target_lv": norm_target,
+        "lvchange_target": lvchange_target,
+        "cache_mode": norm_mode,
+        "migration_threshold": norm_mig,
+        "commands": commands,
+        "detail": f"Updated dm-cache settings on {lvchange_target} ({summary}).",
     }
 
 

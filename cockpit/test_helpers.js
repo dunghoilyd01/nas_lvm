@@ -1150,3 +1150,46 @@ test("maintenance force-unmount dialog decision and formatting helpers", () => {
     assert.match(cloneDlg.body, /lv_game_pc1 \(\/mnt\/game_pc1\)/);
     assert.match(cloneDlg.body, /kill any process making the mount point busy/);
 });
+
+test("dm-cache metadata formatting, tooltips, and live tune impact helpers", () => {
+    assert.equal(H.formatCacheChunkSize(262144), "256k");
+    assert.equal(H.formatCacheChunkSize(1048576), "1m");
+    assert.equal(H.formatCacheChunkSize(0), "");
+
+    assert.equal(
+        H.formatCachePolicyMeta({
+            type: "cache",
+            policy: "smq",
+            chunk_size_bytes: 262144,
+            settings: "migration_threshold=512",
+        }),
+        "smq · chunk 256k · migration_threshold=512"
+    );
+    assert.match(
+        H.describeCacheModeTooltip("passthrough", "cache"),
+        /Bypass Active.*switch back to writethrough/s
+    );
+    assert.match(
+        H.describeCacheHitTooltip({ read_hit_percent: 62.5, write_hit_percent: 11.7 }),
+        /Good.*SSD wear/s
+    );
+
+    const blocked = H.describeCacheTuneImpact({
+        currentMode: "writeback",
+        nextMode: "passthrough",
+        dirtyBlocks: 12,
+    });
+    assert.equal(blocked.level, "danger");
+    assert.match(blocked.lines[0], /12 dirty blocks/);
+
+    const passthroughWarn = H.describeCacheTuneImpact({
+        currentMode: "writethrough",
+        nextMode: "passthrough",
+        currentThreshold: 2048,
+        nextThreshold: "512",
+        dirtyBlocks: 0,
+    });
+    assert.equal(passthroughWarn.level, "warn");
+    assert.equal(passthroughWarn.lines.length, 2);
+    assert.match(passthroughWarn.lines[1], /less SSD wear/);
+});

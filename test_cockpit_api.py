@@ -3464,6 +3464,48 @@ class TestCockpitApi(unittest.TestCase):
                     storage_lock.release()
                 self.assertEqual(rc_slk, 0)
                 self.assertEqual(p_slk.get("code"), "STORAGE_LOCK_BUSY")
+
+                # 4. Online dm-cache tuning works even while updater lock is held, and forwards args cleanly
+                with patch.object(
+                    api.sm,
+                    "tune_lvm_cache",
+                    return_value={
+                        "dry_run": False,
+                        "vg": "vg_raid0",
+                        "target_lv": "thinpool_game",
+                        "lvchange_target": "vg_raid0/thinpool_game_tdata",
+                        "cache_mode": "passthrough",
+                        "migration_threshold": "512",
+                        "commands": [
+                            "lvchange --cachemode passthrough vg_raid0/thinpool_game_tdata",
+                            "lvchange --cachesettings migration_threshold=512 vg_raid0/thinpool_game_tdata",
+                        ],
+                        "detail": "Updated dm-cache settings on vg_raid0/thinpool_game_tdata.",
+                    },
+                ) as mock_tune:
+                    rc_tune, p_tune = self._run_cli(
+                        [
+                            "--cockpit",
+                            "storage-cache-tune",
+                            "--vg",
+                            "vg_raid0",
+                            "--target-lv",
+                            "thinpool_game",
+                            "--cache-mode",
+                            "passthrough",
+                            "--migration-threshold",
+                            "512",
+                        ]
+                    )
+                self.assertEqual(rc_tune, 0)
+                self.assertTrue(p_tune["ok"])
+                mock_tune.assert_called_once_with(
+                    "vg_raid0",
+                    "thinpool_game",
+                    cache_mode="passthrough",
+                    migration_threshold="512",
+                    dry_run=False,
+                )
         finally:
             updater_lock.release()
 

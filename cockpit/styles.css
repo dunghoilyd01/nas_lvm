@@ -2168,6 +2168,89 @@ select:focus-visible {
   text-decoration: underline;
 }
 
+/* Inline Help Tooltips & Cache Tuning Helpers */
+.info-tip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  margin-left: 5px;
+  border-radius: 50%;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-subtle);
+  color: var(--fg-secondary);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: help;
+  vertical-align: middle;
+  user-select: none;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.info-tip:hover,
+.info-tip:focus {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  outline: none;
+}
+
+.has-tip {
+  cursor: help;
+}
+
+.floating-tooltip {
+  position: fixed;
+  z-index: 9999;
+  max-width: 340px;
+  padding: 9px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-console);
+  color: var(--fg-console);
+  font-size: 12px;
+  line-height: 1.45;
+  font-weight: 400;
+  box-shadow: var(--shadow-md);
+  pointer-events: none;
+  white-space: pre-line;
+  word-wrap: break-word;
+}
+
+.cache-meta-sub {
+  font-size: 11.5px;
+  color: var(--fg-secondary);
+  margin-top: 3px;
+}
+
+.cache-pill-stack {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.cache-tune-summary {
+  padding: 9px 12px;
+  margin-bottom: 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-color);
+  background: var(--bg-subtle);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.cache-impact-list {
+  margin: 4px 0 0 18px;
+  padding: 0;
+}
+
+.cache-impact-list li {
+  margin: 2px 0;
+}
+
 @media (max-width: 1024px) {
   .cards-grid-3 {
     grid-template-columns: 1fr;

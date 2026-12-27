@@ -2002,11 +2002,26 @@
               <thead>
                 <tr>
                   <th>Cached Volume</th>
-                  <th>Cache Engine &amp; Mode</th>
-                  <th>Cache LV</th>
-                  <th>Cache Usage</th>
-                  <th>Read / Write Hit %</th>
-                  <th>Dirty Blocks</th>
+                  <th>
+                    Cache Engine &amp; Mode
+                    <span class="info-tip" tabindex="0" role="note" data-tip="writethrough (recommended): safe, 0 dirty blocks, scan-resistant smq bypasses most one-off big writes.&#10;passthrough: temporarily bypasses SSD for huge bulk copies.&#10;writeback: faster writes, but higher SSD wear and data-loss risk if a single SSD fails.">?</span>
+                  </th>
+                  <th>
+                    Cache LV &amp; Placement
+                    <span class="info-tip" tabindex="0" role="note" data-tip="Shows the cache LV and backing device(s). Both cache data and metadata should stay on SSD/NVMe — a warning badge appears if metadata or data spilled onto a spinning HDD.">?</span>
+                  </th>
+                  <th>
+                    Cache Usage
+                    <span class="info-tip" tabindex="0" role="note" data-tip="~95–100% full is completely normal and healthy for a warmed-up dm-cache: it stays full of hot blocks and evicts cold ones automatically.">?</span>
+                  </th>
+                  <th>
+                    Read / Write Hit %
+                    <span class="info-tip" tabindex="0" role="note" data-tip="Good signs:&#10;• Higher Read Hit % (≥40%) = games are actively accelerated by SSD.&#10;• Lower Write Hit % (≤30%) = big/new writes are bypassing the SSD straight to HDD (less SSD wear).">?</span>
+                  </th>
+                  <th>
+                    Dirty Blocks
+                    <span class="info-tip" tabindex="0" role="note" data-tip="Blocks written only to SSD and not yet flushed to HDD. Always 0 in writethrough/passthrough mode (safest). Must be 0 before switching to passthrough.">?</span>
+                  </th>
                   <th class="col-actions">Actions</th>
                 </tr>
               </thead>
@@ -3083,17 +3098,53 @@
         </div>
         <div class="cards-grid cards-grid-2">
           <div class="form-row">
-            <label for="storage-cache-type" class="form-label">Cache Engine</label>
+            <label for="storage-cache-type" class="form-label">
+              Cache Engine
+              <span class="info-tip" tabindex="0" role="note" data-tip="dm-cache (Recommended): accelerates both reads & writes, uses scan-resistant smq policy, and supports online tuning (passthrough / migration_threshold).&#10;dm-writecache: write-only cache that writes EVERY file (including huge sequential files) to SSD first.">?</span>
+            </label>
             <select id="storage-cache-type" class="form-control">
               <option value="cache">dm-cache (recommended — online read &amp; write caching)</option>
               <option value="writecache">dm-writecache (SSD/PMEM write caching)</option>
             </select>
           </div>
           <div id="storage-cache-mode-row" class="form-row">
-            <label for="storage-cache-mode" class="form-label">Cache Mode</label>
+            <label for="storage-cache-mode" class="form-label">
+              Cache Mode
+              <span class="info-tip" tabindex="0" role="note" data-tip="writethrough (Recommended): safe default with 0 dirty blocks — no data loss if the cache SSD fails.&#10;writeback: faster burst writes, but unflushed dirty blocks live on the SSD (higher wear & data-loss risk on single-SSD failure).">?</span>
+            </label>
             <select id="storage-cache-mode" class="form-control">
               <option value="writethrough">writethrough (safe default — no data loss on SSD failure)</option>
               <option value="writeback">writeback (faster writes — dirty blocks reside on SSD before flush)</option>
+            </select>
+          </div>
+        </div>
+        <div id="storage-cache-tuning-row" class="cards-grid cards-grid-2">
+          <div class="form-row">
+            <label for="storage-cache-chunk" class="form-label">
+              Chunk Size (<code>--chunksize</code>)
+              <span class="info-tip" tabindex="0" role="note" data-tip="LVM dm-cache allows at most 1,000,000 chunks. Default 64k fails on SSDs >60 GiB and can force metadata onto spinning HDDs.&#10;Auto (Recommended) picks the safest chunk size for your SSD (e.g. 120 GiB → 256k) so both data and metadata stay 100% on SSD.">?</span>
+            </label>
+            <select id="storage-cache-chunk" class="form-control">
+              <option value="auto">Auto (recommended — avoids 1M chunk limit &amp; HDD metadata spill)</option>
+              <option value="64k">64k (small caches ≤ 50 GiB)</option>
+              <option value="128k">128k (caches ≤ 100 GiB)</option>
+              <option value="256k">256k (great for 100–200 GiB game caches)</option>
+              <option value="512k">512k (caches 200–400 GiB)</option>
+              <option value="1m">1m (caches 400–800 GiB)</option>
+              <option value="2m">2m (very large 1 TiB+ caches)</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="storage-cache-mig" class="form-label">
+              Promotion Throttle (<code>migration_threshold</code>)
+              <span class="info-tip" tabindex="0" role="note" data-tip="Controls how fast dm-cache copies blocks from HDD to SSD (in 512B sectors).&#10;• 512 (Low SSD Wear): reduces SSD writes during big game downloads/updates.&#10;• 2048 (Default): balanced kernel default.&#10;• 8192 (Fast Warmup): fills cache faster, more SSD wear.&#10;You can change this live anytime later via 'Tune...'.">?</span>
+            </label>
+            <select id="storage-cache-mig" class="form-control">
+              <option value="">Kernel default (2048 — balanced)</option>
+              <option value="512">512 — Low SSD wear (recommended for large downloads)</option>
+              <option value="1024">1024 — Conservative</option>
+              <option value="2048">2048 — Balanced (default)</option>
+              <option value="8192">8192 — Fast warmup (more SSD writes)</option>
             </select>
           </div>
         </div>
@@ -3119,6 +3170,59 @@
       <div class="modal-footer">
         <button id="btn-storage-cache-cancel" type="button" class="btn btn-ghost">Cancel</button>
         <button id="btn-storage-cache-ok" type="button" class="btn btn-primary">Attach Cache</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Tune Live LVM dm-cache Settings Modal -->
+  <div id="storage-cache-tune-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="storage-cache-tune-title" hidden>
+    <div class="modal-dialog modal-dialog-wide">
+      <div class="modal-header">
+        <h3 id="storage-cache-tune-title">Tune Live LVM Cache (<code>dm-cache</code>)</h3>
+      </div>
+      <div class="modal-body">
+        <p class="helper-text">
+          Applies live <code>lvchange</code> tuning on <code id="storage-cache-tune-target-label">-</code> with <strong>zero downtime</strong> (no unmount or iSCSI disconnect needed).
+        </p>
+        <div id="storage-cache-tune-current" class="cache-tune-summary"></div>
+        <div class="cards-grid cards-grid-2">
+          <div class="form-row">
+            <label for="storage-cache-tune-mode" class="form-label">
+              Cache Mode
+              <span class="info-tip" tabindex="0" role="note" data-tip="• writethrough (Recommended): safe, 0 dirty blocks, accelerates hot game reads while smq skips most one-off big writes.&#10;• passthrough (Bulk-Copy Bypass): skips SSD for all new I/O so huge transfers don't touch the SSD. Switch back to writethrough afterward!&#10;• writeback: fastest burst writes, but dirty blocks live on SSD (risk on single-SSD failure).">?</span>
+            </label>
+            <select id="storage-cache-tune-mode" class="form-control">
+              <option value="writethrough">writethrough — Safe default (recommended)</option>
+              <option value="passthrough">passthrough — Bypass SSD (temporary for huge bulk copies)</option>
+              <option value="writeback">writeback — Faster writes (higher SSD wear &amp; risk)</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="storage-cache-tune-mig" class="form-label">
+              Promotion Throttle (<code>migration_threshold</code>)
+              <span class="info-tip" tabindex="0" role="note" data-tip="Maximum 512B sectors promoted from HDD to SSD concurrently.&#10;• Lower (512): less SSD wear and less churn during big downloads/updates, slightly slower cache warmup.&#10;• Default (2048): balanced kernel setting.&#10;• Higher (8192): faster warmup after re-attaching, more SSD writes.&#10;Leave blank to keep current value, or enter 'default' to reset.">?</span>
+            </label>
+            <input id="storage-cache-tune-mig" type="text" class="form-control" placeholder="e.g. 512, 2048, or default">
+            <div class="preset-btn-row">
+              <button type="button" class="btn btn-sm btn-ghost js-cache-tune-mig-preset" data-mig="512" data-tip="Low SSD wear — slows down promotion during big game downloads & patches.">512 (Low Wear)</button>
+              <button type="button" class="btn btn-sm btn-ghost js-cache-tune-mig-preset" data-mig="2048" data-tip="Balanced Linux kernel default (1 MiB).">2048 (Default)</button>
+              <button type="button" class="btn btn-sm btn-ghost js-cache-tune-mig-preset" data-mig="8192" data-tip="Fast warmup — promotes hot blocks aggressively (more SSD writes).">8192 (Fast)</button>
+              <button type="button" class="btn btn-sm btn-ghost js-cache-tune-mig-preset" data-mig="default" data-tip="Clears custom cache_settings back to the kernel default.">Reset</button>
+            </div>
+          </div>
+        </div>
+        <div id="storage-cache-tune-impact" class="alert alert-info"></div>
+        <div class="btn-row">
+          <button id="btn-storage-cache-tune-preview" type="button" class="btn btn-sm btn-secondary">
+            Preview Command
+          </button>
+        </div>
+        <pre id="storage-cache-tune-preview" class="cmd-preview-box" hidden></pre>
+        <p id="storage-cache-tune-msg" class="validation-msg"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-storage-cache-tune-cancel" type="button" class="btn btn-ghost">Cancel</button>
+        <button id="btn-storage-cache-tune-ok" type="button" class="btn btn-primary">Apply Settings</button>
       </div>
     </div>
   </div>
@@ -4141,6 +4245,9 @@
 
   <!-- Toast Notifications -->
   <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
+
+  <!-- Global Floating Tooltip (positioned outside scrollable containers) -->
+  <div id="floating-tooltip" class="floating-tooltip" role="tooltip" hidden></div>
 
   <script src="../base1/cockpit.js"></script>
   <script src="helpers.js"></script>

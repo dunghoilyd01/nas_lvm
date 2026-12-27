@@ -6161,6 +6161,11 @@ def cmd_storage_cache_attach(paths: ApiPaths, args: argparse.Namespace) -> dict[
     if not dry_run:
         require_privileged("attach an LVM SSD/NVMe cache")
 
+    chunk_size = str(getattr(args, "chunk_size", "auto") or "auto")
+    migration_threshold = getattr(args, "migration_threshold", None)
+    if isinstance(migration_threshold, str) and not migration_threshold.strip():
+        migration_threshold = None
+
     if dry_run:
         try:
             res = sm.attach_lvm_cache(
@@ -6171,6 +6176,8 @@ def cmd_storage_cache_attach(paths: ApiPaths, args: argparse.Namespace) -> dict[
                 cache_lv_name=args.cache_lv,
                 cache_type=args.cache_type,
                 cache_mode=args.cache_mode,
+                chunk_size=chunk_size,
+                migration_threshold=migration_threshold,
                 auto_extend_vg=not bool(args.no_auto_extend_vg),
                 wipe_signatures=bool(getattr(args, "wipe_signatures", False)),
                 dry_run=True,
@@ -6196,8 +6203,48 @@ def cmd_storage_cache_attach(paths: ApiPaths, args: argparse.Namespace) -> dict[
                 cache_lv_name=args.cache_lv,
                 cache_type=args.cache_type,
                 cache_mode=args.cache_mode,
+                chunk_size=chunk_size,
+                migration_threshold=migration_threshold,
                 auto_extend_vg=not bool(args.no_auto_extend_vg),
                 wipe_signatures=bool(getattr(args, "wipe_signatures", False)),
+                dry_run=False,
+            )
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
+
+    return {"ok": True, **res}
+
+
+def cmd_storage_cache_tune(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    dry_run = bool(args.dry_run)
+    if not dry_run:
+        require_privileged("tune live LVM dm-cache settings")
+
+    cache_mode = str(getattr(args, "cache_mode", "") or "").strip() or None
+    migration_threshold = str(getattr(args, "migration_threshold", "") or "").strip() or None
+
+    if dry_run:
+        try:
+            res = sm.tune_lvm_cache(
+                args.vg,
+                args.target_lv,
+                cache_mode=cache_mode,
+                migration_threshold=migration_threshold,
+                dry_run=True,
+            )
+        except sm.StorageError as exc:
+            raise _wrap_storage_error(exc) from exc
+        return {"ok": True, **res}
+
+    # Online dm-cache tuning (`lvchange --cachemode / --cachesettings`) is safe even while
+    # game jobs or clones are active, so only serialize against other storage mutations.
+    with _storage_mutation_locks(paths, require_updater_lock=False):
+        try:
+            res = sm.tune_lvm_cache(
+                args.vg,
+                args.target_lv,
+                cache_mode=cache_mode,
+                migration_threshold=migration_threshold,
                 dry_run=False,
             )
         except sm.StorageError as exc:
@@ -8314,9 +8361,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_cache_add.add_argument("--cache-lv", default="")
     p_cache_add.add_argument("--cache-type", default="cache", choices=("cache", "writecache"))
     p_cache_add.add_argument("--cache-mode", default="writethrough", choices=("writethrough", "writeback"))
+    p_cache_add.add_argument("--chunk-size", default="auto")
+    p_cache_add.add_argument("--migration-threshold", default="")
     p_cache_add.add_argument("--no-auto-extend-vg", action="store_true")
     p_cache_add.add_argument("--wipe-signatures", action="store_true")
     p_cache_add.add_argument("--dry-run", action="store_true")
+
+    p_cache_tune = subparsers.add_parser(
+        "storage-cache-tune",
+        help="Tune live dm-cache mode (writethrough/writeback/passthrough) and migration_threshold",
+    )
+    p_cache_tune.add_argument("--vg", required=True)
+    p_cache_tune.add_argument("--target-lv", required=True)
+    p_cache_tune.add_argument(
+        "--cache-mode",
+        default="",
+        choices=("", "writethrough", "writeback", "passthrough"),
+    )
+    p_cache_tune.add_argument("--migration-threshold", default="")
+    p_cache_tune.add_argument("--dry-run", action="store_true")
 
     p_cache_rm = subparsers.add_parser(
         "storage-cache-detach",
@@ -8725,6 +8788,8 @@ def dispatch(args: argparse.Namespace, paths: ApiPaths) -> dict[str, Any]:
         return cmd_storage_raid_setup(paths, args)
     if cmd == "storage-cache-attach":
         return cmd_storage_cache_attach(paths, args)
+    if cmd == "storage-cache-tune":
+        return cmd_storage_cache_tune(paths, args)
     if cmd == "storage-cache-detach":
         return cmd_storage_cache_detach(paths, args)
     if cmd == "storage-mount":
