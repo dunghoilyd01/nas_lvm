@@ -2173,6 +2173,7 @@ select:focus-visible {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
   width: 16px;
   height: 16px;
   margin-left: 5px;
@@ -2180,7 +2181,8 @@ select:focus-visible {
   border: 1px solid var(--border-strong);
   background: var(--bg-subtle);
   color: var(--fg-secondary);
-  font-size: 11px;
+  font-family: var(--font-sans, system-ui, sans-serif);
+  font-size: 10.5px;
   font-weight: 700;
   line-height: 1;
   cursor: help;
@@ -2199,19 +2201,21 @@ select:focus-visible {
 
 .has-tip {
   cursor: help;
+  text-decoration: underline dotted var(--border-strong);
+  text-underline-offset: 3px;
 }
 
 .floating-tooltip {
   position: fixed;
   z-index: 9999;
-  max-width: 340px;
-  padding: 9px 12px;
+  max-width: min(400px, calc(100vw - 24px));
+  padding: 10px 14px;
   border-radius: var(--radius-md);
   border: 1px solid var(--border-strong);
   background: var(--bg-console);
   color: var(--fg-console);
-  font-size: 12px;
-  line-height: 1.45;
+  font-size: 12.5px;
+  line-height: 1.5;
   font-weight: 400;
   box-shadow: var(--shadow-md);
   pointer-events: none;

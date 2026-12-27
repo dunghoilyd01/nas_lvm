@@ -108,6 +108,7 @@
             "meta-default-profile",
             "btn-toggle-nesting",
             "toast-container",
+            "floating-tooltip",
         ];
         for (const id of ids) {
             els[id] = byId(id);
@@ -910,8 +911,90 @@
         });
     }
 
+    function setupFloatingTooltips() {
+        const tipEl = els["floating-tooltip"];
+        if (!tipEl) {
+            return;
+        }
+        let activeAnchor = null;
+
+        function hideTip() {
+            activeAnchor = null;
+            tipEl.hidden = true;
+            tipEl.textContent = "";
+        }
+
+        function showTip(anchor) {
+            const text = anchor && anchor.dataset ? anchor.dataset.tip : "";
+            if (!text) {
+                hideTip();
+                return;
+            }
+            activeAnchor = anchor;
+            tipEl.textContent = text;
+            tipEl.hidden = false;
+
+            const rect = anchor.getBoundingClientRect();
+            const tipRect = tipEl.getBoundingClientRect();
+            const margin = 10;
+            let top = rect.top - tipRect.height - margin;
+            if (top < margin) {
+                top = rect.bottom + margin;
+            }
+            const maxTop = window.innerHeight - tipRect.height - margin;
+            if (top > maxTop) {
+                top = Math.max(margin, maxTop);
+            }
+            let left = rect.left + (rect.width - tipRect.width) / 2;
+            const maxLeft = window.innerWidth - tipRect.width - margin;
+            if (left > maxLeft) {
+                left = maxLeft;
+            }
+            if (left < margin) {
+                left = margin;
+            }
+            tipEl.style.top = `${Math.round(top)}px`;
+            tipEl.style.left = `${Math.round(left)}px`;
+        }
+
+        document.addEventListener("mouseover", (ev) => {
+            const target = ev.target && ev.target.closest ? ev.target.closest("[data-tip]") : null;
+            if (target) {
+                showTip(target);
+            } else if (activeAnchor) {
+                hideTip();
+            }
+        });
+        document.addEventListener("mouseout", (ev) => {
+            if (!activeAnchor) {
+                return;
+            }
+            const rel = ev.relatedTarget;
+            if (!rel || !rel.closest || rel.closest("[data-tip]") !== activeAnchor) {
+                hideTip();
+            }
+        });
+        document.addEventListener("focusin", (ev) => {
+            const target = ev.target && ev.target.closest ? ev.target.closest("[data-tip]") : null;
+            if (target) {
+                showTip(target);
+            }
+        });
+        document.addEventListener("focusout", () => {
+            hideTip();
+        });
+        window.addEventListener("scroll", hideTip, true);
+        window.addEventListener("resize", hideTip);
+        document.addEventListener("keydown", (ev) => {
+            if (ev.key === "Escape") {
+                hideTip();
+            }
+        });
+    }
+
     async function init() {
         bindElements();
+        setupFloatingTooltips();
         const storedCustomUrl = readLocalStorage(STORAGE_KEY_CUSTOM_URL);
         if (storedCustomUrl) {
             if (H.validateCustomUrl(storedCustomUrl)) {

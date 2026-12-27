@@ -720,6 +720,54 @@ textarea:focus {
   border-left: 4px solid var(--danger-fg);
 }
 
+/* Inline Help & Floating Tooltips */
+.info-tip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 15px;
+  height: 15px;
+  margin-left: 4px;
+  border-radius: 50%;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-subtle);
+  color: var(--fg-secondary);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: help;
+  vertical-align: middle;
+  user-select: none;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.info-tip:hover,
+.info-tip:focus {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  outline: none;
+}
+
+.floating-tooltip {
+  position: fixed;
+  z-index: 9999;
+  max-width: min(380px, calc(100vw - 24px));
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: #14171c;
+  color: #eef2f6;
+  font-size: 12px;
+  line-height: 1.5;
+  font-weight: 400;
+  box-shadow: var(--shadow-lg);
+  pointer-events: none;
+  white-space: pre-line;
+  word-wrap: break-word;
+}
+
 @media (max-width: 640px) {
   .grid-2,
   .meta-grid {

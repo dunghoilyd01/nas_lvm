@@ -1117,7 +1117,7 @@
             dom["btn-cancel-active-job"].hidden = false;
             dom["btn-cancel-active-job"].textContent = (jobModel.cancelling || state.cancelInFlight)
                 ? "Cancelling..."
-                : "Cancel Job";
+                : "Cancel";
             dom["btn-cancel-active-job"].disabled =
                 !canEdit || !jobModel.cancellable || state.cancelInFlight;
             dom["banner-active-job"].hidden = false;
@@ -1391,7 +1391,7 @@
             tp.max_meta_pct
         );
         dom["pool-limit-note"].textContent =
-            `Safety abort limit: Data >= ${tp.max_data_pct}% or Meta >= ${tp.max_meta_pct}%`;
+            `Limit: Data >= ${tp.max_data_pct}% · Meta >= ${tp.max_meta_pct}%`;
 
         // Watcher summary card
         const watcherUnit = st.units["nas-clone-watcher.service"];
@@ -1418,7 +1418,7 @@
 
         const primaryBtn = dom["btn-watcher-card-primary"];
         if (!watcherUnit.installed) {
-            primaryBtn.textContent = "Install & Enable";
+            primaryBtn.textContent = "Install";
             primaryBtn.dataset.action = "install";
         } else if (watcherUnit.running) {
             primaryBtn.textContent = "Stop";
@@ -1547,12 +1547,11 @@
             mountSlider.setAttribute("aria-hidden", "true");
             mountToggle.append(mountInput, mountSlider);
             const mountReason = mountInput.checked
-                ? `Unmount ${clone.vg}/${clone.clone_lv} from ${maint.mount_dir || "the host"} and restore its iSCSI export`
-                : maint.reason || `Mount ${clone.vg}/${clone.clone_lv} on the host for maintenance`;
-            mountInput.title = !canEdit
-                ? "Enable Administrative Access in Cockpit to change the maintenance mount"
+                ? `Unmount ${clone.vg}/${clone.clone_lv} from ${maint.mount_dir || "the host"} and restore its iSCSI export so the PC can connect again.`
+                : maint.reason || `Temporarily mount ${clone.vg}/${clone.clone_lv} directly on this Linux NAS for file inspection or repair (pauses its iSCSI export while mounted).`;
+            mountToggle.dataset.tip = !canEdit
+                ? "Turn on Administrative Access in Cockpit to toggle the host maintenance mount."
                 : mountReason;
-            mountToggle.title = mountInput.title;
             mountInput.setAttribute(
                 "aria-label",
                 `Maintenance mount for ${clone.clone_lv}`
@@ -1571,20 +1570,20 @@
             const btn = document.createElement("button");
             btn.type = "button";
             btn.className = "btn btn-sm btn-secondary";
-            btn.textContent = "Force Refresh";
+            btn.textContent = "Refresh";
 
             const isActive =
                 clone.state === "ACTIVE" ||
                 (Array.isArray(clone.active_sessions) && clone.active_sessions.length > 0);
             btn.disabled = !canEdit || busy;
             if (!canEdit) {
-                btn.title = "Enable Administrative Access in Cockpit to refresh clones";
+                btn.dataset.tip = "Turn on Administrative Access in Cockpit to refresh clones.";
             } else if (busy) {
-                btn.title = "Another update or refresh job is currently active";
+                btn.dataset.tip = "Another update or refresh task is currently running.";
             } else {
-                btn.title = isActive
-                    ? `Disconnect client, refresh ${clone.vg}/${clone.clone_lv}, then re-serve the clone`
-                    : `Recreate thin snapshot ${clone.vg}/${clone.clone_lv} from master`;
+                btn.dataset.tip = isActive
+                    ? `Disconnect the active PC, recreate ${clone.vg}/${clone.clone_lv} from the latest master drive, then re-serve it over iSCSI.`
+                    : `Recreate thin snapshot ${clone.vg}/${clone.clone_lv} from the latest master drive so this PC starts fresh.`;
             }
             btn.addEventListener("click", () => {
                 confirmForceRefresh([clone.clone_lv], false);
@@ -1596,11 +1595,11 @@
                 const provBtn = document.createElement("button");
                 provBtn.type = "button";
                 provBtn.className = "btn btn-sm btn-primary";
-                provBtn.textContent = clone.lv_exists ? "Serve iSCSI" : "Create & Serve";
+                provBtn.textContent = clone.lv_exists ? "Serve" : "Create";
                 provBtn.disabled = !canEdit || busy;
-                provBtn.title = clone.lv_exists
-                    ? `Expose standalone LV ${clone.clone_lv} via LIO iSCSI`
-                    : `Create thin snapshot ${clone.clone_lv} from master and expose via LIO iSCSI`;
+                provBtn.dataset.tip = clone.lv_exists
+                    ? `Expose existing volume ${clone.clone_lv} over LIO iSCSI so a gaming PC can connect.`
+                    : `Create thin snapshot ${clone.clone_lv} from master and expose it over LIO iSCSI.`;
                 provBtn.addEventListener("click", () => {
                     openAddCloneModal(clone.clone_lv);
                 });
@@ -1610,11 +1609,11 @@
             const iqnBtn = document.createElement("button");
             iqnBtn.type = "button";
             iqnBtn.className = "btn btn-sm btn-ghost";
-            iqnBtn.textContent = "Edit IQN";
+            iqnBtn.textContent = "IQN";
             iqnBtn.disabled = !canEdit || busy || !hasTargets;
-            iqnBtn.title = !hasTargets
-                ? "No iSCSI target attached to this clone"
-                : `Change serving iSCSI target IQN for ${clone.clone_lv}`;
+            iqnBtn.dataset.tip = !hasTargets
+                ? "No iSCSI target is currently attached to this clone."
+                : `Rename the iSCSI target IQN address for ${clone.clone_lv}.`;
             iqnBtn.addEventListener("click", () => {
                 openEditIqnModal(
                     clone.clone_lv,
@@ -1630,10 +1629,10 @@
             rmBtn.className = "btn btn-sm btn-danger";
             rmBtn.textContent = "Remove";
             rmBtn.disabled = !canEdit || busy || clones.length <= 1;
-            rmBtn.title =
+            rmBtn.dataset.tip =
                 clones.length <= 1
-                    ? "At least one clone must remain configured"
-                    : `Unserve and remove clone ${clone.clone_lv}`;
+                    ? "At least one clone must remain configured."
+                    : `Stop serving iSCSI and remove clone ${clone.clone_lv}.`;
             rmBtn.addEventListener("click", () => {
                 openRemoveCloneModal(clone);
             });
@@ -2120,7 +2119,7 @@
             return;
         }
         const count = cloneChangeSelection(clone).size;
-        button.textContent = count > 0 ? `Merge ${count} Selected File(s)` : "Merge Selected Files";
+        button.textContent = count > 0 ? `Merge (${count})` : "Merge";
         const busy = state.busyAction || isJobRunning() || state.cloneChangesBusy;
         if (count === 0 || busy) {
             button.disabled = true;
@@ -2403,14 +2402,16 @@
                 showToast(`Failed to change review protection: ${H.formatCockpitError(err)}`, "error");
             }
         });
+        toggleLabel.dataset.tip = "When enabled, disconnecting this PC will hold its clone instead of wiping it immediately so you can scan and review changed files first.";
         toggleLabel.appendChild(toggle);
         const toggleText = document.createElement("span");
-        toggleText.textContent = "Hold disconnected clone for review";
+        toggleText.textContent = "Hold for review";
         toggleLabel.appendChild(toggleText);
         toggleRow.appendChild(toggleLabel);
 
         const autoLabel = document.createElement("label");
         autoLabel.className = "switch-row clone-change-toggle";
+        autoLabel.dataset.tip = "When enabled, disconnecting this PC automatically scans whitelisted game folders and merges safe non-executable updates (like hotfixes or voice packs) into the master drive before resetting the clone.";
         const autoToggle = document.createElement("input");
         autoToggle.type = "checkbox";
         autoToggle.checked = Boolean(autoMerge.enabled);
@@ -2439,7 +2440,7 @@
         });
         autoLabel.appendChild(autoToggle);
         const autoText = document.createElement("span");
-        autoText.textContent = "Auto-merge whitelist changes after disconnect";
+        autoText.textContent = "Auto-merge";
         autoLabel.appendChild(autoText);
         toggleRow.appendChild(autoLabel);
 
@@ -2451,7 +2452,8 @@
         const scanBtn = document.createElement("button");
         scanBtn.type = "button";
         scanBtn.className = "btn btn-sm btn-secondary";
-        scanBtn.textContent = summary ? "Re-scan Changes" : "Scan Changes";
+        scanBtn.textContent = summary ? "Re-scan" : "Scan";
+        scanBtn.dataset.tip = "Compare this clone read-only against the master drive to list every added or modified file. Can be stopped anytime.";
         scanBtn.disabled = !canEdit || busy;
         scanBtn.addEventListener("click", async () => {
             scanBtn.disabled = true;
@@ -2470,7 +2472,8 @@
         const stopBtn = document.createElement("button");
         stopBtn.type = "button";
         stopBtn.className = "btn btn-sm btn-danger";
-        stopBtn.textContent = "Stop Scan";
+        stopBtn.textContent = "Stop";
+        stopBtn.dataset.tip = "Cancel the currently running clone change scan safely.";
         stopBtn.disabled = !canEdit || !state.cloneChangesBusy;
         stopBtn.addEventListener("click", async () => {
             stopBtn.disabled = true;
@@ -2493,7 +2496,8 @@
             const aiTriageBtn = document.createElement("button");
             aiTriageBtn.type = "button";
             aiTriageBtn.className = "btn btn-sm btn-secondary";
-            aiTriageBtn.textContent = "AI Triage Scan";
+            aiTriageBtn.textContent = "AI Triage";
+            aiTriageBtn.dataset.tip = "Ask the local AI assistant to classify the changed folders from this scan into shared patches, shader caches, user configs, or junk.";
             aiTriageBtn.disabled = !canEdit || busy || !summary;
             aiTriageBtn.addEventListener("click", async () => {
                 aiTriageBtn.disabled = true;
@@ -2520,7 +2524,8 @@
         const selectBtn = document.createElement("button");
         selectBtn.type = "button";
         selectBtn.className = "btn btn-sm btn-ghost";
-        selectBtn.textContent = "Select All Mergeable";
+        selectBtn.textContent = "Select Safe";
+        selectBtn.dataset.tip = "Select all policy-safe mergeable files from the scan report (executables, scripts, and symlinks remain excluded).";
         selectBtn.disabled = !canEdit || busy || !report || !summary || !summary.eligible_count;
         selectBtn.addEventListener("click", () => {
             const selection = cloneChangeSelection(clone);
@@ -2538,9 +2543,10 @@
         mergeBtn.className = "btn btn-sm btn-primary";
         mergeBtn.dataset.cloneMerge = clone;
         mergeBtn.dataset.canEdit = canEdit ? "true" : "false";
+        mergeBtn.dataset.tip = "Re-validate and atomically copy the checked game files from this clone into the master drive (never deletes existing master files).";
         mergeBtn.textContent = summary && summary.eligible_count
-            ? "Merge Selected Files"
-            : "Nothing To Merge";
+            ? "Merge"
+            : "No Files";
         mergeBtn.disabled = !canEdit || busy || !summary || !summary.eligible_count;
         mergeBtn.addEventListener("click", () => {
             const selected = Array.from(cloneChangeSelection(clone));
@@ -2804,7 +2810,7 @@
             lastScannedEl: dom["steam-last-scanned"],
             noticeEl: dom["steam-status-notice"],
             scanBtn: dom["btn-steam-scan"],
-            scanLabel: "Scan Steam",
+            scanLabel: "Scan",
             updateBtn: dom["btn-steam-update-all"],
         });
 
@@ -2815,9 +2821,9 @@
         if (dom["steam-staging-badge"]) {
             const stPath = (st.system && st.system.steam_download_staging) || "";
             if (stPath) {
-                setPill(dom["steam-staging-badge"], `ext4 Staging: ${stPath}`, "ok");
+                setPill(dom["steam-staging-badge"], `Staging: ${stPath}`, "ok");
             } else {
-                setPill(dom["steam-staging-badge"], "ext4 Staging: disabled", "warn");
+                setPill(dom["steam-staging-badge"], "Staging: off", "warn");
             }
         }
         if (dom["btn-steam-open-staging"]) {
@@ -2842,7 +2848,7 @@
             lastScannedEl: dom["hoyo-last-scanned"],
             noticeEl: dom["hoyo-status-notice"],
             scanBtn: dom["btn-hoyo-scan"],
-            scanLabel: "Scan Installed",
+            scanLabel: "Scan",
             updateBtn: dom["btn-hoyo-update-all"],
         });
 
@@ -3097,40 +3103,40 @@
             const masterTargets = exposed ? liveTargets : savedTargets;
             dom["btn-master-edit-iqn"].disabled =
                 !canEdit || busy || (!exposed && !iscsi.has_saved_backup) || masterTargets.length === 0;
-            dom["btn-master-edit-iqn"].title = masterTargets.length
-                ? `Change iSCSI target IQN for ${m.vg}/${m.lv}`
-                : "No live or saved LIO target configured for master LV";
+            dom["btn-master-edit-iqn"].dataset.tip = masterTargets.length
+                ? `Rename the iSCSI target IQN address used to connect to ${m.vg}/${m.lv}.`
+                : "No live or saved LIO iSCSI target is configured for the master drive yet.";
         }
         if (dom["btn-master-setup-iscsi"]) {
             const needsMasterSetup = !exposed && !iscsi.has_saved_backup;
             dom["btn-master-setup-iscsi"].hidden = !needsMasterSetup;
             dom["btn-master-setup-iscsi"].disabled = !canEdit || busy || !m.exists;
-            dom["btn-master-setup-iscsi"].title = m.exists
-                ? `Create LIO iSCSI backstore and target for ${m.vg}/${m.lv}`
-                : `Create ${m.vg}/${m.lv} on the Storage & Disks tab first`;
+            dom["btn-master-setup-iscsi"].dataset.tip = m.exists
+                ? `Create an LIO iSCSI backstore and target for ${m.vg}/${m.lv} and save its backup config.`
+                : `Create ${m.vg}/${m.lv} on the Storage tab first.`;
         }
 
         let disabled = false;
         let reason = "";
         if (!canEdit) {
             disabled = true;
-            reason = "Enable Administrative Access in Cockpit to change iSCSI export";
+            reason = "Turn on Administrative Access in Cockpit to change master iSCSI export.";
         } else if (busy) {
             disabled = true;
-            reason = "Wait for the current operation to finish";
+            reason = "Wait for the current task to finish before changing master iSCSI export.";
         } else if (exposed && !iscsi.can_unexpose) {
             disabled = true;
-            reason = "Disconnect active iSCSI client session before unexposing";
+            reason = "Disconnect the active PC iSCSI session before turning off master export.";
         } else if (!exposed && !iscsi.can_expose) {
             disabled = true;
-            reason = "No saved LIO target backup found (configure targetcli for lv_game_master first)";
+            reason = "No saved LIO target backup found yet. Click 'Setup iSCSI...' first.";
         } else if (!exposed && !m.quiescent) {
             disabled = true;
-            reason = m.detail || "Master volume must be quiescent before exposing";
+            reason = m.detail || "Master drive must be idle (quiescent) before exposing over iSCSI.";
         } else {
             reason = exposed
-                ? "Unexpose lv_game_master from LIO iSCSI (saves config for quick re-expose)"
-                : "Re-expose saved LIO iSCSI target for lv_game_master";
+                ? "Unexpose the master drive from iSCSI and save its config so scheduled updates and the Windows VM can run safely."
+                : "Temporarily share the master drive over iSCSI so a Windows PC can connect to install or repair games manually.";
         }
 
         for (const toggleEl of [
@@ -3141,9 +3147,8 @@
         ]) {
             toggleEl.checked = exposed;
             toggleEl.disabled = disabled;
-            toggleEl.title = reason;
             if (toggleEl.parentElement) {
-                toggleEl.parentElement.title = reason;
+                toggleEl.parentElement.dataset.tip = reason;
             }
         }
     }
@@ -3168,20 +3173,19 @@
         if (maint.mounted) {
             note = `Mounted at ${maint.mount_dir}${maint.read_only ? " (ro)" : " (rw)"}`;
         } else if (maint.managed) {
-            note = "Stored export state found; switch OFF to restore it";
+            note = "Export paused — switch OFF to restore";
         } else if (!maint.can_mount && maint.reason) {
             note = maint.reason;
         }
         dom["master-maintenance-target"].textContent = note || "-";
 
         const reason = active
-            ? `Unmount lv_game_master from ${maint.mount_dir || "the host"} and restore its iSCSI export`
-            : maint.reason || "Mount lv_game_master on the host for maintenance";
-        cb.title = !canEdit
-            ? "Enable Administrative Access in Cockpit to change the maintenance mount"
-            : reason;
+            ? `Unmount the master drive from ${maint.mount_dir || "the host"} and automatically restore its previous iSCSI state.`
+            : maint.reason || "Mount the master drive directly on this Linux NAS so you can inspect or edit files locally via SSH or Cockpit Files.";
         if (cb.parentElement) {
-            cb.parentElement.title = cb.title;
+            cb.parentElement.dataset.tip = !canEdit
+                ? "Turn on Administrative Access in Cockpit to toggle the host maintenance mount."
+                : reason;
         }
     }
 
@@ -5723,7 +5727,7 @@
         dom[`btn-${target}-sched-install`].disabled = !canEdit || state.busyAction;
         const toggleBtn = dom[`btn-${target}-sched-toggle`];
         toggleBtn.hidden = !timerUnit.installed;
-        toggleBtn.textContent = timerUnit.enabled ? "Disable Timer" : "Enable Timer";
+        toggleBtn.textContent = timerUnit.enabled ? "Disable" : "Enable";
         toggleBtn.dataset.action = timerUnit.enabled ? "disable" : "enable";
         toggleBtn.disabled = !canEdit || state.busyAction;
         dom[`btn-${target}-sched-reset`].disabled = !state.scheduleDirty[target] || state.busyAction;
@@ -5757,8 +5761,8 @@
         dom["btn-sched-install"].disabled = !canEdit || state.busyAction || !schedValid;
         dom["btn-sched-toggle-enable"].hidden = !timerUnit.installed;
         dom["btn-sched-toggle-enable"].textContent = timerUnit.enabled
-            ? "Disable Timer"
-            : "Enable Timer";
+            ? "Disable"
+            : "Enable";
         dom["btn-sched-toggle-enable"].dataset.action = timerUnit.enabled ? "disable" : "enable";
         dom["btn-sched-toggle-enable"].disabled = !canEdit || state.busyAction;
         dom["btn-sched-reset"].disabled = !state.scheduleDirty.vm || state.busyAction;
@@ -6182,20 +6186,20 @@
         syncPresetButtons("data-watch-preset", delaySec, delayValid);
 
         dom["watch-disconnect-delay-preview"].textContent = delayValid
-            ? `Wait duration after an iSCSI client logs out before refreshing its clone (effective: ${H.formatDurationWithSeconds(delaySec)}).`
-            : "Wait duration after an iSCSI client logs out before refreshing its clone (invalid value).";
+            ? `Effective: ${H.formatDurationWithSeconds(delaySec)}`
+            : "Invalid value";
 
         const pollSec = res.normalized.pollInterval;
         dom["watch-poll-interval-preview"].textContent =
             Number.isFinite(pollSec) && pollSec > 0
-                ? `How frequently iSCSI session states are polled (effective: ${H.formatDurationWithSeconds(pollSec)}).`
-                : "How frequently iSCSI session states are polled (invalid value).";
+                ? `Effective: ${H.formatDurationWithSeconds(pollSec)}`
+                : "Invalid value";
 
         const retrySec = res.normalized.lockRetry;
         dom["watch-lock-retry-preview"].textContent =
             Number.isFinite(retrySec) && retrySec > 0
-                ? `Retry delay when a game update holds the shared lock (effective: ${H.formatDurationWithSeconds(retrySec)}).`
-                : "Retry delay when a game update holds the shared lock (invalid value).";
+                ? `Effective: ${H.formatDurationWithSeconds(retrySec)}`
+                : "Invalid value";
 
         const msgEl = dom["watch-validation-msg"];
         if (res.ok) {
@@ -7367,7 +7371,7 @@
             }
         }
         if (btn) {
-            btn.textContent = state.storageIoPaused ? "Resume Live" : "Pause Live";
+            btn.textContent = state.storageIoPaused ? "Resume" : "Pause";
         }
     }
 
@@ -7915,51 +7919,57 @@
 
         const steps = [
             {
-                title: "1. Disks & Partitions",
+                title: "1. Disks",
+                tip: "Detect your HDDs and SSDs, and split any blank disks into partitions if needed (for example splitting an SSD into Cache + Staging).",
                 done: hasBlankOrReadyDisk,
-                status: hasBlankOrReadyDisk ? `${disks.length} disk(s) detected` : "No drives found",
-                actionLabel: "Partition Disk...",
+                status: hasBlankOrReadyDisk ? `${disks.length} disk(s)` : "No drives",
+                actionLabel: "Partition...",
                 actionDisabled: !canEdit || actionBusy,
                 onClick: () => openStoragePartPlanModal(""),
             },
             {
-                title: "2. LVM RAID & Master LV",
+                title: "2. RAID & Master",
+                tip: "Create your LVM Volume Group, RAID Thin Pool, and formatted NTFS Master game drive.",
                 done: hasMasterLv,
-                status: hasMasterLv ? `${vgName}/${masterName} ready` : (hasVg ? `VG ready, create ${masterName}` : "Create VG + RAID + Master"),
-                actionLabel: "RAID & Space Planner...",
+                status: hasMasterLv ? `${vgName}/${masterName}` : (hasVg ? `Create ${masterName}` : "Not created"),
+                actionLabel: "Quick RAID...",
                 actionDisabled: !canEdit || actionBusy,
                 onClick: openStorageRaidWizardModal,
             },
             {
-                title: "3. SSD / NVMe Cache",
+                title: "3. SSD Cache",
+                tip: "Optional: attach an SSD or NVMe volume to your Thin Pool to accelerate game loading across every PC clone.",
                 done: cachedPool,
                 optional: true,
-                status: cachedPool ? "Accelerated" : "Not attached (optional)",
-                actionLabel: "Attach Cache...",
+                status: cachedPool ? "Active" : "Optional",
+                actionLabel: "Attach...",
                 actionDisabled: !canEdit || actionBusy || !lvs.length,
                 onClick: () => openStorageCacheModal(vgName, poolName, ""),
             },
             {
-                title: "4. ext4 Steam Staging",
+                title: "4. Steam Staging",
+                tip: "Set up a fast Linux ext4 folder outside the NTFS master drive so SteamCMD downloads don't stall during large patches.",
                 done: stagingReady,
-                status: stagingReady ? pathsInfo.steam_download_staging : "Not configured",
-                actionLabel: "Setup Staging...",
+                status: stagingReady ? pathsInfo.steam_download_staging : "Not set",
+                actionLabel: "Setup...",
                 actionDisabled: !canEdit || gameJobBusy,
                 onClick: () => openStorageStagingModal({}),
             },
             {
-                title: "5. Master iSCSI Target",
+                title: "5. Master iSCSI",
+                tip: "Create and save an LIO iSCSI target for the master drive so you can expose it to a Windows PC anytime for manual maintenance.",
                 done: masterIscsiReady,
-                status: masterIscsiReady ? "Target backed up / exposed" : "No LIO backup yet",
-                actionLabel: "Setup Master iSCSI...",
+                status: masterIscsiReady ? "Ready" : "Not set",
+                actionLabel: "Setup...",
                 actionDisabled: !canEdit || gameJobBusy || !hasMasterLv,
                 onClick: openProvisionMasterModal,
             },
             {
-                title: "6. Client PC Clones",
+                title: "6. PC Clones",
+                tip: "Create instant writable thin clones over iSCSI for each gaming PC in your setup.",
                 done: clonesReady,
-                status: clonesReady ? `${clonesList.length} clone(s) ready` : `${unprovClones.length || 0} missing`,
-                actionLabel: "Manage Clones",
+                status: clonesReady ? `${clonesList.length} ready` : `${unprovClones.length || 0} missing`,
+                actionLabel: "Clones",
                 actionDisabled: false,
                 onClick: () => switchTab("clones", true),
             },
@@ -7969,6 +7979,9 @@
             ...steps.map((step) => {
                 const card = document.createElement("div");
                 card.className = `setup-step-card${step.done ? " is-done" : ""}`;
+                if (step.tip) {
+                    card.dataset.tip = step.tip;
+                }
                 const head = document.createElement("div");
                 head.className = "setup-step-head";
                 const title = document.createElement("span");
@@ -12105,14 +12118,11 @@
         }
         if (dom["ai-mode-desc"]) {
             if (norm === "off") {
-                dom["ai-mode-desc"].textContent =
-                    "OFF: AI is completely disabled (zero network calls, zero model loading).";
+                dom["ai-mode-desc"].textContent = "OFF: disabled.";
             } else if (norm === "advisory") {
-                dom["ai-mode-desc"].textContent =
-                    "ADVISORY: Detects new games, grounds folders via Ludusavi + SearXNG, and logs AI decisions below with ZERO changes to disk or configs.";
+                dom["ai-mode-desc"].textContent = "ADVISORY: logs suggestions only (no disk changes).";
             } else {
-                dom["ai-mode-desc"].textContent =
-                    "ON: Logs every decision AND automatically applies high-confidence whitelist, win_redirects, and safe non-executable clone merge decisions on disk.";
+                dom["ai-mode-desc"].textContent = "ON: auto-applies high-confidence safe decisions.";
             }
         }
         if (dom["ai-mode-on-warn"]) {
@@ -12328,14 +12338,14 @@
         const canEdit = hasAdminAccess();
 
         if (fetchBtn) {
-            fetchBtn.textContent = state.aiPulling ? "Pulling..." : "Fetch Model";
+            fetchBtn.textContent = state.aiPulling ? "Pulling..." : "Pull";
             fetchBtn.disabled = !canEdit || state.aiPulling || !isOllama;
             if (!isOllama) {
-                fetchBtn.title = "Model download via 'ollama pull' requires LLM Provider = Ollama.";
+                fetchBtn.dataset.tip = "Downloading models via 'ollama pull' requires Provider = Ollama.";
             } else if (!canEdit) {
-                fetchBtn.title = "Enable Administrative Access in Cockpit to run 'ollama pull'.";
+                fetchBtn.dataset.tip = "Turn on Administrative Access in Cockpit to download models.";
             } else {
-                fetchBtn.title = "Download the model named in the input field using 'ollama pull'.";
+                fetchBtn.dataset.tip = "Download the typed model tag from Ollama with live progress streaming.";
             }
         }
         if (cancelBtn) {
@@ -12613,12 +12623,12 @@
                     retryBtn.type = "button";
                     retryBtn.className = "btn btn-sm btn-secondary";
                     retryBtn.textContent = isReevalRow
-                        ? "Evaluating..."
-                        : (isPending ? "Run Now" : "Re-evaluate");
+                        ? "Running..."
+                        : (isPending ? "Run" : "Retry");
                     retryBtn.disabled = isReevalRow || state.aiBulkReevaluating || state.aiProcessingPending;
-                    retryBtn.title = isPending
-                        ? "Evaluate this queued folder immediately instead of waiting for the nightly schedule"
-                        : "Retry LLM classification for this failed entry";
+                    retryBtn.dataset.tip = isPending
+                        ? "Run LLM classification on this queued folder right now instead of waiting for the nightly batch."
+                        : "Retry LLM classification for this failed entry in place.";
                     retryBtn.addEventListener("click", () => handleAiDecisionAction(item.id, "reevaluate"));
                     rowBtns.appendChild(retryBtn);
                 }
@@ -12628,7 +12638,7 @@
                     revBtn.className = "btn btn-sm btn-danger";
                     revBtn.textContent = isRevertRow ? "Reverting..." : "Revert";
                     revBtn.disabled = isRevertRow || state.aiBulkReevaluating;
-                    revBtn.title = "Undo this AI decision (config rules and any merged/replaced files)";
+                    revBtn.dataset.tip = "Undo this applied AI decision, removing its config/redirect rule and restoring any merged or backed-up files.";
                     revBtn.addEventListener("click", () => confirmRevertAiDecision(item));
                     rowBtns.appendChild(revBtn);
                 }
@@ -12636,7 +12646,8 @@
                     const appBtn = document.createElement("button");
                     appBtn.type = "button";
                     appBtn.className = "btn btn-sm btn-primary";
-                    appBtn.textContent = "Approve & Apply";
+                    appBtn.textContent = "Approve";
+                    appBtn.dataset.tip = "Approve this AI suggestion and apply it immediately (updates whitelist, local redirects, or merges safe files).";
                     appBtn.disabled = state.aiBulkReevaluating;
                     appBtn.addEventListener("click", () => handleAiDecisionAction(item.id, "approve"));
                     rowBtns.appendChild(appBtn);
@@ -12646,6 +12657,7 @@
                     disBtn.type = "button";
                     disBtn.className = "btn btn-sm btn-ghost";
                     disBtn.textContent = "Dismiss";
+                    disBtn.dataset.tip = "Mark this suggestion as dismissed so it no longer appears as pending review.";
                     disBtn.disabled = isReevalRow || state.aiBulkReevaluating;
                     disBtn.addEventListener("click", () => handleAiDecisionAction(item.id, "dismiss"));
                     rowBtns.appendChild(disBtn);
@@ -12761,13 +12773,13 @@
                     : "-";
             }
             if (dom["btn-ai-sched-toggle"]) {
-                dom["btn-ai-sched-toggle"].textContent = enabled ? "Disable Timer" : "Enable Timer";
+                dom["btn-ai-sched-toggle"].textContent = enabled ? "Disable" : "Enable";
                 dom["btn-ai-sched-toggle"].disabled = !canEdit || !installed;
             }
             if (dom["btn-ai-process-pending"]) {
                 dom["btn-ai-process-pending"].textContent = state.aiProcessingPending
-                    ? "Processing Pending..."
-                    : (pendingCnt > 0 ? `Process Pending Now (${pendingCnt})` : "Process Pending Now");
+                    ? "Processing..."
+                    : (pendingCnt > 0 ? `Process Pending (${pendingCnt})` : "Process Pending");
                 dom["btn-ai-process-pending"].disabled =
                     !canEdit || state.aiProcessingPending || state.aiBulkReevaluating;
             }
@@ -12801,8 +12813,8 @@
             ).length;
             retryAllBtn.hidden = retryableCount === 0 && !state.aiBulkReevaluating;
             retryAllBtn.textContent = state.aiBulkReevaluating
-                ? (state.aiBulkReevalProgress || "Re-evaluating...")
-                : `Re-evaluate Errors (${retryableCount})`;
+                ? (state.aiBulkReevalProgress || "Retrying...")
+                : `Retry Errors (${retryableCount})`;
             retryAllBtn.disabled =
                 !canEdit || state.aiBulkReevaluating || state.aiReevaluatingIds.size > 0 || retryableCount === 0;
         }
@@ -15056,10 +15068,14 @@
 
             const rect = anchor.getBoundingClientRect();
             const tipRect = tipEl.getBoundingClientRect();
-            const margin = 8;
+            const margin = 10;
             let top = rect.top - tipRect.height - margin;
             if (top < margin) {
                 top = rect.bottom + margin;
+            }
+            const maxTop = window.innerHeight - tipRect.height - margin;
+            if (top > maxTop) {
+                top = Math.max(margin, maxTop);
             }
             let left = rect.left + (rect.width - tipRect.width) / 2;
             const maxLeft = window.innerWidth - tipRect.width - margin;
