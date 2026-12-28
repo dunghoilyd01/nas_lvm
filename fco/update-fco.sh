@@ -315,6 +315,40 @@ except Exception:
 ensure_host_unmounted
 unload_local_ollama_if_running
 
+ZFS_ARC_RESTORE_BYTES=""
+shrink_zfs_arc_if_configured() {
+  if [[ -n "${NAS_FCO_SKIP_ZFS_ARC_SHRINK:-}" ]]; then
+    return 0
+  fi
+  local vm_mb="${NAS_ZFS_ARC_VM_MB:-0}"
+  local arc_param="/sys/module/zfs/parameters/zfs_arc_max"
+  if [[ ! "$vm_mb" =~ ^[0-9]+$ ]] || (( vm_mb <= 0 )) || [[ ! -w "$arc_param" ]]; then
+    return 0
+  fi
+  local daytime_mb="${NAS_ZFS_ARC_DAYTIME_MB:-0}"
+  if [[ "$daytime_mb" =~ ^[0-9]+$ ]] && (( daytime_mb > 0 )); then
+    ZFS_ARC_RESTORE_BYTES=$(( daytime_mb * 1024 * 1024 ))
+  else
+    ZFS_ARC_RESTORE_BYTES="$(cat "$arc_param" 2>/dev/null || echo "")"
+  fi
+  local target_bytes=$(( vm_mb * 1024 * 1024 ))
+  log "Shrinking ZFS zfs_arc_max to ${vm_mb} MiB before VM start..."
+  echo "$target_bytes" > "$arc_param" 2>/dev/null || true
+  echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+}
+
+restore_zfs_arc_if_shrunk() {
+  local arc_param="/sys/module/zfs/parameters/zfs_arc_max"
+  if [[ -n "$ZFS_ARC_RESTORE_BYTES" && -w "$arc_param" ]]; then
+    log "Restoring ZFS zfs_arc_max to ${ZFS_ARC_RESTORE_BYTES} bytes after VM stop..."
+    echo "$ZFS_ARC_RESTORE_BYTES" > "$arc_param" 2>/dev/null || true
+    ZFS_ARC_RESTORE_BYTES=""
+  fi
+}
+
+trap 'restore_zfs_arc_if_shrunk' EXIT
+shrink_zfs_arc_if_configured
+
 # Remove previous COM1 log instead of pre-creating it as non-root in sticky /tmp
 # (pre-creating as non-root would block root QEMU open(O_CREAT) under fs.protected_regular=2;
 #  truncating a root-owned file as non-root would fail under set -e).

@@ -1093,18 +1093,29 @@ def interactive_main_menu(
         changed |= hoyo_menu(cfg, mnt)
 
     while True:
-        pool_info = nc.get_lv_info(cfg.vg, cfg.thinpool_lv)
         pool_line = ""
-        if pool_info and pool_info.data_percent is not None:
-            meta_s = (
-                f"{pool_info.metadata_percent:.2f}%"
-                if pool_info.metadata_percent is not None
-                else "N/A"
-            )
-            pool_line = (
-                f"\n  Thin pool {cfg.vg}/{cfg.thinpool_lv}: "
-                f"Data%={pool_info.data_percent:.2f}%, Meta%={meta_s}"
-            )
+        if nc.is_zfs_backend(getattr(cfg, "storage_backend", None)):
+            import zfs_backend as zb
+
+            zp = zb.query_pool_headroom(cfg.vg)
+            if zp:
+                free_gib = zp["free_bytes"] / (1024 ** 3)
+                pool_line = (
+                    f"\n  ZFS pool {zp['name']}: "
+                    f"Cap={zp['cap_percent']:.1f}%, Free={free_gib:.1f} GiB, Health={zp['health']}"
+                )
+        else:
+            pool_info = nc.get_lv_info(cfg.vg, cfg.thinpool_lv)
+            if pool_info and pool_info.data_percent is not None:
+                meta_s = (
+                    f"{pool_info.metadata_percent:.2f}%"
+                    if pool_info.metadata_percent is not None
+                    else "N/A"
+                )
+                pool_line = (
+                    f"\n  Thin pool {cfg.vg}/{cfg.thinpool_lv}: "
+                    f"Data%={pool_info.data_percent:.2f}%, Meta%={meta_s}"
+                )
 
         print(
             "\n============================================================\n"

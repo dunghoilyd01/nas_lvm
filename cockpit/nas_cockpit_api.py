@@ -54,6 +54,7 @@ sm: Any = nc.LazyModuleProxy("storage_manager")
 uag: Any = nc.LazyModuleProxy("update_all_games")
 usl: Any = nc.LazyModuleProxy("update_steam_library")
 wr: Any = nc.LazyModuleProxy("win_redirects")
+zb: Any = nc.LazyModuleProxy("zfs_backend")
 
 _ORIG_RUN_CAPTURE = nc.run_capture
 
@@ -184,6 +185,9 @@ class ApiPaths:
     env_file: Path | None = None
     setup_mode_state_file: Path = Path("/var/lib/nas-game-updater/setup_mode_state.json")
     smart_cache_file: Path = sm.DEFAULT_SMART_CACHE_FILE
+    storage_backend: str = nc.DEFAULT_STORAGE_BACKEND
+    zfs_pool: str = ""
+    zfs_parent_dataset: str = ""
 
     def resolved_progress_file(self) -> Path:
         return self.progress_file or nc.progress_file_for_lock(self.lock_file)
@@ -197,6 +201,9 @@ class ApiPaths:
     @classmethod
     def from_env(cls) -> ApiPaths:
         lock_file = Path(nc.resolve_env_value("NAS_LOCK_FILE", nc.DEFAULT_LOCK_FILE))
+        backend = nc.resolve_default_storage_backend()
+        zfs_pool = nc.resolve_default_zfs_pool()
+        zfs_parent = nc.resolve_default_zfs_parent_dataset()
         return cls(
             repo_dir=REPO_DIR,
             schedule_config=Path(
@@ -212,7 +219,7 @@ class ApiPaths:
             log_dir=Path(
                 nc.resolve_env_value("NAS_LOG_DIR", str(REPO_DIR / "logs"))
             ),
-            vg=nc.resolve_env_value("NAS_VG", nc.DEFAULT_VG),
+            vg=nc.resolve_default_vg(),
             master_lv=nc.resolve_env_value("NAS_MASTER_LV", nc.DEFAULT_MASTER_LV),
             thinpool_lv=nc.resolve_env_value("NAS_THINPOOL_LV", nc.DEFAULT_THINPOOL_LV),
             vm_name=nc.resolve_env_value("NAS_VM_NAME", nc.DEFAULT_VM_NAME),
@@ -254,6 +261,9 @@ class ApiPaths:
                     str(sm.DEFAULT_SMART_CACHE_FILE),
                 )
             ),
+            storage_backend=backend,
+            zfs_pool=zfs_pool,
+            zfs_parent_dataset=zfs_parent,
         )
 
 
@@ -1074,16 +1084,31 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
             if isinstance(finished_at, (int, float)) and (now_epoch - float(finished_at)) <= 600.0:
                 last_job_progress = dict(raw_progress)
 
-    all_lvs = _safe_get_lvs_info(
-        paths.vg, (paths.thinpool_lv, paths.master_lv, *clones), config_warnings
-    )
-    thinpool_info = all_lvs.get(paths.thinpool_lv)
+    is_zfs = nc.is_zfs_backend(paths.storage_backend)
+    lvs_to_query = (paths.master_lv, *clones) if is_zfs else (paths.thinpool_lv, paths.master_lv, *clones)
+    all_lvs = _safe_get_lvs_info(paths.vg, lvs_to_query, config_warnings)
+    thinpool_info = None if is_zfs else all_lvs.get(paths.thinpool_lv)
     master_info = all_lvs.get(paths.master_lv)
     vm_state = nc.get_incus_vm_state(paths.vm_name, paths.run_as_user)
     host_mounted = _safe_is_mountpoint(paths.mount_dir, config_warnings)
     mounted_children = _safe_find_mounted_children(
-        f"/dev/{paths.vg}/{paths.master_lv}", config_warnings
+        nc.volume_dev_path(paths.vg, paths.master_lv, backend=paths.storage_backend),
+        config_warnings,
     )
+
+    zfs_pool_summary: dict[str, Any] | None = None
+    zfs_arc_summary: dict[str, Any] | None = None
+    zfs_master_snaps: list[dict[str, Any]] = []
+    if is_zfs:
+        try:
+            zfs_pool_summary = zb.query_pool_headroom(paths.vg)
+            zfs_arc_summary = zb.read_zfs_arc_stats()
+            if master_info is not None:
+                zfs_master_snaps = zb.list_zfs_snapshots(
+                    zb.zvol_dataset_name(paths.vg, paths.master_lv)
+                )
+        except Exception as exc:
+            config_warnings.append(f"Unable to query ZFS pool/ARC status: {exc}")
 
     serving_cfg = cs.ServingConfig(
         vg=paths.vg,
@@ -1092,6 +1117,7 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
         mount_dir=paths.mount_dir,
         vm_name=paths.vm_name,
         run_as_user=paths.run_as_user,
+        storage_backend=paths.storage_backend,
     )
     try:
         master_iscsi = cs.get_master_iscsi_status(
@@ -1334,7 +1360,31 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
             ),
             "hoyo_subdir": nc.resolve_default_hoyo_subdir(env_file=paths.env_file),
             "steam_subdir": nc.resolve_default_steam_subdir(env_file=paths.env_file),
+            "storage_backend": paths.storage_backend,
+            "zfs_pool": paths.zfs_pool or (zb.pool_from_dataset(paths.vg) if is_zfs else ""),
+            "zfs_parent_dataset": paths.zfs_parent_dataset,
+            "zfs_max_pool_pct": nc.resolve_default_zfs_max_pool_pct(env_file=paths.env_file),
+            "zfs_snap_keep": nc.resolve_default_zfs_snap_keep(env_file=paths.env_file),
+            "zfs_arc_daytime_mb": nc.resolve_default_zfs_arc_daytime_mb(env_file=paths.env_file),
+            "zfs_arc_vm_mb": nc.resolve_default_zfs_arc_vm_mb(env_file=paths.env_file),
         },
+        "storage_backend": paths.storage_backend,
+        "zfs": (
+            {
+                "active": True,
+                "pool": zfs_pool_summary,
+                "max_pool_pct": nc.resolve_default_zfs_max_pool_pct(env_file=paths.env_file),
+                "snap_keep": nc.resolve_default_zfs_snap_keep(env_file=paths.env_file),
+                "master_dataset": zb.zvol_dataset_name(paths.vg, paths.master_lv),
+                "master_snapshot_count": len(zfs_master_snaps),
+                "latest_snapshot": zfs_master_snaps[-1]["snapshot"] if zfs_master_snaps else "",
+                "arc_stats": zfs_arc_summary,
+                "arc_daytime_mb": nc.resolve_default_zfs_arc_daytime_mb(env_file=paths.env_file),
+                "arc_vm_mb": nc.resolve_default_zfs_arc_vm_mb(env_file=paths.env_file),
+            }
+            if is_zfs
+            else {"active": False}
+        ),
         "vm": {
             "name": paths.vm_name,
             "state": vm_state,
@@ -1352,23 +1402,54 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
         "job_progress": job_progress,
         "last_job_progress": last_job_progress,
         "install_queue": _build_install_queue_status(paths, active_job),
-        "thinpool": {
-            "vg": paths.vg,
-            "lv": paths.thinpool_lv,
-            "exists": thinpool_info is not None,
-            "attr": thinpool_info.attr if thinpool_info else "",
-            "data_percent": thinpool_info.data_percent if thinpool_info else None,
-            "metadata_percent": thinpool_info.metadata_percent if thinpool_info else None,
-            "max_data_pct": nc.DEFAULT_MAX_POOL_DATA_PCT,
-            "max_meta_pct": nc.DEFAULT_MAX_POOL_META_PCT,
-        },
+        "thinpool": (
+            {
+                "vg": paths.vg,
+                "lv": (zfs_pool_summary["name"] if zfs_pool_summary else zb.pool_from_dataset(paths.vg)),
+                "exists": zfs_pool_summary is not None,
+                "backend": "zfs",
+                "attr": "Vwi-a-z---" if zfs_pool_summary else "",
+                "data_percent": zfs_pool_summary["cap_percent"] if zfs_pool_summary else None,
+                "metadata_percent": None,
+                "max_data_pct": nc.resolve_default_zfs_max_pool_pct(env_file=paths.env_file),
+                "max_meta_pct": nc.resolve_default_zfs_max_pool_pct(env_file=paths.env_file),
+                "size_bytes": zfs_pool_summary["size_bytes"] if zfs_pool_summary else 0,
+                "alloc_bytes": zfs_pool_summary["alloc_bytes"] if zfs_pool_summary else 0,
+                "free_bytes": zfs_pool_summary["free_bytes"] if zfs_pool_summary else 0,
+                "frag_percent": zfs_pool_summary["frag_percent"] if zfs_pool_summary else None,
+                "health": zfs_pool_summary["health"] if zfs_pool_summary else "UNKNOWN",
+            }
+            if is_zfs
+            else {
+                "vg": paths.vg,
+                "lv": paths.thinpool_lv,
+                "exists": thinpool_info is not None,
+                "backend": "lvm",
+                "attr": thinpool_info.attr if thinpool_info else "",
+                "data_percent": thinpool_info.data_percent if thinpool_info else None,
+                "metadata_percent": thinpool_info.metadata_percent if thinpool_info else None,
+                "max_data_pct": nc.DEFAULT_MAX_POOL_DATA_PCT,
+                "max_meta_pct": nc.DEFAULT_MAX_POOL_META_PCT,
+            }
+        ),
         "master": {
             "vg": paths.vg,
             "lv": paths.master_lv,
+            "backend": paths.storage_backend,
+            "dev_path": nc.volume_dev_path(paths.vg, paths.master_lv, backend=paths.storage_backend),
             "exists": master_info is not None,
             "attr": master_info.attr if master_info else "",
             "active": bool(master_info and master_info.is_active),
             "open": bool(master_info and master_info.is_open),
+            "compression": master_info.compression if master_info else "",
+            "compressratio": master_info.compressratio if master_info else "",
+            "volblocksize": master_info.volblocksize if master_info else None,
+            "volmode": master_info.volmode if master_info else "",
+            "sync": master_info.sync if master_info else "",
+            "primarycache": master_info.primarycache if master_info else "",
+            "secondarycache": master_info.secondarycache if master_info else "",
+            "volsize_bytes": master_info.volsize_bytes if master_info else None,
+            "used_bytes": master_info.used_bytes if master_info else None,
             "vm_name": paths.vm_name,
             "vm_state": vm_state,
             "mount_dir": str(paths.mount_dir),
@@ -1382,11 +1463,27 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
         },
         "maintenance_mounts": maintenance_mounts,
         "clones": [
-            (
-                clone_statuses[c]
-                if c in clone_statuses
-                else cs.CloneServingStatus(clone_lv=c, vg=paths.vg)
-            ).to_dict()
+            {
+                **(
+                    clone_statuses[c]
+                    if c in clone_statuses
+                    else cs.CloneServingStatus(clone_lv=c, vg=paths.vg)
+                ).to_dict(),
+                **(
+                    {
+                        "backend_storage": "zfs",
+                        "written_bytes": all_lvs[c].written_bytes,
+                        "origin": all_lvs[c].origin,
+                        "compression": all_lvs[c].compression,
+                        "compressratio": all_lvs[c].compressratio,
+                        "volmode": all_lvs[c].volmode,
+                        "sync": all_lvs[c].sync,
+                        "used_bytes": all_lvs[c].used_bytes,
+                    }
+                    if is_zfs and all_lvs.get(c) is not None
+                    else {"backend_storage": paths.storage_backend}
+                ),
+            }
             for c in clones
         ],
         "ai": aia.status_summary(
@@ -5114,6 +5211,11 @@ def cmd_vm_power(paths: ApiPaths, action: str) -> dict[str, Any]:
                 aia.unload_llm_before_vm_start(base=paths.clone_state_dir)
             except Exception:
                 pass
+            if nc.is_zfs_backend(paths.storage_backend):
+                try:
+                    zb.shrink_arc_before_vm_start(env_file=paths.env_file)
+                except Exception:
+                    pass
 
             incus_args = ["incus", "start", paths.vm_name]
             timeout_sec = 60
@@ -5151,6 +5253,11 @@ def cmd_vm_power(paths: ApiPaths, action: str) -> dict[str, Any]:
             )
 
         new_state = nc.get_incus_vm_state(paths.vm_name, paths.run_as_user)
+        if action in ("stop", "force-stop") and new_state == "STOPPED" and nc.is_zfs_backend(paths.storage_backend):
+            try:
+                zb.restore_arc_after_vm_stop(env_file=paths.env_file)
+            except Exception:
+                pass
         return {
             "ok": True,
             "changed": True,
@@ -5255,9 +5362,12 @@ def cmd_journal(unit: str, lines: int) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _wrap_storage_error(exc: sm.StorageError) -> ApiError:
-    exit_code = 2 if exc.code == "VALIDATION_ERROR" else 1
-    return ApiError(exc.code, exc.message, exc.detail, exit_code=exit_code)
+def _wrap_storage_error(exc: Exception) -> ApiError:
+    code = getattr(exc, "code", "STORAGE_ERROR")
+    message = getattr(exc, "message", str(exc))
+    detail = getattr(exc, "detail", "")
+    exit_code = 2 if code == "VALIDATION_ERROR" else 1
+    return ApiError(code, message, detail, exit_code=exit_code)
 
 
 def _acquire_exclusive_lock_or_raise(paths: ApiPaths) -> nc.ExclusiveLock:
@@ -5669,8 +5779,10 @@ def cmd_storage_disk_activity(
         raise _wrap_storage_error(exc) from exc
 
     vg_filter = str(getattr(args, "vg", "") or "").strip()
+    zfs_pools = list((inv.get("zfs") or {}).get("pools") or [])
     available_vgs = sorted(
         {str(v.get("vg_name") or "").strip() for v in (inv.get("vgs") or []) if str(v.get("vg_name") or "").strip()}
+        | {f"zfs:{str(p.get('name') or '').strip()}" for p in zfs_pools if str(p.get("name") or "").strip()}
     )
     vg_disks = sm.resolve_vg_backing_disks(
         inv.get("vgs") or [],
@@ -5678,6 +5790,7 @@ def cmd_storage_disk_activity(
         inv.get("md_arrays") or [],
         inv.get("disks") or [],
         vg_filter=vg_filter or None,
+        zfs_pools=zfs_pools,
     )
     # Release full storage inventory before entering the persistent stream loop
     del inv
@@ -5737,6 +5850,13 @@ def cmd_save_storage_paths(paths: ApiPaths, args: argparse.Namespace) -> dict[st
         try:
             res = sm.save_storage_paths_config(
                 paths.env_file,
+                storage_backend=getattr(args, "storage_backend", None),
+                zfs_pool=getattr(args, "zfs_pool", None),
+                zfs_parent_dataset=getattr(args, "zfs_parent_dataset", None),
+                zfs_max_pool_pct=getattr(args, "zfs_max_pool_pct", None),
+                zfs_snap_keep=getattr(args, "zfs_snap_keep", None),
+                zfs_arc_daytime_mb=getattr(args, "zfs_arc_daytime_mb", None),
+                zfs_arc_vm_mb=getattr(args, "zfs_arc_vm_mb", None),
                 vg=args.vg,
                 master_lv=args.master_lv,
                 thinpool_lv=args.thinpool_lv,
@@ -5751,9 +5871,18 @@ def cmd_save_storage_paths(paths: ApiPaths, args: argparse.Namespace) -> dict[st
         except sm.StorageError as exc:
             raise _wrap_storage_error(exc) from exc
 
-    # Restart active disconnect watcher if core LVM/VM identifiers changed
+    # Restart active disconnect watcher if core storage/VM identifiers changed
     watcher_restarted = False
-    lvm_keys = {"NAS_VG", "NAS_MASTER_LV", "NAS_THINPOOL_LV", "NAS_VM_NAME"}
+    lvm_keys = {
+        "NAS_STORAGE_BACKEND",
+        "NAS_ZFS_POOL",
+        "NAS_ZFS_PARENT_DATASET",
+        "NAS_ZFS_SNAP_KEEP",
+        "NAS_VG",
+        "NAS_MASTER_LV",
+        "NAS_THINPOOL_LV",
+        "NAS_VM_NAME",
+    }
     if (
         lvm_keys.intersection(res["updated_keys"])
         and units.get(WATCHER_SERVICE_UNIT, {}).get("running")
@@ -5775,12 +5904,14 @@ def cmd_storage_partition_format(paths: ApiPaths, args: argparse.Namespace) -> d
     if not dry_run:
         require_privileged("partition or format a storage device")
 
+    cluster_size = getattr(args, "ntfs_cluster_size", None)
     if dry_run:
         try:
             res = sm.partition_and_format_device(
                 args.device,
                 scheme=args.scheme,
                 label=args.label,
+                ntfs_cluster_size=cluster_size,
                 init_game_dirs=bool(args.init_game_dirs),
                 run_as_user=paths.run_as_user,
                 dry_run=True,
@@ -5789,12 +5920,12 @@ def cmd_storage_partition_format(paths: ApiPaths, args: argparse.Namespace) -> d
             raise _wrap_storage_error(exc) from exc
         return {"ok": True, **res}
 
-    touches_game = _device_touches_game_resources(paths, args.device)
+    touches_game = _device_touches_game_resources(paths, args.device) or args.device.startswith("/dev/zvol/")
     with _storage_mutation_locks(paths, require_updater_lock=touches_game):
         dev_ids = nc.canonical_dev_identities(args.device)
         master_ids = nc.clone_dev_identities(paths.vg, paths.master_lv)
         if dev_ids & master_ids:
-            _maintenance_guard(paths, "format master LV")
+            _maintenance_guard(paths, "format master volume")
             vm_state = nc.get_incus_vm_state(paths.vm_name, paths.run_as_user)
             if not nc.is_vm_quiescent_state(vm_state):
                 raise ApiError(
@@ -5806,6 +5937,7 @@ def cmd_storage_partition_format(paths: ApiPaths, args: argparse.Namespace) -> d
                 args.device,
                 scheme=args.scheme,
                 label=args.label,
+                ntfs_cluster_size=cluster_size,
                 init_game_dirs=bool(args.init_game_dirs),
                 run_as_user=paths.run_as_user,
                 dry_run=False,
@@ -6579,6 +6711,8 @@ def cmd_storage_setup_staging(paths: ApiPaths, args: argparse.Namespace) -> dict
         require_privileged("configure ext4 Steam download staging")
 
     pv_devices = [p.strip() for p in (args.pvs or "").split(",") if p.strip()]
+    zfs_ds_arg = str(getattr(args, "zfs_dataset", "") or "").strip()
+    zfs_quota_arg = str(getattr(args, "zfs_quota", "") or "").strip()
     if dry_run:
         try:
             res = sm.setup_steam_staging_volume(
@@ -6593,6 +6727,8 @@ def cmd_storage_setup_staging(paths: ApiPaths, args: argparse.Namespace) -> dict
                 fs_label=args.fs_label,
                 mount_point=args.mount_point,
                 existing_path=args.existing_path,
+                zfs_dataset=zfs_ds_arg,
+                zfs_quota=zfs_quota_arg,
                 persist_fstab=bool(args.persist_fstab),
                 run_as_user=paths.run_as_user,
                 env_file=paths.env_file,
@@ -6616,6 +6752,8 @@ def cmd_storage_setup_staging(paths: ApiPaths, args: argparse.Namespace) -> dict
                 fs_label=args.fs_label,
                 mount_point=args.mount_point,
                 existing_path=args.existing_path,
+                zfs_dataset=zfs_ds_arg,
+                zfs_quota=zfs_quota_arg,
                 persist_fstab=bool(args.persist_fstab),
                 run_as_user=paths.run_as_user,
                 env_file=paths.env_file,
@@ -6704,6 +6842,7 @@ def cmd_add_clone(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
             )
 
         if existing_lv is None and create_lv:
+            is_zfs = nc.is_zfs_backend(paths.storage_backend)
             refresh_cfg = rc_mod.RefreshConfig(
                 vg=paths.vg,
                 master_lv=paths.master_lv,
@@ -6714,13 +6853,32 @@ def cmd_add_clone(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
                 run_as_user=paths.run_as_user,
                 lock_file=paths.lock_file,
                 log_dir=paths.log_dir,
+                storage_backend=paths.storage_backend,
             )
             nc.check_thinpool_headroom(refresh_cfg, logger)
             with cs.MasterIscsiQuiesce(refresh_cfg, logger):
                 cs.verify_master_quiescent(refresh_cfg)
-                rc_mod.recreate_thin_snapshot(
-                    paths.vg, paths.master_lv, clone_lv, logger, dry_run=False
-                )
+                if is_zfs:
+                    m_gen = int(mcc.get_master_state(paths.clone_state_dir).get("master_gen", 0))
+                    snap_arg = str(getattr(args, "snapshot", "") or "").strip() or None
+                    vmode_arg = str(getattr(args, "volmode", "") or "dev").strip()
+                    sync_arg = str(getattr(args, "sync", "") or "disabled").strip()
+                    rc_mod.recreate_thin_snapshot(
+                        paths.vg,
+                        paths.master_lv,
+                        clone_lv,
+                        logger,
+                        dry_run=False,
+                        storage_backend="zfs",
+                        snapshot_name=snap_arg,
+                        generation=m_gen,
+                        volmode=vmode_arg,
+                        sync=sync_arg,
+                    )
+                else:
+                    rc_mod.recreate_thin_snapshot(
+                        paths.vg, paths.master_lv, clone_lv, logger, dry_run=False
+                    )
                 created_snapshot = True
 
         if serve_iscsi:
@@ -6738,7 +6896,13 @@ def cmd_add_clone(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
                 )
             except BaseException:
                 if created_snapshot:
-                    nc.run_capture(["lvremove", "-y", f"{paths.vg}/{clone_lv}"], timeout=30)
+                    if nc.is_zfs_backend(paths.storage_backend):
+                        nc.run_capture(
+                            ["zfs", "destroy", zb.zvol_dataset_name(paths.vg, clone_lv)],
+                            timeout=30,
+                        )
+                    else:
+                        nc.run_capture(["lvremove", "-y", f"{paths.vg}/{clone_lv}"], timeout=30)
                 raise
 
         next_clones = cur_clones if clone_lv in cur_clones else (*cur_clones, clone_lv)
@@ -6815,13 +6979,21 @@ def cmd_remove_clone(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any
             if lv_info is not None:
                 if lv_info.is_open:
                     raise nc.SafetyAbortError(
-                        f"Clone LV {paths.vg}/{clone_lv} is still open (attr={lv_info.attr}); refusing lvremove."
+                        f"Clone {paths.vg}/{clone_lv} is still open (attr={lv_info.attr}); refusing removal."
                     )
-                rm_res = nc.run_capture(["lvremove", "-y", f"{paths.vg}/{clone_lv}"], timeout=60)
-                if rm_res.returncode != 0:
-                    raise RuntimeError(
-                        f"lvremove -y {paths.vg}/{clone_lv} failed: {(rm_res.stderr or rm_res.stdout).strip()}"
-                    )
+                if nc.is_zfs_backend(paths.storage_backend):
+                    cds = zb.zvol_dataset_name(paths.vg, clone_lv)
+                    rm_res = nc.run_capture(["zfs", "destroy", cds], timeout=60)
+                    if rm_res.returncode != 0:
+                        raise RuntimeError(
+                            f"zfs destroy {cds} failed: {(rm_res.stderr or rm_res.stdout).strip()}"
+                        )
+                else:
+                    rm_res = nc.run_capture(["lvremove", "-y", f"{paths.vg}/{clone_lv}"], timeout=60)
+                    if rm_res.returncode != 0:
+                        raise RuntimeError(
+                            f"lvremove -y {paths.vg}/{clone_lv} failed: {(rm_res.stderr or rm_res.stdout).strip()}"
+                        )
                 nc.udev_settle()
                 lv_removed = True
 
@@ -7003,6 +7175,651 @@ def cmd_provision_master_iscsi(paths: ApiPaths, args: argparse.Namespace) -> dic
         logger.close()
         lock.release()
 
+    return {"ok": True, **res, "message": res["detail"]}
+
+
+# ---------------------------------------------------------------------------
+# OpenZFS Storage Management Endpoints
+# ---------------------------------------------------------------------------
+
+
+def _parse_csv_arg(raw: str | None) -> list[str]:
+    return [x.strip() for x in (raw or "").split(",") if x.strip()]
+
+
+def _parse_json_arg(raw: str | None, label: str = "JSON payload") -> Any:
+    text = (raw or "").strip()
+    if not text:
+        return {}
+    try:
+        return json.loads(text)
+    except ValueError as exc:
+        raise ApiError("VALIDATION_ERROR", f"Invalid {label}: {exc}", exit_code=2) from exc
+
+
+def _zfs_pool_touches_game(paths: ApiPaths, pool_name: str) -> bool:
+    if not nc.is_zfs_backend(paths.storage_backend):
+        return False
+    active_pool = paths.zfs_pool or zb.pool_from_dataset(paths.vg)
+    return bool(active_pool and active_pool == pool_name)
+
+
+def _unexport_zfs_zvol_iscsi(
+    paths: ApiPaths,
+    dataset: str,
+    *,
+    disconnect_clients: bool,
+    logger: _NullLogger,
+) -> dict[str, Any]:
+    container = dataset.rsplit("/", 1)[0] if "/" in dataset else ""
+    leaf = dataset.rsplit("/", 1)[-1]
+    if not container or not leaf:
+        return {"removed_backstores": [], "removed_targets": []}
+    return cs.deprovision_clone_target(
+        container,
+        leaf,
+        logger,
+        disconnect_clients=disconnect_clients,
+    )
+
+
+def cmd_storage_zfs_pool_create(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    dry_run = bool(args.dry_run)
+    if not dry_run:
+        require_privileged("create OpenZFS pool")
+    custom_vdevs = None
+    if (args.custom_vdevs_json or "").strip():
+        parsed = _parse_json_arg(args.custom_vdevs_json, "custom vdevs JSON")
+        if not isinstance(parsed, list):
+            raise ApiError("VALIDATION_ERROR", "custom_vdevs JSON must be a list.", exit_code=2)
+        custom_vdevs = parsed
+
+    kwargs = dict(
+        raid_type=args.raid_type,
+        custom_vdevs=custom_vdevs,
+        ashift=args.ashift,
+        autotrim=args.autotrim,
+        compression=args.compression,
+        atime=args.atime,
+        cache_devices=_parse_csv_arg(args.cache_devices),
+        log_devices=_parse_csv_arg(args.log_devices),
+        log_mirror=bool(args.log_mirror),
+        special_devices=_parse_csv_arg(args.special_devices),
+        special_mirror=bool(args.special_mirror),
+        spare_devices=_parse_csv_arg(args.spare_devices),
+        force=bool(args.force),
+        wipe_signatures=bool(args.wipe_signatures),
+        dry_run=dry_run,
+    )
+    devices = _parse_csv_arg(args.devices)
+    if dry_run:
+        try:
+            res = zb.create_zpool(args.pool, devices, **kwargs)
+        except zb.ZfsError as exc:
+            raise _wrap_storage_error(exc) from exc
+        return {"ok": True, **res}
+
+    with _storage_mutation_locks(paths, require_updater_lock=False):
+        try:
+            res = zb.create_zpool(args.pool, devices, **kwargs)
+        except zb.ZfsError as exc:
+            raise _wrap_storage_error(exc) from exc
+    return {"ok": True, **res, "message": res["detail"]}
+
+
+def cmd_storage_zfs_pool_manage(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    dry_run = bool(args.dry_run)
+    if not dry_run:
+        require_privileged(f"manage ZFS pool '{args.pool}' ({args.action})")
+    kwargs = dict(
+        action=args.action,
+        vdev_role=args.vdev_role,
+        vdev_raid_type=args.vdev_raid_type,
+        devices=_parse_csv_arg(args.devices),
+        old_device=args.old_device,
+        new_device=args.new_device,
+        prop_name=args.prop_name,
+        prop_value=args.prop_value,
+        force=bool(args.force),
+        expand=bool(args.expand),
+        wipe_signatures=bool(args.wipe_signatures),
+        dry_run=dry_run,
+    )
+    if dry_run:
+        try:
+            res = zb.manage_zpool(args.pool, **kwargs)
+        except zb.ZfsError as exc:
+            raise _wrap_storage_error(exc) from exc
+        return {"ok": True, **res}
+
+    online_safe = args.action in {"scrub", "scrub_stop", "trim", "clear", "add_vdev", "set_property"}
+    req_upd = (not online_safe) and _zfs_pool_touches_game(paths, args.pool)
+    with _storage_mutation_locks(paths, require_updater_lock=req_upd):
+        try:
+            res = zb.manage_zpool(args.pool, **kwargs)
+        except zb.ZfsError as exc:
+            raise _wrap_storage_error(exc) from exc
+    return {"ok": True, **res, "message": res["detail"]}
+
+
+def cmd_storage_zfs_pool_destroy(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    dry_run = bool(args.dry_run)
+    if not dry_run:
+        require_privileged(f"destroy ZFS pool '{args.pool}'")
+    if dry_run:
+        try:
+            res = zb.destroy_zpool(
+                args.pool,
+                force=bool(args.force),
+                clear_labels=bool(args.clear_labels),
+                dry_run=True,
+            )
+        except zb.ZfsError as exc:
+            raise _wrap_storage_error(exc) from exc
+        return {"ok": True, **res}
+
+    req_upd = _zfs_pool_touches_game(paths, args.pool)
+    with _storage_mutation_locks(paths, require_updater_lock=req_upd):
+        if req_upd:
+            _maintenance_guard(paths, f"destroy ZFS pool {args.pool}")
+        if args.unexport_iscsi:
+            logger = _NullLogger(paths.log_dir)
+            try:
+                inv = zb.query_zfs_datasets(pool_filter=args.pool)
+                for zv in inv.get("zvols") or []:
+                    try:
+                        _unexport_zfs_zvol_iscsi(
+                            paths,
+                            zv["name"],
+                            disconnect_clients=bool(args.disconnect_clients),
+                            logger=logger,
+                        )
+                    except Exception:
+                        pass
+            finally:
+                logger.close()
+        try:
+            res = zb.destroy_zpool(
+                args.pool,
+                force=bool(args.force),
+                clear_labels=bool(args.clear_labels),
+                dry_run=False,
+            )
+        except zb.ZfsError as exc:
+            raise _wrap_storage_error(exc) from exc
+    return {"ok": True, **res, "message": res["detail"]}
+
+
+def cmd_storage_zfs_zvol_create(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    dry_run = bool(args.dry_run)
+    if not dry_run:
+        require_privileged(f"create ZFS ZVOL '{args.dataset}'")
+    kwargs = dict(
+        size=args.size,
+        sparse=not bool(args.thick),
+        volblocksize=args.volblocksize,
+        compression=args.compression,
+        volmode=args.volmode,
+        sync=args.sync,
+        primarycache=args.primarycache,
+        secondarycache=args.secondarycache,
+        logbias=args.logbias,
+        filesystem=args.filesystem,
+        fs_label=args.fs_label,
+        ntfs_cluster_size=args.ntfs_cluster_size or None,
+        init_game_dirs=bool(args.init_game_dirs),
+        run_as_user=paths.run_as_user,
+        dry_run=dry_run,
+    )
+    if dry_run:
+        try:
+            res = zb.create_zfs_volume(args.dataset, **kwargs)
+        except zb.ZfsError as exc:
+            raise _wrap_storage_error(exc) from exc
+        return {"ok": True, **res}
+
+    with _storage_mutation_locks(paths, require_updater_lock=False):
+        try:
+            res = zb.create_zfs_volume(args.dataset, **kwargs)
+        except zb.ZfsError as exc:
+            raise _wrap_storage_error(exc) from exc
+    return {"ok": True, **res, "message": res["detail"]}
+
+
+def cmd_storage_zfs_dataset_create(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    dry_run = bool(args.dry_run)
+    if not dry_run:
+        require_privileged(f"create ZFS dataset '{args.dataset}'")
+    kwargs = dict(
+        mountpoint=args.mountpoint,
+        compression=args.compression,
+        atime=args.atime,
+        sync=args.sync,
+        recordsize=args.recordsize,
+        casesensitivity=args.casesensitivity,
+        primarycache=args.primarycache,
+        secondarycache=args.secondarycache,
+        logbias=args.logbias,
+        quota=args.quota,
+        chown_user=paths.run_as_user,
+        set_steam_staging=bool(args.set_steam_staging),
+        env_file=paths.env_file,
+        dry_run=dry_run,
+    )
+    if dry_run:
+        try:
+            res = zb.create_zfs_filesystem(args.dataset, **kwargs)
+        except zb.ZfsError as exc:
+            raise _wrap_storage_error(exc) from exc
+        return {"ok": True, **res}
+
+    with _storage_mutation_locks(paths, require_updater_lock=bool(args.set_steam_staging)):
+        try:
+            res = zb.create_zfs_filesystem(args.dataset, **kwargs)
+        except zb.ZfsError as exc:
+            raise _wrap_storage_error(exc) from exc
+    return {"ok": True, **res, "message": res["detail"]}
+
+
+def cmd_storage_zfs_set_props(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    dry_run = bool(args.dry_run)
+    if not dry_run:
+        require_privileged(f"update ZFS properties on '{args.dataset}'")
+    props = _parse_json_arg(args.props_json, "ZFS properties JSON")
+    if not isinstance(props, dict):
+        raise ApiError("VALIDATION_ERROR", "--props-json must be a JSON object.", exit_code=2)
+    if dry_run:
+        try:
+            res = zb.set_zfs_properties(args.dataset, props, dry_run=True)
+        except zb.ZfsError as exc:
+            raise _wrap_storage_error(exc) from exc
+        return {"ok": True, **res}
+
+    with _storage_mutation_locks(paths, require_updater_lock=False):
+        try:
+            res = zb.set_zfs_properties(args.dataset, props, dry_run=False)
+        except zb.ZfsError as exc:
+            raise _wrap_storage_error(exc) from exc
+    return {"ok": True, **res, "message": res["detail"]}
+
+
+def cmd_storage_zfs_dataset_destroy(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    dry_run = bool(args.dry_run)
+    if not dry_run:
+        require_privileged(f"destroy ZFS dataset/ZVOL '{args.dataset}'")
+    protected: list[str] = []
+    if nc.is_zfs_backend(paths.storage_backend):
+        protected.append(zb.zvol_dataset_name(paths.vg, paths.master_lv))
+        for c in _configured_clones(paths):
+            protected.append(zb.zvol_dataset_name(paths.vg, c))
+
+    if dry_run:
+        try:
+            res = zb.destroy_zfs_dataset(
+                args.dataset,
+                recursive=bool(args.recursive),
+                force_configured=bool(args.force_configured),
+                protected_datasets=protected,
+                dry_run=True,
+            )
+        except zb.ZfsError as exc:
+            raise _wrap_storage_error(exc) from exc
+        return {"ok": True, **res}
+
+    touches_game = args.dataset in set(protected)
+    with _storage_mutation_locks(paths, require_updater_lock=touches_game):
+        if touches_game:
+            _maintenance_guard(paths, f"destroy {args.dataset}")
+        if args.unexport_iscsi:
+            logger = _NullLogger(paths.log_dir)
+            try:
+                _unexport_zfs_zvol_iscsi(
+                    paths,
+                    args.dataset,
+                    disconnect_clients=bool(args.disconnect_clients),
+                    logger=logger,
+                )
+            except Exception as exc:
+                raise ApiError("UNEXPORT_FAILED", f"Failed to unexport iSCSI for {args.dataset}: {exc}") from exc
+            finally:
+                logger.close()
+        try:
+            res = zb.destroy_zfs_dataset(
+                args.dataset,
+                recursive=bool(args.recursive),
+                force_configured=bool(args.force_configured),
+                protected_datasets=protected,
+                dry_run=False,
+            )
+        except zb.ZfsError as exc:
+            raise _wrap_storage_error(exc) from exc
+    return {"ok": True, **res, "message": res["detail"]}
+
+
+def cmd_storage_zfs_snapshot_create(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    dry_run = bool(args.dry_run)
+    if not dry_run:
+        require_privileged(f"create ZFS snapshot on '{args.dataset}'")
+    master_ds = zb.zvol_dataset_name(paths.vg, paths.master_lv) if nc.is_zfs_backend(paths.storage_backend) else ""
+    if dry_run:
+        try:
+            res = zb.create_zfs_snapshot(args.dataset, args.snapshot, dry_run=True)
+        except zb.ZfsError as exc:
+            raise _wrap_storage_error(exc) from exc
+        return {"ok": True, **res}
+
+    is_master = bool(master_ds and args.dataset == master_ds)
+    with _storage_mutation_locks(paths, require_updater_lock=is_master):
+        if is_master:
+            _maintenance_guard(paths, "snapshot master ZVOL")
+            vm_state = nc.get_incus_vm_state(paths.vm_name, paths.run_as_user)
+            if not nc.is_vm_quiescent_state(vm_state):
+                raise ApiError(
+                    "VM_RUNNING",
+                    f"Stop VM '{paths.vm_name}' before snapshotting master ZVOL '{master_ds}' so NTFS is clean.",
+                )
+        try:
+            res = zb.create_zfs_snapshot(args.dataset, args.snapshot, dry_run=False)
+        except zb.ZfsError as exc:
+            raise _wrap_storage_error(exc) from exc
+    return {"ok": True, **res, "message": res["detail"]}
+
+
+def cmd_storage_zfs_snapshot_rollback(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    dry_run = bool(args.dry_run)
+    if not dry_run:
+        require_privileged(f"roll back '{args.dataset}' to '@{args.snapshot}'")
+    if dry_run:
+        try:
+            res = zb.rollback_zfs_snapshot(
+                args.dataset,
+                args.snapshot,
+                destroy_later_snaps=bool(args.destroy_later_snaps),
+                dry_run=True,
+            )
+        except zb.ZfsError as exc:
+            raise _wrap_storage_error(exc) from exc
+        return {"ok": True, **res}
+
+    master_ds = zb.zvol_dataset_name(paths.vg, paths.master_lv) if nc.is_zfs_backend(paths.storage_backend) else ""
+    is_master = bool(master_ds and args.dataset == master_ds)
+    with _storage_mutation_locks(paths, require_updater_lock=True):
+        if is_master:
+            _maintenance_guard(paths, "roll back master ZVOL")
+            serving_cfg = cs.ServingConfig(
+                vg=paths.vg,
+                master_lv=paths.master_lv,
+                clones=_configured_clones(paths),
+                mount_dir=paths.mount_dir,
+                vm_name=paths.vm_name,
+                run_as_user=paths.run_as_user,
+                storage_backend=paths.storage_backend,
+            )
+            logger = _NullLogger(paths.log_dir)
+            try:
+                with cs.MasterIscsiQuiesce(serving_cfg, logger):
+                    cs.verify_master_quiescent(serving_cfg)
+                    res = zb.rollback_zfs_snapshot(
+                        args.dataset,
+                        args.snapshot,
+                        destroy_later_snaps=bool(args.destroy_later_snaps),
+                        dry_run=False,
+                    )
+            except nc.SafetyAbortError as exc:
+                raise ApiError("MASTER_BUSY", str(exc)) from exc
+            except zb.ZfsError as exc:
+                raise _wrap_storage_error(exc) from exc
+            finally:
+                logger.close()
+        else:
+            try:
+                res = zb.rollback_zfs_snapshot(
+                    args.dataset,
+                    args.snapshot,
+                    destroy_later_snaps=bool(args.destroy_later_snaps),
+                    dry_run=False,
+                )
+            except zb.ZfsError as exc:
+                raise _wrap_storage_error(exc) from exc
+    return {"ok": True, **res, "message": res["detail"]}
+
+
+def cmd_storage_zfs_snapshot_destroy(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    dry_run = bool(args.dry_run)
+    if not dry_run:
+        require_privileged(f"destroy ZFS snapshot '{args.full_name}'")
+    if dry_run:
+        try:
+            res = zb.destroy_zfs_snapshot(args.full_name, defer=bool(args.defer), dry_run=True)
+        except zb.ZfsError as exc:
+            raise _wrap_storage_error(exc) from exc
+        return {"ok": True, **res}
+
+    with _storage_mutation_locks(paths, require_updater_lock=False):
+        try:
+            res = zb.destroy_zfs_snapshot(args.full_name, defer=bool(args.defer), dry_run=False)
+        except zb.ZfsError as exc:
+            raise _wrap_storage_error(exc) from exc
+    return {"ok": True, **res, "message": res["detail"]}
+
+
+def cmd_storage_zfs_snapshot_gc(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    dry_run = bool(args.dry_run)
+    if not dry_run:
+        require_privileged("garbage-collect old ZFS snapshots")
+    ds = (args.dataset or "").strip() or zb.zvol_dataset_name(paths.vg, paths.master_lv)
+    keep = args.keep_recent if args.keep_recent is not None else nc.resolve_default_zfs_snap_keep(env_file=paths.env_file)
+    if dry_run:
+        try:
+            res = zb.gc_master_snapshots(ds, keep_recent=keep, dry_run=True)
+        except zb.ZfsError as exc:
+            raise _wrap_storage_error(exc) from exc
+        return {"ok": True, **res}
+
+    with _storage_mutation_locks(paths, require_updater_lock=False):
+        try:
+            res = zb.gc_master_snapshots(ds, keep_recent=keep, dry_run=False)
+        except zb.ZfsError as exc:
+            raise _wrap_storage_error(exc) from exc
+    return {"ok": True, **res, "message": res["detail"]}
+
+
+def cmd_storage_zfs_clone_create(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    dry_run = bool(args.dry_run)
+    if not dry_run:
+        require_privileged(f"create ZFS clone '{args.clone_dataset}'")
+    m_gen = int(mcc.get_master_state(paths.clone_state_dir).get("master_gen", 0))
+    kwargs = dict(
+        snapshot_name=(args.snapshot or "").strip() or None,
+        generation=m_gen,
+        volmode=args.volmode,
+        sync=args.sync,
+        compression=(args.compression or "").strip() or None,
+        primarycache=(args.primarycache or "").strip() or None,
+        secondarycache=(args.secondarycache or "").strip() or None,
+        dry_run=dry_run,
+    )
+    if dry_run:
+        try:
+            res = zb.create_zfs_clone(args.master_dataset, args.clone_dataset, **kwargs)
+        except zb.ZfsError as exc:
+            raise _wrap_storage_error(exc) from exc
+        return {"ok": True, **res}
+
+    with _storage_mutation_locks(paths, require_updater_lock=True):
+        try:
+            res = zb.create_zfs_clone(args.master_dataset, args.clone_dataset, **kwargs)
+        except zb.ZfsError as exc:
+            raise _wrap_storage_error(exc) from exc
+
+        iscsi_info = None
+        if args.serve_iscsi:
+            container = args.clone_dataset.rsplit("/", 1)[0]
+            leaf = args.clone_dataset.rsplit("/", 1)[-1]
+            cur_clones = _configured_clones(paths)
+            iqn = (args.iqn or "").strip() or cs.suggest_clone_iqn(leaf, [])
+            bs = (args.backstore or "").strip() or cs.suggest_backstore_name(leaf)
+            initiators = _parse_csv_arg(args.initiators)
+            logger = _NullLogger(paths.log_dir)
+            try:
+                iscsi_info = cs.provision_lio_clone_target(
+                    container,
+                    leaf,
+                    iqn,
+                    logger,
+                    backstore_name=bs,
+                    portal_ip=args.portal_ip,
+                    portal_port=args.portal_port,
+                    acl_mode=args.acl_mode,
+                    initiator_iqns=initiators,
+                )
+            except Exception as exc:
+                nc.run_capture(["zfs", "destroy", args.clone_dataset], timeout=30)
+                raise ApiError("PROVISION_CLONE_FAILED", str(exc)) from exc
+            finally:
+                logger.close()
+            if args.register_clone and leaf not in cur_clones:
+                _sync_configured_clones_list(paths, (*cur_clones, leaf))
+        elif args.register_clone:
+            leaf = args.clone_dataset.rsplit("/", 1)[-1]
+            cur_clones = _configured_clones(paths)
+            if leaf not in cur_clones:
+                _sync_configured_clones_list(paths, (*cur_clones, leaf))
+
+    return {
+        "ok": True,
+        **res,
+        "iscsi": iscsi_info,
+        "message": res["detail"] + (f" Served via {iscsi_info['target_iqn']}." if iscsi_info else ""),
+    }
+
+
+def cmd_storage_zfs_tuning(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    dry_run = bool(args.dry_run)
+    action = (args.action or "apply").strip().lower()
+    if not dry_run:
+        require_privileged(f"configure ZFS ARC/L2ARC cache tuning ({action})")
+
+    if action == "shrink-now":
+        res = zb.shrink_arc_before_vm_start(
+            target_mb=args.vm_mb,
+            daytime_mb=args.daytime_mb,
+            env_file=paths.env_file,
+            dry_run=dry_run,
+        )
+        return {"ok": True, "action": action, **res, "message": "Shrank ZFS ARC to VM target."}
+    if action == "restore-now":
+        res = zb.restore_arc_after_vm_stop(
+            daytime_mb=args.daytime_mb,
+            env_file=paths.env_file,
+            dry_run=dry_run,
+        )
+        return {"ok": True, "action": action, **res, "message": "Restored daytime ZFS ARC target."}
+
+    params = _parse_json_arg(args.params_json, "ZFS tuning parameters JSON")
+    if not isinstance(params, dict):
+        raise ApiError("VALIDATION_ERROR", "--params-json must be a JSON object.", exit_code=2)
+
+    tune_res: dict[str, Any] = {"commands": [], "params": {}}
+    if params:
+        try:
+            tune_res = zb.apply_zfs_tuning(
+                params,
+                persist_modprobe=bool(args.persist_modprobe),
+                dry_run=dry_run,
+            )
+        except zb.ZfsError as exc:
+            raise _wrap_storage_error(exc) from exc
+
+    dyn_updated: list[str] = []
+    if args.daytime_mb is not None or args.vm_mb is not None:
+        if dry_run:
+            tune_res.setdefault("commands", []).append(
+                f"# update .env: NAS_ZFS_ARC_DAYTIME_MB={args.daytime_mb} NAS_ZFS_ARC_VM_MB={args.vm_mb}"
+            )
+        elif paths.env_file is not None:
+            try:
+                save_res = sm.save_storage_paths_config(
+                    paths.env_file,
+                    zfs_arc_daytime_mb=args.daytime_mb,
+                    zfs_arc_vm_mb=args.vm_mb,
+                    owner_user=paths.run_as_user,
+                )
+                dyn_updated = list(save_res.get("updated_keys") or [])
+            except sm.StorageError as exc:
+                raise _wrap_storage_error(exc) from exc
+
+    return {
+        "ok": True,
+        "action": action,
+        **tune_res,
+        "dynamic_arc_updated_keys": dyn_updated,
+        "message": tune_res.get("detail") or f"Updated dynamic ARC config ({', '.join(dyn_updated)}).",
+    }
+
+
+def cmd_storage_zfs_setup_stack(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    dry_run = bool(args.dry_run)
+    if not dry_run:
+        require_privileged("provision OpenZFS Gaming NAS stack")
+    plan = _parse_json_arg(args.plan_json, "ZFS stack plan JSON")
+    if not isinstance(plan, dict):
+        raise ApiError("VALIDATION_ERROR", "--plan-json must be a JSON object.", exit_code=2)
+    pool_name = str(plan.get("pool_name") or "").strip()
+    if not pool_name:
+        raise ApiError("VALIDATION_ERROR", "plan_json.pool_name is required.", exit_code=2)
+
+    kwargs = dict(
+        use_existing_pool=bool(plan.get("use_existing_pool", False)),
+        devices=list(plan.get("devices") or []),
+        raid_type=str(plan.get("raid_type") or "raidz1"),
+        custom_vdevs=plan.get("custom_vdevs") or None,
+        ashift=int(plan.get("ashift", 12)),
+        autotrim=str(plan.get("autotrim") or "on"),
+        pool_compression=str(plan.get("pool_compression") or "lz4"),
+        cache_devices=list(plan.get("cache_devices") or []),
+        log_devices=list(plan.get("log_devices") or []),
+        special_devices=list(plan.get("special_devices") or []),
+        spare_devices=list(plan.get("spare_devices") or []),
+        force=bool(plan.get("force", False)),
+        wipe_signatures=bool(plan.get("wipe_signatures", False)),
+        parent_dataset=str(plan.get("parent_dataset") or ""),
+        master_name=str(plan.get("master_name") or "lv_game_master"),
+        master_size=str(plan.get("master_size") or "2T"),
+        master_sparse=bool(plan.get("master_sparse", True)),
+        volblocksize=str(plan.get("volblocksize") or "64k"),
+        master_compression=str(plan.get("master_compression") or "lz4"),
+        master_sync=str(plan.get("master_sync") or "standard"),
+        master_volmode=str(plan.get("master_volmode") or "full"),
+        filesystem=str(plan.get("filesystem") or "gpt-ntfs"),
+        fs_label=str(plan.get("fs_label") or "Games"),
+        ntfs_cluster_size=plan.get("ntfs_cluster_size", 65536),
+        init_game_dirs=bool(plan.get("init_game_dirs", True)),
+        create_staging_dataset=bool(plan.get("create_staging_dataset", False)),
+        staging_dataset_name=str(plan.get("staging_dataset_name") or "steam_staging"),
+        staging_mount_point=str(plan.get("staging_mount_point") or "/mnt/steam-staging"),
+        staging_quota=str(plan.get("staging_quota") or ""),
+        initial_clones=list(plan.get("initial_clones") or []),
+        run_as_user=paths.run_as_user,
+        save_env_paths=bool(plan.get("save_env_paths", True)),
+        env_file=paths.env_file,
+        dry_run=dry_run,
+    )
+
+    if dry_run:
+        try:
+            res = zb.setup_zfs_nas_stack(pool_name, **kwargs)
+        except zb.ZfsError as exc:
+            raise _wrap_storage_error(exc) from exc
+        return {"ok": True, **res}
+
+    with _storage_mutation_locks(paths, require_updater_lock=True):
+        try:
+            res = zb.setup_zfs_nas_stack(pool_name, **kwargs)
+        except zb.ZfsError as exc:
+            raise _wrap_storage_error(exc) from exc
+        if plan.get("initial_clones"):
+            _sync_configured_clones_list(paths, tuple(plan["initial_clones"]))
     return {"ok": True, **res, "message": res["detail"]}
 
 
@@ -7777,7 +8594,9 @@ def cmd_storage_setup_mode(paths: ApiPaths, args: argparse.Namespace) -> dict[st
 
             # Detach any leftover kpartx DM mappings on master/clones
             for lv_name in (paths.master_lv, *clones):
-                uag.detach_kpartx_maps(f"/dev/{paths.vg}/{lv_name}")
+                uag.detach_kpartx_maps(
+                    nc.volume_dev_path(paths.vg, lv_name, backend=paths.storage_backend)
+                )
             nc.udev_settle()
 
             # F. Optionally deactivate idle non-OS VGs and stop idle non-OS MD arrays
@@ -8337,6 +9156,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Save NAS mount points and LVM volume settings into .env",
     )
     p_save_paths.add_argument("--vg", default=None)
+    p_save_paths.add_argument("--storage-backend", choices=list(nc.SUPPORTED_STORAGE_BACKENDS), default=None)
+    p_save_paths.add_argument("--zfs-pool", default=None)
+    p_save_paths.add_argument("--zfs-parent-dataset", default=None)
+    p_save_paths.add_argument("--zfs-max-pool-pct", default=None)
+    p_save_paths.add_argument("--zfs-snap-keep", default=None)
+    p_save_paths.add_argument("--zfs-arc-daytime-mb", default=None)
+    p_save_paths.add_argument("--zfs-arc-vm-mb", default=None)
     p_save_paths.add_argument("--master-lv", default=None)
     p_save_paths.add_argument("--thinpool-lv", default=None)
     p_save_paths.add_argument("--mount-dir", default=None)
@@ -8366,6 +9192,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     p_part_fmt.add_argument("--label", default="", help="Optional filesystem volume label")
+    p_part_fmt.add_argument("--ntfs-cluster-size", default="", help="Optional NTFS cluster size (e.g. 64K / 65536)")
     p_part_fmt.add_argument(
         "--init-game-dirs",
         action="store_true",
@@ -8556,13 +9383,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "storage-setup-staging",
         help="Provision and/or bind an ext4 Steam download staging mount (STEAM_DOWNLOAD_STAGING)",
     )
-    p_staging.add_argument("--source-kind", default="vg_lv", choices=("vg_lv", "partition", "existing_mount"))
+    p_staging.add_argument(
+        "--source-kind",
+        default="vg_lv",
+        choices=("vg_lv", "partition", "existing_mount", "zfs_dataset"),
+    )
     p_staging.add_argument("--vg", default="")
     p_staging.add_argument("--lv", default="lv_steam_staging")
     p_staging.add_argument("--size", default="120G")
     p_staging.add_argument("--raid-type", default="linear")
     p_staging.add_argument("--pvs", default="")
     p_staging.add_argument("--device", default="")
+    p_staging.add_argument("--zfs-dataset", default="")
+    p_staging.add_argument("--zfs-quota", default="")
     p_staging.add_argument("--no-format", action="store_true")
     p_staging.add_argument("--fs-label", default="SteamStage")
     p_staging.add_argument("--mount-point", default="/mnt/steam-staging")
@@ -8583,6 +9416,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_add_clone.add_argument("--initiators", default="", help="Comma-separated initiator IQNs when --acl-mode static")
     p_add_clone.add_argument("--no-create-lv", action="store_true")
     p_add_clone.add_argument("--no-serve-iscsi", action="store_true")
+    p_add_clone.add_argument("--snapshot", default="", help="Optional ZFS source snapshot name")
+    p_add_clone.add_argument("--volmode", default="dev", help="ZFS clone volmode (default: dev)")
+    p_add_clone.add_argument("--sync", default="disabled", help="ZFS clone sync mode (default: disabled)")
 
     p_rm_clone = subparsers.add_parser(
         "remove-clone",
@@ -8718,6 +9554,161 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_io.add_argument("--count", type=int, default=0, help="Number of samples in stream mode (0 = unlimited)")
     p_setup_mode.add_argument("--restore-arrays", action="store_true")
     p_setup_mode.add_argument("--dry-run", action="store_true")
+
+    # OpenZFS Storage Management endpoints
+    p_zp_create = subparsers.add_parser("storage-zfs-pool-create", help="Create a new OpenZFS pool")
+    p_zp_create.add_argument("--pool", required=True)
+    p_zp_create.add_argument("--devices", default="")
+    p_zp_create.add_argument("--raid-type", default="raidz1")
+    p_zp_create.add_argument("--custom-vdevs-json", default="")
+    p_zp_create.add_argument("--ashift", type=int, default=12)
+    p_zp_create.add_argument("--autotrim", default="on")
+    p_zp_create.add_argument("--compression", default="lz4")
+    p_zp_create.add_argument("--atime", default="off")
+    p_zp_create.add_argument("--cache-devices", default="")
+    p_zp_create.add_argument("--log-devices", default="")
+    p_zp_create.add_argument("--log-mirror", action="store_true")
+    p_zp_create.add_argument("--special-devices", default="")
+    p_zp_create.add_argument("--special-mirror", action="store_true", default=True)
+    p_zp_create.add_argument("--spare-devices", default="")
+    p_zp_create.add_argument("--force", action="store_true")
+    p_zp_create.add_argument("--wipe-signatures", action="store_true")
+    p_zp_create.add_argument("--dry-run", action="store_true")
+
+    p_zp_mgr = subparsers.add_parser("storage-zfs-pool-manage", help="Manage an existing OpenZFS pool")
+    p_zp_mgr.add_argument("--pool", required=True)
+    p_zp_mgr.add_argument(
+        "--action",
+        required=True,
+        choices=(
+            "scrub",
+            "scrub_stop",
+            "trim",
+            "clear",
+            "add_vdev",
+            "remove_vdev",
+            "replace_device",
+            "offline_device",
+            "online_device",
+            "set_property",
+        ),
+    )
+    p_zp_mgr.add_argument("--vdev-role", default="cache")
+    p_zp_mgr.add_argument("--vdev-raid-type", default="stripe")
+    p_zp_mgr.add_argument("--devices", default="")
+    p_zp_mgr.add_argument("--old-device", default="")
+    p_zp_mgr.add_argument("--new-device", default="")
+    p_zp_mgr.add_argument("--prop-name", default="")
+    p_zp_mgr.add_argument("--prop-value", default="")
+    p_zp_mgr.add_argument("--force", action="store_true")
+    p_zp_mgr.add_argument("--expand", action="store_true")
+    p_zp_mgr.add_argument("--wipe-signatures", action="store_true")
+    p_zp_mgr.add_argument("--dry-run", action="store_true")
+
+    p_zp_del = subparsers.add_parser("storage-zfs-pool-destroy", help="Destroy an OpenZFS pool safely")
+    p_zp_del.add_argument("--pool", required=True)
+    p_zp_del.add_argument("--force", action="store_true")
+    p_zp_del.add_argument("--clear-labels", action="store_true")
+    p_zp_del.add_argument("--unexport-iscsi", action="store_true")
+    p_zp_del.add_argument("--disconnect-clients", action="store_true")
+    p_zp_del.add_argument("--dry-run", action="store_true")
+
+    p_zv_create = subparsers.add_parser("storage-zfs-zvol-create", help="Create a ZFS ZVOL and optionally format it")
+    p_zv_create.add_argument("--dataset", required=True)
+    p_zv_create.add_argument("--size", required=True)
+    p_zv_create.add_argument("--thick", action="store_true")
+    p_zv_create.add_argument("--volblocksize", default="64k")
+    p_zv_create.add_argument("--compression", default="lz4")
+    p_zv_create.add_argument("--volmode", default="full")
+    p_zv_create.add_argument("--sync", default="standard")
+    p_zv_create.add_argument("--primarycache", default="all")
+    p_zv_create.add_argument("--secondarycache", default="all")
+    p_zv_create.add_argument("--logbias", default="latency")
+    p_zv_create.add_argument("--filesystem", default="none")
+    p_zv_create.add_argument("--fs-label", default="")
+    p_zv_create.add_argument("--ntfs-cluster-size", default="")
+    p_zv_create.add_argument("--init-game-dirs", action="store_true")
+    p_zv_create.add_argument("--dry-run", action="store_true")
+
+    p_zds_create = subparsers.add_parser("storage-zfs-dataset-create", help="Create a native ZFS filesystem dataset")
+    p_zds_create.add_argument("--dataset", required=True)
+    p_zds_create.add_argument("--mountpoint", default="")
+    p_zds_create.add_argument("--compression", default="lz4")
+    p_zds_create.add_argument("--atime", default="off")
+    p_zds_create.add_argument("--sync", default="standard")
+    p_zds_create.add_argument("--recordsize", default="128k")
+    p_zds_create.add_argument("--casesensitivity", default="sensitive")
+    p_zds_create.add_argument("--primarycache", default="all")
+    p_zds_create.add_argument("--secondarycache", default="all")
+    p_zds_create.add_argument("--logbias", default="latency")
+    p_zds_create.add_argument("--quota", default="")
+    p_zds_create.add_argument("--set-steam-staging", action="store_true")
+    p_zds_create.add_argument("--dry-run", action="store_true")
+
+    p_zprops = subparsers.add_parser("storage-zfs-set-props", help="Live-update ZFS dataset/ZVOL properties")
+    p_zprops.add_argument("--dataset", required=True)
+    p_zprops.add_argument("--props-json", required=True)
+    p_zprops.add_argument("--dry-run", action="store_true")
+
+    p_zds_del = subparsers.add_parser("storage-zfs-dataset-destroy", help="Destroy a ZFS dataset or ZVOL")
+    p_zds_del.add_argument("--dataset", required=True)
+    p_zds_del.add_argument("--recursive", action="store_true")
+    p_zds_del.add_argument("--force-configured", action="store_true")
+    p_zds_del.add_argument("--unexport-iscsi", action="store_true")
+    p_zds_del.add_argument("--disconnect-clients", action="store_true")
+    p_zds_del.add_argument("--dry-run", action="store_true")
+
+    p_zsnap_add = subparsers.add_parser("storage-zfs-snapshot-create", help="Create a ZFS snapshot")
+    p_zsnap_add.add_argument("--dataset", required=True)
+    p_zsnap_add.add_argument("--snapshot", required=True)
+    p_zsnap_add.add_argument("--dry-run", action="store_true")
+
+    p_zsnap_rb = subparsers.add_parser("storage-zfs-snapshot-rollback", help="Roll back a ZFS dataset/ZVOL to a snapshot")
+    p_zsnap_rb.add_argument("--dataset", required=True)
+    p_zsnap_rb.add_argument("--snapshot", required=True)
+    p_zsnap_rb.add_argument("--destroy-later-snaps", action="store_true")
+    p_zsnap_rb.add_argument("--dry-run", action="store_true")
+
+    p_zsnap_del = subparsers.add_parser("storage-zfs-snapshot-destroy", help="Destroy a ZFS snapshot")
+    p_zsnap_del.add_argument("--full-name", required=True)
+    p_zsnap_del.add_argument("--defer", action="store_true")
+    p_zsnap_del.add_argument("--dry-run", action="store_true")
+
+    p_zsnap_gc = subparsers.add_parser("storage-zfs-snapshot-gc", help="Garbage-collect unreferenced automated ZFS snapshots")
+    p_zsnap_gc.add_argument("--dataset", default="")
+    p_zsnap_gc.add_argument("--keep-recent", type=int, default=None)
+    p_zsnap_gc.add_argument("--dry-run", action="store_true")
+
+    p_zclone = subparsers.add_parser("storage-zfs-clone-create", help="Create a ZFS ZVOL clone and optionally serve via LIO iSCSI")
+    p_zclone.add_argument("--master-dataset", required=True)
+    p_zclone.add_argument("--clone-dataset", required=True)
+    p_zclone.add_argument("--snapshot", default="")
+    p_zclone.add_argument("--volmode", default="dev")
+    p_zclone.add_argument("--sync", default="disabled")
+    p_zclone.add_argument("--compression", default="")
+    p_zclone.add_argument("--primarycache", default="")
+    p_zclone.add_argument("--secondarycache", default="")
+    p_zclone.add_argument("--serve-iscsi", action="store_true")
+    p_zclone.add_argument("--iqn", default="")
+    p_zclone.add_argument("--backstore", default="")
+    p_zclone.add_argument("--portal-ip", default="0.0.0.0")
+    p_zclone.add_argument("--portal-port", type=int, default=3260)
+    p_zclone.add_argument("--acl-mode", default="demo", choices=("demo", "static"))
+    p_zclone.add_argument("--initiators", default="")
+    p_zclone.add_argument("--register-clone", action="store_true")
+    p_zclone.add_argument("--dry-run", action="store_true")
+
+    p_ztune = subparsers.add_parser("storage-zfs-tuning", help="Tune live & persistent ZFS ARC/L2ARC parameters and dynamic VM ARC shrink")
+    p_ztune.add_argument("--action", default="apply", choices=("apply", "shrink-now", "restore-now"))
+    p_ztune.add_argument("--params-json", default="")
+    p_ztune.add_argument("--persist-modprobe", action="store_true")
+    p_ztune.add_argument("--daytime-mb", type=int, default=None)
+    p_ztune.add_argument("--vm-mb", type=int, default=None)
+    p_ztune.add_argument("--dry-run", action="store_true")
+
+    p_zstack = subparsers.add_parser("storage-zfs-setup-stack", help="Guided one-shot OpenZFS Gaming NAS stack wizard")
+    p_zstack.add_argument("--plan-json", required=True)
+    p_zstack.add_argument("--dry-run", action="store_true")
 
     # AI Mode & Decision Log endpoints
     p_ai_status = subparsers.add_parser("ai-status", help="Read AI Mode config, grounding status, and decisions")
@@ -8947,6 +9938,34 @@ def dispatch(args: argparse.Namespace, paths: ApiPaths) -> dict[str, Any]:
         return cmd_storage_health(paths, args)
     if cmd == "storage-disk-activity":
         return cmd_storage_disk_activity(paths, args)
+    if cmd == "storage-zfs-pool-create":
+        return cmd_storage_zfs_pool_create(paths, args)
+    if cmd == "storage-zfs-pool-manage":
+        return cmd_storage_zfs_pool_manage(paths, args)
+    if cmd == "storage-zfs-pool-destroy":
+        return cmd_storage_zfs_pool_destroy(paths, args)
+    if cmd == "storage-zfs-zvol-create":
+        return cmd_storage_zfs_zvol_create(paths, args)
+    if cmd == "storage-zfs-dataset-create":
+        return cmd_storage_zfs_dataset_create(paths, args)
+    if cmd == "storage-zfs-set-props":
+        return cmd_storage_zfs_set_props(paths, args)
+    if cmd == "storage-zfs-dataset-destroy":
+        return cmd_storage_zfs_dataset_destroy(paths, args)
+    if cmd == "storage-zfs-snapshot-create":
+        return cmd_storage_zfs_snapshot_create(paths, args)
+    if cmd == "storage-zfs-snapshot-rollback":
+        return cmd_storage_zfs_snapshot_rollback(paths, args)
+    if cmd == "storage-zfs-snapshot-destroy":
+        return cmd_storage_zfs_snapshot_destroy(paths, args)
+    if cmd == "storage-zfs-snapshot-gc":
+        return cmd_storage_zfs_snapshot_gc(paths, args)
+    if cmd == "storage-zfs-clone-create":
+        return cmd_storage_zfs_clone_create(paths, args)
+    if cmd == "storage-zfs-tuning":
+        return cmd_storage_zfs_tuning(paths, args)
+    if cmd == "storage-zfs-setup-stack":
+        return cmd_storage_zfs_setup_stack(paths, args)
     if cmd == "ai-status":
         return cmd_ai_status(paths, args)
     if cmd == "ai-set-config":

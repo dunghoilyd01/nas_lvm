@@ -1180,6 +1180,7 @@ def recover_swapped_links_if_needed(
     )
     import update_all_games as uag
 
+    backend = getattr(cfg, "storage_backend", None) or nc.resolve_default_storage_backend()
     mount_cfg = type(
         "RecoverMountCfg",
         (),
@@ -1192,7 +1193,10 @@ def recover_swapped_links_if_needed(
             "run_fstrim": False,
             "dry_run": False,
             "swap_win_links": False,
-            "master_dev_path": property(lambda _self: f"/dev/{cfg.vg}/{cfg.master_lv}"),
+            "storage_backend": backend,
+            "master_dev_path": property(
+                lambda _self: nc.volume_dev_path(cfg.vg, cfg.master_lv, backend=backend)
+            ),
         },
     )()
     with uag.MasterVolumeMount(mount_cfg, logger, read_only=False) as mnt:

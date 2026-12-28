@@ -267,6 +267,7 @@
             <div class="card-header">
               <h2>
                 Master
+                <span id="master-backend-pill" class="pill pill-neutral pill-ml" hidden>LVM</span>
                 <span class="info-tip" tabindex="0" role="note" data-tip="The single master game disk (lv_game_master) that all PC clones copy from.&#10;To prevent NTFS corruption, only ONE thing may write to it at a time: either Linux updates, the Windows VM, iSCSI export, or host maintenance mount.&#10;When QUIESCENT, it is safe to update or snapshot.">?</span>
               </h2>
               <span id="master-quiescent-badge" class="pill pill-neutral" data-tip="QUIESCENT means nothing is using the master drive right now, so snapshots and updates are safe. BUSY means a VM, mount, or iSCSI export currently holds it.">-</span>
@@ -274,8 +275,12 @@
             <div class="card-body">
               <dl class="kv-list">
                 <div class="kv-row">
-                  <dt data-tip="The LVM Volume Group and Logical Volume storing the master game library.">Volume</dt>
+                  <dt data-tip="The LVM Volume Group / LV or ZFS Pool / ZVOL storing the master game library.">Volume</dt>
                   <dd><code id="master-lv-name">-</code> <span id="master-lv-attr" class="muted"></span></dd>
+                </div>
+                <div id="master-zfs-props-row" class="kv-row" hidden>
+                  <dt data-tip="OpenZFS ZVOL compression, block size, sync mode, and live compression ratio.">ZFS Props</dt>
+                  <dd id="master-zfs-props" class="zfs-prop-pills">-</dd>
                 </div>
                 <div class="kv-row">
                   <dt data-tip="Status of the Windows VM used to update games that require a Windows launcher.">VM</dt>
@@ -315,6 +320,15 @@
                   >
                     Edit IQN
                   </button>
+                  <button
+                    id="btn-master-zfs-snaps"
+                    type="button"
+                    class="btn btn-sm btn-secondary"
+                    hidden
+                    data-tip="Open OpenZFS Snapshots & Instant Rollback for the master game ZVOL."
+                  >
+                    Snapshots...
+                  </button>
                 </div>
               </div>
               <div class="master-expose-row">
@@ -332,22 +346,22 @@
           <article class="card">
             <div class="card-header">
               <h2>
-                Thin Pool
-                <span class="info-tip" tabindex="0" role="note" data-tip="Shared LVM thin-provisioning pool that holds both the master drive and every PC's copy-on-write clone changes.&#10;If Data or Metadata gets close to 95%, updates and clone refreshes automatically pause to prevent running out of space.">?</span>
+                <span id="pool-card-title">Thin Pool</span>
+                <span class="info-tip" tabindex="0" role="note" data-tip="Shared LVM thin-provisioning pool (or OpenZFS pool) that holds both the master drive and every PC's copy-on-write clone changes.&#10;Updates and clone refreshes automatically pause before reaching the safety capacity limit.">?</span>
               </h2>
               <code id="pool-name" class="muted">-</code>
             </div>
             <div class="card-body">
-              <div class="meter-block" data-tip="Percentage of total storage space used in the thin pool by the master games and temporary PC clone changes.">
+              <div class="meter-block" data-tip="Percentage of total storage space used in the pool by the master games, snapshots, and temporary PC clone changes.">
                 <div class="meter-label">
-                  <span>Data</span>
+                  <span id="pool-data-label">Data</span>
                   <strong id="pool-data-text">-</strong>
                 </div>
                 <progress id="pool-data-progress" class="meter-progress meter-ok" max="100" value="0"></progress>
               </div>
-              <div class="meter-block" data-tip="Percentage of thin-pool metadata used to track snapshot blocks. Keep this well below 95% for healthy snapshots.">
+              <div class="meter-block" data-tip="LVM: Thin-pool metadata usage. OpenZFS: Live L1 ARC RAM read cache size vs target max (shared & deduplicated across all PCs).">
                 <div class="meter-label">
-                  <span>Metadata</span>
+                  <span id="pool-meta-label">Metadata</span>
                   <strong id="pool-meta-text">-</strong>
                 </div>
                 <progress id="pool-meta-progress" class="meter-progress meter-ok" max="100" value="0"></progress>
@@ -1959,8 +1973,46 @@
             <div id="storage-path-warnings" class="alert alert-warning" hidden></div>
             <div class="storage-grid-form">
               <div class="form-row">
+                <label for="storage-cfg-backend" class="form-label">
+                  Storage Backend
+                  <span class="info-tip" tabindex="0" role="note" data-tip="NAS_STORAGE_BACKEND&#10;&#10;Choose whether game volumes and PC clones use LVM Thin Provisioning (lvm) or OpenZFS ZVOLs (zfs).">?</span>
+                </label>
+                <select id="storage-cfg-backend" class="form-control">
+                  <option value="lvm">LVM Thin Pool (lvm)</option>
+                  <option value="zfs">OpenZFS ZVOLs (zfs)</option>
+                </select>
+              </div>
+              <div class="form-row">
+                <label for="storage-cfg-zfs-pool" class="form-label">
+                  ZFS Pool
+                  <span class="info-tip" tabindex="0" role="note" data-tip="NAS_ZFS_POOL&#10;&#10;OpenZFS pool name holding your master ZVOL and PC clones when Storage Backend is set to zfs (for example: tank or zpool_games).">?</span>
+                </label>
+                <input id="storage-cfg-zfs-pool" type="text" class="form-control" list="storage-zpools-datalist" placeholder="zpool_games">
+              </div>
+              <div class="form-row">
+                <label for="storage-cfg-zfs-parent" class="form-label">
+                  ZFS Parent Dataset
+                  <span class="info-tip" tabindex="0" role="note" data-tip="NAS_ZFS_PARENT_DATASET&#10;&#10;Optional parent dataset inside the ZFS pool (leave blank for pool root, e.g. zpool_games/lv_game_master, or set 'games' for zpool_games/games/lv_game_master).">?</span>
+                </label>
+                <input id="storage-cfg-zfs-parent" type="text" class="form-control" placeholder="(optional, e.g. games)">
+              </div>
+              <div class="form-row">
+                <label for="storage-cfg-zfs-max-pct" class="form-label">
+                  ZFS Pool Limit %
+                  <span class="info-tip" tabindex="0" role="note" data-tip="NAS_ZFS_MAX_POOL_PCT&#10;&#10;Abort updates/refreshes if ZFS pool capacity reaches this percentage (default: 85% to prevent Copy-on-Write fragmentation slowdown).">?</span>
+                </label>
+                <input id="storage-cfg-zfs-max-pct" type="number" min="50" max="98" step="1" class="form-control" placeholder="85">
+              </div>
+              <div class="form-row">
+                <label for="storage-cfg-zfs-snap-keep" class="form-label">
+                  ZFS Snapshots Kept
+                  <span class="info-tip" tabindex="0" role="note" data-tip="NAS_ZFS_SNAP_KEEP&#10;&#10;Number of recent automated @gen_N / @pre-update rollback snapshots retained during automatic snapshot garbage collection (default: 3).">?</span>
+                </label>
+                <input id="storage-cfg-zfs-snap-keep" type="number" min="1" max="100" step="1" class="form-control" placeholder="3">
+              </div>
+              <div class="form-row">
                 <label for="storage-cfg-vg" class="form-label">
-                  Volume Group
+                  Volume Group (LVM)
                   <span class="info-tip" tabindex="0" role="note" data-tip="NAS_VG&#10;&#10;The LVM Volume Group holding your thin pool, master game volume, and PC clones (for example: vg_raid0).">?</span>
                 </label>
                 <input id="storage-cfg-vg" type="text" class="form-control" list="storage-vgs-datalist" placeholder="vg_raid0">
@@ -2027,6 +2079,7 @@
             <datalist id="storage-vgs-datalist"></datalist>
             <datalist id="storage-thinpools-datalist"></datalist>
             <datalist id="storage-lvs-datalist"></datalist>
+            <datalist id="storage-zpools-datalist"></datalist>
             <p id="storage-paths-msg" class="validation-msg"></p>
             <div class="btn-row">
               <button id="btn-storage-paths-save" type="button" class="btn btn-primary" data-tip="Save Paths to .env&#10;&#10;Writes these volume names, mount directories, and VM name into the project's .env file.">
@@ -2312,6 +2365,223 @@
                 </tbody>
               </table>
             </div>
+          </div>
+        </article>
+
+        <!-- Card 3.5: OpenZFS Storage (Pools, ZVOLs, Datasets & Snapshots) -->
+        <article id="storage-zfs-card" class="card card-full">
+          <div class="card-header">
+            <div>
+              <h2>
+                OpenZFS Storage
+                <span id="storage-zfs-backend-badge" class="pill pill-neutral pill-ml">Inactive</span>
+                <span class="info-tip" tabindex="0" role="note" data-tip="OpenZFS Pools, ZVOLs (block devices for NTFS Master & iSCSI Clones), Datasets (dynamic Steam Staging), Snapshots & Atomic Rollbacks.&#10;Recommended for Gaming NAS: volblocksize=64k, compression=lz4, volmode=full on Master, volmode=dev + sync=disabled on ephemeral PC Clones.">?</span>
+              </h2>
+            </div>
+            <div class="btn-row">
+              <button id="btn-zfs-open-wizard" type="button" class="btn btn-primary" data-tip="Guided end-to-end OpenZFS Gaming NAS setup: create/use ZFS pool, master ZVOL (64K + lz4), NTFS 64K format + game dirs, @gen_0 snapshot, Steam staging dataset, optional clones, and .env config.">
+                Quick ZFS Setup...
+              </button>
+              <button id="btn-zfs-open-pool" type="button" class="btn btn-secondary" data-tip="Create a new ZFS pool (Stripe, Mirror/Striped Mirrors, RAIDZ1/2/3, or Custom Mixed Vdevs) from unused disks, partitions, or mdadm arrays, with optional L2ARC/SLOG/Special/Spare.">
+                + ZFS Pool...
+              </button>
+              <button id="btn-zfs-open-vol" type="button" class="btn btn-secondary" data-tip="Create a ZFS ZVOL (thin/thick block device with optional immediate NTFS/ext4 format) or a native ZFS filesystem dataset (e.g. Steam download staging).">
+                + ZVOL / Dataset...
+              </button>
+              <button id="btn-zfs-open-snaps" type="button" class="btn btn-secondary" data-tip="Browse ZFS snapshots, create manual rollback points, perform instant atomic rollbacks, or run automated snapshot garbage collection.">
+                Snapshots...
+              </button>
+            </div>
+          </div>
+          <div class="card-body">
+            <div id="storage-zfs-missing-notice" class="alert alert-warning" hidden>
+              OpenZFS tools (<code>zpool</code> / <code>zfs</code>) are not installed on this host. Install with: <code>sudo apt install -y zfsutils-linux</code>
+            </div>
+
+            <div class="zfs-subsection-title">ZFS Pools</div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Pool</th>
+                    <th>Topology &amp; Vdevs</th>
+                    <th>Capacity / Frag</th>
+                    <th>Health &amp; Tuning</th>
+                    <th class="col-actions">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="storage-zfs-pools-tbody">
+                  <tr>
+                    <td colspan="5" class="empty-cell">No OpenZFS pools found.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div class="zfs-subsection-title">ZFS ZVOLs &amp; Datasets</div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Name</th>
+                    <th>Type / Role</th>
+                    <th>Size / Used / Written</th>
+                    <th>Compression &amp; Cache Props</th>
+                    <th class="col-actions">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="storage-zfs-vols-tbody">
+                  <tr>
+                    <td colspan="5" class="empty-cell">No ZFS ZVOLs or datasets found.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </article>
+
+        <!-- Card 3.6: OpenZFS Cache Tuning (L1 ARC, L2ARC & Dynamic VM Shrink) -->
+        <article id="storage-zfs-cache-card" class="card card-full">
+          <div class="card-header">
+            <div>
+              <h2>
+                OpenZFS Cache (ARC / L2ARC &amp; Compression)
+                <span id="zfs-arc-dynamic-badge" class="pill pill-neutral pill-ml">Steady</span>
+                <span class="info-tip" tabindex="0" role="note" data-tip="ZFS ZVOLs over LIO iSCSI automatically serve reads through shared, deduplicated L1 ARC (RAM) and optional persistent L2ARC (SSD).&#10;Tune ARC caps, enable sequential L2ARC caching (l2arc_noprefetch=0) for game .pak files, and configure automatic pre-VM ARC shrinking on 8 GB hosts.">?</span>
+              </h2>
+            </div>
+            <div class="btn-row">
+              <button id="btn-zfs-tune-shrink-now" type="button" class="btn btn-sm btn-secondary" data-tip="Test shrinking zfs_arc_max immediately to the configured VM shrink target (useful before manually booting a RAM-heavy VM or LLM).">
+                Shrink ARC Now
+              </button>
+              <button id="btn-zfs-tune-restore-now" type="button" class="btn btn-sm btn-secondary" data-tip="Restore zfs_arc_max back to your daytime RAM cache target immediately.">
+                Restore Daytime ARC
+              </button>
+            </div>
+          </div>
+          <div class="card-body">
+            <div id="zfs-arc-stats-grid" class="zfs-arc-stats-grid">
+              <div class="zfs-stat-tile">
+                <div class="zfs-stat-tile-label"><span>L1 ARC (RAM)</span><span id="zfs-stat-ram-total" class="muted">-</span></div>
+                <div id="zfs-stat-arc-size" class="zfs-stat-tile-value">-</div>
+                <div id="zfs-stat-arc-sub" class="zfs-stat-tile-sub">Target / Max</div>
+              </div>
+              <div class="zfs-stat-tile">
+                <div class="zfs-stat-tile-label"><span>ARC Hit Rate &amp; Compression</span></div>
+                <div id="zfs-stat-arc-hit" class="zfs-stat-tile-value">-</div>
+                <div id="zfs-stat-arc-comp" class="zfs-stat-tile-sub">Compressed ARC</div>
+              </div>
+              <div class="zfs-stat-tile">
+                <div class="zfs-stat-tile-label"><span>L2ARC (SSD Read Cache)</span></div>
+                <div id="zfs-stat-l2-size" class="zfs-stat-tile-value">-</div>
+                <div id="zfs-stat-l2-sub" class="zfs-stat-tile-sub">Hit rate / RAM headers</div>
+              </div>
+              <div class="zfs-stat-tile">
+                <div class="zfs-stat-tile-label"><span>Dynamic VM ARC</span></div>
+                <div id="zfs-stat-dyn-val" class="zfs-stat-tile-value">-</div>
+                <div id="zfs-stat-dyn-sub" class="zfs-stat-tile-sub">Daytime / Pre-VM shrink</div>
+              </div>
+            </div>
+
+            <div class="zfs-preset-row">
+              <span class="form-label">Gaming NAS Presets:</span>
+              <div id="zfs-tuning-presets" class="btn-row"></div>
+            </div>
+
+            <div class="storage-grid-form">
+              <div class="form-row">
+                <label for="zfs-tune-arc-max-mb" class="form-label">
+                  L1 ARC Max (MiB)
+                  <span class="info-tip" tabindex="0" role="note" data-tip="zfs_arc_max&#10;&#10;Maximum RAM ZFS may use for L1 ARC (0 = OpenZFS default 50% RAM).&#10;Recommended: 5120–5632 MiB on 8 GB RAM, 11264 MiB on 16 GB RAM, 24576 MiB on 32 GB RAM.">?</span>
+                </label>
+                <input id="zfs-tune-arc-max-mb" type="number" min="0" step="256" class="form-control" placeholder="0 (auto)">
+              </div>
+              <div class="form-row">
+                <label for="zfs-tune-arc-min-mb" class="form-label">
+                  L1 ARC Min (MiB)
+                  <span class="info-tip" tabindex="0" role="note" data-tip="zfs_arc_min&#10;&#10;Minimum RAM reserved for ZFS ARC (0 = auto; 512–1024 MiB recommended).">?</span>
+                </label>
+                <input id="zfs-tune-arc-min-mb" type="number" min="0" step="128" class="form-control" placeholder="512">
+              </div>
+              <div class="form-row">
+                <label for="zfs-tune-compressed-arc" class="form-label">
+                  Compressed ARC
+                  <span class="info-tip" tabindex="0" role="note" data-tip="zfs_compressed_arc_enabled&#10;&#10;Keep blocks compressed (lz4/zstd) inside L1 ARC RAM and L2ARC SSD, giving ~15–25% more effective cache capacity at multi-GB/s LZ4 speed.">?</span>
+                </label>
+                <select id="zfs-tune-compressed-arc" class="form-control">
+                  <option value="1">Enabled (1 — Recommended)</option>
+                  <option value="0">Disabled (0)</option>
+                </select>
+              </div>
+              <div class="form-row">
+                <label for="zfs-tune-l2-noprefetch" class="form-label">
+                  L2ARC Sequential Game Reads
+                  <span class="info-tip" tabindex="0" role="note" data-tip="l2arc_noprefetch&#10;&#10;0 (Recommended): Cache sequential/prefetched reads so large game .pak assets populate your L2ARC SSD.&#10;1 (OpenZFS default): Skips sequential reads, leaving L2ARC mostly empty while gaming.">?</span>
+                </label>
+                <select id="zfs-tune-l2-noprefetch" class="form-control">
+                  <option value="0">Cache Sequential (0 — Recommended)</option>
+                  <option value="1">Skip Sequential (1 — ZFS Default)</option>
+                </select>
+              </div>
+              <div class="form-row">
+                <label for="zfs-tune-l2-write-max" class="form-label">
+                  L2ARC Write Max (MiB/s)
+                  <span class="info-tip" tabindex="0" role="note" data-tip="l2arc_write_max&#10;&#10;Steady rate at which evicted ARC blocks feed into L2ARC SSD. OpenZFS defaults to 8 MiB/s (very slow); 64 MiB/s recommended for 120 GB+ game cache SSDs.">?</span>
+                </label>
+                <input id="zfs-tune-l2-write-max" type="number" min="1" max="2048" step="8" class="form-control" placeholder="64">
+              </div>
+              <div class="form-row">
+                <label for="zfs-tune-l2-write-boost" class="form-label">
+                  L2ARC Warmup Boost (MiB/s)
+                  <span class="info-tip" tabindex="0" role="note" data-tip="l2arc_write_boost&#10;&#10;Extra L2ARC write speed right after boot while warming up an empty SSD cache (128 MiB/s recommended).">?</span>
+                </label>
+                <input id="zfs-tune-l2-write-boost" type="number" min="1" max="2048" step="8" class="form-control" placeholder="128">
+              </div>
+              <div class="form-row">
+                <label for="zfs-tune-l2-rebuild" class="form-label">
+                  Persistent L2ARC Across Reboots
+                  <span class="info-tip" tabindex="0" role="note" data-tip="l2arc_rebuild_enabled&#10;&#10;1 (Recommended): Restores L2ARC SSD cache index automatically on reboot so cached games stay warm.">?</span>
+                </label>
+                <select id="zfs-tune-l2-rebuild" class="form-control">
+                  <option value="1">Persistent (1 — Recommended)</option>
+                  <option value="0">Clear on Reboot (0)</option>
+                </select>
+              </div>
+              <div class="form-row">
+                <label for="zfs-tune-txg-timeout" class="form-label">
+                  TXG Flush Timeout (sec)
+                  <span class="info-tip" tabindex="0" role="note" data-tip="zfs_txg_timeout&#10;&#10;Seconds between ZFS transaction group write flushes to disk (default: 5s). Coalesces bursty client clone writes into clean sequential stripes.">?</span>
+                </label>
+                <input id="zfs-tune-txg-timeout" type="number" min="1" max="60" step="1" class="form-control" placeholder="5">
+              </div>
+              <div class="form-row">
+                <label for="zfs-tune-daytime-mb" class="form-label">
+                  Daytime ARC Restore (MiB)
+                  <span class="info-tip" tabindex="0" role="note" data-tip="NAS_ZFS_ARC_DAYTIME_MB (.env)&#10;&#10;ARC size restored automatically after the Windows VM (tiny10) stops (e.g. 5632 MiB on 8 GB RAM). Set 0 to leave unmanaged.">?</span>
+                </label>
+                <input id="zfs-tune-daytime-mb" type="number" min="0" step="256" class="form-control" placeholder="0 (disabled)">
+              </div>
+              <div class="form-row">
+                <label for="zfs-tune-vm-mb" class="form-label">
+                  Pre-VM ARC Shrink Target (MiB)
+                  <span class="info-tip" tabindex="0" role="note" data-tip="NAS_ZFS_ARC_VM_MB (.env)&#10;&#10;Automatically shrink zfs_arc_max to this size right before starting tiny10 (e.g. 1280 MiB on 8 GB RAM), freeing ~4 GB for QEMU while keeping 120 GB L2ARC headers alive in RAM! Set 0 to disable.">?</span>
+                </label>
+                <input id="zfs-tune-vm-mb" type="number" min="0" step="128" class="form-control" placeholder="0 (disabled)">
+              </div>
+            </div>
+            <div id="zfs-tune-l2-warn" class="alert alert-warning" hidden>
+              Warning: Pre-VM ARC Shrink Target is below 1024 MiB while L2ARC is attached. Keep &ge; 1024–1280 MiB so L2ARC index headers remain in RAM!
+            </div>
+            <label class="check-label" data-tip="Write options to /etc/modprobe.d/zfs-nas-updater.conf so ARC/L2ARC settings persist across NAS reboots.">
+              <input id="zfs-tune-persist" type="checkbox" checked>
+              <span>Persist across reboots (<code>/etc/modprobe.d/zfs-nas-updater.conf</code>)</span>
+            </label>
+            <div class="btn-row">
+              <button id="btn-zfs-tune-preview" type="button" class="btn btn-sm btn-secondary">Preview</button>
+              <button id="btn-zfs-tune-apply" type="button" class="btn btn-primary">Apply Live &amp; Save</button>
+            </div>
+            <pre id="zfs-tune-preview" class="cmd-preview-box" hidden></pre>
+            <p id="zfs-tune-msg" class="validation-msg"></p>
           </div>
         </article>
 
@@ -3161,10 +3431,43 @@
           </label>
           <input id="add-clone-lv" type="text" class="form-control" placeholder="lv_game_pc4">
         </div>
-        <label class="check-label" data-tip="Create a fresh thin snapshot from the master LV if this LV doesn't exist yet.">
+        <label class="check-label" data-tip="Create a fresh thin snapshot (LVM) or ZFS ZVOL clone from the master volume if it doesn't exist yet.">
           <input id="add-clone-create-lv" type="checkbox" checked>
-          <span>Create thin snapshot</span>
+          <span id="add-clone-create-label">Create thin snapshot</span>
         </label>
+        <div id="add-clone-zfs-opts" class="modal-fieldset" hidden>
+          <div class="cards-grid cards-grid-3">
+            <div class="form-row">
+              <label for="add-clone-zfs-snapshot" class="form-label">
+                Source Snapshot
+                <span class="info-tip" tabindex="0" role="note" data-tip="Leave blank to automatically clone from the latest quiescent @gen_N master snapshot.">?</span>
+              </label>
+              <input id="add-clone-zfs-snapshot" type="text" class="form-control" placeholder="(auto @gen_N)">
+            </div>
+            <div class="form-row">
+              <label for="add-clone-zfs-volmode" class="form-label">
+                volmode
+                <span class="info-tip" tabindex="0" role="note" data-tip="dev (recommended for iSCSI clones): prevents the Linux host from probing or auto-mounting client NTFS partitions while served over iSCSI.">?</span>
+              </label>
+              <select id="add-clone-zfs-volmode" class="form-control">
+                <option value="dev" selected>dev (Recommended)</option>
+                <option value="full">full</option>
+                <option value="default">default</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label for="add-clone-zfs-sync" class="form-label">
+                sync
+                <span class="info-tip" tabindex="0" role="note" data-tip="disabled (recommended for ephemeral PC clones): absorbs client iSCSI write bursts in RAM TXGs without ZIL HDD stalls. Clones reset on disconnect anyway.">?</span>
+              </label>
+              <select id="add-clone-zfs-sync" class="form-control">
+                <option value="disabled" selected>disabled (Fast Clones)</option>
+                <option value="standard">standard</option>
+                <option value="always">always</option>
+              </select>
+            </div>
+          </div>
+        </div>
         <label class="check-label" data-tip="Immediately expose this clone as an LIO iSCSI target so a gaming PC can connect to it.">
           <input id="add-clone-serve-iscsi" type="checkbox" checked>
           <span>Serve via iSCSI</span>
@@ -3320,6 +3623,19 @@
         <div id="storage-fmt-label-row" class="form-row">
           <label for="storage-fmt-label" class="form-label">Label</label>
           <input id="storage-fmt-label" type="text" class="form-control" placeholder="Games (optional)">
+        </div>
+        <div id="storage-fmt-cluster-row" class="form-row">
+          <label for="storage-fmt-cluster" class="form-label">
+            NTFS Cluster Size
+            <span class="info-tip" tabindex="0" role="note" data-tip="NTFS Allocation Unit Size (-c).&#10;64K (65536 bytes) matches ZFS volblocksize=64k cleanly to avoid sub-block read-modify-write penalties on RAIDZ.">?</span>
+          </label>
+          <select id="storage-fmt-cluster" class="form-control">
+            <option value="">Auto (Default 4K)</option>
+            <option value="4096">4K (4096 bytes)</option>
+            <option value="16384">16K (16384 bytes)</option>
+            <option value="32768">32K (32768 bytes)</option>
+            <option value="65536">64K (65536 bytes — Recommended for ZFS 64K ZVOL)</option>
+          </select>
         </div>
         <label id="storage-fmt-init-dirs-row" class="check-label" data-tip="Automatically create starter SteamLibrary/ and hoyo/ folders right after formatting NTFS.">
           <input id="storage-fmt-init-dirs" type="checkbox">
@@ -4246,9 +4562,27 @@
           <label for="storage-stg-source" class="form-label">Source</label>
           <select id="storage-stg-source" class="form-control">
             <option value="vg_lv">New ext4 LV in VG</option>
+            <option value="zfs_dataset">New ZFS Dataset (Dynamic Pool Space)</option>
             <option value="partition">Unused Partition / Disk</option>
             <option value="existing_mount">Existing Linux Directory</option>
           </select>
+        </div>
+        <div id="storage-stg-zfs-row" hidden>
+          <div class="cards-grid cards-grid-3">
+            <div class="form-row">
+              <label for="storage-stg-zfs-pool" class="form-label">ZFS Pool</label>
+              <select id="storage-stg-zfs-pool" class="form-control"></select>
+            </div>
+            <div class="form-row">
+              <label for="storage-stg-zfs-dataset" class="form-label">Dataset Name</label>
+              <input id="storage-stg-zfs-dataset" type="text" class="form-control" value="steam_staging" placeholder="steam_staging">
+            </div>
+            <div class="form-row">
+              <label for="storage-stg-zfs-quota" class="form-label">Quota (Optional)</label>
+              <input id="storage-stg-zfs-quota" type="text" class="form-control" placeholder="e.g. 200G or blank">
+            </div>
+          </div>
+          <p class="helper-text">Creates a native case-sensitive ZFS dataset with <code>compression=lz4</code>, <code>atime=off</code>, and <code>sync=disabled</code> that shares pool space dynamically.</p>
         </div>
         <div id="storage-stg-vg-row">
           <div class="cards-grid cards-grid-3">
@@ -4748,6 +5082,816 @@
     </div>
   </div>
 
+  <!-- OpenZFS Modals -->
+
+  <!-- 1. Guided Quick Setup OpenZFS Gaming NAS Wizard -->
+  <div id="storage-zfs-wizard-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="zfs-wiz-title" hidden>
+    <div class="modal-dialog modal-dialog-wide">
+      <div class="modal-header">
+        <h3 id="zfs-wiz-title">
+          Quick Setup OpenZFS Gaming NAS
+          <span class="info-tip" tabindex="0" role="note" data-tip="End-to-end OpenZFS setup: create (or select) a ZFS pool, create the master ZVOL with optimal 64K volblocksize & lz4 compression, format NTFS (64K clusters) with SteamLibrary/ & hoyo/, take @gen_0 snapshot, optionally create ZFS Steam staging + initial PC clones, and update .env.">?</span>
+        </h3>
+      </div>
+      <div class="modal-body">
+        <div class="cards-grid cards-grid-2">
+          <div class="form-row">
+            <label for="zfs-wiz-pool-mode" class="form-label">Pool Source</label>
+            <select id="zfs-wiz-pool-mode" class="form-control">
+              <option value="new">Create New ZFS Pool</option>
+              <option value="existing">Use Existing ZFS Pool</option>
+            </select>
+          </div>
+          <div id="zfs-wiz-pool-new-row" class="form-row">
+            <label for="zfs-wiz-pool-name" class="form-label">New Pool Name</label>
+            <input id="zfs-wiz-pool-name" type="text" class="form-control" value="zpool_games" placeholder="zpool_games">
+          </div>
+          <div id="zfs-wiz-pool-existing-row" class="form-row" hidden>
+            <label for="zfs-wiz-pool-existing" class="form-label">Existing ZFS Pool</label>
+            <select id="zfs-wiz-pool-existing" class="form-control"></select>
+          </div>
+        </div>
+
+        <div id="zfs-wiz-new-pool-fields" class="modal-fieldset">
+          <div class="cards-grid cards-grid-3">
+            <div class="form-row">
+              <label for="zfs-wiz-raid" class="form-label">RAID Topology</label>
+              <select id="zfs-wiz-raid" class="form-control">
+                <option value="raidz1" selected>RAIDZ1 (RAID 5 — 3+ disks)</option>
+                <option value="mirror">Mirror / Striped Mirrors (RAID 1/10 — best IOPS)</option>
+                <option value="stripe">Stripe (RAID 0 — max speed/space)</option>
+                <option value="raidz2">RAIDZ2 (RAID 6 — 4+ disks)</option>
+                <option value="raidz3">RAIDZ3 (5+ disks)</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label for="zfs-wiz-ashift" class="form-label">ashift (Sector Size)</label>
+              <select id="zfs-wiz-ashift" class="form-control">
+                <option value="12" selected>12 (4K sectors — Recommended)</option>
+                <option value="13">13 (8K NVMe)</option>
+                <option value="9">9 (512B legacy)</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label for="zfs-wiz-autotrim" class="form-label">autotrim</label>
+              <select id="zfs-wiz-autotrim" class="form-control">
+                <option value="on" selected>on (Recommended)</option>
+                <option value="off">off</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-row">
+            <span class="form-label">Data Vdev Devices (Unused Disks, Partitions, or mdadm Arrays)</span>
+            <div id="zfs-wiz-devices-list" class="pv-checklist"></div>
+            <div id="zfs-wiz-capacity" class="helper-text"></div>
+          </div>
+          <div class="cards-grid cards-grid-2">
+            <div class="form-row">
+              <label for="zfs-wiz-l2arc" class="form-label">Optional L2ARC SSD Cache</label>
+              <select id="zfs-wiz-l2arc" class="form-control"></select>
+            </div>
+            <div class="form-row">
+              <label for="zfs-wiz-spare" class="form-label">Optional Hot Spare</label>
+              <select id="zfs-wiz-spare" class="form-control"></select>
+            </div>
+          </div>
+          <div class="btn-row">
+            <label class="check-label"><input id="zfs-wiz-wipe" type="checkbox" checked><span>Wipe existing signatures</span></label>
+            <label class="check-label"><input id="zfs-wiz-force" type="checkbox"><span>Force (-f for mismatched disk sizes)</span></label>
+          </div>
+        </div>
+
+        <div class="modal-fieldset">
+          <div class="cards-grid cards-grid-3">
+            <div class="form-row">
+              <label for="zfs-wiz-parent" class="form-label">Parent Dataset (Optional)</label>
+              <input id="zfs-wiz-parent" type="text" class="form-control" placeholder="(pool root)">
+            </div>
+            <div class="form-row">
+              <label for="zfs-wiz-master-name" class="form-label">Master ZVOL Name</label>
+              <input id="zfs-wiz-master-name" type="text" class="form-control" value="lv_game_master">
+            </div>
+            <div class="form-row">
+              <label for="zfs-wiz-master-size" class="form-label">Virtual Size (Sparse)</label>
+              <input id="zfs-wiz-master-size" type="text" class="form-control" value="2T" placeholder="2T">
+            </div>
+          </div>
+          <div class="cards-grid cards-grid-4">
+            <div class="form-row">
+              <label for="zfs-wiz-vbs" class="form-label">volblocksize</label>
+              <select id="zfs-wiz-vbs" class="form-control">
+                <option value="64k" selected>64k (Recommended)</option>
+                <option value="128k">128k</option>
+                <option value="32k">32k</option>
+                <option value="16k">16k</option>
+                <option value="8k">8k</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label for="zfs-wiz-comp" class="form-label">Compression</label>
+              <select id="zfs-wiz-comp" class="form-control">
+                <option value="lz4" selected>lz4 (Best for Gaming)</option>
+                <option value="zstd-fast-1">zstd-fast-1</option>
+                <option value="zstd-1">zstd-1</option>
+                <option value="zstd-3">zstd-3</option>
+                <option value="zle">zle</option>
+                <option value="off">off</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label for="zfs-wiz-sync" class="form-label">Master sync</label>
+              <select id="zfs-wiz-sync" class="form-control">
+                <option value="standard" selected>standard (Safe)</option>
+                <option value="disabled">disabled</option>
+                <option value="always">always</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label for="zfs-wiz-fs" class="form-label">Master Format</label>
+              <select id="zfs-wiz-fs" class="form-control">
+                <option value="gpt-ntfs" selected>GPT + NTFS (64K)</option>
+                <option value="mbr-ntfs">MBR + NTFS (64K)</option>
+                <option value="raw-ntfs">Raw NTFS (64K)</option>
+                <option value="none">Unformatted</option>
+              </select>
+            </div>
+          </div>
+          <div class="cards-grid cards-grid-2">
+            <div class="form-row">
+              <label for="zfs-wiz-fs-label" class="form-label">NTFS Label</label>
+              <input id="zfs-wiz-fs-label" type="text" class="form-control" value="Games">
+            </div>
+            <div class="form-row">
+              <label for="zfs-wiz-clones" class="form-label">Initial PC Clones (Optional CSV)</label>
+              <input id="zfs-wiz-clones" type="text" class="form-control" value="lv_game_pc1,lv_game_pc2,lv_game_pc3" placeholder="lv_game_pc1,lv_game_pc2">
+            </div>
+          </div>
+          <div class="btn-row">
+            <label class="check-label"><input id="zfs-wiz-init-dirs" type="checkbox" checked><span>Create SteamLibrary/ &amp; hoyo/</span></label>
+            <label class="check-label"><input id="zfs-wiz-staging" type="checkbox" checked><span>Create ZFS Steam Staging dataset (/mnt/steam-staging)</span></label>
+            <label class="check-label"><input id="zfs-wiz-save-env" type="checkbox" checked><span>Switch .env to OpenZFS backend</span></label>
+          </div>
+        </div>
+
+        <div class="btn-row">
+          <button id="btn-zfs-wiz-preview" type="button" class="btn btn-sm btn-secondary">Preview</button>
+        </div>
+        <pre id="zfs-wiz-preview" class="cmd-preview-box" hidden></pre>
+        <p id="zfs-wiz-msg" class="validation-msg"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-zfs-wiz-cancel" type="button" class="btn btn-ghost">Cancel</button>
+        <button id="btn-zfs-wiz-ok" type="button" class="btn btn-primary">Provision ZFS Stack</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 2. Create ZFS Pool Modal -->
+  <div id="storage-zfs-pool-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="zfs-pool-title" hidden>
+    <div class="modal-dialog modal-dialog-wide">
+      <div class="modal-header">
+        <h3 id="zfs-pool-title">Create OpenZFS Pool</h3>
+      </div>
+      <div class="modal-body">
+        <div class="cards-grid cards-grid-3">
+          <div class="form-row">
+            <label for="zfs-pool-name" class="form-label">Pool Name</label>
+            <input id="zfs-pool-name" type="text" class="form-control" value="zpool_games" placeholder="zpool_games">
+          </div>
+          <div class="form-row">
+            <label for="zfs-pool-raid" class="form-label">Topology</label>
+            <select id="zfs-pool-raid" class="form-control">
+              <option value="raidz1" selected>RAIDZ1 (3+ disks)</option>
+              <option value="mirror">Mirror / Striped Mirrors (2, 4, 6+ disks)</option>
+              <option value="stripe">Stripe (RAID 0)</option>
+              <option value="raidz2">RAIDZ2 (4+ disks)</option>
+              <option value="raidz3">RAIDZ3 (5+ disks)</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="zfs-pool-comp" class="form-label">Default Compression</label>
+            <select id="zfs-pool-comp" class="form-control">
+              <option value="lz4" selected>lz4 (Recommended)</option>
+              <option value="zstd-fast-1">zstd-fast-1</option>
+              <option value="zstd-1">zstd-1</option>
+              <option value="zstd-3">zstd-3</option>
+              <option value="zle">zle</option>
+              <option value="off">off</option>
+            </select>
+          </div>
+        </div>
+        <div class="cards-grid cards-grid-3">
+          <div class="form-row">
+            <label for="zfs-pool-ashift" class="form-label">ashift</label>
+            <select id="zfs-pool-ashift" class="form-control">
+              <option value="12" selected>12 (4K)</option>
+              <option value="13">13 (8K)</option>
+              <option value="9">9 (512B)</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="zfs-pool-autotrim" class="form-label">autotrim</label>
+            <select id="zfs-pool-autotrim" class="form-control">
+              <option value="on" selected>on</option>
+              <option value="off">off</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="zfs-pool-atime" class="form-label">atime</label>
+            <select id="zfs-pool-atime" class="form-control">
+              <option value="off" selected>off (Recommended)</option>
+              <option value="on">on</option>
+            </select>
+          </div>
+        </div>
+        <div class="form-row">
+          <span class="form-label">Data Vdev Devices (Disks, Partitions, or mdadm Arrays like /dev/md0)</span>
+          <div id="zfs-pool-devices-list" class="pv-checklist"></div>
+          <div id="zfs-pool-capacity" class="helper-text"></div>
+        </div>
+        <div class="cards-grid cards-grid-3">
+          <div class="form-row">
+            <label for="zfs-pool-cache-dev" class="form-label">L2ARC Cache SSD (Optional)</label>
+            <select id="zfs-pool-cache-dev" class="form-control"></select>
+          </div>
+          <div class="form-row">
+            <label for="zfs-pool-log-dev" class="form-label">SLOG Log SSD (Optional)</label>
+            <select id="zfs-pool-log-dev" class="form-control"></select>
+          </div>
+          <div class="form-row">
+            <label for="zfs-pool-spare-dev" class="form-label">Hot Spare (Optional)</label>
+            <select id="zfs-pool-spare-dev" class="form-control"></select>
+          </div>
+        </div>
+        <div class="btn-row">
+          <label class="check-label"><input id="zfs-pool-wipe" type="checkbox" checked><span>Wipe existing signatures</span></label>
+          <label class="check-label"><input id="zfs-pool-force" type="checkbox"><span>Force (-f)</span></label>
+        </div>
+        <div class="btn-row">
+          <button id="btn-zfs-pool-preview" type="button" class="btn btn-sm btn-secondary">Preview</button>
+        </div>
+        <pre id="zfs-pool-preview" class="cmd-preview-box" hidden></pre>
+        <p id="zfs-pool-msg" class="validation-msg"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-zfs-pool-cancel" type="button" class="btn btn-ghost">Cancel</button>
+        <button id="btn-zfs-pool-ok" type="button" class="btn btn-primary">Create Pool</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 3. Manage ZFS Pool Modal (Scrub, TRIM, Add/Remove L2ARC/SLOG/Spare/Data, Replace, Properties) -->
+  <div id="storage-zfs-pool-manage-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="zfs-pm-title" hidden>
+    <div class="modal-dialog modal-dialog-wide">
+      <div class="modal-header">
+        <h3 id="zfs-pm-title">Manage ZFS Pool</h3>
+      </div>
+      <div class="modal-body">
+        <p id="zfs-pm-summary" class="helper-text"></p>
+        <div class="form-row">
+          <label for="zfs-pm-action" class="form-label">Operation</label>
+          <select id="zfs-pm-action" class="form-control">
+            <option value="scrub">Start Scrub (Verify Checksums &amp; Self-Heal)</option>
+            <option value="scrub_stop">Stop Running Scrub</option>
+            <option value="trim">Run Manual TRIM</option>
+            <option value="clear">Clear Transient Error Counters</option>
+            <option value="add_vdev">Attach Cache (L2ARC) / SLOG / Special / Spare / Data Vdev</option>
+            <option value="remove_vdev">Remove Cache (L2ARC) / SLOG / Spare / Vdev</option>
+            <option value="replace_device">Replace Member Device</option>
+            <option value="offline_device">Take Device Offline</option>
+            <option value="online_device">Bring Device Online (with optional expand)</option>
+            <option value="set_property">Set Pool Property (autotrim / autoexpand / failmode)</option>
+          </select>
+        </div>
+        <div id="zfs-pm-add-row" hidden>
+          <div class="cards-grid cards-grid-2">
+            <div class="form-row">
+              <label for="zfs-pm-vdev-role" class="form-label">Vdev Role</label>
+              <select id="zfs-pm-vdev-role" class="form-control">
+                <option value="cache">cache (L2ARC SSD Read Cache)</option>
+                <option value="log">log (SLOG Write Log)</option>
+                <option value="special">special (Mirrored Metadata SSD)</option>
+                <option value="spare">spare (Hot Spare)</option>
+                <option value="data">data (Expand Pool Capacity)</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label for="zfs-pm-vdev-raid" class="form-label">Vdev Layout</label>
+              <select id="zfs-pm-vdev-raid" class="form-control">
+                <option value="stripe">Single / Stripe</option>
+                <option value="mirror">Mirror (2+ disks)</option>
+                <option value="raidz1">RAIDZ1 (3+ disks)</option>
+                <option value="raidz2">RAIDZ2 (4+ disks)</option>
+              </select>
+            </div>
+          </div>
+          <div class="form-row">
+            <span class="form-label">Select Device(s) to Add</span>
+            <div id="zfs-pm-add-devices" class="pv-checklist"></div>
+          </div>
+          <div class="btn-row">
+            <label class="check-label"><input id="zfs-pm-wipe" type="checkbox" checked><span>Wipe existing signatures</span></label>
+            <label class="check-label"><input id="zfs-pm-force" type="checkbox"><span>Force (-f)</span></label>
+          </div>
+        </div>
+        <div id="zfs-pm-member-row" hidden>
+          <div class="form-row">
+            <label for="zfs-pm-old-dev" class="form-label">Pool Device</label>
+            <select id="zfs-pm-old-dev" class="form-control"></select>
+          </div>
+        </div>
+        <div id="zfs-pm-replace-row" hidden>
+          <div class="form-row">
+            <label for="zfs-pm-new-dev" class="form-label">Replacement Device</label>
+            <select id="zfs-pm-new-dev" class="form-control"></select>
+          </div>
+        </div>
+        <div id="zfs-pm-online-row" hidden>
+          <label class="check-label"><input id="zfs-pm-expand" type="checkbox" checked><span>Expand to use full new device capacity (-e)</span></label>
+        </div>
+        <div id="zfs-pm-prop-row" hidden>
+          <div class="cards-grid cards-grid-2">
+            <div class="form-row">
+              <label for="zfs-pm-prop-name" class="form-label">Property</label>
+              <select id="zfs-pm-prop-name" class="form-control">
+                <option value="autotrim">autotrim (on / off)</option>
+                <option value="autoexpand">autoexpand (on / off)</option>
+                <option value="failmode">failmode (wait / continue / panic)</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label for="zfs-pm-prop-val" class="form-label">Value</label>
+              <input id="zfs-pm-prop-val" type="text" class="form-control" value="on">
+            </div>
+          </div>
+        </div>
+        <div class="btn-row">
+          <button id="btn-zfs-pm-preview" type="button" class="btn btn-sm btn-secondary">Preview</button>
+        </div>
+        <pre id="zfs-pm-preview" class="cmd-preview-box" hidden></pre>
+        <p id="zfs-pm-msg" class="validation-msg"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-zfs-pm-cancel" type="button" class="btn btn-ghost">Cancel</button>
+        <button id="btn-zfs-pm-ok" type="button" class="btn btn-primary">Execute</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 4. Create ZFS ZVOL / Dataset Modal -->
+  <div id="storage-zfs-vol-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="zfs-vol-title" hidden>
+    <div class="modal-dialog modal-dialog-wide">
+      <div class="modal-header">
+        <h3 id="zfs-vol-title">Create ZFS Volume (ZVOL) or Dataset</h3>
+      </div>
+      <div class="modal-body">
+        <div class="cards-grid cards-grid-3">
+          <div class="form-row">
+            <label for="zfs-vol-kind" class="form-label">Type</label>
+            <select id="zfs-vol-kind" class="form-control">
+              <option value="zvol" selected>ZVOL (Block Device — Master / NTFS / iSCSI)</option>
+              <option value="dataset">Filesystem Dataset (Staging / Linux Data)</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="zfs-vol-pool" class="form-label">ZFS Pool / Parent</label>
+            <select id="zfs-vol-pool" class="form-control"></select>
+          </div>
+          <div class="form-row">
+            <label for="zfs-vol-name" class="form-label">Name</label>
+            <input id="zfs-vol-name" type="text" class="form-control" placeholder="lv_game_master">
+          </div>
+        </div>
+
+        <div id="zfs-vol-zvol-fields">
+          <div class="cards-grid cards-grid-3">
+            <div class="form-row">
+              <label for="zfs-vol-size" class="form-label">Size</label>
+              <input id="zfs-vol-size" type="text" class="form-control" value="2T" placeholder="2T">
+            </div>
+            <div class="form-row">
+              <label for="zfs-vol-vbs" class="form-label">volblocksize</label>
+              <select id="zfs-vol-vbs" class="form-control">
+                <option value="64k" selected>64k (Recommended)</option>
+                <option value="128k">128k</option>
+                <option value="32k">32k</option>
+                <option value="16k">16k</option>
+                <option value="8k">8k</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label for="zfs-vol-volmode" class="form-label">volmode</label>
+              <select id="zfs-vol-volmode" class="form-control">
+                <option value="full" selected>full (Master — exposes -part1 natively)</option>
+                <option value="dev">dev (iSCSI only — hides host partitions)</option>
+                <option value="default">default</option>
+              </select>
+            </div>
+          </div>
+          <label class="check-label"><input id="zfs-vol-sparse" type="checkbox" checked><span>Thin / Sparse Provisioned (-s, recommended)</span></label>
+          <div class="cards-grid cards-grid-3">
+            <div class="form-row">
+              <label for="zfs-vol-fs" class="form-label">Format Immediately</label>
+              <select id="zfs-vol-fs" class="form-control">
+                <option value="gpt-ntfs" selected>GPT + NTFS (Game Master)</option>
+                <option value="mbr-ntfs">MBR + NTFS</option>
+                <option value="raw-ntfs">Raw NTFS</option>
+                <option value="gpt-ext4">GPT + ext4</option>
+                <option value="raw-ext4">Raw ext4</option>
+                <option value="none">Unformatted</option>
+              </select>
+            </div>
+            <div id="zfs-vol-cluster-row" class="form-row">
+              <label for="zfs-vol-cluster" class="form-label">NTFS Cluster Size</label>
+              <select id="zfs-vol-cluster" class="form-control">
+                <option value="65536" selected>64K (Matches volblocksize=64k)</option>
+                <option value="">Auto (4K)</option>
+                <option value="32768">32K</option>
+                <option value="16384">16K</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label for="zfs-vol-label" class="form-label">Filesystem Label</label>
+              <input id="zfs-vol-label" type="text" class="form-control" value="Games">
+            </div>
+          </div>
+          <label id="zfs-vol-init-dirs-row" class="check-label"><input id="zfs-vol-init-dirs" type="checkbox" checked><span>Create SteamLibrary/ &amp; hoyo/ folders</span></label>
+        </div>
+
+        <div id="zfs-vol-ds-fields" hidden>
+          <div class="cards-grid cards-grid-3">
+            <div class="form-row">
+              <label for="zfs-ds-mp" class="form-label">Mountpoint</label>
+              <input id="zfs-ds-mp" type="text" class="form-control" placeholder="/mnt/steam-staging">
+            </div>
+            <div class="form-row">
+              <label for="zfs-ds-rec" class="form-label">recordsize</label>
+              <select id="zfs-ds-rec" class="form-control">
+                <option value="128k" selected>128k (Default)</option>
+                <option value="1m">1m (Large media/game blobs)</option>
+                <option value="64k">64k</option>
+                <option value="16k">16k</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label for="zfs-ds-quota" class="form-label">Quota (Optional)</label>
+              <input id="zfs-ds-quota" type="text" class="form-control" placeholder="e.g. 200G">
+            </div>
+          </div>
+          <div class="cards-grid cards-grid-2">
+            <div class="form-row">
+              <label for="zfs-ds-case" class="form-label">casesensitivity</label>
+              <select id="zfs-ds-case" class="form-control">
+                <option value="sensitive" selected>sensitive (Required for Steam staging)</option>
+                <option value="insensitive">insensitive</option>
+                <option value="mixed">mixed</option>
+              </select>
+            </div>
+            <div class="form-row">
+              <label for="zfs-ds-atime" class="form-label">atime</label>
+              <select id="zfs-ds-atime" class="form-control">
+                <option value="off" selected>off (Recommended)</option>
+                <option value="on">on</option>
+              </select>
+            </div>
+          </div>
+          <label class="check-label"><input id="zfs-ds-staging" type="checkbox"><span>Set as STEAM_DOWNLOAD_STAGING in .env</span></label>
+        </div>
+
+        <div class="cards-grid cards-grid-4">
+          <div class="form-row">
+            <label for="zfs-vol-comp" class="form-label">Compression</label>
+            <select id="zfs-vol-comp" class="form-control">
+              <option value="lz4" selected>lz4 (Recommended)</option>
+              <option value="zstd-fast-1">zstd-fast-1</option>
+              <option value="zstd-1">zstd-1</option>
+              <option value="zstd-3">zstd-3</option>
+              <option value="zle">zle</option>
+              <option value="gzip-1">gzip-1</option>
+              <option value="off">off</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="zfs-vol-sync" class="form-label">sync</label>
+            <select id="zfs-vol-sync" class="form-control">
+              <option value="standard" selected>standard</option>
+              <option value="disabled">disabled (Fast scratch/clones)</option>
+              <option value="always">always</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="zfs-vol-pcache" class="form-label">primarycache (ARC)</label>
+            <select id="zfs-vol-pcache" class="form-control">
+              <option value="all" selected>all (Data + Metadata)</option>
+              <option value="metadata">metadata only</option>
+              <option value="none">none</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="zfs-vol-scache" class="form-label">secondarycache (L2ARC)</label>
+            <select id="zfs-vol-scache" class="form-control">
+              <option value="all" selected>all (Data + Metadata)</option>
+              <option value="metadata">metadata only</option>
+              <option value="none">none</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="btn-row">
+          <button id="btn-zfs-vol-preview" type="button" class="btn btn-sm btn-secondary">Preview</button>
+        </div>
+        <pre id="zfs-vol-preview" class="cmd-preview-box" hidden></pre>
+        <p id="zfs-vol-msg" class="validation-msg"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-zfs-vol-cancel" type="button" class="btn btn-ghost">Cancel</button>
+        <button id="btn-zfs-vol-ok" type="button" class="btn btn-primary">Create</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 5. Tune ZFS Volume / Dataset Properties Modal -->
+  <div id="storage-zfs-props-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="zfs-props-title" hidden>
+    <div class="modal-dialog modal-dialog-wide">
+      <div class="modal-header">
+        <h3 id="zfs-props-title">Tune ZFS Properties</h3>
+      </div>
+      <div class="modal-body">
+        <p id="zfs-props-summary" class="helper-text"></p>
+        <div class="cards-grid cards-grid-3">
+          <div class="form-row">
+            <label for="zfs-prop-comp" class="form-label">Compression</label>
+            <select id="zfs-prop-comp" class="form-control">
+              <option value="lz4">lz4 (Recommended)</option>
+              <option value="off">off</option>
+              <option value="on">on</option>
+              <option value="zstd-fast-1">zstd-fast-1</option>
+              <option value="zstd-1">zstd-1</option>
+              <option value="zstd-3">zstd-3</option>
+              <option value="zstd">zstd</option>
+              <option value="zle">zle</option>
+              <option value="gzip-1">gzip-1</option>
+              <option value="gzip">gzip</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="zfs-prop-sync" class="form-label">sync</label>
+            <select id="zfs-prop-sync" class="form-control">
+              <option value="standard">standard</option>
+              <option value="disabled">disabled</option>
+              <option value="always">always</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="zfs-prop-logbias" class="form-label">logbias</label>
+            <select id="zfs-prop-logbias" class="form-control">
+              <option value="latency">latency</option>
+              <option value="throughput">throughput</option>
+            </select>
+          </div>
+        </div>
+        <div class="cards-grid cards-grid-3">
+          <div class="form-row">
+            <label for="zfs-prop-pcache" class="form-label">primarycache (L1 ARC)</label>
+            <select id="zfs-prop-pcache" class="form-control">
+              <option value="all">all</option>
+              <option value="metadata">metadata</option>
+              <option value="none">none</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="zfs-prop-scache" class="form-label">secondarycache (L2ARC)</label>
+            <select id="zfs-prop-scache" class="form-control">
+              <option value="all">all</option>
+              <option value="metadata">metadata</option>
+              <option value="none">none</option>
+            </select>
+          </div>
+          <div id="zfs-prop-volmode-row" class="form-row">
+            <label for="zfs-prop-volmode" class="form-label">volmode</label>
+            <select id="zfs-prop-volmode" class="form-control">
+              <option value="full">full</option>
+              <option value="dev">dev</option>
+              <option value="default">default</option>
+              <option value="none">none</option>
+            </select>
+          </div>
+          <div id="zfs-prop-atime-row" class="form-row" hidden>
+            <label for="zfs-prop-atime" class="form-label">atime</label>
+            <select id="zfs-prop-atime" class="form-control">
+              <option value="off">off</option>
+              <option value="on">on</option>
+            </select>
+          </div>
+        </div>
+        <div class="cards-grid cards-grid-2">
+          <div id="zfs-prop-volsize-row" class="form-row">
+            <label for="zfs-prop-volsize" class="form-label">Resize volsize (Optional, e.g. 3T)</label>
+            <input id="zfs-prop-volsize" type="text" class="form-control" placeholder="Leave blank to keep current size">
+          </div>
+          <div id="zfs-prop-rec-row" class="form-row" hidden>
+            <label for="zfs-prop-rec" class="form-label">recordsize</label>
+            <select id="zfs-prop-rec" class="form-control">
+              <option value="128k">128k</option>
+              <option value="1m">1m</option>
+              <option value="512k">512k</option>
+              <option value="256k">256k</option>
+              <option value="64k">64k</option>
+              <option value="32k">32k</option>
+              <option value="16k">16k</option>
+            </select>
+          </div>
+          <div id="zfs-prop-quota-row" class="form-row" hidden>
+            <label for="zfs-prop-quota" class="form-label">quota (e.g. 200G or none)</label>
+            <input id="zfs-prop-quota" type="text" class="form-control" placeholder="none">
+          </div>
+        </div>
+        <div class="btn-row">
+          <button id="btn-zfs-props-preview" type="button" class="btn btn-sm btn-secondary">Preview</button>
+        </div>
+        <pre id="zfs-props-preview" class="cmd-preview-box" hidden></pre>
+        <p id="zfs-props-msg" class="validation-msg"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-zfs-props-cancel" type="button" class="btn btn-ghost">Cancel</button>
+        <button id="btn-zfs-props-ok" type="button" class="btn btn-primary">Apply Properties</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 6. Create ZFS Clone & Serve over iSCSI Modal -->
+  <div id="storage-zfs-clone-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="zfs-clone-title" hidden>
+    <div class="modal-dialog modal-dialog-wide">
+      <div class="modal-header">
+        <h3 id="zfs-clone-title">Clone ZFS ZVOL &amp; Serve over iSCSI</h3>
+      </div>
+      <div class="modal-body">
+        <div class="cards-grid cards-grid-2">
+          <div class="form-row">
+            <label for="zfs-cl-master" class="form-label">Master ZVOL</label>
+            <input id="zfs-cl-master" type="text" class="form-control" readonly>
+          </div>
+          <div class="form-row">
+            <label for="zfs-cl-name" class="form-label">New Clone Name (Leaf)</label>
+            <input id="zfs-cl-name" type="text" class="form-control" placeholder="lv_game_pc4">
+          </div>
+        </div>
+        <div class="cards-grid cards-grid-3">
+          <div class="form-row">
+            <label for="zfs-cl-snap" class="form-label">Source Snapshot</label>
+            <input id="zfs-cl-snap" type="text" class="form-control" placeholder="(auto latest @gen_N)">
+          </div>
+          <div class="form-row">
+            <label for="zfs-cl-volmode" class="form-label">volmode</label>
+            <select id="zfs-cl-volmode" class="form-control">
+              <option value="dev" selected>dev (Recommended)</option>
+              <option value="full">full</option>
+              <option value="default">default</option>
+            </select>
+          </div>
+          <div class="form-row">
+            <label for="zfs-cl-sync" class="form-label">sync</label>
+            <select id="zfs-cl-sync" class="form-control">
+              <option value="disabled" selected>disabled (Fast Clones)</option>
+              <option value="standard">standard</option>
+              <option value="always">always</option>
+            </select>
+          </div>
+        </div>
+        <div class="btn-row">
+          <label class="check-label"><input id="zfs-cl-serve" type="checkbox" checked><span>Serve via LIO iSCSI</span></label>
+          <label class="check-label"><input id="zfs-cl-register" type="checkbox" checked><span>Register in NAS_CLONES &amp; Watcher</span></label>
+        </div>
+        <div id="zfs-cl-iscsi-fields" class="modal-fieldset">
+          <div class="cards-grid cards-grid-2">
+            <div class="form-row">
+              <label for="zfs-cl-iqn" class="form-label">Target IQN</label>
+              <input id="zfs-cl-iqn" type="text" class="form-control" placeholder="iqn.2026-01.lan.nas-host:game-pc4">
+            </div>
+            <div class="form-row">
+              <label for="zfs-cl-bs" class="form-label">LIO Backstore</label>
+              <input id="zfs-cl-bs" type="text" class="form-control" placeholder="game_pc4">
+            </div>
+          </div>
+          <div class="cards-grid cards-grid-3">
+            <div class="form-row">
+              <label for="zfs-cl-ip" class="form-label">Portal IP</label>
+              <input id="zfs-cl-ip" type="text" class="form-control" value="0.0.0.0">
+            </div>
+            <div class="form-row">
+              <label for="zfs-cl-port" class="form-label">Port</label>
+              <input id="zfs-cl-port" type="number" class="form-control" value="3260">
+            </div>
+            <div class="form-row">
+              <label for="zfs-cl-acl" class="form-label">ACL Mode</label>
+              <select id="zfs-cl-acl" class="form-control">
+                <option value="demo">Open (Demo)</option>
+                <option value="static">Static NodeACL</option>
+              </select>
+            </div>
+          </div>
+          <div id="zfs-cl-inits-row" class="form-row" hidden>
+            <label for="zfs-cl-inits" class="form-label">Allowed Initiator IQNs (CSV)</label>
+            <input id="zfs-cl-inits" type="text" class="form-control" placeholder="iqn.1991-05.com.microsoft:gaming-pc4">
+          </div>
+        </div>
+        <div class="btn-row">
+          <button id="btn-zfs-cl-preview" type="button" class="btn btn-sm btn-secondary">Preview</button>
+        </div>
+        <pre id="zfs-cl-preview" class="cmd-preview-box" hidden></pre>
+        <p id="zfs-cl-msg" class="validation-msg"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-zfs-cl-cancel" type="button" class="btn btn-ghost">Cancel</button>
+        <button id="btn-zfs-cl-ok" type="button" class="btn btn-primary">Create Clone</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 7. ZFS Snapshots & Atomic Rollback Modal -->
+  <div id="storage-zfs-snap-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="zfs-snap-title" hidden>
+    <div class="modal-dialog modal-dialog-wide">
+      <div class="modal-header">
+        <h3 id="zfs-snap-title">ZFS Snapshots &amp; Instant Rollback</h3>
+      </div>
+      <div class="modal-body">
+        <div class="cards-grid cards-grid-2">
+          <div class="form-row">
+            <label for="zfs-snap-dataset" class="form-label">Volume / Dataset</label>
+            <select id="zfs-snap-dataset" class="form-control"></select>
+          </div>
+          <div class="form-row">
+            <label for="zfs-snap-new-name" class="form-label">New Snapshot Name</label>
+            <div class="btn-row">
+              <input id="zfs-snap-new-name" type="text" class="form-control" placeholder="manual-backup">
+              <button id="btn-zfs-snap-create" type="button" class="btn btn-primary">Snapshot</button>
+              <button id="btn-zfs-snap-gc" type="button" class="btn btn-secondary" data-tip="Destroy old automated snapshots with zero dependent clones while keeping the newest configured count.">Run GC</button>
+            </div>
+          </div>
+        </div>
+        <label class="check-label" data-tip="Allow rolling back to an older snapshot by destroying intermediate snapshots (-r). Clones on newer snapshots still safely block rollback.">
+          <input id="zfs-snap-rollback-r" type="checkbox">
+          <span>Destroy newer intermediate snapshots on rollback (<code>-r</code>)</span>
+        </label>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Snapshot</th>
+                <th>Used</th>
+                <th>Referenced</th>
+                <th>Dependent Clones</th>
+                <th class="col-actions">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="zfs-snap-tbody">
+              <tr>
+                <td colspan="5" class="empty-cell">No snapshots found.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p id="zfs-snap-msg" class="validation-msg"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-zfs-snap-close" type="button" class="btn btn-ghost">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 8. Destroy ZFS Pool or Dataset/ZVOL Confirmation Modal -->
+  <div id="storage-zfs-destroy-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="zfs-del-title" hidden>
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="zfs-del-title">Destroy ZFS Resource</h3>
+      </div>
+      <div class="modal-body">
+        <p id="zfs-del-summary" class="helper-text"></p>
+        <label class="check-label"><input id="zfs-del-unexport" type="checkbox" checked><span>Unexport iSCSI targets first</span></label>
+        <label class="check-label"><input id="zfs-del-disconnect" type="checkbox"><span>Disconnect active iSCSI clients</span></label>
+        <label id="zfs-del-recursive-row" class="check-label"><input id="zfs-del-recursive" type="checkbox"><span>Destroy child snapshots/datasets recursively (-r)</span></label>
+        <label id="zfs-del-clear-labels-row" class="check-label" hidden><input id="zfs-del-clear-labels" type="checkbox"><span>Clear ZFS labels on member disks (labelclear)</span></label>
+        <label class="check-label"><input id="zfs-del-force" type="checkbox"><span>Force override / configured volume</span></label>
+        <div class="btn-row">
+          <button id="btn-zfs-del-preview" type="button" class="btn btn-sm btn-secondary">Preview</button>
+        </div>
+        <pre id="zfs-del-preview" class="cmd-preview-box" hidden></pre>
+        <div class="danger-confirm-box">
+          <strong>Destructive:</strong> Permanently destroys all data.
+          <div class="form-row">
+            <label for="zfs-del-confirm" class="form-label">Type <code id="zfs-del-expected">-</code> to confirm:</label>
+            <input id="zfs-del-confirm" type="text" class="form-control" autocomplete="off">
+          </div>
+        </div>
+        <p id="zfs-del-msg" class="validation-msg"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-zfs-del-cancel" type="button" class="btn btn-ghost">Cancel</button>
+        <button id="btn-zfs-del-ok" type="button" class="btn btn-danger" disabled>Destroy</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Notifications -->
   <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
 
@@ -4759,6 +5903,7 @@
 
   <script src="../base1/cockpit.js"></script>
   <script src="helpers.js"></script>
+  <script src="zfs_ui.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

@@ -1193,3 +1193,60 @@ test("dm-cache metadata formatting, tooltips, and live tune impact helpers", () 
     assert.equal(passthroughWarn.lines.length, 2);
     assert.match(passthroughWarn.lines[1], /less SSD wear/);
 });
+
+test("OpenZFS validation, formatting, capacity estimation, and tuning payload helpers", () => {
+    assert.equal(H.validateZfsPoolName("zpool_games"), "zpool_games");
+    assert.throws(() => H.validateZfsPoolName("raidz1"), /reserved/i);
+    assert.throws(() => H.validateZfsPoolName("1badpool"), /must start with a letter/i);
+
+    assert.equal(H.validateZfsDatasetName("zpool_games/lv_game_master"), "zpool_games/lv_game_master");
+    assert.throws(() => H.validateZfsDatasetName("zpool_games/bad@snap"), /Invalid ZFS dataset/);
+
+    assert.equal(H.validateZfsSnapshotName("@gen_42"), "gen_42");
+    assert.throws(() => H.validateZfsSnapshotName("bad/snap"), /Snapshot name/);
+
+    assert.equal(H.formatZfsBlockSize(65536), "64K");
+    assert.equal(H.formatZfsBlockSize(1048576), "1M");
+    assert.equal(H.formatZfsBlockSize(0), "-");
+
+    assert.equal(H.classifyZfsPoolHealthVariant("healthy", "ONLINE"), "ok");
+    assert.equal(H.classifyZfsPoolHealthVariant("warning", "ONLINE"), "warn");
+    assert.equal(H.classifyZfsPoolHealthVariant("degraded", "DEGRADED"), "danger");
+
+    const tb = 1000 * 1000 * 1000 * 1000;
+    const rz1 = H.estimateZfsUsableBytes("raidz1", [tb, tb, tb, tb]);
+    assert.equal(rz1.usableBytes, 3 * tb);
+    assert.equal(rz1.comfortableBytes, Math.floor(3 * tb * 0.8));
+    assert.equal(rz1.warning, "");
+
+    const rz1Mismatch = H.estimateZfsUsableBytes("raidz1", [500e9, tb, tb, tb]);
+    assert.match(rz1Mismatch.warning, /Mismatched disk sizes/);
+
+    const stripedMirrors = H.estimateZfsUsableBytes("mirror", [tb, tb, tb, tb]);
+    assert.equal(stripedMirrors.usableBytes, 2 * tb);
+
+    const arcTxt = H.formatZfsArcSummary({
+        available: true,
+        size_bytes: 4 * 1024 ** 3,
+        c_max_bytes: 11 * 1024 ** 3,
+        hit_ratio_percent: 94.3,
+        compression_ratio: 1.22,
+    });
+    assert.match(arcTxt, /94\.3% hit/);
+    assert.match(arcTxt, /1\.22x comp/);
+
+    const tune = H.buildZfsTuningPayload({
+        arcMaxMb: 5632,
+        arcMinMb: 512,
+        compressedArc: true,
+        l2arcNoprefetch: 0,
+        l2arcWriteMaxMb: 64,
+        l2arcWriteBoostMb: 128,
+        l2arcRebuild: true,
+        txgTimeout: 5,
+    });
+    assert.equal(tune.zfs_arc_max, 5632 * 1024 * 1024);
+    assert.equal(tune.l2arc_noprefetch, 0);
+    assert.equal(tune.l2arc_write_max, 64 * 1024 * 1024);
+    assert.equal(tune.zfs_compressed_arc_enabled, 1);
+});

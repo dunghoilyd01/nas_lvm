@@ -97,7 +97,7 @@ def default_clone_mount_root() -> Path:
 
 @dataclass
 class MaintenanceConfig:
-    vg: str = nc.DEFAULT_VG
+    vg: str = field(default_factory=nc.resolve_default_vg)
     master_lv: str = nc.DEFAULT_MASTER_LV
     clones: tuple[str, ...] = nc.DEFAULT_CLONES
     master_mount_dir: Path = Path(nc.DEFAULT_MOUNT_DIR)
@@ -108,10 +108,11 @@ class MaintenanceConfig:
     state_dir: Path = field(default_factory=default_state_dir)
     read_only: bool = False
     dry_run: bool = False
+    storage_backend: str = field(default_factory=nc.resolve_default_storage_backend)
 
     @property
     def master_dev_path(self) -> str:
-        return f"/dev/{self.vg}/{self.master_lv}"
+        return nc.volume_dev_path(self.vg, self.master_lv, backend=self.storage_backend)
 
 
 def _validate_name(name: str, label: str = "clone LV") -> str:
@@ -562,6 +563,24 @@ def _expose_ntfs_device(cfg: MaintenanceConfig, dev_path: str, logger: Any) -> t
     direct_type = uag.probe_blkid_type(dev_path)
     if direct_type == "ntfs":
         return dev_path, "direct", None
+
+    # ZFS ZVOL with volmode=full exposes native kernel/udev partition nodes (-part1)
+    if dev_path.startswith("/dev/zvol/") or nc.is_zfs_backend(
+        getattr(cfg, "storage_backend", None)
+    ):
+        native_parts: list[str] = []
+        try:
+            p_dev = Path(dev_path)
+            native_parts.extend(
+                sorted(str(p) for p in p_dev.parent.glob(f"{p_dev.name}-part*"))
+            )
+        except OSError:
+            pass
+        if not native_parts:
+            native_parts = [p for p in _lsblk_partitions(dev_path) if "/mapper/" not in p]
+        chosen_native = uag.select_largest_ntfs_partition(native_parts)
+        if chosen_native:
+            return chosen_native, "native", None
 
     if shutil.which("kpartx"):
         res = nc.run_capture(["kpartx", "-avs", dev_path], timeout=30)
@@ -1171,7 +1190,8 @@ def mount_target(
                 f"{mount_dir} is already mounted outside maintenance control; "
                 "unmount it before enabling this switch."
             )
-        mounted_kids = nc.find_mounted_children(f"/dev/{cfg.vg}/{lv}")
+        vol_dev = nc.volume_dev_path(cfg.vg, lv, backend=cfg.storage_backend)
+        mounted_kids = nc.find_mounted_children(vol_dev)
         if mounted_kids:
             detail = ", ".join(f"{dev}->{mnt}" for dev, mnt in mounted_kids)
             raise MaintenanceMountError(
@@ -1256,7 +1276,7 @@ def mount_target(
         try:
             _wait_for_lv_closed(cfg, lv, logger)
             device, mapper_mode, loop_dev = _expose_ntfs_device(
-                cfg, f"/dev/{cfg.vg}/{lv}", logger
+                cfg, vol_dev, logger
             )
             state.update(
                 {
@@ -1294,7 +1314,7 @@ def mount_target(
             if device is not None:
                 try:
                     _detach_mapped_device(
-                        cfg, f"/dev/{cfg.vg}/{lv}", state, logger
+                        cfg, vol_dev, state, logger
                     )
                 except Exception as exc:
                     logger.log(f"[MAINT] Rollback partition detach failed: {exc}")
@@ -1303,7 +1323,7 @@ def mount_target(
                 # returning a chosen partition.
                 try:
                     _import_update_all_games().detach_kpartx_maps(
-                        f"/dev/{cfg.vg}/{lv}"
+                        vol_dev
                     )
                 except Exception as exc:
                     logger.log(f"[MAINT] Rollback kpartx cleanup failed: {exc}")
@@ -1396,20 +1416,21 @@ def _teardown_state(
         umount_killed = _umount(cfg, mount_dir, read_only, logger, device=mapped_dev)
     _record_killed(umount_killed)
 
+    vol_dev = nc.volume_dev_path(cfg.vg, lv, backend=cfg.storage_backend)
     try:
-        _detach_mapped_device(cfg, f"/dev/{cfg.vg}/{lv}", state, logger)
+        _detach_mapped_device(cfg, vol_dev, state, logger)
     except MaintenanceMountError as exc:
         if force:
             _record_killed(
                 _kill_mount_busy_processes(
-                    mount_dir, logger, device=mapped_dev or f"/dev/{cfg.vg}/{lv}"
+                    mount_dir, logger, device=mapped_dev or vol_dev
                 )
             )
             time.sleep(0.5)
-            _detach_mapped_device(cfg, f"/dev/{cfg.vg}/{lv}", state, logger)
+            _detach_mapped_device(cfg, vol_dev, state, logger)
         else:
             busy = _find_mount_busy_processes(
-                mount_dir, device=mapped_dev or f"/dev/{cfg.vg}/{lv}"
+                mount_dir, device=mapped_dev or vol_dev
             )
             raise MaintenanceUnmountBusy(
                 str(exc), mount_dir=mount_dir, busy_processes=busy
@@ -1429,11 +1450,20 @@ def _teardown_state(
         try:
             import merge_clone_changes as mcc
 
-            mcc.bump_master_generation(
+            new_state = mcc.bump_master_generation(
                 getattr(cfg, "clone_state_dir", None),
                 updated_by="maintenance_mount",
                 global_mutation=True,
             )
+            if nc.is_zfs_backend(cfg.storage_backend):
+                import zfs_backend as zb
+
+                zb.ensure_master_generation_snapshot(
+                    zb.zvol_dataset_name(cfg.vg, lv),
+                    generation=int(new_state.get("master_gen", 0)),
+                    logger=logger,
+                    dry_run=False,
+                )
         except Exception as exc:
             logger.log(f"[MAINT] Could not bump master gen after RW maintenance unmount: {exc}")
     _state_path(target, cfg).unlink(missing_ok=True)

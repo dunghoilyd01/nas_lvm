@@ -490,6 +490,8 @@ def detect_host_tools() -> dict[str, bool]:
         "targetcli",
         "umount",
         "smartctl",
+        "zpool",
+        "zfs",
     )
     out = {name: bool(shutil.which(name)) for name in tools}
     try:
@@ -2492,7 +2494,61 @@ def collect_storage_inventory(
         vg["vg_active"] = bool(vg_active_map.get(vg["vg_name"], False))
         vg_by_name[vg["vg_name"]] = vg
 
-    # Propagate VG OS-protection onto MD arrays backing a protected VG, and enrich disks with MD/LVM RAID membership
+    # Collect OpenZFS inventory (pools, ZVOLs, datasets, snapshots, ARC/L2ARC stats & tuning)
+    zfs_inv: dict[str, Any] = {
+        "tools": {
+            "zpool": bool(tools.get("zpool")),
+            "zfs": bool(tools.get("zfs")),
+            "zfs_module_loaded": False,
+            "zfs_available": bool(tools.get("zpool") and tools.get("zfs")),
+        },
+        "available": bool(tools.get("zpool") and tools.get("zfs")),
+        "module_loaded": False,
+        "active_backend": nc.resolve_default_storage_backend(env_file=env_file),
+        "pools": [],
+        "datasets": [],
+        "zvols": [],
+        "snapshots": [],
+        "arc_stats": {},
+        "tuning": {"module_loaded": False, "live": {}, "persisted": {}},
+        "presets": [],
+        "has_l2arc": False,
+        "dynamic_arc": {
+            "daytime_mb": nc.resolve_default_zfs_arc_daytime_mb(env_file=env_file),
+            "vm_mb": nc.resolve_default_zfs_arc_vm_mb(env_file=env_file),
+            "currently_shrunk": False,
+            "state": None,
+            "l2arc_header_warning": False,
+        },
+        "config": {
+            "pool": nc.resolve_default_zfs_pool(env_file=env_file),
+            "parent_dataset": nc.resolve_default_zfs_parent_dataset(env_file=env_file),
+            "container": nc.resolve_zfs_dataset_prefix(env_file=env_file),
+            "master_dataset": "",
+            "max_pool_pct": nc.resolve_default_zfs_max_pool_pct(env_file=env_file),
+            "snap_keep": nc.resolve_default_zfs_snap_keep(env_file=env_file),
+        },
+    }
+    if tools.get("zpool") or tools.get("zfs"):
+        try:
+            import zfs_backend as zb
+
+            zfs_inv = zb.collect_zfs_inventory(env_file=env_file)
+        except Exception:
+            pass
+
+    zfs_member_lookup: dict[str, tuple[str, str]] = {}
+    for zp in zfs_inv.get("pools") or []:
+        zp_name = str(zp.get("name") or "")
+        for vdev in zp.get("vdevs") or []:
+            v_kind = str(vdev.get("kind") or "data")
+            for mem in vdev.get("members") or []:
+                for raw_d in (mem.get("canonical_device"), mem.get("device")):
+                    if raw_d and str(raw_d).startswith("/dev/"):
+                        for alias in nc.canonical_dev_identities(str(raw_d)):
+                            zfs_member_lookup[alias] = (zp_name, v_kind)
+
+    # Propagate VG OS-protection onto MD arrays backing a protected VG, and enrich disks with MD/LVM/ZFS membership
     md_member_lookup: dict[str, tuple[str, str]] = {}
     for md in md_arrays:
         vg_entry = vg_by_name.get(md["vg_name"]) if md.get("vg_name") else None
@@ -2501,6 +2557,20 @@ def collect_storage_inventory(
             msg = f"VG {md['vg_name']!r} holds OS/system mounts"
             if msg not in md["reasons"]:
                 md["reasons"].append(msg)
+            md["can_delete"] = False
+            md["can_use_as_raid_member"] = False
+            md["can_pvcreate"] = False
+        md_zfs_match = next(
+            (zfs_member_lookup[a] for a in _md_identities(md) if a in zfs_member_lookup),
+            ("", ""),
+        )
+        md["zfs_pool"] = md_zfs_match[0]
+        md["zfs_vdev_role"] = md_zfs_match[1]
+        if md["zfs_pool"]:
+            md["in_use"] = True
+            zmsg = f"In ZFS pool '{md['zfs_pool']}' ({md['zfs_vdev_role']})"
+            if zmsg not in md["reasons"]:
+                md["reasons"].append(zmsg)
             md["can_delete"] = False
             md["can_use_as_raid_member"] = False
             md["can_pvcreate"] = False
@@ -2518,13 +2588,30 @@ def collect_storage_inventory(
         )
         d["md_array"] = d_md_match[0]
         d["md_member_state"] = d_md_match[1]
+        d_zfs_match = next(
+            (zfs_member_lookup[a] for a in nc.canonical_dev_identities(d["name"]) if a in zfs_member_lookup),
+            ("", ""),
+        )
+        d["zfs_pool"] = d_zfs_match[0]
+        d["zfs_vdev_role"] = d_zfs_match[1]
         d_raid_lvs: list[str] = []
         for vgn in d.get("vgs") or []:
             for rdesc in vg_raid_lvs_map.get(vgn, []):
                 if rdesc not in d_raid_lvs:
                     d_raid_lvs.append(rdesc)
         d["lvm_raid_lvs"] = d_raid_lvs
-        if d["md_array"] or str(d.get("fstype") or "").lower() == "linux_raid_member":
+        if d["zfs_pool"] or str(d.get("fstype") or "").lower() == "zfs_member":
+            d["raid_member_kind"] = "zfs"
+            if d["zfs_pool"]:
+                d["in_use"] = True
+                d["can_partition"] = False
+                d["can_pvcreate"] = False
+                d["can_pvcreate_with_wipe"] = False
+                d["can_add_partition"] = False
+                zmsg = f"ZFS pool '{d['zfs_pool']}' ({d['zfs_vdev_role']})"
+                if zmsg not in d["reasons"]:
+                    d["reasons"].append(zmsg)
+        elif d["md_array"] or str(d.get("fstype") or "").lower() == "linux_raid_member":
             d["raid_member_kind"] = "mdraid"
         elif d_raid_lvs:
             d["raid_member_kind"] = "lvm_raid"
@@ -2535,6 +2622,7 @@ def collect_storage_inventory(
         d["is_raid_member"] = bool(d["raid_member_kind"])
 
         has_part_md = False
+        has_part_zfs = False
         for part in d.get("partitions") or []:
             p_md_match = next(
                 (md_member_lookup[a] for a in nc.canonical_dev_identities(part["name"]) if a in md_member_lookup),
@@ -2542,9 +2630,26 @@ def collect_storage_inventory(
             )
             part["md_array"] = p_md_match[0]
             part["md_member_state"] = p_md_match[1]
+            p_zfs_match = next(
+                (zfs_member_lookup[a] for a in nc.canonical_dev_identities(part["name"]) if a in zfs_member_lookup),
+                ("", ""),
+            )
+            part["zfs_pool"] = p_zfs_match[0]
+            part["zfs_vdev_role"] = p_zfs_match[1]
             p_vgn = str(part.get("vg_name") or "")
             part["lvm_raid_lvs"] = list(vg_raid_lvs_map.get(p_vgn, [])) if p_vgn else []
-            if part["md_array"] or str(part.get("fstype") or "").lower() == "linux_raid_member":
+            if part["zfs_pool"] or str(part.get("fstype") or "").lower() == "zfs_member":
+                part["raid_member_kind"] = "zfs"
+                if part["zfs_pool"]:
+                    has_part_zfs = True
+                    part["in_use"] = True
+                    part["can_format"] = False
+                    part["can_pvcreate"] = False
+                    part["can_delete"] = False
+                    zmsg = f"ZFS pool '{part['zfs_pool']}' ({part['zfs_vdev_role']})"
+                    if zmsg not in part["reasons"]:
+                        part["reasons"].append(zmsg)
+            elif part["md_array"] or str(part.get("fstype") or "").lower() == "linux_raid_member":
                 part["raid_member_kind"] = "mdraid"
                 has_part_md = True
             elif part["lvm_raid_lvs"]:
@@ -2555,13 +2660,18 @@ def collect_storage_inventory(
                 part["raid_member_kind"] = ""
             part["is_raid_member"] = bool(part["raid_member_kind"])
 
-        if d["md_array"] and not d.get("partitions") and not d.get("pttype"):
+        if (d["md_array"] or d["zfs_pool"]) and not d.get("partitions") and not d.get("pttype"):
             d["can_add_partition"] = False
             d["unallocated_bytes"] = 0
             d["largest_free_bytes"] = 0
+        if has_part_zfs and not d["zfs_pool"]:
+            d["in_use"] = True
+            d["can_partition"] = False
         d["can_delete_ptable"] = (
             not bool(d.get("protected"))
             and not bool(d.get("readonly"))
+            and not bool(d.get("zfs_pool"))
+            and not has_part_zfs
             and bool(
                 d.get("pttype")
                 or d.get("partitions")
@@ -2601,7 +2711,15 @@ def collect_storage_inventory(
     dotenv_vals = nc.parse_env_file(target_env) if target_env else {}
     watcher_vals = nc.parse_env_file(watcher_config) if watcher_config and watcher_config.is_file() else {}
 
-    vg_cfg = nc.resolve_default_vg(env_file=env_file)
+    storage_backend_cfg = nc.resolve_default_storage_backend(env_file=env_file)
+    zfs_pool_cfg = nc.resolve_default_zfs_pool(env_file=env_file)
+    zfs_parent_cfg = nc.resolve_default_zfs_parent_dataset(env_file=env_file)
+    zfs_max_pool_pct_cfg = nc.resolve_default_zfs_max_pool_pct(env_file=env_file)
+    zfs_snap_keep_cfg = nc.resolve_default_zfs_snap_keep(env_file=env_file)
+    zfs_arc_daytime_cfg = nc.resolve_default_zfs_arc_daytime_mb(env_file=env_file)
+    zfs_arc_vm_cfg = nc.resolve_default_zfs_arc_vm_mb(env_file=env_file)
+
+    vg_cfg = nc.resolve_env_value("NAS_VG", nc.DEFAULT_VG, env_file=env_file)
     master_lv_cfg = nc.resolve_default_master_lv(env_file=env_file)
     thinpool_lv_cfg = nc.resolve_default_thinpool_lv(env_file=env_file)
     mount_dir_cfg = nc.resolve_default_mount_dir(env_file=env_file)
@@ -2637,13 +2755,25 @@ def collect_storage_inventory(
         if staging_mount_info.get("is_windows_fs"):
             path_warnings.append(
                 f"STEAM_DOWNLOAD_STAGING ({staging_cfg}) is on a Windows/case-insensitive "
-                f"filesystem ({staging_mount_info.get('fstype')}); use ext4/xfs to avoid SteamCMD NTFS scan stalls."
+                f"filesystem ({staging_mount_info.get('fstype')}); use ext4/xfs/zfs to avoid SteamCMD NTFS scan stalls."
             )
         free_b = staging_mount_info.get("free_bytes")
         if isinstance(free_b, int) and free_b < 20 * 1024**3:
             path_warnings.append(
                 f"STEAM_DOWNLOAD_STAGING ({staging_cfg}) has less than 20 GiB free "
                 f"({free_b / (1024**3):.1f} GiB available)."
+            )
+    if storage_backend_cfg == "zfs":
+        if not zfs_pool_cfg:
+            path_warnings.append("NAS_STORAGE_BACKEND=zfs is active, but NAS_ZFS_POOL is not configured.")
+        elif zfs_inv.get("available"):
+            pool_names = {str(p.get("name") or "") for p in (zfs_inv.get("pools") or [])}
+            if zfs_pool_cfg not in pool_names:
+                path_warnings.append(f"Configured ZFS pool '{zfs_pool_cfg}' was not found among imported pools.")
+        if (zfs_inv.get("dynamic_arc") or {}).get("l2arc_header_warning"):
+            path_warnings.append(
+                f"NAS_ZFS_ARC_VM_MB={zfs_arc_vm_cfg} MiB is below 1024 MiB while L2ARC is attached; "
+                "keep VM ARC target >= 1024 MiB so L2ARC index headers stay in RAM."
             )
 
     host_mounts = collect_host_data_mounts(
@@ -2662,7 +2792,9 @@ def collect_storage_inventory(
             lv["raid_reasons"] = lh["health_reasons"]
             lv["raid_faulty_members"] = lh["faulty_members"]
 
-    vg_backing_disks = resolve_vg_backing_disks(vgs, pvs, md_arrays, disks)
+    vg_backing_disks = resolve_vg_backing_disks(
+        vgs, pvs, md_arrays, disks, zfs_pools=zfs_inv.get("pools") or ()
+    )
 
     return {
         "tools": tools,
@@ -2677,11 +2809,19 @@ def collect_storage_inventory(
         "pvs": pvs,
         "vgs": vgs,
         "lvs": lvs,
+        "zfs": zfs_inv,
         "vg_backing_disks": vg_backing_disks,
         "host_mounts": host_mounts,
         "paths": {
             "env_file": str(target_env) if target_env else "",
             "env_file_exists": bool(target_env and target_env.is_file()),
+            "storage_backend": storage_backend_cfg,
+            "zfs_pool": zfs_pool_cfg,
+            "zfs_parent_dataset": zfs_parent_cfg,
+            "zfs_max_pool_pct": zfs_max_pool_pct_cfg,
+            "zfs_snap_keep": zfs_snap_keep_cfg,
+            "zfs_arc_daytime_mb": zfs_arc_daytime_cfg,
+            "zfs_arc_vm_mb": zfs_arc_vm_cfg,
             "vg": vg_cfg,
             "master_lv": master_lv_cfg,
             "thinpool_lv": thinpool_lv_cfg,
@@ -2791,6 +2931,37 @@ def verify_device_safe_for_destructive_op(
                         "Stop any VM, iSCSI export, or maintenance mount using this volume first.",
                     )
                 return {"kind": "lv", "device": lv["dev_path"], "info": dict(lv)}
+
+        # Also support OpenZFS ZVOLs (/dev/zvol/<pool>/<vol>)
+        if cleaned.startswith("/dev/zvol/") or shutil.which("zfs"):
+            try:
+                import zfs_backend as zb
+
+                zvols = zb.query_zfs_datasets().get("zvols") or []
+                for zv in zvols:
+                    zv_dev = str(zv.get("dev_path") or "")
+                    if zv_dev and (target_ids & nc.canonical_dev_identities(zv_dev)):
+                        ds_name = str(zv.get("name") or "")
+                        container = ds_name.rsplit("/", 1)[0] if "/" in ds_name else ""
+                        leaf = ds_name.rsplit("/", 1)[-1]
+                        mounted_kids = nc.find_mounted_children(zv_dev)
+                        if mounted_kids:
+                            desc = ", ".join(f"{dev}->{mp}" for dev, mp in mounted_kids)
+                            raise StorageError(
+                                "DEVICE_BUSY",
+                                f"ZFS ZVOL {ds_name} is currently mounted ({desc}).",
+                            )
+                        if zb.is_zvol_open(container, leaf):
+                            raise StorageError(
+                                "DEVICE_BUSY",
+                                f"ZFS ZVOL {ds_name} is currently open.",
+                                "Stop any VM, iSCSI export, or maintenance mount using this ZVOL first.",
+                            )
+                        return {"kind": "zvol", "device": zv_dev, "info": dict(zv)}
+            except StorageError:
+                raise
+            except Exception:
+                pass
 
     if allow_md_array:
         md_list = (
@@ -2934,11 +3105,30 @@ def _discover_first_partition_node(disk_dev: str) -> str:
     return _first_partition_for_disk(disk_dev)
 
 
+def _normalize_ntfs_cluster_size(raw: int | str | None) -> int | None:
+    if raw is None or str(raw).strip() == "" or str(raw).strip().lower() == "auto":
+        return None
+    if isinstance(raw, int):
+        val = raw
+    else:
+        parsed = _parse_size_to_bytes(str(raw))
+        val = parsed if parsed is not None else -1
+    allowed = (4096, 8192, 16384, 32768, 65536)
+    if val not in allowed:
+        raise StorageError(
+            "VALIDATION_ERROR",
+            f"Unsupported NTFS cluster size {raw!r}.",
+            "Choose Auto or one of: 4K (4096), 8K, 16K, 32K, 64K (65536 — recommended for ZFS volblocksize=64k).",
+        )
+    return val
+
+
 def partition_and_format_device(
     device: str,
     *,
     scheme: str = "gpt-ntfs",
     label: str = "",
+    ntfs_cluster_size: int | str | None = None,
     init_game_dirs: bool = False,
     run_as_user: str = "",
     dry_run: bool = False,
@@ -2949,16 +3139,9 @@ def partition_and_format_device(
     """
     Create a partition scheme and/or format `device` safely.
 
-    Supported `scheme` presets:
-      - `'gpt-ntfs'`  : GPT table + 1 MiB-aligned Microsoft Basic Data partition + `mkfs.ntfs -Q`
-                        (works on both physical disks and LVM LVs via `kpartx`!).
-      - `'gpt-ext4'`  : GPT table + 1 MiB-aligned Linux filesystem partition + `mkfs.ext4 -F`.
-      - `'gpt-lvm'`   : GPT table + 1 MiB-aligned Linux LVM partition + `pvcreate -y`.
-      - `'gpt-empty'` : GPT empty partition table only (no partition or filesystem).
-      - `'mbr-ntfs'`  : MBR/DOS table + primary NTFS partition (type 7) + `mkfs.ntfs -Q`.
-      - `'mbr-ext4'`  : MBR/DOS table + primary Linux partition (type 83) + `mkfs.ext4 -F`.
-      - `'raw-ntfs'`  : Direct `mkfs.ntfs -Q` on an existing partition or LV (no partition table).
-      - `'raw-ext4'`  : Direct `mkfs.ext4 -F` on an existing partition or LV (no partition table).
+    Works on physical disks, partitions, MD arrays, LVM LVs, and OpenZFS ZVOLs
+    (`/dev/zvol/<pool>/<vol>`). Optional `ntfs_cluster_size` (e.g. `65536` / `64K`)
+    aligns NTFS clusters with ZFS `volblocksize=64k`.
     """
     valid_schemes = (
         "gpt-ntfs",
@@ -2976,6 +3159,7 @@ def partition_and_format_device(
             "VALIDATION_ERROR",
             f"Unsupported partition/format scheme {scheme!r}. Valid: {', '.join(valid_schemes)}.",
         )
+    cluster_bytes = _normalize_ntfs_cluster_size(ntfs_cluster_size)
 
     target = verify_device_safe_for_destructive_op(
         device,
@@ -2985,7 +3169,7 @@ def partition_and_format_device(
         lvs=lvs,
         md_arrays=md_arrays,
     )
-    kind = target["kind"]  # "disk" | "part" | "lv" | "md"
+    kind = target["kind"]  # "disk" | "part" | "lv" | "md" | "zvol"
     dev_path = target["device"]
     fs_label = validate_fs_label(label)
 
@@ -3051,19 +3235,30 @@ def partition_and_format_device(
                 lv_name = target["info"]["lv_name"]
                 part_dev_preview = f"{nc.lv_mapper_path(vg_name, lv_name)}p1"
                 commands.append(format_cmd(["kpartx", "-avs", dev_path]))
+            elif kind == "zvol":
+                zvol_volmode = str(target["info"].get("volmode") or "").lower()
+                if zvol_volmode == "dev":
+                    part_dev_preview = f"{dev_path}-part1 (via kpartx)"
+                    commands.append(format_cmd(["kpartx", "-avs", dev_path]))
+                else:
+                    part_dev_preview = f"{dev_path}-part1"
+                    if shutil.which("partprobe") or dry_run:
+                        commands.append(format_cmd(["partprobe", dev_path]))
             else:
                 part_dev_preview = _first_partition_for_disk(dev_path)
                 if shutil.which("partprobe") or dry_run:
                     commands.append(format_cmd(["partprobe", dev_path]))
         else:
             part_dev_preview = dev_path
-            if kind == "disk" and (shutil.which("partprobe") or dry_run):
+            if kind in {"disk", "zvol"} and (shutil.which("partprobe") or dry_run):
                 commands.append(format_cmd(["partprobe", dev_path]))
     else:
         part_dev_preview = dev_path
 
     if needs_ntfs:
         mkfs_cmd = ["mkfs.ntfs", "-Q", "-F"]
+        if cluster_bytes:
+            mkfs_cmd.extend(["-c", str(cluster_bytes)])
         if fs_label:
             mkfs_cmd.extend(["-L", fs_label])
         mkfs_cmd.append(part_dev_preview)
@@ -3083,6 +3278,8 @@ def partition_and_format_device(
 
     if has_partition and kind == "lv":
         commands.append(format_cmd(["kpartx", "-dvs", dev_path]))
+    elif has_partition and kind == "zvol" and str(target["info"].get("volmode") or "").lower() == "dev":
+        commands.append(format_cmd(["kpartx", "-dvs", dev_path]))
 
     if dry_run:
         return {
@@ -3091,6 +3288,7 @@ def partition_and_format_device(
             "kind": kind,
             "scheme": norm_scheme,
             "formatted_device": part_dev_preview,
+            "ntfs_cluster_size": cluster_bytes,
             "commands": commands,
             "detail": f"Dry-run preview for {norm_scheme} on {dev_path}.",
         }
@@ -3130,18 +3328,44 @@ def partition_and_format_device(
                             f"kpartx did not expose a partition mapping for {dev_path}.",
                         )
                     formatted_dev = mapped_parts[0]
+                elif kind == "zvol":
+                    if shutil.which("partprobe"):
+                        nc.run_capture(["partprobe", dev_path], timeout=30)
+                    nc.udev_settle()
+                    native_part = f"{dev_path}-part1"
+                    for _ in range(12):
+                        if Path(native_part).exists():
+                            break
+                        time.sleep(0.25)
+                    if Path(native_part).exists():
+                        formatted_dev = native_part
+                    else:
+                        # volmode=dev or udev didn't emit -part1: map via kpartx cleanly
+                        _require_tool("kpartx", "kpartx")
+                        kp_res = _run_checked(["kpartx", "-avs", dev_path], error_code="KPARTX_FAILED")
+                        kpartx_mapped = True
+                        nc.udev_settle()
+                        mapped_parts = uag.parse_kpartx_output(kp_res.stdout)
+                        if not mapped_parts:
+                            raise StorageError(
+                                "KPARTX_FAILED",
+                                f"Neither native '{native_part}' nor kpartx exposed a partition for {dev_path}.",
+                            )
+                        formatted_dev = mapped_parts[0]
                 else:
                     if shutil.which("partprobe"):
                         nc.run_capture(["partprobe", dev_path], timeout=30)
                     nc.udev_settle()
                     formatted_dev = _discover_first_partition_node(dev_path)
-            elif kind == "disk":
+            elif kind in {"disk", "zvol"}:
                 if shutil.which("partprobe"):
                     nc.run_capture(["partprobe", dev_path], timeout=30)
                 nc.udev_settle()
 
         if needs_ntfs:
             mkfs_cmd = ["mkfs.ntfs", "-Q", "-F"]
+            if cluster_bytes:
+                mkfs_cmd.extend(["-c", str(cluster_bytes)])
             if fs_label:
                 mkfs_cmd.extend(["-L", fs_label])
             mkfs_cmd.append(formatted_dev)
@@ -3173,6 +3397,7 @@ def partition_and_format_device(
         "kind": kind,
         "scheme": norm_scheme,
         "formatted_device": formatted_dev,
+        "ntfs_cluster_size": cluster_bytes,
         "commands": commands,
         "detail": f"Configured {dev_path} with {norm_scheme} ({formatted_dev}).",
     }
@@ -4971,6 +5196,8 @@ def setup_steam_staging_volume(
     fs_label: str = "SteamStage",
     mount_point: str = "/mnt/steam-staging",
     existing_path: str = "",
+    zfs_dataset: str = "",
+    zfs_quota: str = "",
     persist_fstab: bool = True,
     run_as_user: str = "",
     dry_run: bool = False,
@@ -4982,17 +5209,62 @@ def setup_steam_staging_volume(
     lvs: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """
-    Create and/or bind an `ext4` fast temporary staging mount (`STEAM_DOWNLOAD_STAGING`)
-    from either an existing mounted path, an unused partition/disk, or a dedicated LVM LV.
+    Create and/or bind a fast case-sensitive staging mount (`STEAM_DOWNLOAD_STAGING`)
+    from an existing mount, unused partition/disk, dedicated LVM LV, or native ZFS dataset.
     """
     norm_kind = (source_kind or "vg_lv").strip().lower()
-    if norm_kind not in {"vg_lv", "partition", "existing_mount"}:
+    if norm_kind not in {"vg_lv", "partition", "existing_mount", "zfs_dataset"}:
         raise StorageError(
             "VALIDATION_ERROR",
-            f"Unsupported Steam staging source_kind {source_kind!r} (expected 'vg_lv', 'partition', or 'existing_mount').",
+            f"Unsupported Steam staging source_kind {source_kind!r} "
+            "(expected 'vg_lv', 'partition', 'existing_mount', or 'zfs_dataset').",
         )
 
     eff_env = nc.get_dotenv_path(env_file)
+    if norm_kind == "zfs_dataset":
+        norm_mp = validate_mount_path(mount_point or "/mnt/steam-staging", "STEAM_DOWNLOAD_STAGING")
+        if eff_env:
+            master_mnt = Path(nc.resolve_default_mount_dir(env_file=eff_env))
+            if norm_mp == master_mnt or master_mnt in norm_mp.parents:
+                raise StorageError(
+                    "VALIDATION_ERROR",
+                    f"STEAM_DOWNLOAD_STAGING ({norm_mp}) must be outside NAS_MOUNT_DIR ({master_mnt}).",
+                )
+        import zfs_backend as zb
+
+        ds_target = (zfs_dataset or "").strip()
+        if not ds_target:
+            pool_prefix = vg_name.strip() or nc.resolve_zfs_dataset_prefix(env_file=eff_env)
+            if not pool_prefix:
+                raise StorageError("VALIDATION_ERROR", "Select a ZFS pool/dataset for Steam staging.")
+            ds_target = zb.zvol_dataset_name(pool_prefix, lv_name or "steam_staging")
+        try:
+            zres = zb.create_zfs_filesystem(
+                ds_target,
+                mountpoint=str(norm_mp),
+                compression="lz4",
+                atime="off",
+                sync="disabled",
+                recordsize="128k",
+                casesensitivity="sensitive",
+                quota=zfs_quota,
+                chown_user=run_as_user,
+                set_steam_staging=True,
+                env_file=eff_env,
+                dry_run=dry_run,
+            )
+        except zb.ZfsError as exc:
+            raise StorageError(exc.code, exc.message, exc.detail) from exc
+        return {
+            "dry_run": dry_run,
+            "source_kind": norm_kind,
+            "device": ds_target,
+            "dataset": ds_target,
+            "mount_point": zres["mountpoint"],
+            "persist_fstab": False,
+            "commands": zres["commands"],
+            "detail": zres["detail"],
+        }
     if norm_kind == "existing_mount":
         target_path = validate_mount_path(existing_path or mount_point, "STEAM_DOWNLOAD_STAGING")
         info = inspect_mount_path(str(target_path), fstab_path=fstab_path)
@@ -7811,6 +8083,13 @@ def unmount_host_filesystem(
 def save_storage_paths_config(
     env_file: Path,
     *,
+    storage_backend: str | None = None,
+    zfs_pool: str | None = None,
+    zfs_parent_dataset: str | None = None,
+    zfs_max_pool_pct: float | str | None = None,
+    zfs_snap_keep: int | str | None = None,
+    zfs_arc_daytime_mb: int | str | None = None,
+    zfs_arc_vm_mb: int | str | None = None,
     vg: str | None = None,
     master_lv: str | None = None,
     thinpool_lv: str | None = None,
@@ -7823,10 +8102,73 @@ def save_storage_paths_config(
     owner_user: str | None = None,
 ) -> dict[str, Any]:
     """
-    Validate and persist NAS mount points, LVM volume identifiers, and subdirectories
-    into `.env` atomically.
+    Validate and persist NAS mount points, storage backend (`lvm`/`zfs`), LVM/ZFS
+    identifiers, ZFS ARC/snapshot settings, and subdirectories into `.env` atomically.
     """
     updates: dict[str, str | None] = {}
+
+    if storage_backend is not None:
+        sb = storage_backend.strip().lower()
+        if sb not in nc.SUPPORTED_STORAGE_BACKENDS:
+            raise StorageError(
+                "VALIDATION_ERROR",
+                f"Invalid NAS_STORAGE_BACKEND {storage_backend!r} (expected 'lvm' or 'zfs').",
+            )
+        updates["NAS_STORAGE_BACKEND"] = sb
+    if zfs_pool is not None:
+        cleaned_zp = zfs_pool.strip()
+        if cleaned_zp:
+            import zfs_backend as zb
+
+            try:
+                updates["NAS_ZFS_POOL"] = zb.validate_pool_name(cleaned_zp, "NAS_ZFS_POOL")
+            except zb.ZfsError as exc:
+                raise StorageError(exc.code, exc.message, exc.detail) from exc
+        else:
+            updates["NAS_ZFS_POOL"] = None
+    if zfs_parent_dataset is not None:
+        cleaned_parent = zfs_parent_dataset.strip()
+        if cleaned_parent:
+            import zfs_backend as zb
+
+            try:
+                updates["NAS_ZFS_PARENT_DATASET"] = zb.validate_parent_dataset(cleaned_parent)
+            except zb.ZfsError as exc:
+                raise StorageError(exc.code, exc.message, exc.detail) from exc
+        else:
+            updates["NAS_ZFS_PARENT_DATASET"] = None
+    if zfs_max_pool_pct is not None:
+        try:
+            pct = float(zfs_max_pool_pct)
+        except (TypeError, ValueError) as exc:
+            raise StorageError("VALIDATION_ERROR", f"Invalid NAS_ZFS_MAX_POOL_PCT: {zfs_max_pool_pct!r}.") from exc
+        if not (50.0 <= pct <= 98.0):
+            raise StorageError("VALIDATION_ERROR", "NAS_ZFS_MAX_POOL_PCT must be between 50 and 98.")
+        updates["NAS_ZFS_MAX_POOL_PCT"] = f"{pct:g}"
+    if zfs_snap_keep is not None:
+        try:
+            sk = int(zfs_snap_keep)
+        except (TypeError, ValueError) as exc:
+            raise StorageError("VALIDATION_ERROR", f"Invalid NAS_ZFS_SNAP_KEEP: {zfs_snap_keep!r}.") from exc
+        if not (1 <= sk <= 100):
+            raise StorageError("VALIDATION_ERROR", "NAS_ZFS_SNAP_KEEP must be between 1 and 100.")
+        updates["NAS_ZFS_SNAP_KEEP"] = str(sk)
+    if zfs_arc_daytime_mb is not None:
+        try:
+            dmb = int(zfs_arc_daytime_mb)
+        except (TypeError, ValueError) as exc:
+            raise StorageError("VALIDATION_ERROR", f"Invalid NAS_ZFS_ARC_DAYTIME_MB: {zfs_arc_daytime_mb!r}.") from exc
+        if dmb < 0 or (0 < dmb < 256):
+            raise StorageError("VALIDATION_ERROR", "NAS_ZFS_ARC_DAYTIME_MB must be 0 (unmanaged) or >= 256 MiB.")
+        updates["NAS_ZFS_ARC_DAYTIME_MB"] = str(dmb) if dmb > 0 else None
+    if zfs_arc_vm_mb is not None:
+        try:
+            vmb = int(zfs_arc_vm_mb)
+        except (TypeError, ValueError) as exc:
+            raise StorageError("VALIDATION_ERROR", f"Invalid NAS_ZFS_ARC_VM_MB: {zfs_arc_vm_mb!r}.") from exc
+        if vmb < 0 or (0 < vmb < 256):
+            raise StorageError("VALIDATION_ERROR", "NAS_ZFS_ARC_VM_MB must be 0 (disabled) or >= 256 MiB.")
+        updates["NAS_ZFS_ARC_VM_MB"] = str(vmb) if vmb > 0 else None
 
     if vg is not None:
         updates["NAS_VG"] = validate_lvm_name(vg, "NAS_VG")
@@ -7969,14 +8311,16 @@ def resolve_vg_backing_disks(
     disks: Sequence[Mapping[str, Any]],
     *,
     vg_filter: str | None = None,
+    zfs_pools: Sequence[Mapping[str, Any]] = (),
 ) -> list[dict[str, Any]]:
     """
-    Resolve every LVM Volume Group down to its underlying physical disks/partitions.
+    Resolve every LVM Volume Group and OpenZFS pool down to its underlying physical disks/partitions.
 
     Handles:
       - Whole-disk PVs (`/dev/sda`)
       - Partition PVs (`/dev/sda1`) -> tracks `stat_kname` (`sda1`) and parent `disk_name` (`/dev/sda`)
       - Software MD RAID PVs (`/dev/md0`) and nested MD RAID (`md2 -> md0/md1 -> sda/sdb`)
+      - OpenZFS pool vdevs (data, cache/L2ARC, logs/SLOG, special, spares — including `/dev/md*` legs!)
     """
     # Build lookup tables for physical disks & partitions
     part_to_disk: dict[str, dict[str, Any]] = {}
@@ -8080,6 +8424,23 @@ def resolve_vg_backing_disks(
         if target_vg and vg_name != target_vg:
             continue
         _expand_device(vg_name, pv_name, pv_name, [], set())
+
+    for zp in zfs_pools or ():
+        pname = str(zp.get("name") or "").strip()
+        if not pname:
+            continue
+        zfs_group = f"zfs:{pname}"
+        if target_vg and target_vg not in {zfs_group, pname}:
+            continue
+        for vdev in zp.get("vdevs") or []:
+            v_kind = str(vdev.get("kind") or "data")
+            v_type = str(vdev.get("vdev_type") or "stripe")
+            role_label = f"ZFS {v_kind}" if v_kind != "data" else f"ZFS {v_type}"
+            for mem in vdev.get("members") or []:
+                m_dev = str(mem.get("canonical_device") or mem.get("device") or "").strip()
+                if not m_dev or not m_dev.startswith("/dev/"):
+                    continue
+                _expand_device(zfs_group, m_dev, m_dev, [role_label], set())
 
     resolved.sort(key=lambda item: (item["vg_name"], item["disk_kname"], item["stat_kname"]))
     return resolved
@@ -8654,9 +9015,60 @@ def collect_storage_health(
     vgs = list(inv.get("vgs") or [])
     lvs = list(inv.get("lvs") or [])
     md_arrays = list(inv.get("md_arrays") or [])
+    zfs_pools = list((inv.get("zfs") or {}).get("pools") or [])
 
-    # 1. Unified RAID health list (MD RAID + LVM RAID)
+    # 1. Unified RAID / ZFS Pool health list (MD RAID + LVM RAID + OpenZFS pools)
     raid_entries: list[dict[str, Any]] = []
+    for zp in zfs_pools:
+        all_members: list[dict[str, Any]] = []
+        active_cnt = 0
+        failed_cnt = 0
+        spare_cnt = 0
+        for vdev in zp.get("vdevs") or []:
+            v_kind = str(vdev.get("kind") or "data")
+            for mem in vdev.get("members") or []:
+                st_u = str(mem.get("state") or "ONLINE").upper()
+                is_f = st_u not in {"ONLINE", "AVAIL"}
+                if v_kind == "spares":
+                    spare_cnt += 1
+                elif is_f:
+                    failed_cnt += 1
+                else:
+                    active_cnt += 1
+                all_members.append({
+                    "device": str(mem.get("canonical_device") or mem.get("device") or ""),
+                    "state": f"{st_u} ({v_kind})",
+                    "is_spare": v_kind == "spares",
+                    "is_faulty": is_f,
+                    "errors": int(mem.get("read_errors") or 0)
+                    + int(mem.get("write_errors") or 0)
+                    + int(mem.get("cksum_errors") or 0),
+                })
+        raid_entries.append(
+            {
+                "kind": "zfs",
+                "name": f"zpool:{zp.get('name')}",
+                "vg_name": f"zfs:{zp.get('name')}",
+                "raid_level": str(zp.get("topology") or "zfs"),
+                "state": str(zp.get("health") or zp.get("state") or "UNKNOWN"),
+                "active_devices": active_cnt,
+                "raid_devices": active_cnt + failed_cnt,
+                "failed_devices": failed_cnt,
+                "spare_devices": spare_cnt,
+                "mismatch_cnt": int(zp.get("total_cksum_errors") or 0),
+                "sync_action": (
+                    "resilver"
+                    if zp.get("resilver_active")
+                    else ("scrub" if zp.get("scrub_active") else "")
+                ),
+                "sync_percent": zp.get("scan_percent"),
+                "members": all_members,
+                "health_status": str(zp.get("health_status") or "healthy"),
+                "health_label": str(zp.get("health_label") or "Healthy"),
+                "health_reasons": list(zp.get("health_reasons") or []),
+                "faulty_members": list(zp.get("faulty_members") or []),
+            }
+        )
     for md in md_arrays:
         h = classify_md_raid_health(md)
         raid_entries.append(
@@ -8721,8 +9133,8 @@ def collect_storage_health(
             "healthy": "Healthy",
         }.get(overall_raid_status, overall_raid_status.title())
 
-    # 2. Map physical disks to VG/RAID roles
-    vg_disks = resolve_vg_backing_disks(vgs, pvs, md_arrays, disks)
+    # 2. Map physical disks to VG/ZFS/RAID roles
+    vg_disks = resolve_vg_backing_disks(vgs, pvs, md_arrays, disks, zfs_pools=zfs_pools)
     roles_by_disk: dict[str, list[str]] = {}
     vgs_by_disk: dict[str, list[str]] = {}
     for item in vg_disks:

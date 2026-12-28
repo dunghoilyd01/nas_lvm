@@ -75,7 +75,11 @@ class LazyModuleProxy:
     def __dir__(self) -> list[str]:
         return dir(self._load())
 
+DEFAULT_STORAGE_BACKEND = "lvm"
+SUPPORTED_STORAGE_BACKENDS = ("lvm", "zfs")
 DEFAULT_VG = "vg_raid0"
+DEFAULT_ZFS_POOL = ""
+DEFAULT_ZFS_PARENT_DATASET = ""
 DEFAULT_MASTER_LV = "lv_game_master"
 DEFAULT_THINPOOL_LV = "thinpool_game"
 DEFAULT_CLONES = ("lv_game_pc1", "lv_game_pc2", "lv_game_pc3")
@@ -92,6 +96,10 @@ MAX_QUEUE_HISTORY_ITEMS = 20
 _QUEUE_ITEM_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 DEFAULT_MAX_POOL_DATA_PCT = 95.0
 DEFAULT_MAX_POOL_META_PCT = 95.0
+DEFAULT_MAX_ZFS_POOL_PCT = 85.0
+DEFAULT_ZFS_SNAP_KEEP = 3
+DEFAULT_ZFS_ARC_DAYTIME_MB = 0
+DEFAULT_ZFS_ARC_VM_MB = 0
 DEFAULT_LOG_RETENTION = 30
 DEFAULT_UPDATE_TIMES = ("04:00", "06:00", "08:00")
 ALLOWED_UPDATE_INTERVALS_MIN = (5, 10, 15, 20, 30, 60, 120, 180, 240, 360, 480, 720, 1440)
@@ -122,6 +130,18 @@ class LvInfo:
     metadata_percent: float | None = None
     lv_uuid: str = ""
     thin_id: int | None = None
+    backend: str = "lvm"
+    written_bytes: int | None = None
+    volsize_bytes: int | None = None
+    used_bytes: int | None = None
+    compression: str = ""
+    compressratio: str = ""
+    volblocksize: int | None = None
+    volmode: str = ""
+    sync: str = ""
+    createtxg: int | None = None
+    primarycache: str = ""
+    secondarycache: str = ""
 
     @property
     def is_active(self) -> bool:
@@ -133,6 +153,8 @@ class LvInfo:
 
     @property
     def dev_path(self) -> str:
+        if self.backend == "zfs":
+            return f"/dev/zvol/{self.vg}/{self.lv}"
         return f"/dev/{self.vg}/{self.lv}"
 
 
@@ -1503,7 +1525,100 @@ def resolve_env_value(
     return default
 
 
+def normalize_storage_backend(raw: str | None) -> str:
+    val = (raw or "").strip().lower()
+    if val in SUPPORTED_STORAGE_BACKENDS:
+        return val
+    return DEFAULT_STORAGE_BACKEND
+
+
+def resolve_default_storage_backend(*, env_file: Path | None = None) -> str:
+    raw = resolve_env_value("NAS_STORAGE_BACKEND", DEFAULT_STORAGE_BACKEND, env_file=env_file)
+    return normalize_storage_backend(raw)
+
+
+def is_zfs_backend(backend: str | None = None, *, env_file: Path | None = None) -> bool:
+    if backend is not None:
+        return normalize_storage_backend(backend) == "zfs"
+    return resolve_default_storage_backend(env_file=env_file) == "zfs"
+
+
+def resolve_default_zfs_pool(*, env_file: Path | None = None) -> str:
+    return resolve_env_value("NAS_ZFS_POOL", DEFAULT_ZFS_POOL, env_file=env_file).strip().strip("/")
+
+
+def resolve_default_zfs_parent_dataset(*, env_file: Path | None = None) -> str:
+    return resolve_env_value(
+        "NAS_ZFS_PARENT_DATASET", DEFAULT_ZFS_PARENT_DATASET, env_file=env_file
+    ).strip().strip("/")
+
+
+def resolve_zfs_dataset_prefix(
+    *,
+    pool: str | None = None,
+    parent: str | None = None,
+    env_file: Path | None = None,
+) -> str:
+    p = (pool if pool is not None else resolve_default_zfs_pool(env_file=env_file)).strip().strip("/")
+    sub = (parent if parent is not None else resolve_default_zfs_parent_dataset(env_file=env_file)).strip().strip("/")
+    if not p:
+        return ""
+    if sub:
+        if sub == p or sub.startswith(f"{p}/"):
+            return sub
+        return f"{p}/{sub}"
+    return p
+
+
+def resolve_default_zfs_max_pool_pct(*, env_file: Path | None = None) -> float:
+    raw = resolve_env_value("NAS_ZFS_MAX_POOL_PCT", str(DEFAULT_MAX_ZFS_POOL_PCT), env_file=env_file)
+    try:
+        val = float(raw)
+        if 10.0 <= val <= 99.0:
+            return val
+    except ValueError:
+        pass
+    return DEFAULT_MAX_ZFS_POOL_PCT
+
+
+def resolve_default_zfs_snap_keep(*, env_file: Path | None = None) -> int:
+    raw = resolve_env_value("NAS_ZFS_SNAP_KEEP", str(DEFAULT_ZFS_SNAP_KEEP), env_file=env_file)
+    try:
+        val = int(raw)
+        if val >= 1:
+            return val
+    except ValueError:
+        pass
+    return DEFAULT_ZFS_SNAP_KEEP
+
+
+def resolve_default_zfs_arc_daytime_mb(*, env_file: Path | None = None) -> int:
+    raw = resolve_env_value("NAS_ZFS_ARC_DAYTIME_MB", str(DEFAULT_ZFS_ARC_DAYTIME_MB), env_file=env_file)
+    try:
+        val = int(raw)
+        if val >= 0:
+            return val
+    except ValueError:
+        pass
+    return DEFAULT_ZFS_ARC_DAYTIME_MB
+
+
+def resolve_default_zfs_arc_vm_mb(*, env_file: Path | None = None) -> int:
+    raw = resolve_env_value("NAS_ZFS_ARC_VM_MB", str(DEFAULT_ZFS_ARC_VM_MB), env_file=env_file)
+    try:
+        val = int(raw)
+        if val >= 0:
+            return val
+    except ValueError:
+        pass
+    return DEFAULT_ZFS_ARC_VM_MB
+
+
 def resolve_default_vg(*, env_file: Path | None = None) -> str:
+    if resolve_default_storage_backend(env_file=env_file) == "zfs":
+        prefix = resolve_zfs_dataset_prefix(env_file=env_file)
+        if prefix:
+            return prefix
     return resolve_env_value("NAS_VG", DEFAULT_VG, env_file=env_file)
 
 
@@ -1956,8 +2071,13 @@ def _parse_lv_info_lines(stdout: str) -> dict[tuple[str, str], LvInfo]:
     return parsed
 
 
-def get_lv_info(vg: str, lv: str) -> LvInfo | None:
-    """Query LVM metadata for `<vg>/<lv>`, returning None if LV does not exist."""
+def get_lv_info(vg: str, lv: str, *, backend: str | None = None) -> LvInfo | None:
+    """Query LVM LV or ZFS ZVOL metadata for `<vg>/<lv>`, returning None if not found."""
+    if is_zfs_backend(backend):
+        import zfs_backend as zb
+
+        return zb.get_zvol_as_lv_info(vg, lv)
+
     res = run_capture(
         [
             "lvs",
@@ -1980,10 +2100,15 @@ def get_lv_info(vg: str, lv: str) -> LvInfo | None:
 _DEFAULT_GET_LV_INFO = get_lv_info
 
 
-def get_lvs_info(vg: str, lvs: Sequence[str]) -> dict[str, LvInfo | None]:
+def get_lvs_info(
+    vg: str,
+    lvs: Sequence[str],
+    *,
+    backend: str | None = None,
+) -> dict[str, LvInfo | None]:
     """
-    Query LVM metadata for multiple LVs in `vg` in a single `lvs` invocation to
-    minimize subprocess and LVM VG-lock overhead on HDD-backed storage pools.
+    Query LVM LV or ZFS ZVOL metadata for multiple volumes in a single batch call to
+    minimize subprocess and VG-lock overhead on HDD-backed storage pools.
 
     Transparently falls back to `get_lv_info(vg, lv)` if `get_lv_info` is patched
     (e.g. in unit tests) or if a requested LV is missing so `lvs` exits non-zero.
@@ -1992,7 +2117,15 @@ def get_lvs_info(vg: str, lvs: Sequence[str]) -> dict[str, LvInfo | None]:
     if not unique_lvs:
         return {}
     if get_lv_info is not _DEFAULT_GET_LV_INFO or len(unique_lvs) == 1:
-        return {lv: get_lv_info(vg, lv) for lv in unique_lvs}
+        if backend is None:
+            return {lv: get_lv_info(vg, lv) for lv in unique_lvs}
+        return {lv: get_lv_info(vg, lv, backend=backend) for lv in unique_lvs}
+
+    if is_zfs_backend(backend):
+        import zfs_backend as zb
+
+        found = zb.get_zvols_as_lvs_info(vg, unique_lvs)
+        return {lv: found.get(lv) for lv in unique_lvs}
 
     res = run_capture(
         [
@@ -2168,6 +2301,13 @@ def lv_mapper_path(vg: str, lv: str) -> str:
     return f"/dev/mapper/{vg.replace('-', '--')}-{lv.replace('-', '--')}"
 
 
+def volume_dev_path(vg: str, lv: str, *, backend: str | None = None) -> str:
+    """Return the canonical block device path for an LVM LV or ZFS ZVOL."""
+    if is_zfs_backend(backend):
+        return f"/dev/zvol/{vg}/{lv}"
+    return f"/dev/{vg}/{lv}"
+
+
 def canonical_dev_identities(dev_path: str) -> set[str]:
     """Return literal and realpath variants for matching a block device reliably."""
     ids = {dev_path}
@@ -2178,9 +2318,12 @@ def canonical_dev_identities(dev_path: str) -> set[str]:
     return ids
 
 
-def clone_dev_identities(vg: str, lv: str) -> set[str]:
-    """Return all path aliases (/dev/vg/lv, /dev/mapper/vg-lv, /dev/dm-N) for an LV."""
+def clone_dev_identities(vg: str, lv: str, *, backend: str | None = None) -> set[str]:
+    """Return all path aliases for an LVM LV or ZFS ZVOL (including resolved /dev/dm-N or /dev/zdN)."""
     ids: set[str] = set()
+    if is_zfs_backend(backend):
+        ids.update(canonical_dev_identities(f"/dev/zvol/{vg}/{lv}"))
+        return ids
     for p in (f"/dev/{vg}/{lv}", lv_mapper_path(vg, lv)):
         ids.update(canonical_dev_identities(p))
     return ids
@@ -2342,7 +2485,47 @@ def udev_settle() -> None:
 
 
 def check_thinpool_headroom(cfg: Any, logger: RunLogger) -> LvInfo | None:
-    """Log thin pool utilization and raise SafetyAbortError if dangerously full."""
+    """Log LVM thin pool or ZFS pool utilization and raise SafetyAbortError if dangerously full."""
+    cfg_backend = getattr(cfg, "storage_backend", None)
+    if is_zfs_backend(cfg_backend):
+        import zfs_backend as zb
+
+        info = zb.query_pool_headroom(cfg.vg)
+        if info is None:
+            logger.log(f"[WARN] ZFS pool for '{cfg.vg}' not found via zpool.")
+            return None
+        pname = info["name"]
+        cap = float(info["cap_percent"])
+        health = str(info["health"]).upper()
+        alloc_gib = info["alloc_bytes"] / (1024 ** 3)
+        free_gib = info["free_bytes"] / (1024 ** 3)
+        max_pct = getattr(cfg, "max_zfs_pool_pct", None)
+        if max_pct is None:
+            max_pct = resolve_default_zfs_max_pool_pct()
+        logger.log(
+            f"[ZFS] Pool {pname}: Cap={cap:.1f}% (Alloc={alloc_gib:.1f} GiB, Free={free_gib:.1f} GiB, Health={health})"
+        )
+        if health in {"FAULTED", "UNAVAIL", "SUSPENDED", "REMOVED"}:
+            raise SafetyAbortError(
+                f"ZFS pool '{pname}' health is {health}. Aborting write/refresh operations."
+            )
+        if health == "DEGRADED":
+            logger.log(f"[WARN] ZFS pool '{pname}' is DEGRADED; check `zpool status {pname}`.")
+        if cap >= float(max_pct):
+            raise SafetyAbortError(
+                f"ZFS pool '{pname}' capacity is {cap:.1f}% (>= {float(max_pct):.1f}% limit). "
+                "Aborting to prevent ZFS CoW fragmentation and pool exhaustion."
+            )
+        return LvInfo(
+            vg=cfg.vg,
+            lv=pname,
+            attr="Vwi-a-z---",
+            pool_lv=pname,
+            data_percent=cap,
+            metadata_percent=None,
+            backend="zfs",
+        )
+
     pool = get_lv_info(cfg.vg, cfg.thinpool_lv)
     if pool is None:
         logger.log(f"[WARN] Thin pool {cfg.vg}/{cfg.thinpool_lv} not found via lvs.")

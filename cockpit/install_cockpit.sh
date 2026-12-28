@@ -85,6 +85,7 @@ PLUGIN_FILES=(
   "index.html"
   "styles.css"
   "helpers.js"
+  "zfs_ui.js"
   "app.js"
 )
 
@@ -170,6 +171,7 @@ fi
 if command -v python3 >/dev/null 2>&1; then
   PY_COMPILE_TARGETS=(
     "${REPO_DIR}/nas_common.py"
+    "${REPO_DIR}/zfs_backend.py"
     "${REPO_DIR}/clone_serving.py"
     "${REPO_DIR}/storage_manager.py"
     "${REPO_DIR}/merge_clone_changes.py"

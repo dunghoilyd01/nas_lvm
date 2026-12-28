@@ -51,7 +51,7 @@ _UNSET_RTSLIB: Any = object()
 
 @dataclass
 class RefreshConfig:
-    vg: str = nc.DEFAULT_VG
+    vg: str = field(default_factory=nc.resolve_default_vg)
     master_lv: str = nc.DEFAULT_MASTER_LV
     thinpool_lv: str = nc.DEFAULT_THINPOOL_LV
     clones: tuple[str, ...] = nc.DEFAULT_CLONES
@@ -69,10 +69,12 @@ class RefreshConfig:
     disconnect_clients: bool = False
     clone_state_dir: Path = field(default_factory=mcc.state_dir)
     maintenance_state_dir: Path = field(default_factory=mm.default_state_dir)
+    storage_backend: str = field(default_factory=nc.resolve_default_storage_backend)
+    zfs_snap_keep: int = field(default_factory=nc.resolve_default_zfs_snap_keep)
 
     @property
     def master_dev_path(self) -> str:
-        return f"/dev/{self.vg}/{self.master_lv}"
+        return nc.volume_dev_path(self.vg, self.master_lv, backend=self.storage_backend)
 
 
 def recreate_thin_snapshot(
@@ -81,8 +83,30 @@ def recreate_thin_snapshot(
     clone_lv: str,
     logger: nc.RunLogger,
     dry_run: bool = False,
+    *,
+    storage_backend: str | None = None,
+    snapshot_name: str | None = None,
+    generation: int = 0,
+    volmode: str = "dev",
+    sync: str = "disabled",
 ) -> None:
-    """Remove existing thin clone (if present) and recreate it active without activationskip."""
+    """Remove existing clone (if present) and recreate it from master (LVM thin snapshot or ZFS ZVOL clone)."""
+    if nc.is_zfs_backend(storage_backend):
+        import zfs_backend as zb
+
+        zb.recreate_zfs_clone(
+            vg,
+            master_lv,
+            clone_lv,
+            snapshot_name=snapshot_name,
+            generation=generation,
+            volmode=volmode,
+            sync=sync,
+            logger=logger,
+            dry_run=dry_run,
+        )
+        return
+
     existing = nc.get_lv_info(vg, clone_lv)
     if existing is not None:
         if existing.is_open:
@@ -131,10 +155,15 @@ def refresh_single_clone(
     rtslib_mod: Any = _UNSET_RTSLIB,
     configfs_root: Path = cs.DEFAULT_CONFIGFS_ROOT,
     defer_lio_save: bool = False,
+    *,
+    snapshot_name: str | None = None,
+    generation: int = 0,
 ) -> nc.StepResult:
-    """Refresh one LVM thin clone cleanly across LIO, tgt, or standalone LVM."""
+    """Refresh one LVM thin clone or ZFS ZVOL clone cleanly across LIO, tgt, or standalone."""
     resolved_rtslib = cs._import_rtslib() if rtslib_mod is _UNSET_RTSLIB else rtslib_mod
     is_dry_run = bool(getattr(cfg, "dry_run", False))
+    backend = getattr(cfg, "storage_backend", None) or nc.resolve_default_storage_backend()
+    is_zfs = nc.is_zfs_backend(backend)
 
     lease = cs.CloneServingQuiesce(
         cfg.vg,
@@ -164,14 +193,38 @@ def refresh_single_clone(
                     return nc.StepResult(clone_lv, "SKIPPED", lease.skipped_reason)
                 if is_dry_run:
                     if lease.backend == "standalone":
-                        recreate_thin_snapshot(
-                            cfg.vg, cfg.master_lv, clone_lv, logger, dry_run=True
-                        )
+                        if is_zfs:
+                            recreate_thin_snapshot(
+                                cfg.vg,
+                                cfg.master_lv,
+                                clone_lv,
+                                logger,
+                                dry_run=True,
+                                storage_backend=backend,
+                                snapshot_name=snapshot_name,
+                                generation=generation,
+                            )
+                        else:
+                            recreate_thin_snapshot(
+                                cfg.vg, cfg.master_lv, clone_lv, logger, dry_run=True
+                            )
                     return nc.StepResult(clone_lv, "DRY_RUN", lease.dry_run_detail or "")
                 try:
-                    recreate_thin_snapshot(
-                        cfg.vg, cfg.master_lv, clone_lv, logger, dry_run=False
-                    )
+                    if is_zfs:
+                        recreate_thin_snapshot(
+                            cfg.vg,
+                            cfg.master_lv,
+                            clone_lv,
+                            logger,
+                            dry_run=False,
+                            storage_backend=backend,
+                            snapshot_name=snapshot_name,
+                            generation=generation,
+                        )
+                    else:
+                        recreate_thin_snapshot(
+                            cfg.vg, cfg.master_lv, clone_lv, logger, dry_run=False
+                        )
                 except Exception as exc:
                     lvm_err = exc
     except Exception as exc:
@@ -203,6 +256,9 @@ def refresh_single_clone(
     if lease.backend == "tgt":
         return nc.StepResult(clone_lv, "OK", "Refreshed & re-attached tgt LUN")
 
+    if is_zfs:
+        logger.log(f"[CLONE] Refreshed standalone ZFS ZVOL clone {cfg.vg}/{clone_lv}.")
+        return nc.StepResult(clone_lv, "OK", "Refreshed ZFS ZVOL clone")
     logger.log(f"[CLONE] Refreshed standalone LVM thin snapshot {cfg.vg}/{clone_lv}.")
     return nc.StepResult(clone_lv, "OK", "Refreshed LVM thin snapshot")
 
@@ -225,7 +281,10 @@ def refresh_all_clones(
     configfs_root: Path = cs.DEFAULT_CONFIGFS_ROOT,
 ) -> list[nc.StepResult]:
     """Verify master is quiescent and independently refresh all idle clones in `cfg.clones`."""
-    logger.log(f"=== [Clone Refresh] Refreshing LVM thin clones: {', '.join(cfg.clones)} ===")
+    backend = getattr(cfg, "storage_backend", None) or nc.resolve_default_storage_backend()
+    is_zfs = nc.is_zfs_backend(backend)
+    kind_label = "ZFS ZVOL" if is_zfs else "LVM thin"
+    logger.log(f"=== [Clone Refresh] Refreshing {kind_label} clones: {', '.join(cfg.clones)} ===")
     state_base = _clone_state_dir(cfg)
     maintenance_state = _maintenance_state_dir(cfg)
     if mm.is_managed(mm.MASTER_TARGET, cfg.vg, maintenance_state):
@@ -238,6 +297,21 @@ def refresh_all_clones(
     force = bool(getattr(cfg, "force", False))
     discard = bool(getattr(cfg, "discard", False))
     is_dry_run = bool(getattr(cfg, "dry_run", False))
+
+    # On ZFS, ensure one immutable master @gen_<N> snapshot for the whole batch
+    batch_snapshot: str | None = None
+    master_gen = 0
+    if is_zfs:
+        import zfs_backend as zb
+
+        try:
+            master_gen = int(mcc.get_master_state(state_base).get("master_gen", 0))
+        except Exception:
+            master_gen = 0
+        master_ds = zb.zvol_dataset_name(cfg.vg, cfg.master_lv)
+        batch_snapshot = zb.ensure_master_generation_snapshot(
+            master_ds, generation=master_gen, logger=logger, dry_run=is_dry_run,
+        )
 
     rtslib_mod = cs._import_rtslib()
     results: list[nc.StepResult] = []
@@ -283,14 +357,26 @@ def refresh_all_clones(
                     )
                     continue
 
-        result = refresh_single_clone(
-            cfg,
-            clone_lv,
-            logger,
-            rtslib_mod=rtslib_mod,
-            configfs_root=configfs_root,
-            defer_lio_save=defer_lio_save,
-        )
+        if is_zfs:
+            result = refresh_single_clone(
+                cfg,
+                clone_lv,
+                logger,
+                rtslib_mod=rtslib_mod,
+                configfs_root=configfs_root,
+                defer_lio_save=defer_lio_save,
+                snapshot_name=batch_snapshot,
+                generation=master_gen,
+            )
+        else:
+            result = refresh_single_clone(
+                cfg,
+                clone_lv,
+                logger,
+                rtslib_mod=rtslib_mod,
+                configfs_root=configfs_root,
+                defer_lio_save=defer_lio_save,
+            )
         results.append(result)
         if result.status in {"OK", "DRY_RUN"} and not is_dry_run:
             # A successful refresh (including explicit force-refresh) replaces
@@ -311,6 +397,22 @@ def refresh_all_clones(
                 )
             except Exception as exc:
                 logger.log(f"[WARN] Could not record clone lineage for {clone_lv}: {exc}")
+
+    # Opportunistic snapshot GC on ZFS once clones have moved to the new snapshot
+    if is_zfs and not is_dry_run and any(r.status == "OK" for r in results):
+        import zfs_backend as zb
+
+        try:
+            keep = int(getattr(cfg, "zfs_snap_keep", nc.resolve_default_zfs_snap_keep()))
+            zb.gc_master_snapshots(
+                zb.zvol_dataset_name(cfg.vg, cfg.master_lv),
+                keep_recent=keep,
+                logger=logger,
+                dry_run=False,
+            )
+        except Exception as exc:
+            logger.log(f"[ZFS][WARN] Post-refresh snapshot GC failed: {exc}")
+
     return results
 
 
@@ -435,9 +537,15 @@ def build_arg_parser():
         )
     )
     parser.add_argument(
+        "--storage-backend",
+        choices=list(nc.SUPPORTED_STORAGE_BACKENDS),
+        default=nc.resolve_default_storage_backend(),
+        help=f"Storage backend: lvm or zfs (default: NAS_STORAGE_BACKEND or {nc.DEFAULT_STORAGE_BACKEND})",
+    )
+    parser.add_argument(
         "--vg",
         default=nc.resolve_default_vg(),
-        help=f"LVM volume group (default: NAS_VG or {nc.DEFAULT_VG})",
+        help=f"LVM volume group or ZFS pool/dataset prefix (default: NAS_VG / NAS_ZFS_POOL or {nc.DEFAULT_VG})",
     )
     parser.add_argument(
         "--master-lv",
@@ -562,6 +670,7 @@ def main(argv: list[str] | None = None) -> int:
         disconnect_clients=args.disconnect_clients or args.discard,
         clone_state_dir=Path(args.state_dir),
         maintenance_state_dir=Path(args.maintenance_state_dir),
+        storage_backend=args.storage_backend,
     )
 
     lock = nc.ExclusiveLock(cfg.lock_file)

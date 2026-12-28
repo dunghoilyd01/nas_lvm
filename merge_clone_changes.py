@@ -949,6 +949,14 @@ def is_clone_clean_since_refresh(
             if lineage["clone_lv_uuid"] and lv_info.lv_uuid and lineage["clone_lv_uuid"] != lv_info.lv_uuid:
                 return False
         return True
+    # ZFS O(1) fast path: `written == 0` proves the clone has zero writes since its
+    # origin snapshot even if master_gen has moved ahead.
+    if vg and nc.is_zfs_backend():
+        import zfs_backend as zb
+
+        written = zb.query_zvol_written_bytes(vg, clone_lv)
+        if written is not None:
+            return written == 0
     # Legacy fallback before first lineage-recorded refresh: only trust thin_delta == 0
     # when master_gen == 0 (otherwise master writes look like <different> blocks).
     if vg and master_lv and thinpool_lv:
@@ -1656,10 +1664,11 @@ class CloneChangeConfig:
     scan_work_dir: Path = Path("/run/nas-clone-scan")
     merge_work_dir: Path = Path("/run/nas-clone-merge")
     maintenance_state_dir: Path | None = None
+    storage_backend: str = field(default_factory=nc.resolve_default_storage_backend)
 
     @property
     def master_dev_path(self) -> str:
-        return f"/dev/{self.vg}/{self.master_lv}"
+        return nc.volume_dev_path(self.vg, self.master_lv, backend=self.storage_backend)
 
 
 def _assert_not_maintenance_mounted(cfg: CloneChangeConfig, clone_lv: str) -> None:
@@ -1690,6 +1699,7 @@ def _assert_not_maintenance_mounted(cfg: CloneChangeConfig, clone_lv: str) -> No
 
 def _mount_cfg(base: CloneChangeConfig, lv: str, mount_path: Path) -> Any:
     """Build the duck-typed config expected by `update_all_games.MasterVolumeMount`."""
+    backend = getattr(base, "storage_backend", None) or nc.resolve_default_storage_backend()
     return type(
         "MountCfg",
         (),
@@ -1702,7 +1712,10 @@ def _mount_cfg(base: CloneChangeConfig, lv: str, mount_path: Path) -> Any:
             "run_fstrim": False,
             "dry_run": base.dry_run,
             "swap_win_links": False,
-            "master_dev_path": property(lambda _self: f"/dev/{base.vg}/{lv}"),
+            "storage_backend": backend,
+            "master_dev_path": property(
+                lambda _self: nc.volume_dev_path(base.vg, lv, backend=backend)
+            ),
         },
     )()
 
@@ -3032,6 +3045,17 @@ def merge_selection(
                 for directory in cleanup_dirs:
                     directory.mkdir(parents=True, exist_ok=True)
 
+                is_zfs = nc.is_zfs_backend(getattr(cfg, "storage_backend", None))
+                if is_zfs and not cfg.dry_run:
+                    import zfs_backend as zb
+
+                    zb.create_pre_mutation_snapshot(
+                        zb.zvol_dataset_name(cfg.vg, cfg.master_lv),
+                        tag=f"pre-merge-{clone_lv}",
+                        logger=logger,
+                        dry_run=False,
+                    )
+
                 with MountClass(clone_cfg_mount, logger, read_only=True) as clone_root:
                     with MountClass(master_cfg_mount, logger, read_only=False) as master_root:
                         merged, failed = _merge_mounted_selection(
@@ -3049,12 +3073,24 @@ def merge_selection(
         _cleanup_empty_mount_dirs(cleanup_dirs)
 
     if merged:
-        bump_master_for_paths(
+        new_ms = bump_master_for_paths(
             cfg.state_dir_path,
             updated_by=f"manual:{clone_lv}",
             paths=[str(m["path"]) for m in merged],
             sizes={str(m["path"]): int(m.get("size") or 0) for m in merged},
         )
+        if nc.is_zfs_backend(getattr(cfg, "storage_backend", None)) and not cfg.dry_run:
+            try:
+                import zfs_backend as zb
+
+                zb.ensure_master_generation_snapshot(
+                    zb.zvol_dataset_name(cfg.vg, cfg.master_lv),
+                    generation=int(new_ms.get("master_gen", 0)),
+                    logger=logger,
+                    dry_run=False,
+                )
+            except Exception as exc:
+                logger.log(f"[ZFS][WARN] Could not snapshot master after merge: {exc}")
     return _finalize_merge_report(cfg, clone_lv, report, merged, failed, logger)
 
 
@@ -3202,7 +3238,30 @@ def ai_triage_clone(
         if uuid_ok:
             clone_base_gen = int(lineage["base_gen"])
 
-    # Tier 0: Zero-mount thin_delta fast exit when clone has no block writes vs master.
+    # Tier 0 (ZFS): O(1) `written == 0` fast exit works even if master_gen moved ahead!
+    if not cfg.dry_run and nc.is_zfs_backend(getattr(cfg, "storage_backend", None)):
+        written_b = lv_info.written_bytes
+        if written_b is None:
+            import zfs_backend as zb
+
+            written_b = zb.query_zvol_written_bytes(cfg.vg, clone_lv)
+        if written_b == 0:
+            logger.log(
+                f"[AI] {clone_lv}: ZFS written=0 bytes since origin snapshot; "
+                "skipping mount and AI triage."
+            )
+            return {
+                "clone": clone_lv,
+                "mode": ai_mode,
+                "decisions": [],
+                "merged": [],
+                "failed": [],
+                "skipped": True,
+                "reason": "no block writes detected (zfs written=0)",
+                "master_gen_before": int(master_state["master_gen"]),
+            }
+
+    # Tier 0 (LVM): Zero-mount thin_delta fast exit when clone has no block writes vs master.
     if (
         not cfg.dry_run
         and clone_base_gen is not None
@@ -3468,12 +3527,24 @@ def ai_triage_clone(
         pending_advisory_eval = None
 
     if merged:
-        bump_master_for_paths(
+        new_ms = bump_master_for_paths(
             cfg.state_dir_path,
             updated_by=f"ai:{clone_lv}",
             paths=[str(m["path"]) for m in merged],
             sizes={str(m["path"]): int(m.get("size") or 0) for m in merged},
         )
+        if nc.is_zfs_backend(getattr(cfg, "storage_backend", None)) and not cfg.dry_run:
+            try:
+                import zfs_backend as zb
+
+                zb.ensure_master_generation_snapshot(
+                    zb.zvol_dataset_name(cfg.vg, cfg.master_lv),
+                    generation=int(new_ms.get("master_gen", 0)),
+                    logger=logger,
+                    dry_run=False,
+                )
+            except Exception as exc:
+                logger.log(f"[ZFS][WARN] Could not snapshot master after AI merge: {exc}")
         _finalize_merge_report(cfg, clone_lv, report, merged, failed, logger)
 
     out: dict[str, Any] = {
@@ -3612,7 +3683,41 @@ def auto_merge_clone(
     exclude_dirs = frozenset(str(d).casefold() for d in (smart_opts.get("exclude_dirs") or ()))
     exclude_globs = tuple(str(g).casefold() for g in (smart_opts.get("exclude_globs") or ()))
 
-    # Tier 0: Zero-mount thin_delta fast exit when clone shares master's current generation.
+    # Tier 0 (ZFS): O(1) `written == 0` fast exit works even if master_gen moved ahead!
+    if nc.is_zfs_backend(getattr(cfg, "storage_backend", None)):
+        written_b = lv_info.written_bytes
+        if written_b is None:
+            import zfs_backend as zb
+
+            written_b = zb.query_zvol_written_bytes(cfg.vg, clone_lv)
+        if written_b == 0:
+            logger.log(
+                f"[AUTO-MERGE] {clone_lv}: ZFS written=0 bytes since origin snapshot; skipping mount."
+            )
+            summary_payload = {
+                "clone": clone_lv,
+                "merged_count": 0,
+                "failed_count": 0,
+                "skipped": True,
+                "reason": "no block writes detected (zfs written=0)",
+                "merged_scopes": [],
+                "skipped_scopes": [],
+                "clone_base_gen": clone_base_gen,
+                "master_gen_after": int(master_state["master_gen"]),
+            }
+            save_last_auto_merge(clone_lv, summary_payload, cfg.state_dir_path)
+            return {
+                "clone": clone_lv,
+                "merged": [],
+                "failed": [],
+                "report": None,
+                "skipped": True,
+                "reason": summary_payload["reason"],
+                "merged_scopes": [],
+                "skipped_scopes": [],
+            }
+
+    # Tier 0 (LVM): Zero-mount thin_delta fast exit when clone shares master's current generation.
     if (
         clone_base_gen is not None
         and clone_base_gen == int(master_state["master_gen"])
@@ -4237,6 +4342,18 @@ def auto_merge_clone(
             f"[AUTO-MERGE] {clone_lv}: advanced master generation to gen {master_gen_after} "
             f"for scope(s): {', '.join(merged_scopes)}."
         )
+        if nc.is_zfs_backend(getattr(cfg, "storage_backend", None)) and not cfg.dry_run:
+            try:
+                import zfs_backend as zb
+
+                zb.ensure_master_generation_snapshot(
+                    zb.zvol_dataset_name(cfg.vg, cfg.master_lv),
+                    generation=master_gen_after,
+                    logger=logger,
+                    dry_run=False,
+                )
+            except Exception as exc:
+                logger.log(f"[ZFS][WARN] Could not snapshot master after auto-merge: {exc}")
 
     if not did_merge:
         reason = (

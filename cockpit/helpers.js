@@ -2854,6 +2854,219 @@
         };
     }
 
+    // -----------------------------------------------------------------------
+    // OpenZFS Formatting, Validation & Capacity Estimation Helpers
+    // -----------------------------------------------------------------------
+
+    const ZFS_POOL_NAME_RE = /^[A-Za-z][A-Za-z0-9_.:-]{0,63}$/;
+    const ZFS_RESERVED_POOL_NAMES = new Set([
+        "mirror", "raidz", "raidz1", "raidz2", "raidz3", "draid", "draid1", "draid2", "draid3",
+        "spare", "spares", "log", "logs", "cache", "special", "dedup",
+    ]);
+    const ZFS_SNAP_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,126}$/;
+
+    function validateZfsPoolName(raw) {
+        const cleaned = String(raw || "").trim();
+        if (!cleaned || !ZFS_POOL_NAME_RE.test(cleaned)) {
+            throw new Error("Pool name must start with a letter and use only [A-Za-z0-9_.:-] (1-64 chars).");
+        }
+        if (ZFS_RESERVED_POOL_NAMES.has(cleaned.toLowerCase())) {
+            throw new Error(`'${cleaned}' is a reserved ZFS keyword.`);
+        }
+        return cleaned;
+    }
+
+    function validateZfsDatasetName(raw) {
+        const cleaned = String(raw || "").trim().replace(/^\/+|\/+$/g, "");
+        if (!cleaned || cleaned.includes("@") || cleaned.includes("#") || cleaned.includes("..")) {
+            throw new Error("Invalid ZFS dataset/ZVOL path.");
+        }
+        const parts = cleaned.split("/");
+        validateZfsPoolName(parts[0]);
+        for (let i = 1; i < parts.length; i += 1) {
+            if (!ZFS_SNAP_NAME_RE.test(parts[i]) || parts[i] === "." || parts[i] === "..") {
+                throw new Error(`Invalid dataset path component '${parts[i]}'.`);
+            }
+        }
+        return parts.join("/");
+    }
+
+    function validateZfsSnapshotName(raw) {
+        const cleaned = String(raw || "").trim().replace(/^@/, "");
+        if (!cleaned || !ZFS_SNAP_NAME_RE.test(cleaned)) {
+            throw new Error("Snapshot name must match [A-Za-z0-9][A-Za-z0-9_.:-]* (no spaces or '/').");
+        }
+        return cleaned;
+    }
+
+    function formatZfsBlockSize(bytesVal) {
+        const n = Number(bytesVal);
+        if (!Number.isFinite(n) || n <= 0) {
+            return "-";
+        }
+        if (n >= 1024 * 1024 && n % (1024 * 1024) === 0) {
+            return `${n / (1024 * 1024)}M`;
+        }
+        if (n >= 1024 && n % 1024 === 0) {
+            return `${n / 1024}K`;
+        }
+        return `${n}B`;
+    }
+
+    function classifyZfsPoolHealthVariant(healthStatus, rawHealth) {
+        const st = String(healthStatus || "").toLowerCase();
+        if (st === "failed" || st === "degraded") {
+            return "danger";
+        }
+        if (st === "rebuilding" || st === "warning") {
+            return "warn";
+        }
+        if (st === "healthy") {
+            return "ok";
+        }
+        const raw = String(rawHealth || "").toUpperCase();
+        if (raw === "ONLINE") {
+            return "ok";
+        }
+        if (raw === "DEGRADED") {
+            return "warn";
+        }
+        if (raw === "FAULTED" || raw === "UNAVAIL" || raw === "SUSPENDED") {
+            return "danger";
+        }
+        return "neutral";
+    }
+
+    function estimateZfsUsableBytes(raidType, deviceSizesBytes) {
+        const sizes = (Array.isArray(deviceSizesBytes) ? deviceSizesBytes : [])
+            .map((x) => Number(x) || 0)
+            .filter((x) => x > 0);
+        const n = sizes.length;
+        if (!n) {
+            return { rawBytes: 0, usableBytes: 0, comfortableBytes: 0, warning: "" };
+        }
+        const total = sizes.reduce((a, b) => a + b, 0);
+        const minSize = Math.min(...sizes);
+        const maxSize = Math.max(...sizes);
+        const mismatched = maxSize > minSize * 1.05;
+        const rt = String(raidType || "raidz1").toLowerCase();
+        let usable = 0;
+        let warning = "";
+
+        if (rt === "stripe") {
+            usable = total;
+            warning = "No redundancy — losing any single disk loses the entire pool.";
+        } else if (rt === "mirror") {
+            if (n < 2) {
+                return { rawBytes: total, usableBytes: 0, comfortableBytes: 0, warning: "Mirror needs >= 2 disks." };
+            }
+            if (n >= 4 && n % 2 === 0) {
+                for (let i = 0; i < n; i += 2) {
+                    usable += Math.min(sizes[i], sizes[i + 1]);
+                }
+            } else {
+                usable = minSize;
+            }
+        } else if (rt === "raidz1") {
+            if (n < 3) {
+                return { rawBytes: total, usableBytes: 0, comfortableBytes: 0, warning: "RAIDZ1 needs >= 3 disks." };
+            }
+            usable = minSize * (n - 1);
+            if (mismatched) {
+                warning = "Mismatched disk sizes in RAIDZ1 truncate larger drives to the smallest drive's size.";
+            }
+        } else if (rt === "raidz2") {
+            if (n < 4) {
+                return { rawBytes: total, usableBytes: 0, comfortableBytes: 0, warning: "RAIDZ2 needs >= 4 disks." };
+            }
+            usable = minSize * (n - 2);
+            if (mismatched) {
+                warning = "Mismatched disk sizes in RAIDZ2 truncate larger drives to the smallest drive's size.";
+            }
+        } else if (rt === "raidz3") {
+            if (n < 5) {
+                return { rawBytes: total, usableBytes: 0, comfortableBytes: 0, warning: "RAIDZ3 needs >= 5 disks." };
+            }
+            usable = minSize * (n - 3);
+            if (mismatched) {
+                warning = "Mismatched disk sizes in RAIDZ3 truncate larger drives to the smallest drive's size.";
+            }
+        }
+        return {
+            rawBytes: total,
+            usableBytes: usable,
+            comfortableBytes: Math.floor(usable * 0.8),
+            warning,
+        };
+    }
+
+    function formatZfsArcSummary(arcStats) {
+        if (!arcStats || !arcStats.available) {
+            return "ZFS ARC telemetry unavailable";
+        }
+        const sizeStr = formatBytes(arcStats.size_bytes || 0);
+        const maxStr = formatBytes(arcStats.c_max_bytes || 0);
+        const hitStr =
+            typeof arcStats.hit_ratio_percent === "number"
+                ? `${arcStats.hit_ratio_percent.toFixed(1)}% hit`
+                : "hit N/A";
+        const ratioStr =
+            typeof arcStats.compression_ratio === "number"
+                ? ` · ${arcStats.compression_ratio.toFixed(2)}x comp`
+                : "";
+        return `ARC ${sizeStr} / ${maxStr} (${hitStr}${ratioStr})`;
+    }
+
+    function buildZfsTuningPayload(form) {
+        const mib = 1024 * 1024;
+        const params = {};
+        if (form.arcMaxMb !== "" && form.arcMaxMb !== undefined && form.arcMaxMb !== null) {
+            const v = Number(form.arcMaxMb);
+            if (!Number.isFinite(v) || v < 0) {
+                throw new Error("zfs_arc_max (MiB) must be 0 (auto) or >= 256.");
+            }
+            params.zfs_arc_max = Math.round(v) * mib;
+        }
+        if (form.arcMinMb !== "" && form.arcMinMb !== undefined && form.arcMinMb !== null) {
+            const v = Number(form.arcMinMb);
+            if (!Number.isFinite(v) || v < 0) {
+                throw new Error("zfs_arc_min (MiB) must be 0 (auto) or >= 256.");
+            }
+            params.zfs_arc_min = Math.round(v) * mib;
+        }
+        if (form.compressedArc !== undefined && form.compressedArc !== null) {
+            params.zfs_compressed_arc_enabled = form.compressedArc ? 1 : 0;
+        }
+        if (form.l2arcNoprefetch !== undefined && form.l2arcNoprefetch !== null) {
+            params.l2arc_noprefetch = Number(form.l2arcNoprefetch) ? 1 : 0;
+        }
+        if (form.l2arcWriteMaxMb !== "" && form.l2arcWriteMaxMb !== undefined && form.l2arcWriteMaxMb !== null) {
+            const v = Number(form.l2arcWriteMaxMb);
+            if (!Number.isFinite(v) || v < 1 || v > 2048) {
+                throw new Error("l2arc_write_max must be 1–2048 MiB/s.");
+            }
+            params.l2arc_write_max = Math.round(v) * mib;
+        }
+        if (form.l2arcWriteBoostMb !== "" && form.l2arcWriteBoostMb !== undefined && form.l2arcWriteBoostMb !== null) {
+            const v = Number(form.l2arcWriteBoostMb);
+            if (!Number.isFinite(v) || v < 1 || v > 2048) {
+                throw new Error("l2arc_write_boost must be 1–2048 MiB/s.");
+            }
+            params.l2arc_write_boost = Math.round(v) * mib;
+        }
+        if (form.l2arcRebuild !== undefined && form.l2arcRebuild !== null) {
+            params.l2arc_rebuild_enabled = form.l2arcRebuild ? 1 : 0;
+        }
+        if (form.txgTimeout !== "" && form.txgTimeout !== undefined && form.txgTimeout !== null) {
+            const v = Number(form.txgTimeout);
+            if (!Number.isFinite(v) || v < 1 || v > 60) {
+                throw new Error("zfs_txg_timeout must be 1–60 seconds.");
+            }
+            params.zfs_txg_timeout = Math.round(v);
+        }
+        return params;
+    }
+
     return {
         WATCHER_SLIDER_MIN_SEC,
         WATCHER_SLIDER_MAX_SEC,
@@ -2950,5 +3163,13 @@
         validateAiConfigDraft,
         shouldOfferForceMaintenanceUnmount,
         buildForceMaintenanceUnmountDialog,
+        validateZfsPoolName,
+        validateZfsDatasetName,
+        validateZfsSnapshotName,
+        formatZfsBlockSize,
+        classifyZfsPoolHealthVariant,
+        estimateZfsUsableBytes,
+        formatZfsArcSummary,
+        buildZfsTuningPayload,
     };
 }));

@@ -140,17 +140,18 @@ class CloneServingStatus:
 
 @dataclass
 class ServingConfig:
-    vg: str = nc.DEFAULT_VG
+    vg: str = field(default_factory=nc.resolve_default_vg)
     master_lv: str = nc.DEFAULT_MASTER_LV
     clones: tuple[str, ...] = nc.DEFAULT_CLONES
     mount_dir: Path = Path(nc.DEFAULT_MOUNT_DIR)
     vm_name: str = nc.DEFAULT_VM_NAME
     run_as_user: str = field(default_factory=nc.resolve_default_run_as)
     dry_run: bool = False
+    storage_backend: str = field(default_factory=nc.resolve_default_storage_backend)
 
     @property
     def master_dev_path(self) -> str:
-        return f"/dev/{self.vg}/{self.master_lv}"
+        return nc.volume_dev_path(self.vg, self.master_lv, backend=self.storage_backend)
 
 
 # ---------------------------------------------------------------------------
@@ -185,13 +186,25 @@ def _import_rtslib() -> Any | None:
 _ORIG_IMPORT_RTSLIB = _import_rtslib
 
 
-def normalize_clone_backing_dev(dev_path: str, vg: str, clone_lv: str) -> str:
+def normalize_clone_backing_dev(
+    dev_path: str,
+    vg: str,
+    clone_lv: str,
+    *,
+    backend: str | None = None,
+) -> str:
     """
-    Replace ephemeral `/dev/dm-<N>` device paths (whose kernel minor can change across
-    `lvremove` + `lvcreate`) with the stable `/dev/<vg>/<clone_lv>` symlink.
+    Replace ephemeral `/dev/dm-<N>` (LVM) or `/dev/zd<N>` (ZFS ZVOL) kernel minor
+    device paths with the stable `/dev/<vg>/<clone_lv>` or `/dev/zvol/<vg>/<clone_lv>`
+    symlink so LIO/tgt re-attachment survives clone recreation.
     """
+    cleaned = dev_path.strip()
+    if nc.is_zfs_backend(backend) or re.match(r"^/dev/zd\d+$", cleaned):
+        if re.match(r"^/dev/zd\d+$", cleaned):
+            return f"/dev/zvol/{vg}/{clone_lv}"
+        return dev_path
     stable = f"/dev/{vg}/{clone_lv}"
-    if re.match(r"^/dev/dm-\d+$", dev_path.strip()):
+    if re.match(r"^/dev/dm-\d+$", cleaned):
         return stable
     return dev_path
 
@@ -820,7 +833,7 @@ def inspect_lv_holders(
     proc_root: Path = Path("/proc"),
 ) -> nc.OpenLvHolders:
     """Read-only inspection of mounts, DM/kpartx maps, loops, iSCSI backstores, and processes holding `<vg>/<lv>`."""
-    dev_path = f"/dev/{vg}/{lv}"
+    dev_path = nc.volume_dev_path(vg, lv)
     dm_holders = nc.find_sysfs_dm_holders(dev_path, sys_block_root=sys_block_root)
     loop_devs = nc.find_loop_holders(vg, lv, sys_block_root=sys_block_root)
 
@@ -835,7 +848,16 @@ def inspect_lv_holders(
     lio_backstores = find_lio_backstore_holders(vg, lv, configfs_root=configfs_root)
     tgt_luns = find_tgt_holders(vg, lv)
 
-    proc_targets = [dev_path, nc.lv_mapper_path(vg, lv)]
+    proc_targets = [dev_path]
+    if not nc.is_zfs_backend():
+        proc_targets.append(nc.lv_mapper_path(vg, lv))
+    else:
+        try:
+            real_p = Path(os.path.realpath(dev_path))
+            for part_p in sorted(real_p.parent.glob(f"{real_p.name}p*")):
+                proc_targets.append(str(part_p))
+        except OSError:
+            pass
     for dm_name, kernel_name in dm_holders:
         proc_targets.append(f"/dev/{kernel_name}")
         proc_targets.append(f"/dev/mapper/{dm_name}")
@@ -864,7 +886,7 @@ def format_open_lv_error(
     holders: nc.OpenLvHolders | None = None,
 ) -> str:
     """Build an actionable diagnostic message explaining why `<vg>/<lv>` is open."""
-    dev_path = f"/dev/{vg}/{lv}"
+    dev_path = nc.volume_dev_path(vg, lv)
     info = holders if holders is not None else inspect_lv_holders(vg, lv)
     base = f"Master LV {vg}/{lv} is currently open (attr={attr})."
 
@@ -1041,7 +1063,7 @@ def collect_lio_backups_for_lv(
         so_dump = so.dump() if hasattr(so, "dump") else {}
         plugin = str(getattr(so, "plugin", so_dump.get("plugin", "block")))
         name = str(getattr(so, "name", so_dump.get("name", "")))
-        raw_dev = str(getattr(so, "udev_path", so_dump.get("dev", f"/dev/{vg}/{lv_name}")))
+        raw_dev = str(getattr(so, "udev_path", so_dump.get("dev", nc.volume_dev_path(vg, lv_name))))
         dev = normalize_clone_backing_dev(raw_dev, vg, lv_name)
         wwn = getattr(so, "wwn", so_dump.get("wwn"))
         readonly = bool(so_dump.get("readonly", False))
@@ -2400,7 +2422,7 @@ def provision_lio_clone_target(
             "LIO iSCSI subsystem (rtslib_fb / configfs) is not available on this host."
         )
 
-    dev_path = f"/dev/{vg}/{clone_lv}"
+    dev_path = nc.volume_dev_path(vg, clone_lv)
     root = effective_rtslib.RTSRoot()
     clone_ids = nc.clone_dev_identities(vg, clone_lv)
 

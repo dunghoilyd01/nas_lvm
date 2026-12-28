@@ -410,7 +410,7 @@ render_service() {
   cat <<EOF
 [Unit]
 Description=NAS iSCSI Clone Disconnect Watcher (Auto-Refresh Idle Clones on Client Disconnect)
-After=network-online.target local-fs.target rtslib-fb-targetctl.service target.service
+After=network-online.target local-fs.target zfs-import.target zfs-volumes.target rtslib-fb-targetctl.service target.service
 Wants=network-online.target
 StartLimitIntervalSec=120
 StartLimitBurst=5
@@ -451,6 +451,7 @@ precompile_python_bytecode() {
   # avoid AST-compiling ~20k lines into heap on startup without creating root-owned __pycache__.
   local py_files=(
     "${SCRIPT_DIR}/nas_common.py"
+    "${SCRIPT_DIR}/zfs_backend.py"
     "${SCRIPT_DIR}/clone_serving.py"
     "${SCRIPT_DIR}/merge_clone_changes.py"
     "${SCRIPT_DIR}/watch_clones.py"

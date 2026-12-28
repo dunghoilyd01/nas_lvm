@@ -294,9 +294,11 @@
             "vm-log-source", "vm-log-file-wrap", "vm-log-file-select",
             "btn-vm-log-reload", "vm-log-meta", "vm-log-output",
             "master-quiescent-badge", "master-lv-name", "master-lv-attr",
+            "master-backend-pill", "master-zfs-props-row", "master-zfs-props", "btn-master-zfs-snaps",
             "master-vm-badge", "master-mount-status", "master-detail",
             "master-iscsi-badge", "master-iscsi-target", "toggle-master-expose",
             "toggle-master-maintenance", "master-maintenance-target",
+            "pool-card-title", "pool-data-label", "pool-meta-label",
             "pool-name", "pool-data-text", "pool-data-progress",
             "pool-meta-text", "pool-meta-progress", "pool-limit-note",
             "watcher-card-active-badge", "watcher-card-enabled-badge",
@@ -500,6 +502,13 @@
             "storage-sm-exit-opts", "storage-sm-restore-arrays",
             "btn-storage-sm-preview", "storage-sm-preview", "storage-sm-msg",
             "btn-storage-sm-cancel", "btn-storage-sm-ok",
+            "storage-cfg-backend", "storage-cfg-zfs-pool", "storage-cfg-zfs-parent",
+            "storage-cfg-zfs-max-pct", "storage-cfg-zfs-snap-keep",
+            "add-clone-create-label", "add-clone-zfs-opts", "add-clone-zfs-snapshot",
+            "add-clone-zfs-volmode", "add-clone-zfs-sync",
+            "storage-fmt-cluster-row", "storage-fmt-cluster",
+            "storage-stg-zfs-row", "storage-stg-zfs-pool",
+            "storage-stg-zfs-dataset", "storage-stg-zfs-quota",
         ];
         for (const id of ids) {
             dom[id] = $(id);
@@ -1602,7 +1611,12 @@
         const m = st.master;
         const canEdit = hasAdminAccess();
         const busy = state.busyAction || isJobRunning();
+        const isZfs = st.storage_backend === "zfs" || m.backend === "zfs";
 
+        if (dom["master-backend-pill"]) {
+            dom["master-backend-pill"].hidden = false;
+            setPill(dom["master-backend-pill"], isZfs ? "ZFS ZVOL" : "LVM Thin", isZfs ? "info" : "neutral");
+        }
         setPill(
             dom["master-quiescent-badge"],
             m.quiescent ? "QUIESCENT" : "BUSY",
@@ -1610,6 +1624,34 @@
         );
         dom["master-lv-name"].textContent = `${m.vg}/${m.lv}`;
         dom["master-lv-attr"].textContent = m.exists ? `(${m.attr})` : "(missing)";
+
+        if (dom["master-zfs-props-row"] && dom["master-zfs-props"]) {
+            dom["master-zfs-props-row"].hidden = !isZfs;
+            if (isZfs) {
+                const zpills = [];
+                if (m.compression) {
+                    zpills.push(createPill(`${m.compression}${m.compressratio ? ` ${m.compressratio}` : ""}`, "ok"));
+                }
+                if (m.volblocksize) {
+                    zpills.push(createPill(H.formatZfsBlockSize(m.volblocksize), "info"));
+                }
+                if (m.sync) {
+                    zpills.push(createPill(`sync=${m.sync}`, m.sync === "disabled" ? "warn" : "neutral"));
+                }
+                if (m.volmode) {
+                    zpills.push(createPill(`mode=${m.volmode}`, "neutral"));
+                }
+                const snapCount = st.zfs && typeof st.zfs.master_snapshot_count === "number" ? st.zfs.master_snapshot_count : 0;
+                if (snapCount > 0) {
+                    zpills.push(createPill(`${snapCount} snap`, "neutral"));
+                }
+                dom["master-zfs-props"].replaceChildren(...(zpills.length ? zpills : [document.createTextNode("-")]));
+            }
+        }
+        if (dom["btn-master-zfs-snaps"]) {
+            dom["btn-master-zfs-snaps"].hidden = !isZfs || !m.exists;
+            dom["btn-master-zfs-snaps"].disabled = busy;
+        }
 
         const vmVariant =
             m.vm_state === "STOPPED"
@@ -1634,23 +1676,53 @@
         renderMasterIscsiControls(st);
         renderMasterMaintenanceControl(st);
 
-        // Thinpool card
+        // Thinpool / ZFS Pool card
         const tp = st.thinpool;
-        dom["pool-name"].textContent = `${tp.vg}/${tp.lv}`;
-        updateProgressMeter(
-            dom["pool-data-progress"],
-            dom["pool-data-text"],
-            tp.data_percent,
-            tp.max_data_pct
-        );
-        updateProgressMeter(
-            dom["pool-meta-progress"],
-            dom["pool-meta-text"],
-            tp.metadata_percent,
-            tp.max_meta_pct
-        );
-        dom["pool-limit-note"].textContent =
-            `Limit: Data >= ${tp.max_data_pct}% · Meta >= ${tp.max_meta_pct}%`;
+        if (isZfs) {
+            if (dom["pool-card-title"]) dom["pool-card-title"].textContent = "ZFS Pool";
+            if (dom["pool-data-label"]) dom["pool-data-label"].textContent = "Pool Capacity";
+            if (dom["pool-meta-label"]) dom["pool-meta-label"].textContent = "L1 ARC Cache";
+            dom["pool-name"].textContent = tp.lv || tp.vg;
+            updateProgressMeter(
+                dom["pool-data-progress"],
+                dom["pool-data-text"],
+                tp.data_percent,
+                tp.max_data_pct
+            );
+            const arc = (st.zfs && st.zfs.arc_stats) || {};
+            if (arc.available && arc.c_max_bytes > 0) {
+                const arcPct = Math.min(100, (arc.size_bytes / arc.c_max_bytes) * 100);
+                dom["pool-meta-progress"].className = "meter-progress meter-ok";
+                dom["pool-meta-progress"].value = arcPct;
+                const hitS = typeof arc.hit_ratio_percent === "number" ? ` (${arc.hit_ratio_percent.toFixed(1)}% hit)` : "";
+                dom["pool-meta-text"].textContent = `${H.formatBytes(arc.size_bytes)} / ${H.formatBytes(arc.c_max_bytes)}${hitS}`;
+            } else {
+                dom["pool-meta-progress"].value = 0;
+                dom["pool-meta-text"].textContent = "N/A";
+            }
+            const healthS = tp.health ? ` · Health: ${tp.health}` : "";
+            const freeS = tp.free_bytes ? ` · Free: ${H.formatBytes(tp.free_bytes)}` : "";
+            dom["pool-limit-note"].textContent = `Limit: Cap >= ${tp.max_data_pct}%${healthS}${freeS}`;
+        } else {
+            if (dom["pool-card-title"]) dom["pool-card-title"].textContent = "Thin Pool";
+            if (dom["pool-data-label"]) dom["pool-data-label"].textContent = "Data";
+            if (dom["pool-meta-label"]) dom["pool-meta-label"].textContent = "Metadata";
+            dom["pool-name"].textContent = `${tp.vg}/${tp.lv}`;
+            updateProgressMeter(
+                dom["pool-data-progress"],
+                dom["pool-data-text"],
+                tp.data_percent,
+                tp.max_data_pct
+            );
+            updateProgressMeter(
+                dom["pool-meta-progress"],
+                dom["pool-meta-text"],
+                tp.metadata_percent,
+                tp.max_meta_pct
+            );
+            dom["pool-limit-note"].textContent =
+                `Limit: Data >= ${tp.max_data_pct}% · Meta >= ${tp.max_meta_pct}%`;
+        }
 
         // Watcher summary card
         const watcherUnit = st.units["nas-clone-watcher.service"];
@@ -1742,9 +1814,23 @@
             const metaLine = document.createElement("div");
             metaLine.className = "game-cell-sub";
             const backendLabel = clone.backend || "standalone";
-            const lvDesc = clone.lv_exists
-                ? `${clone.lv_attr || "-"}${clone.lv_open ? " · open" : ""}`
-                : "LV missing";
+            const isZfsClone = clone.backend_storage === "zfs" || st.storage_backend === "zfs";
+            let lvDesc;
+            if (!clone.lv_exists) {
+                lvDesc = isZfsClone ? "ZVOL missing" : "LV missing";
+            } else if (isZfsClone) {
+                const wrStr =
+                    typeof clone.written_bytes === "number"
+                        ? clone.written_bytes === 0
+                            ? "0 B clean"
+                            : `${H.formatBytes(clone.written_bytes)} written`
+                        : "";
+                const origSnap = clone.origin && clone.origin.includes("@") ? `@${clone.origin.split("@")[1]}` : "";
+                const syncS = clone.sync ? `sync=${clone.sync}` : "";
+                lvDesc = [origSnap, wrStr, syncS].filter(Boolean).join(" · ") || clone.lv_attr || "-";
+            } else {
+                lvDesc = `${clone.lv_attr || "-"}${clone.lv_open ? " · open" : ""}`;
+            }
             metaLine.textContent = `${backendLabel} · ${lvDesc}`;
             metaLine.dataset.tip = clone.lv_exists
                 ? `Volume Details\n\nBacking iSCSI server: ${backendLabel}.\nLVM volume attributes: ${clone.lv_attr || "-"} (${clone.lv_open ? "currently open by iSCSI or a host mount" : "closed / idle"}).`
@@ -6301,7 +6387,9 @@
             !canEdit || state.busyAction || !watcherUnit.installed;
 
         // System paths summary
+        const isZfsSys = st.storage_backend === "zfs";
         const pathEntries = [
+            ["Storage Backend", isZfsSys ? "OpenZFS ZVOLs (zfs)" : "LVM Thin Pool (lvm)"],
             ["Repository", st.system.repo_dir],
             ["Log Directory", st.system.log_dir],
             ["Schedule Config", st.schedule.config_path],
@@ -6310,7 +6398,19 @@
             ["Systemd Directory", st.systemd_dir || st.system.systemd_dir],
             ["Run-As User", st.system.run_as_user],
             ["Master Volume", `${st.master.vg}/${st.master.lv}`],
-            ["Thin Pool", `${st.thinpool.vg}/${st.thinpool.lv}`],
+            [isZfsSys ? "ZFS Pool" : "Thin Pool", isZfsSys ? (st.system.zfs_pool || st.thinpool.lv) : `${st.thinpool.vg}/${st.thinpool.lv}`],
+            ...(isZfsSys
+                ? [
+                      ["ZFS Pool Limit", `${st.system.zfs_max_pool_pct || 85}%`],
+                      ["ZFS Snapshots Kept", String(st.system.zfs_snap_keep || 3)],
+                      [
+                          "ZFS Dynamic ARC",
+                          st.system.zfs_arc_vm_mb
+                              ? `Daytime ${st.system.zfs_arc_daytime_mb || "auto"} MiB -> VM ${st.system.zfs_arc_vm_mb} MiB`
+                              : "(disabled)",
+                      ],
+                  ]
+                : []),
             ["Updater VM", st.master.vm_name],
             ["Master Mountpoint", st.master.mount_dir],
             ["Steam Download Staging", st.system.steam_download_staging || "(disabled)"],
@@ -7208,6 +7308,16 @@
         dom["add-clone-initiators-row"].hidden = true;
         dom["add-clone-initiators"].value = "";
         setValidationMessage(dom["add-clone-msg"], "");
+        const isZfsAdd = st.storage_backend === "zfs";
+        if (dom["add-clone-create-label"]) {
+            dom["add-clone-create-label"].textContent = isZfsAdd ? "Create ZFS ZVOL clone" : "Create thin snapshot";
+        }
+        if (dom["add-clone-zfs-opts"]) {
+            dom["add-clone-zfs-opts"].hidden = !isZfsAdd;
+        }
+        if (dom["add-clone-zfs-snapshot"]) dom["add-clone-zfs-snapshot"].value = "";
+        if (dom["add-clone-zfs-volmode"]) dom["add-clone-zfs-volmode"].value = "dev";
+        if (dom["add-clone-zfs-sync"]) dom["add-clone-zfs-sync"].value = "disabled";
         dom["add-clone-modal"].hidden = false;
         dom["add-clone-lv"].focus();
     }
@@ -7242,6 +7352,17 @@
         const args = ["add-clone", "--clone", cloneLv];
         if (!createLv) {
             args.push("--no-create-lv");
+        } else if (state.status && state.status.storage_backend === "zfs") {
+            const snapVal = String((dom["add-clone-zfs-snapshot"] && dom["add-clone-zfs-snapshot"].value) || "").trim();
+            if (snapVal) {
+                args.push("--snapshot", snapVal);
+            }
+            if (dom["add-clone-zfs-volmode"]) {
+                args.push("--volmode", dom["add-clone-zfs-volmode"].value || "dev");
+            }
+            if (dom["add-clone-zfs-sync"]) {
+                args.push("--sync", dom["add-clone-zfs-sync"].value || "disabled");
+            }
         }
         if (!serveIscsi) {
             args.push("--no-serve-iscsi");
@@ -7747,7 +7868,7 @@
                 ...unique.map((vg) => {
                     const o = document.createElement("option");
                     o.value = vg;
-                    o.textContent = `VG: ${vg}`;
+                    o.textContent = vg.startsWith("zfs:") ? `ZFS: ${vg.slice(4)}` : `VG: ${vg}`;
                     return o;
                 }),
             ];
@@ -8051,6 +8172,28 @@
         if (!p && !st) {
             return;
         }
+        if (dom["storage-cfg-backend"]) {
+            dom["storage-cfg-backend"].value =
+                (p && p.storage_backend) || (st && st.storage_backend) || "lvm";
+        }
+        if (dom["storage-cfg-zfs-pool"]) {
+            dom["storage-cfg-zfs-pool"].value =
+                (p && p.zfs_pool) || (st && st.system && st.system.zfs_pool) || "";
+        }
+        if (dom["storage-cfg-zfs-parent"]) {
+            dom["storage-cfg-zfs-parent"].value =
+                (p && p.zfs_parent_dataset) || (st && st.system && st.system.zfs_parent_dataset) || "";
+        }
+        if (dom["storage-cfg-zfs-max-pct"]) {
+            dom["storage-cfg-zfs-max-pct"].value = String(
+                (p && p.zfs_max_pool_pct) || (st && st.system && st.system.zfs_max_pool_pct) || 85
+            );
+        }
+        if (dom["storage-cfg-zfs-snap-keep"]) {
+            dom["storage-cfg-zfs-snap-keep"].value = String(
+                (p && p.zfs_snap_keep) || (st && st.system && st.system.zfs_snap_keep) || 3
+            );
+        }
         dom["storage-cfg-vg"].value = (p && p.vg) || (st && st.master && st.master.vg) || "vg_raid0";
         dom["storage-cfg-thinpool"].value =
             (p && p.thinpool_lv) || (st && st.thinpool && st.thinpool.lv) || "thinpool_game";
@@ -8192,9 +8335,19 @@
         renderStorageDisksTable(inv, canEdit, actionBusy, gameJobBusy);
         renderStorageMdArraysTable(inv, canEdit, actionBusy, gameJobBusy);
         renderStorageVgsAndLvs(inv, canEdit, actionBusy, gameJobBusy);
+        if (window.NasZfsUi && typeof window.NasZfsUi.renderZfsStorage === "function") {
+            window.NasZfsUi.renderZfsStorage(st, inv, canEdit, actionBusy, gameJobBusy);
+        }
         renderStorageCacheTable(inv, canEdit, actionBusy, gameJobBusy);
         renderStorageHostMountsTable(inv, canEdit, actionBusy, gameJobBusy);
-        syncStorageIoVgOptions(vgs, pathsInfo.vg || "");
+        const zfsPoolsForIo = Array.isArray(inv.zfs && inv.zfs.pools)
+            ? inv.zfs.pools.map((zp) => `zfs:${zp.name}`)
+            : [];
+        const ioDefault =
+            pathsInfo.storage_backend === "zfs" && pathsInfo.zfs_pool
+                ? `zfs:${pathsInfo.zfs_pool}`
+                : pathsInfo.vg || "";
+        syncStorageIoVgOptions([...vgs, ...zfsPoolsForIo], ioDefault);
         if (state.storageHealthData) {
             renderStorageHealthCard();
         }
@@ -8315,18 +8468,30 @@
         const vgs = Array.isArray(inv.vgs) ? inv.vgs : [];
         const lvs = Array.isArray(inv.lvs) ? inv.lvs : [];
         const pathsInfo = inv.paths || {};
+        const isZfsBackend = pathsInfo.storage_backend === "zfs";
+        const zfsInv = inv.zfs || {};
+        const zfsPools = Array.isArray(zfsInv.pools) ? zfsInv.pools : [];
+        const zfsZvols = Array.isArray(zfsInv.zvols) ? zfsInv.zvols : [];
         const vgName = pathsInfo.vg || "vg_raid0";
         const poolName = pathsInfo.thinpool_lv || "thinpool_game";
         const masterName = pathsInfo.master_lv || "lv_game_master";
+        const zfsMasterDs = (zfsInv.config && zfsInv.config.master_dataset) || "";
 
         const hasBlankOrReadyDisk =
             disks.some((d) => !d.protected && (d.can_partition || d.can_add_partition)) ||
-            pvs.length > 0;
-        const hasMasterLv = lvs.some((l) => l.vg_name === vgName && l.lv_name === masterName);
-        const hasVg = vgs.some((v) => v.vg_name === vgName) || vgs.length > 0;
-        const cachedPool = lvs.some(
-            (l) => l.vg_name === vgName && (l.lv_name === poolName || l.lv_name === masterName) && (l.cached || l.pool_cached)
-        );
+            pvs.length > 0 ||
+            zfsPools.length > 0;
+        const hasMasterLv = isZfsBackend
+            ? zfsZvols.some((z) => z.name === zfsMasterDs || z.leaf === masterName)
+            : lvs.some((l) => l.vg_name === vgName && l.lv_name === masterName);
+        const hasVg = isZfsBackend
+            ? zfsPools.length > 0
+            : vgs.some((v) => v.vg_name === vgName) || vgs.length > 0;
+        const cachedPool = isZfsBackend
+            ? Boolean(zfsInv.has_l2arc) || Boolean(zfsInv.arc_stats && zfsInv.arc_stats.available)
+            : lvs.some(
+                  (l) => l.vg_name === vgName && (l.lv_name === poolName || l.lv_name === masterName) && (l.cached || l.pool_cached)
+              );
         const stagingMount = ((pathsInfo.mounts || {}).staging) || {};
         const stagingReady = Boolean(pathsInfo.steam_download_staging) && !stagingMount.is_windows_fs;
         const mIscsi = (st && st.master && st.master.iscsi) || {};
@@ -8346,23 +8511,38 @@
                 onClick: () => openStoragePartPlanModal(""),
             },
             {
-                title: "2. RAID & Master",
-                tip: "Create your LVM Volume Group, RAID Thin Pool, and formatted NTFS Master game drive.",
+                title: isZfsBackend ? "2. ZFS Pool & Master" : "2. RAID & Master",
+                tip: isZfsBackend
+                    ? "Create your OpenZFS pool, Master ZVOL (64K + lz4), and formatted NTFS 64K game drive."
+                    : "Create your LVM Volume Group, RAID Thin Pool, and formatted NTFS Master game drive.",
                 done: hasMasterLv,
-                status: hasMasterLv ? `${vgName}/${masterName}` : (hasVg ? `Create ${masterName}` : "Not created"),
-                actionLabel: "Quick RAID...",
+                status: hasMasterLv
+                    ? (isZfsBackend ? zfsMasterDs || masterName : `${vgName}/${masterName}`)
+                    : (hasVg ? `Create ${masterName}` : "Not created"),
+                actionLabel: isZfsBackend ? "Quick ZFS..." : "Quick RAID...",
                 actionDisabled: !canEdit || actionBusy,
-                onClick: openStorageRaidWizardModal,
+                onClick: isZfsBackend
+                    ? () => window.NasZfsUi && window.NasZfsUi.openWizardModal()
+                    : openStorageRaidWizardModal,
             },
             {
-                title: "3. SSD Cache",
-                tip: "Optional: attach an SSD or NVMe volume to your Thin Pool to accelerate game loading across every PC clone.",
+                title: isZfsBackend ? "3. ARC / L2ARC Cache" : "3. SSD Cache",
+                tip: isZfsBackend
+                    ? "ZFS shares deduplicated L1 ARC (RAM) across all PCs automatically; attach a fast SSD as L2ARC in Pool Manage for warm overflow."
+                    : "Optional: attach an SSD or NVMe volume to your Thin Pool to accelerate game loading across every PC clone.",
                 done: cachedPool,
                 optional: true,
-                status: cachedPool ? "Active" : "Optional",
-                actionLabel: "Attach...",
-                actionDisabled: !canEdit || actionBusy || !lvs.length,
-                onClick: () => openStorageCacheModal(vgName, poolName, ""),
+                status: isZfsBackend
+                    ? (zfsInv.has_l2arc ? "ARC + L2ARC Active" : (zfsInv.arc_stats && zfsInv.arc_stats.available ? "L1 ARC Active" : "Optional"))
+                    : (cachedPool ? "Active" : "Optional"),
+                actionLabel: isZfsBackend ? "Tune ARC" : "Attach...",
+                actionDisabled: isZfsBackend ? false : (!canEdit || actionBusy || !lvs.length),
+                onClick: isZfsBackend
+                    ? () => {
+                          const c = document.getElementById("storage-zfs-cache-card");
+                          if (c && c.scrollIntoView) c.scrollIntoView({ behavior: "smooth" });
+                      }
+                    : () => openStorageCacheModal(vgName, poolName, ""),
             },
             {
                 title: "4. Steam Staging",
@@ -9615,6 +9795,21 @@
             "--vm-name",
             String(dom["storage-cfg-vm-name"].value || "").trim(),
         ];
+        if (dom["storage-cfg-backend"]) {
+            args.push("--storage-backend", dom["storage-cfg-backend"].value || "lvm");
+        }
+        if (dom["storage-cfg-zfs-pool"]) {
+            args.push("--zfs-pool", String(dom["storage-cfg-zfs-pool"].value || "").trim());
+        }
+        if (dom["storage-cfg-zfs-parent"]) {
+            args.push("--zfs-parent-dataset", String(dom["storage-cfg-zfs-parent"].value || "").trim());
+        }
+        if (dom["storage-cfg-zfs-max-pct"] && dom["storage-cfg-zfs-max-pct"].value) {
+            args.push("--zfs-max-pool-pct", String(dom["storage-cfg-zfs-max-pct"].value).trim());
+        }
+        if (dom["storage-cfg-zfs-snap-keep"] && dom["storage-cfg-zfs-snap-keep"].value) {
+            args.push("--zfs-snap-keep", String(dom["storage-cfg-zfs-snap-keep"].value).trim());
+        }
         state.busyAction = true;
         dom["btn-storage-paths-save"].disabled = true;
         try {
@@ -9668,8 +9863,16 @@
                 });
             }
         }
+        for (const zv of (inv.zfs && inv.zfs.zvols) || []) {
+            if (zv.dev_path) {
+                options.push({
+                    value: zv.dev_path,
+                    label: `${zv.dev_path} — ZFS ZVOL ${H.formatBytes(zv.volsize_bytes)} (${zv.compression || "lz4"}, ${H.formatZfsBlockSize(zv.volblocksize_bytes)})`,
+                });
+            }
+        }
         if (!options.length) {
-            showToast("No unused physical disks, partitions, or closed LVs are eligible for formatting.", "warn");
+            showToast("No unused physical disks, partitions, closed LVs, or ZFS ZVOLs are eligible for formatting.", "warn");
             return;
         }
         dom["storage-fmt-device"].replaceChildren(
@@ -9687,6 +9890,9 @@
             dom["storage-fmt-scheme"].value = preselectScheme;
         }
         dom["storage-fmt-label"].value = "";
+        if (dom["storage-fmt-cluster"]) {
+            dom["storage-fmt-cluster"].value = dom["storage-fmt-device"].value.startsWith("/dev/zvol/") ? "65536" : "";
+        }
         dom["storage-fmt-init-dirs"].checked =
             dom["storage-fmt-device"].value.endsWith(`/${(inv.paths && inv.paths.master_lv) || "lv_game_master"}`);
         dom["storage-fmt-preview"].hidden = true;
@@ -9706,6 +9912,9 @@
         const scheme = dom["storage-fmt-scheme"].value || "gpt-ntfs";
         const isNtfs = scheme === "gpt-ntfs" || scheme === "mbr-ntfs" || scheme === "raw-ntfs";
         dom["storage-fmt-label-row"].hidden = scheme === "gpt-empty";
+        if (dom["storage-fmt-cluster-row"]) {
+            dom["storage-fmt-cluster-row"].hidden = !isNtfs;
+        }
         dom["storage-fmt-init-dirs-row"].hidden = !isNtfs;
         dom["storage-fmt-expected"].textContent = dev || "-";
         dom["btn-storage-fmt-ok"].disabled =
@@ -9726,6 +9935,9 @@
         ];
         if (label) {
             args.push("--label", label);
+        }
+        if (isNtfs && dom["storage-fmt-cluster"] && dom["storage-fmt-cluster"].value) {
+            args.push("--ntfs-cluster-size", dom["storage-fmt-cluster"].value);
         }
         if (isNtfs && dom["storage-fmt-init-dirs"].checked) {
             args.push("--init-game-dirs");
@@ -11782,7 +11994,29 @@
             })
         );
 
-        const sourceKind = cfg.sourceKind || (vgs.length > 0 ? "vg_lv" : (partOptions.length > 0 ? "partition" : "existing_mount"));
+        const zfsPools = Array.isArray(inv.zfs && inv.zfs.pools) ? inv.zfs.pools : [];
+        if (dom["storage-stg-zfs-pool"]) {
+            dom["storage-stg-zfs-pool"].replaceChildren(
+                ...(zfsPools.length ? zfsPools : [{ name: cfgPaths.zfs_pool || "", free_bytes: 0 }]).map((zp) => {
+                    const o = document.createElement("option");
+                    o.value = zp.name;
+                    o.textContent = zp.name ? `${zp.name} (${H.formatStorageSize(zp.free_bytes)} free)` : "(no ZFS pools)";
+                    return o;
+                })
+            );
+            if (cfgPaths.zfs_pool && zfsPools.some((zp) => zp.name === cfgPaths.zfs_pool)) {
+                dom["storage-stg-zfs-pool"].value = cfgPaths.zfs_pool;
+            }
+        }
+        const sourceKind =
+            cfg.sourceKind ||
+            (cfgPaths.storage_backend === "zfs" && zfsPools.length > 0
+                ? "zfs_dataset"
+                : vgs.length > 0
+                  ? "vg_lv"
+                  : partOptions.length > 0
+                    ? "partition"
+                    : "existing_mount");
         dom["storage-stg-source"].value = sourceKind;
         if (cfg.device && partOptions.some((o) => o.value === cfg.device)) {
             dom["storage-stg-device"].value = cfg.device;
@@ -11808,10 +12042,13 @@
     function syncStorageStagingState() {
         const src = dom["storage-stg-source"].value || "vg_lv";
         dom["storage-stg-vg-row"].hidden = src !== "vg_lv";
+        if (dom["storage-stg-zfs-row"]) {
+            dom["storage-stg-zfs-row"].hidden = src !== "zfs_dataset";
+        }
         dom["storage-stg-part-row"].hidden = src !== "partition";
         dom["storage-stg-existing-row"].hidden = src !== "existing_mount";
         dom["storage-stg-mp-row"].hidden = src === "existing_mount";
-        dom["storage-stg-fstab-row"].hidden = src === "existing_mount";
+        dom["storage-stg-fstab-row"].hidden = src === "existing_mount" || src === "zfs_dataset";
     }
 
     async function runStorageStagingSetup(dryRun) {
@@ -11826,6 +12063,19 @@
             const pvs = Array.from(dom["storage-stg-pvs-list"].querySelectorAll("input[type='checkbox']:checked")).map((el) => el.value);
             if (pvs.length) {
                 args.push("--pvs", pvs.join(","));
+            }
+        } else if (src === "zfs_dataset") {
+            const zp = String((dom["storage-stg-zfs-pool"] && dom["storage-stg-zfs-pool"].value) || "").trim();
+            const dsLeaf = String((dom["storage-stg-zfs-dataset"] && dom["storage-stg-zfs-dataset"].value) || "steam_staging").trim();
+            const quota = String((dom["storage-stg-zfs-quota"] && dom["storage-stg-zfs-quota"].value) || "").trim();
+            const mp = String(dom["storage-stg-mp"].value || "/mnt/steam-staging").trim();
+            if (!zp || !dsLeaf || !mp) {
+                setValidationMessage(dom["storage-stg-msg"], "Select a ZFS pool and enter dataset name + mount point.", "error");
+                return;
+            }
+            args.push("--zfs-dataset", `${zp}/${dsLeaf}`, "--mount-point", mp);
+            if (quota) {
+                args.push("--zfs-quota", quota);
             }
         } else if (src === "partition") {
             const dev = dom["storage-stg-device"].value;
@@ -15222,6 +15472,11 @@
             loadStorageHealth({ quiet: true, force: false });
         });
         for (const pathInputId of [
+            "storage-cfg-backend",
+            "storage-cfg-zfs-pool",
+            "storage-cfg-zfs-parent",
+            "storage-cfg-zfs-max-pct",
+            "storage-cfg-zfs-snap-keep",
             "storage-cfg-vg",
             "storage-cfg-thinpool",
             "storage-cfg-master-lv",
@@ -15232,7 +15487,9 @@
             "storage-cfg-hoyo-subdir",
             "storage-cfg-vm-name",
         ]) {
-            dom[pathInputId].addEventListener("input", () => {
+            if (!dom[pathInputId]) continue;
+            const evName = dom[pathInputId].tagName === "SELECT" ? "change" : "input";
+            dom[pathInputId].addEventListener(evName, () => {
                 state.storagePathsDirty = true;
                 dom["storage-paths-dirty-badge"].hidden = false;
                 dom["btn-storage-paths-reset"].disabled = false;
@@ -15244,7 +15501,14 @@
         dom["btn-storage-open-format"].addEventListener("click", () => {
             openStorageFormatModal("", "gpt-ntfs");
         });
-        dom["storage-fmt-device"].addEventListener("change", syncStorageFormatModalState);
+        dom["storage-fmt-device"].addEventListener("change", () => {
+            if (dom["storage-fmt-cluster"]) {
+                dom["storage-fmt-cluster"].value = (dom["storage-fmt-device"].value || "").startsWith("/dev/zvol/")
+                    ? "65536"
+                    : "";
+            }
+            syncStorageFormatModalState();
+        });
         dom["storage-fmt-scheme"].addEventListener("change", syncStorageFormatModalState);
         dom["storage-fmt-confirm"].addEventListener("input", syncStorageFormatModalState);
         dom["btn-storage-fmt-preview"].addEventListener("click", () => {
@@ -15557,6 +15821,8 @@
                     closeStorageSetupModeModal();
                 } else if (!dom["storage-cache-tune-modal"].hidden) {
                     closeStorageCacheTuneModal();
+                } else if (window.NasZfsUi && window.NasZfsUi.closeAllModals()) {
+                    // Closed an OpenZFS modal
                 }
             }
         });
@@ -15731,6 +15997,25 @@
         setupRowActionMenu();
         setupFloatingTooltips();
         bindEvents();
+        if (window.NasZfsUi && typeof window.NasZfsUi.init === "function") {
+            window.NasZfsUi.init({
+                state,
+                dom,
+                runApi,
+                showToast,
+                setPill,
+                createPill,
+                createRowActions,
+                setValidationMessage,
+                hasAdminAccess,
+                isJobRunning,
+                refreshStatus,
+                loadStorageStatus,
+                openStorageFormatModal,
+                openConfirmModal,
+                collectExistingTargetLabels,
+            });
+        }
 
         if (typeof cockpit === "undefined") {
             showToast("Cockpit bridge library (cockpit.js) not available.", "error");

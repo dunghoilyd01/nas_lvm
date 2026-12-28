@@ -70,17 +70,22 @@ def _default_maintenance_state_dir() -> Path:
     return _DEFAULT_MAINTENANCE_STATE_DIR
 
 
-def _is_maintenance_managed(target: str, vg: str, state_dir: Path | None = None) -> bool:
+def _is_maintenance_managed(
+    target: str,
+    vg: str,
+    state_dir: Path | None = None,
+    *,
+    master_lv: str | None = None,
+) -> bool:
     """Lightweight check matching `maintenance_mount.is_managed()` without eager import."""
     mm_mod = sys.modules.get("maintenance_mount")
     if mm_mod is not None:
-        return bool(mm_mod.is_managed(target, vg, state_dir))
+        return bool(mm_mod.is_managed(target, vg, state_dir, master_lv=master_lv))
     base = state_dir or _default_maintenance_state_dir()
-    name = (
-        _MAINTENANCE_MASTER_TARGET
-        if target in (_MAINTENANCE_MASTER_TARGET, nc.DEFAULT_MASTER_LV)
-        else target
-    )
+    master_aliases = {_MAINTENANCE_MASTER_TARGET, nc.DEFAULT_MASTER_LV}
+    if master_lv:
+        master_aliases.add(master_lv)
+    name = _MAINTENANCE_MASTER_TARGET if target in master_aliases else target
     if name != _MAINTENANCE_MASTER_TARGET and (
         not name or name in (".", "..") or not _SAFE_MAINTENANCE_NAME_RE.match(name)
     ):
@@ -238,7 +243,7 @@ is_updater_lock_busy = nc.is_lock_busy
 
 @dataclass
 class WatcherConfig:
-    vg: str = nc.DEFAULT_VG
+    vg: str = field(default_factory=nc.resolve_default_vg)
     master_lv: str = nc.DEFAULT_MASTER_LV
     thinpool_lv: str = nc.DEFAULT_THINPOOL_LV
     clones: tuple[str, ...] = nc.DEFAULT_CLONES
@@ -258,6 +263,9 @@ class WatcherConfig:
     clone_state_dir: Path = field(default_factory=mcc.state_dir)
     maintenance_state_dir: Path = field(default_factory=_default_maintenance_state_dir)
     hold_seconds: float = mcc.DEFAULT_HOLD_SECONDS
+    storage_backend: str = field(default_factory=nc.resolve_default_storage_backend)
+    zfs_snap_keep: int = field(default_factory=nc.resolve_default_zfs_snap_keep)
+    zfs_gc_interval_sec: float = 900.0
 
 
 @dataclass
@@ -534,6 +542,7 @@ class CloneDisconnectWatcher:
         self.log = logger_fn
         self.states: dict[str, CloneWatchState] = {c: CloneWatchState() for c in cfg.clones}
         self._initialized = False
+        self._last_zfs_gc_at: float | None = None
 
     def _hold_now(self, monotonic_now: float) -> float:
         """
@@ -553,10 +562,16 @@ class CloneDisconnectWatcher:
 
     def _maintenance_target(self, clone_lv: str) -> str | None:
         master_managed = _is_maintenance_managed(
-            _MAINTENANCE_MASTER_TARGET, self.cfg.vg, self.cfg.maintenance_state_dir
+            _MAINTENANCE_MASTER_TARGET,
+            self.cfg.vg,
+            self.cfg.maintenance_state_dir,
+            master_lv=self.cfg.master_lv,
         )
         clone_managed = _is_maintenance_managed(
-            clone_lv, self.cfg.vg, self.cfg.maintenance_state_dir
+            clone_lv,
+            self.cfg.vg,
+            self.cfg.maintenance_state_dir,
+            master_lv=self.cfg.master_lv,
         )
         if master_managed:
             return "master"
@@ -1006,6 +1021,35 @@ class CloneDisconnectWatcher:
 
         if not self._initialized:
             self._initialized = True
+            self._last_zfs_gc_at = now
+        elif (
+            nc.is_zfs_backend(getattr(self.cfg, "storage_backend", None))
+            and not self.cfg.dry_run
+            and self._last_zfs_gc_at is not None
+            and (now - self._last_zfs_gc_at) >= float(getattr(self.cfg, "zfs_gc_interval_sec", 900.0))
+        ):
+            self._last_zfs_gc_at = now
+            if not is_updater_lock_busy(self.cfg.lock_file) and not _is_maintenance_managed(
+                _MAINTENANCE_MASTER_TARGET,
+                self.cfg.vg,
+                self.cfg.maintenance_state_dir,
+                master_lv=self.cfg.master_lv,
+            ):
+                try:
+                    import zfs_backend as zb
+
+                    res = zb.gc_master_snapshots(
+                        zb.zvol_dataset_name(self.cfg.vg, self.cfg.master_lv),
+                        keep_recent=int(getattr(self.cfg, "zfs_snap_keep", nc.resolve_default_zfs_snap_keep())),
+                        dry_run=False,
+                    )
+                    if res.get("destroyed"):
+                        self.log(
+                            f"[WATCH][ZFS-GC] Destroyed {len(res['destroyed'])} unreferenced snapshot(s): "
+                            f"{', '.join(res['destroyed'])}"
+                        )
+                except Exception as exc:
+                    self.log(f"[WATCH][ZFS-GC] Snapshot GC failed: {exc}")
 
         return outcomes
 

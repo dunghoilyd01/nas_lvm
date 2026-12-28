@@ -106,10 +106,11 @@ class OrchestratorConfig:
     dry_run: bool = False
     python_bin: str = field(default_factory=lambda: sys.executable or "/usr/bin/python3")
     maintenance_state_dir: Path | None = None
+    storage_backend: str = field(default_factory=nc.resolve_default_storage_backend)
 
     @property
     def master_dev_path(self) -> str:
-        return f"/dev/{self.vg}/{self.master_lv}"
+        return nc.volume_dev_path(self.vg, self.master_lv, backend=self.storage_backend)
 
 
 # ---------------------------------------------------------------------------
@@ -459,6 +460,33 @@ class MasterVolumeMount:
             self.mapper_mode = "direct"
             return master_dev
 
+        # ZFS ZVOL with volmode=full exposes native kernel/udev partition nodes
+        # (/dev/zvol/<pool>/<vol>-part1 -> /dev/zdNp1), avoiding kpartx completely.
+        if master_dev.startswith("/dev/zvol/") or nc.is_zfs_backend(
+            getattr(self.cfg, "storage_backend", None)
+        ):
+            native_parts: list[str] = []
+            try:
+                p_dev = Path(master_dev)
+                native_parts.extend(
+                    sorted(str(p) for p in p_dev.parent.glob(f"{p_dev.name}-part*"))
+                )
+            except OSError:
+                pass
+            if not native_parts:
+                lsblk_res = nc.run_capture(["lsblk", "-nrpo", "NAME,TYPE", master_dev], timeout=15)
+                if lsblk_res.returncode == 0:
+                    master_ids = nc.canonical_dev_identities(master_dev)
+                    for line in lsblk_res.stdout.splitlines():
+                        cols = line.split()
+                        if len(cols) >= 2 and cols[1] == "part":
+                            if not (master_ids & nc.canonical_dev_identities(cols[0])):
+                                native_parts.append(cols[0])
+            chosen_native = select_largest_ntfs_partition(native_parts)
+            if chosen_native:
+                self.mapper_mode = "native"
+                return chosen_native
+
         # Partitioned Windows disk (MBR or GPT): map child partitions cleanly
         if shutil.which("kpartx"):
             res = nc.run_capture(["kpartx", "-avs", master_dev], timeout=30)
@@ -776,6 +804,7 @@ def run_fco_update(cfg: OrchestratorConfig, logger: nc.RunLogger) -> nc.StepResu
             "VM_NAME": cfg.vm_name,
             "MOUNT_DIR": str(cfg.mount_dir),
             "MASTER_LV_PATH": cfg.master_dev_path,
+            "NAS_FCO_SKIP_ZFS_ARC_SHRINK": "1",
         },
     )
     rc = nc.run_streaming(cmd, logger, prefix="[FCO]", env=env)
@@ -852,9 +881,15 @@ def build_arg_parser():
         )
     )
     parser.add_argument(
+        "--storage-backend",
+        choices=list(nc.SUPPORTED_STORAGE_BACKENDS),
+        default=nc.resolve_default_storage_backend(),
+        help=f"Storage backend: lvm or zfs (default: NAS_STORAGE_BACKEND or {nc.DEFAULT_STORAGE_BACKEND})",
+    )
+    parser.add_argument(
         "--vg",
         default=nc.resolve_default_vg(),
-        help=f"LVM volume group (default: NAS_VG or {DEFAULT_VG})",
+        help=f"LVM volume group or ZFS pool/dataset prefix (default: NAS_VG / NAS_ZFS_POOL or {DEFAULT_VG})",
     )
     parser.add_argument(
         "--master-lv",
@@ -1108,6 +1143,17 @@ def _orchestrate_inner(cfg: OrchestratorConfig, logger: nc.RunLogger, start_ts: 
     else:
         try:
             with cs.MasterIscsiQuiesce(cfg, logger) as master_iscsi:
+                is_zfs = nc.is_zfs_backend(getattr(cfg, "storage_backend", None))
+                pre_snap_taken = False
+                if is_zfs and (cfg.run_hoyo or cfg.run_steam or cfg.run_fco):
+                    import zfs_backend as zb
+
+                    master_ds = zb.zvol_dataset_name(cfg.vg, cfg.master_lv)
+                    zb.create_pre_mutation_snapshot(
+                        master_ds, tag="pre-update", logger=logger, dry_run=cfg.dry_run
+                    )
+                    pre_snap_taken = True
+
                 # Phase 1: Host-mounted updates (HoYo + Steam in one single mount/unmount cycle)
                 need_host_mount = cfg.run_hoyo or cfg.run_steam
                 if need_host_mount:
@@ -1199,6 +1245,7 @@ def _orchestrate_inner(cfg: OrchestratorConfig, logger: nc.RunLogger, start_ts: 
                         )
                         update_results.append(nc.StepResult("FCO", "DRY_RUN", f"VM {cfg.vm_name}"))
                     else:
+                        arc_shrunk = False
                         try:
                             try:
                                 import ai_advisor as aia
@@ -1209,6 +1256,14 @@ def _orchestrate_inner(cfg: OrchestratorConfig, logger: nc.RunLogger, start_ts: 
                                 )
                             except Exception as exc:
                                 logger.log(f"[AI] WARN: Pre-VM Ollama unload failed: {exc}")
+                            if is_zfs:
+                                try:
+                                    import zfs_backend as zb
+
+                                    arc_res = zb.shrink_arc_before_vm_start(logger=logger)
+                                    arc_shrunk = bool(arc_res.get("shrunk"))
+                                except Exception as exc:
+                                    logger.log(f"[ZFS] WARN: Pre-VM ARC shrink failed: {exc}")
                             wr.recover_swapped_links_if_needed(
                                 cfg, logger, base=getattr(cfg, "clone_state_dir", None)
                             )
@@ -1228,6 +1283,37 @@ def _orchestrate_inner(cfg: OrchestratorConfig, logger: nc.RunLogger, start_ts: 
                             had_fatal_error = True
                             logger.log(f"[ERROR] Phase 2 (FCO) aborted: {exc}")
                             update_results.append(nc.StepResult("FCO", "FAILED", str(exc)))
+                        finally:
+                            if is_zfs and arc_shrunk:
+                                try:
+                                    import zfs_backend as zb
+
+                                    zb.restore_arc_after_vm_stop(logger=logger)
+                                except Exception as exc:
+                                    logger.log(f"[ZFS] WARN: Post-VM ARC restore failed: {exc}")
+
+                # On ZFS, capture a clean immutable @gen_<N> snapshot after updates even if
+                # clone refresh is disabled or skipped (so watcher refreshes pick it up).
+                if (
+                    is_zfs
+                    and not cfg.dry_run
+                    and not had_fatal_error
+                    and any(r.status == "UPDATED" for r in update_results)
+                ):
+                    try:
+                        import zfs_backend as zb
+
+                        m_gen = int(
+                            mcc.get_master_state(getattr(cfg, "clone_state_dir", None)).get("master_gen", 0)
+                        )
+                        zb.ensure_master_generation_snapshot(
+                            zb.zvol_dataset_name(cfg.vg, cfg.master_lv),
+                            generation=m_gen,
+                            logger=logger,
+                            dry_run=False,
+                        )
+                    except Exception as exc:
+                        logger.log(f"[ZFS][WARN] Could not create post-update @gen snapshot: {exc}")
 
                 any_update_failed = had_fatal_error or any(r.status == "FAILED" for r in update_results)
 
@@ -1341,6 +1427,7 @@ def main(argv: list[str] | None = None) -> int:
         run_fstrim=not args.no_fstrim,
         refresh_on_partial_error=not args.no_refresh_on_error,
         dry_run=args.dry_run,
+        storage_backend=args.storage_backend,
     )
 
     lock = nc.ExclusiveLock(cfg.lock_file)

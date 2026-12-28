@@ -753,6 +753,7 @@ EOF
 precompile_python_bytecode() {
   local py_files=(
     "${SCRIPT_DIR}/nas_common.py"
+    "${SCRIPT_DIR}/zfs_backend.py"
     "${SCRIPT_DIR}/clone_serving.py"
     "${SCRIPT_DIR}/update_all_games.py"
     "${SCRIPT_DIR}/refresh_clones.py"
