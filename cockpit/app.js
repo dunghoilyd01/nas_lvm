@@ -8474,13 +8474,14 @@
         const poolName = pathsInfo.thinpool_lv || "thinpool_game";
         const masterName = pathsInfo.master_lv || "lv_game_master";
         const zfsMasterDs = (zfsInv.config && zfsInv.config.master_dataset) || "";
+        const hasZfsPoolCfg = Boolean(pathsInfo.zfs_pool);
 
         const hasBlankOrReadyDisk =
             disks.some((d) => !d.protected && (d.can_partition || d.can_add_partition)) ||
             pvs.length > 0 ||
             zfsPools.length > 0;
         const hasMasterLv = isZfsBackend
-            ? zfsZvols.some((z) => z.name === zfsMasterDs || z.leaf === masterName)
+            ? Boolean(zfsMasterDs) && zfsZvols.some((z) => z.name === zfsMasterDs)
             : lvs.some((l) => l.vg_name === vgName && l.lv_name === masterName);
         const hasVg = isZfsBackend
             ? zfsPools.length > 0
@@ -8516,7 +8517,9 @@
                 done: hasMasterLv,
                 status: hasMasterLv
                     ? (isZfsBackend ? zfsMasterDs || masterName : `${vgName}/${masterName}`)
-                    : (hasVg ? `Create ${masterName}` : "Not created"),
+                    : isZfsBackend && !hasZfsPoolCfg && zfsPools.length > 0
+                      ? "Set ZFS Pool in Paths (.env)"
+                      : (hasVg ? `Create ${masterName}` : "Not created"),
                 actionLabel: isZfsBackend ? "Quick ZFS..." : "Quick RAID...",
                 actionDisabled: !canEdit || actionBusy,
                 onClick: isZfsBackend

@@ -5651,11 +5651,20 @@ def cmd_storage_status(
         next_idx += 1
     suggested_clone_lv = f"lv_game_pc{next_idx}"
 
-    existing_vg_lv_names = {
-        str(lv.get("lv_name") or "")
-        for lv in (inv.get("lvs") or [])
-        if lv.get("vg_name") == paths.vg
-    }
+    if nc.is_zfs_backend(paths.storage_backend):
+        zfs_zvols = (inv.get("zfs") or {}).get("zvols") or []
+        zfs_names = {str(z.get("name") or "") for z in zfs_zvols}
+        existing_vg_lv_names = {
+            c
+            for c in cur_clones
+            if paths.zfs_pool and zb.zvol_dataset_name(paths.vg, c) in zfs_names
+        }
+    else:
+        existing_vg_lv_names = {
+            str(lv.get("lv_name") or "")
+            for lv in (inv.get("lvs") or [])
+            if lv.get("vg_name") == paths.vg
+        }
     unprovisioned_clones = [c for c in cur_clones if c not in existing_vg_lv_names]
 
     out: dict[str, Any] = {
@@ -7136,11 +7145,19 @@ def cmd_provision_master_iscsi(paths: ApiPaths, args: argparse.Namespace) -> dic
             f"Stop VM '{paths.vm_name}' (currently {vm_state}) before provisioning master iSCSI target.",
         )
 
-    master_info = nc.get_lv_info(paths.vg, paths.master_lv)
+    is_zfs = nc.is_zfs_backend(paths.storage_backend)
+    if is_zfs and not paths.zfs_pool:
+        raise ApiError(
+            "ZFS_POOL_NOT_CONFIGURED",
+            "NAS_STORAGE_BACKEND=zfs is active, but NAS_ZFS_POOL is not configured. Set ZFS Pool in Paths (.env) first.",
+        )
+
+    master_info = nc.get_lv_info(paths.vg, paths.master_lv, backend=paths.storage_backend)
     if master_info is None:
+        vol_kind = "Master ZFS ZVOL" if is_zfs else "Master Logical Volume"
         raise ApiError(
             "LV_NOT_FOUND",
-            f"Master Logical Volume {paths.vg}/{paths.master_lv} does not exist yet. Create and format it first.",
+            f"{vol_kind} {paths.vg}/{paths.master_lv} does not exist yet. Create and format it first.",
         )
 
     lock = _acquire_exclusive_lock_or_raise(paths)

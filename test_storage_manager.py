@@ -2617,6 +2617,58 @@ class TestDiskActivityAndHealth(unittest.TestCase):
         self.assertTrue(cinfo["metadata_on_hdd"])
         self.assertEqual(cinfo["hdd_devices"], ["/dev/sdb"])
 
+    def test_zvol_not_treated_as_physical_disk_and_sfdisk_omits_hardcoded_start_2048(self) -> None:
+        # 1. query_block_devices skips /dev/zd0 kernel ZVOL nodes
+        lsblk_nodes = [
+            {"name": "/dev/sda", "type": "disk", "size": 500 * 1024**3, "rota": False, "children": []},
+            {"name": "/dev/zd0", "type": "disk", "size": 2 * 1024**4, "rota": True, "children": []},
+            {"name": "/dev/zd16", "type": "disk", "size": 2 * 1024**4, "rota": True, "children": []},
+        ]
+        disks = sm.query_block_devices(pvs=[], lsblk_nodes=lsblk_nodes)
+        self.assertEqual([d["name"] for d in disks], ["/dev/sda"])
+
+        # 2. verify_device_safe_for_destructive_op matches ZVOL before any stale /dev/zd0 disk entry,
+        #    and partition_and_format_device omits hardcoded start=2048 so sfdisk aligns to OPT-IO.
+        zvol_entry = {
+            "name": "zpool_games/lv_game_master",
+            "dev_path": "/dev/zvol/zpool_games/lv_game_master",
+            "volmode": "full",
+            "volsize_bytes": 2 * 1024**4,
+        }
+        stale_disks = [{"name": "/dev/zd0", "protected": False, "in_use": False, "partitions": []}]
+        with (
+            patch.object(
+                nc,
+                "canonical_dev_identities",
+                side_effect=lambda p: (
+                    {"/dev/zvol/zpool_games/lv_game_master", "/dev/zd0"}
+                    if p in {"/dev/zvol/zpool_games/lv_game_master", "/dev/zd0"}
+                    else {p}
+                ),
+            ),
+            patch.object(nc, "find_mounted_children", return_value=[]),
+            patch("zfs_backend.query_zfs_datasets", return_value={"zvols": [zvol_entry], "datasets": [], "snapshots": []}),
+            patch("zfs_backend.is_zvol_open", return_value=False),
+            patch.object(sm.shutil, "which", return_value="/usr/sbin/tool"),
+        ):
+            preview = sm.partition_and_format_device(
+                "/dev/zvol/zpool_games/lv_game_master",
+                scheme="gpt-ntfs",
+                label="Games",
+                ntfs_cluster_size=65536,
+                dry_run=True,
+                disks=stale_disks,
+                lvs=[],
+                md_arrays=[],
+            )
+        self.assertEqual(preview["kind"], "zvol")
+        self.assertEqual(preview["device"], "/dev/zvol/zpool_games/lv_game_master")
+        self.assertEqual(preview["formatted_device"], "/dev/zvol/zpool_games/lv_game_master-part1")
+        joined = "\n".join(preview["commands"])
+        self.assertIn("sfdisk --wipe always /dev/zvol/zpool_games/lv_game_master", joined)
+        self.assertNotIn("start=2048", joined)
+        self.assertIn(f"type={sm.GPT_GUID_MS_BASIC_DATA}", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -922,6 +922,81 @@ class TestZfsRuntimeIntegration(unittest.TestCase):
                 api.dispatch(bad_stack_args, paths)
             self.assertEqual(bad_stack_ctx.exception.code, "VALIDATION_ERROR")
 
+    def test_cockpit_provision_master_iscsi_requires_zfs_pool_when_zfs_active(self) -> None:
+        import sys
+        cockpit_dir = str(Path(__file__).resolve().parent / "cockpit")
+        if cockpit_dir not in sys.path:
+            sys.path.insert(0, cockpit_dir)
+        import nas_cockpit_api as api
+
+        parser = api.build_arg_parser()
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            paths = api.ApiPaths(
+                repo_dir=base,
+                schedule_config=base / "sched",
+                watcher_config=base / "watch",
+                systemd_dir=base / "systemd",
+                lock_file=base / "lock",
+                log_dir=base / "logs",
+                vg="vg_raid0_new",
+                master_lv="lv_game_master",
+                thinpool_lv="thinpool_game",
+                vm_name="tiny10",
+                mount_dir=base / "mnt",
+                run_as_user="root",
+                python_bin=sys.executable,
+                storage_backend="zfs",
+                zfs_pool="",
+            )
+            args = parser.parse_args([
+                "provision-master-iscsi",
+                "--iqn", "iqn.2026-01.lan.mulberry:game-master",
+                "--backstore", "game_master",
+            ])
+            with (
+                mock.patch.object(api, "require_privileged"),
+                mock.patch.object(api, "query_systemd_units", return_value={}),
+                mock.patch.object(api, "_check_busy_or_raise"),
+                mock.patch.object(api, "_maintenance_guard"),
+                mock.patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            ):
+                with self.assertRaises(api.ApiError) as exc_ctx:
+                    api.dispatch(args, paths)
+            self.assertEqual(exc_ctx.exception.code, "ZFS_POOL_NOT_CONFIGURED")
+            self.assertIn("NAS_ZFS_POOL", exc_ctx.exception.message)
+
+            # With zfs_pool configured but ZVOL missing, message refers to ZFS ZVOL
+            paths_with_pool = api.ApiPaths(
+                repo_dir=base,
+                schedule_config=base / "sched",
+                watcher_config=base / "watch",
+                systemd_dir=base / "systemd",
+                lock_file=base / "lock",
+                log_dir=base / "logs",
+                vg="zpool_games",
+                master_lv="lv_game_master",
+                thinpool_lv="thinpool_game",
+                vm_name="tiny10",
+                mount_dir=base / "mnt",
+                run_as_user="root",
+                python_bin=sys.executable,
+                storage_backend="zfs",
+                zfs_pool="zpool_games",
+            )
+            with (
+                mock.patch.object(api, "require_privileged"),
+                mock.patch.object(api, "query_systemd_units", return_value={}),
+                mock.patch.object(api, "_check_busy_or_raise"),
+                mock.patch.object(api, "_maintenance_guard"),
+                mock.patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+                mock.patch.object(nc, "get_lv_info", return_value=None),
+            ):
+                with self.assertRaises(api.ApiError) as miss_ctx:
+                    api.dispatch(args, paths_with_pool)
+            self.assertEqual(miss_ctx.exception.code, "LV_NOT_FOUND")
+            self.assertIn("Master ZFS ZVOL zpool_games/lv_game_master", miss_ctx.exception.message)
+
 
 if __name__ == "__main__":
     unittest.main()

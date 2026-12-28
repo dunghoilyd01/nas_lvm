@@ -182,6 +182,7 @@ _SIZE_BYTES_RE = re.compile(
 _EXTENT_PCT_RE = re.compile(r"^\s*(\d{1,3})%(FREE|VG|PVS|ORIGIN)\s*$", re.IGNORECASE)
 _LABEL_SAFE_RE = re.compile(r"^[A-Za-z0-9._ -]{1,32}$")
 _SKIP_DISK_PREFIXES = ("loop", "ram", "zram", "sr", "fd", "mtdblock", "nbd")
+_ZVOL_KNAME_RE = re.compile(r"^zd\d+$")
 
 
 class StorageError(RuntimeError):
@@ -1346,7 +1347,7 @@ def query_block_devices(
         dtype = str(raw_disk.get("type") or "").strip().lower()
         dname = str(raw_disk.get("name") or "").strip()
         base = Path(dname).name.lower()
-        if dtype != "disk" or not dname or base.startswith(_SKIP_DISK_PREFIXES):
+        if dtype != "disk" or not dname or base.startswith(_SKIP_DISK_PREFIXES) or _ZVOL_KNAME_RE.match(base):
             continue
 
         media = _classify_media(raw_disk)
@@ -2964,6 +2965,47 @@ def verify_device_safe_for_destructive_op(
     cleaned = validate_dev_path(dev_path)
     target_ids = nc.canonical_dev_identities(cleaned)
 
+    def _try_match_zvol() -> dict[str, Any] | None:
+        try:
+            import zfs_backend as zb
+
+            zvols = zb.query_zfs_datasets().get("zvols") or []
+            for zv in zvols:
+                zv_dev = str(zv.get("dev_path") or "")
+                if zv_dev and (target_ids & nc.canonical_dev_identities(zv_dev)):
+                    ds_name = str(zv.get("name") or "")
+                    container = ds_name.rsplit("/", 1)[0] if "/" in ds_name else ""
+                    leaf = ds_name.rsplit("/", 1)[-1]
+                    mounted_kids = nc.find_mounted_children(zv_dev)
+                    if mounted_kids:
+                        desc = ", ".join(f"{dev}->{mp}" for dev, mp in mounted_kids)
+                        raise StorageError(
+                            "DEVICE_BUSY",
+                            f"ZFS ZVOL {ds_name} is currently mounted ({desc}).",
+                        )
+                    if zb.is_zvol_open(container, leaf):
+                        raise StorageError(
+                            "DEVICE_BUSY",
+                            f"ZFS ZVOL {ds_name} is currently open.",
+                            "Stop any VM, iSCSI export, or maintenance mount using this ZVOL first.",
+                        )
+                    return {"kind": "zvol", "device": zv_dev, "info": dict(zv)}
+        except StorageError:
+            raise
+        except Exception:
+            pass
+        return None
+
+    # Resolve ZFS ZVOLs before physical disks so `/dev/zvol/...` (symlink to `/dev/zdN`)
+    # is always handled as `kind="zvol"` with ZVOL open-checks and `-part1`/kpartx support.
+    if allow_lvm_lv and (
+        cleaned.startswith("/dev/zvol/")
+        or bool(_ZVOL_KNAME_RE.match(Path(cleaned).name.lower()))
+    ):
+        matched_zvol = _try_match_zvol()
+        if matched_zvol is not None:
+            return matched_zvol
+
     disk_list = list(disks) if disks is not None else query_block_devices()
     for d in disk_list:
         if target_ids & nc.canonical_dev_identities(d["name"]):
@@ -3061,36 +3103,11 @@ def verify_device_safe_for_destructive_op(
                     )
                 return {"kind": "lv", "device": lv_dev_path, "info": dict(lv)}
 
-        # Also support OpenZFS ZVOLs (/dev/zvol/<pool>/<vol>)
+        # Also support OpenZFS ZVOLs (/dev/zvol/<pool>/<vol>) via alias/symlink lookup
         if cleaned.startswith("/dev/zvol/") or shutil.which("zfs"):
-            try:
-                import zfs_backend as zb
-
-                zvols = zb.query_zfs_datasets().get("zvols") or []
-                for zv in zvols:
-                    zv_dev = str(zv.get("dev_path") or "")
-                    if zv_dev and (target_ids & nc.canonical_dev_identities(zv_dev)):
-                        ds_name = str(zv.get("name") or "")
-                        container = ds_name.rsplit("/", 1)[0] if "/" in ds_name else ""
-                        leaf = ds_name.rsplit("/", 1)[-1]
-                        mounted_kids = nc.find_mounted_children(zv_dev)
-                        if mounted_kids:
-                            desc = ", ".join(f"{dev}->{mp}" for dev, mp in mounted_kids)
-                            raise StorageError(
-                                "DEVICE_BUSY",
-                                f"ZFS ZVOL {ds_name} is currently mounted ({desc}).",
-                            )
-                        if zb.is_zvol_open(container, leaf):
-                            raise StorageError(
-                                "DEVICE_BUSY",
-                                f"ZFS ZVOL {ds_name} is currently open.",
-                                "Stop any VM, iSCSI export, or maintenance mount using this ZVOL first.",
-                            )
-                        return {"kind": "zvol", "device": zv_dev, "info": dict(zv)}
-            except StorageError:
-                raise
-            except Exception:
-                pass
+            matched_zvol = _try_match_zvol()
+            if matched_zvol is not None:
+                return matched_zvol
 
     if allow_md_array:
         md_list = (
@@ -3333,19 +3350,21 @@ def partition_and_format_device(
         for p in (target["info"].get("partitions") or [])
         if kind == "disk" and p.get("name")
     ]
+    # Let sfdisk pick the aligned first usable LBA automatically (2048 on standard
+    # 512B/4Kn disks, or optimal_io_size-aligned e.g. 65536 on 64K ZFS ZVOLs).
     sfdisk_script = ""
     if norm_scheme == "gpt-ntfs":
-        sfdisk_script = f"label: gpt\nstart=2048, type={GPT_GUID_MS_BASIC_DATA}\n"
+        sfdisk_script = f"label: gpt\ntype={GPT_GUID_MS_BASIC_DATA}\n"
     elif norm_scheme == "gpt-ext4":
-        sfdisk_script = f"label: gpt\nstart=2048, type={GPT_GUID_LINUX_FS}\n"
+        sfdisk_script = f"label: gpt\ntype={GPT_GUID_LINUX_FS}\n"
     elif norm_scheme == "gpt-lvm":
-        sfdisk_script = f"label: gpt\nstart=2048, type={GPT_GUID_LINUX_LVM}\n"
+        sfdisk_script = f"label: gpt\ntype={GPT_GUID_LINUX_LVM}\n"
     elif norm_scheme == "gpt-empty":
         sfdisk_script = "label: gpt\n"
     elif norm_scheme == "mbr-ntfs":
-        sfdisk_script = "label: dos\nstart=2048, type=7\n"
+        sfdisk_script = "label: dos\ntype=7\n"
     elif norm_scheme == "mbr-ext4":
-        sfdisk_script = "label: dos\nstart=2048, type=83\n"
+        sfdisk_script = "label: dos\ntype=83\n"
 
     if shutil.which("wipefs") or dry_run:
         if is_table_scheme and child_parts:
@@ -3663,8 +3682,6 @@ def apply_disk_partition_plan(
     sfdisk_lines = [f"label: {eff_table}"]
     for s in normalized_specs:
         fields: list[str] = []
-        if s["partn"] == 1:
-            fields.append("start=2048")
         if not s["is_fill"] and s["size_bytes"]:
             size_mib = max(16, int(s["size_bytes"] // (1024 * 1024)))
             fields.append(f"size={size_mib}MiB")
@@ -3879,9 +3896,9 @@ def add_disk_partition(
 
     if is_uninit:
         part_line = (
-            f"start=2048, {type_clause}"
+            type_clause
             if is_fill
-            else f"start=2048, size={size_mib}MiB, {type_clause}"
+            else f"size={size_mib}MiB, {type_clause}"
         )
         sfdisk_script = f"label: {eff_table}\n{part_line}\n"
         sfdisk_cmd = ["sfdisk", "--wipe", "always", target_disk["name"]]
