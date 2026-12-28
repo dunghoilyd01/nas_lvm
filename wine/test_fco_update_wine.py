@@ -189,6 +189,95 @@ class TestFcoWineHelpers(unittest.TestCase):
         self.assertFalse(fail)
         self.assertTrue((diag_dir / "last_click_failed.png").is_file())
 
+    def test_activate_window_never_clicks_titlebar_and_click_rejects_window_drag(self) -> None:
+        cmds: list[list[str]] = []
+
+        def record_run(cmd, **_kwargs):
+            cmds.append(list(cmd))
+            return MagicMock(returncode=0)
+
+        # On-screen window: raises/activates/focuses without any title-bar mouse click or windowmove
+        with (
+            patch.object(fcow.shutil, "which", return_value="/usr/bin/xdotool"),
+            patch.object(fcow.subprocess, "run", side_effect=record_run),
+            patch.object(fcow.time, "sleep"),
+        ):
+            fcow._activate_window(":99", "101", (340, 210, 940, 510))
+
+        flat = [" ".join(c) for c in cmds]
+        self.assertFalse(any("click" in c or "mousedown" in c for c in flat), msg=str(flat))
+        self.assertFalse(any("windowmove" in c for c in flat), msg=str(flat))
+        self.assertTrue(any("windowactivate --sync 101" in c for c in flat), msg=str(flat))
+        self.assertTrue(any("windowfocus --sync 101" in c for c in flat), msg=str(flat))
+
+        # Off-screen dragged window (e.g. y=478..778 on 1280x720): moved back to center (340, 210)
+        cmds.clear()
+        with (
+            patch.object(fcow.shutil, "which", return_value="/usr/bin/xdotool"),
+            patch.object(fcow.subprocess, "run", side_effect=record_run),
+            patch.object(fcow.time, "sleep"),
+        ):
+            fcow._activate_window(":99", "101", (439, 478, 1041, 778))
+        flat_off = [" ".join(c) for c in cmds]
+        self.assertTrue(any("windowmove --sync 101 339 210" in c for c in flat_off), msg=str(flat_off))
+
+        # Regression: if the window moves during a click attempt (stuck WM move grab),
+        # pixel differences in the old crop must NOT be accepted as a button click;
+        # attempt 1 recenters and attempt 2 clicks the restored window cleanly.
+        img_before = Image.new("RGB", (1280, 720), color=(20, 20, 20))
+        img_dragged = Image.new("RGB", (1280, 720), color=(180, 180, 180))
+        img_clicked = Image.new("RGB", (1280, 720), color=(250, 250, 250))
+        rects = iter(
+            [
+                # Attempt 1: initial, post-activate, post-click (dragged down to 440, 478!)
+                ("101", (340, 210, 940, 510)),
+                ("101", (340, 210, 940, 510)),
+                ("101", (440, 478, 1040, 778)),
+                # Attempt 2: recentered at (340, 210), stays at (340, 210) after click
+                ("101", (340, 210, 940, 510)),
+                ("101", (340, 210, 940, 510)),
+                ("101", (340, 210, 940, 510)),
+            ]
+        )
+        cmds.clear()
+        with (
+            patch.object(fcow.shutil, "which", return_value="/usr/bin/xdotool"),
+            patch.object(fcow, "_find_updater_window", side_effect=lambda _d: next(rects)),
+            patch.object(
+                fcow,
+                "capture_display_image",
+                side_effect=[img_before, img_dragged, img_before, img_before, img_clicked],
+            ),
+            patch.object(
+                fcow,
+                "detect_ui_state",
+                side_effect=[("UPDATING", (639, 490)), ("UPDATING", (639, 490)), (None, None)],
+            ),
+            patch.object(fcow.subprocess, "run", side_effect=record_run),
+            patch.object(fcow.time, "sleep"),
+        ):
+            ok_after_recover = fcow.click_update_button(":99", max_attempts=2)
+        self.assertTrue(ok_after_recover)
+        flat_recover = [" ".join(c) for c in cmds]
+        self.assertTrue(
+            any("windowmove --sync 101 340 210" in c for c in flat_recover),
+            msg=str(flat_recover),
+        )
+
+        # Unstarted pending check distinguishes idle Pending screen from active Downloading screen
+        with patch.object(
+            fcow,
+            "_ocr_image_tsv",
+            return_value=("garena update games status 32837 pending update app selected", []),
+        ):
+            self.assertTrue(fcow._is_update_still_unstarted(img_before, (340, 210, 940, 510)))
+        with patch.object(
+            fcow,
+            "_ocr_image_tsv",
+            return_value=("garena update games status 32837 downloading 12% update app selected", []),
+        ):
+            self.assertFalse(fcow._is_update_still_unstarted(img_before, (340, 210, 940, 510)))
+
     def test_sync_and_import_garena_metadata_guards_empty_source(self) -> None:
         pfx = self.root / "pfx"
         mnt = self.root / "mnt"

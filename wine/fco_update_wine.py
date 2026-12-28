@@ -101,6 +101,8 @@ BUTTON_BAR_MAX_HEIGHT = 96
 
 VERIFY_REGION_LEFT_RATIO = 0.40
 VERIFY_REGION_TOP_RATIO = 0.35
+VERIFY_REGION_BORDER_INSET = 4
+WINDOW_MOVE_TOLERANCE_PX = 4
 
 DEFAULT_RUNTIME_DIR = Path("/run/nas-game-updater")
 DEFAULT_STATUS_LOG = DEFAULT_RUNTIME_DIR / "fco_wine_status.log"
@@ -1343,12 +1345,58 @@ def _find_updater_window(display: str, title: str = UPDATER_WINDOW_TITLE) -> tup
     return best_wid, best_rect
 
 
+def _ensure_window_on_screen(
+    display: str,
+    wid: str | None,
+    rect: tuple[int, int, int, int] | None,
+    *,
+    screen_width: int = SCREEN_WIDTH,
+    screen_height: int = SCREEN_HEIGHT,
+) -> bool:
+    """Recenter `wid` inside the virtual screen if any edge of `rect` lies off-screen."""
+    xdotool_bin = shutil.which("xdotool")
+    if not xdotool_bin or not display or not wid or not rect:
+        return False
+    left, top, right, bottom = rect
+    w, h = right - left, bottom - top
+    if w <= 0 or h <= 0:
+        return False
+    if 0 <= left and 0 <= top and right <= screen_width and bottom <= screen_height:
+        return False
+    nx = max(0, (screen_width - w) // 2)
+    ny = max(0, (screen_height - h) // 2)
+    subprocess.run(
+        [xdotool_bin, "windowmove", "--sync", wid, str(nx), str(ny)],
+        env=_x_env(display),
+        capture_output=True,
+        timeout=5,
+        check=False,
+    )
+    time.sleep(0.2)
+    return True
+
+
 def _activate_window(display: str, wid: str | None, rect: tuple[int, int, int, int] | None) -> None:
+    """Raise and focus the Garena Update X11 window without clicking its custom title bar.
+
+    Clicking Garena Update's frameless title bar (`HTCAPTION`) causes Wine (`winex11.drv`)
+    to post `_NET_WM_MOVERESIZE` to Openbox; because `xdotool`'s synthetic `ButtonRelease`
+    can fire before Openbox grabs the pointer, Openbox stays latched in window-move mode
+    and the subsequent `mousemove` to the button drags the window off-screen.
+    """
     xdotool_bin = shutil.which("xdotool")
     if not xdotool_bin or not display:
         return
     env = _x_env(display)
+    _ensure_window_on_screen(display, wid, rect)
     if wid:
+        subprocess.run(
+            [xdotool_bin, "windowraise", wid],
+            env=env,
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
         subprocess.run(
             [xdotool_bin, "windowactivate", "--sync", wid],
             env=env,
@@ -1356,20 +1404,14 @@ def _activate_window(display: str, wid: str | None, rect: tuple[int, int, int, i
             timeout=5,
             check=False,
         )
+        subprocess.run(
+            [xdotool_bin, "windowfocus", "--sync", wid],
+            env=env,
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
         time.sleep(0.2)
-    if rect:
-        left, top, right, _bottom = rect
-        if right - left >= 80:
-            tx = left + (right - left) // 3
-            ty = top + TITLE_BAR_CLICK_OFFSET
-            subprocess.run(
-                [xdotool_bin, "mousemove", "--sync", str(tx), str(ty), "click", "1"],
-                env=env,
-                capture_output=True,
-                timeout=5,
-                check=False,
-            )
-            time.sleep(0.3)
 
 
 def capture_display_image(display: str, width: int = SCREEN_WIDTH, height: int = SCREEN_HEIGHT):
@@ -1415,6 +1457,8 @@ def capture_display_image(display: str, width: int = SCREEN_WIDTH, height: int =
                 "error",
                 "-f",
                 "x11grab",
+                "-draw_mouse",
+                "0",
                 "-video_size",
                 f"{width}x{height}",
                 "-i",
@@ -1694,6 +1738,31 @@ def _crop_bytes(image, region: tuple[int, int, int, int] | None) -> bytes | None
     return image.crop((x0, y0, x1, y1)).tobytes()
 
 
+def _is_update_still_unstarted(
+    image,
+    win_rect: tuple[int, int, int, int] | None = None,
+) -> bool:
+    """Return True when OCR shows the updater is still idle on 'Pending' + 'Update app selected'."""
+    if image is None:
+        return False
+    search_img = image
+    if win_rect is not None:
+        l, t, r, b = win_rect
+        l = max(0, min(image.width - 1, l))
+        t = max(0, min(image.height - 1, t))
+        r = max(l + 1, min(image.width, r))
+        b = max(t + 1, min(image.height, b))
+        if r - l >= 120 and b - t >= 80:
+            search_img = image.crop((l, t, r, b))
+    text, _ = _ocr_image_tsv(search_img)
+    if not text or "pending" not in text:
+        return False
+    if "update app selected" not in text and "update selected" not in text:
+        return False
+    active_markers = ("downloading", "updating", "installing", "extracting", "checking", "%")
+    return not any(marker in text for marker in active_markers)
+
+
 def _reaction_region(
     win_rect: tuple[int, int, int, int] | None,
     btn: tuple[int, int],
@@ -1704,7 +1773,9 @@ def _reaction_region(
         if width >= 160 and height >= 120:
             rleft = left + int(width * VERIFY_REGION_LEFT_RATIO)
             rtop = top + int(height * VERIFY_REGION_TOP_RATIO)
-            return (max(0, rleft), max(0, rtop), max(1, right - rleft), max(1, bottom - rtop))
+            rright = max(rleft + 1, right - VERIFY_REGION_BORDER_INSET)
+            rbottom = max(rtop + 1, bottom - VERIFY_REGION_BORDER_INSET)
+            return (max(0, rleft), max(0, rtop), max(1, rright - rleft), max(1, rbottom - rtop))
     return (max(0, btn[0] - 210), max(0, btn[1] - 40), 420, 80)
 
 
@@ -1726,6 +1797,9 @@ def click_update_button(
     for attempt in range(1, max_attempts + 1):
         wid, win_rect = _find_updater_window(display)
         _activate_window(display, wid, win_rect)
+        refreshed_wid, refreshed_rect = _find_updater_window(display)
+        if refreshed_rect is not None:
+            wid, win_rect = refreshed_wid, refreshed_rect
 
         shot = capture_display_image(display)
         if session is not None and shot is not None:
@@ -1754,6 +1828,10 @@ def click_update_button(
         subprocess.run(
             [
                 xdotool_bin,
+                "mousemove",
+                "--sync",
+                str(target[0]),
+                str(target[1]),
                 "mousedown",
                 "1",
                 "sleep",
@@ -1768,10 +1846,33 @@ def click_update_button(
         )
         time.sleep(CLICK_SETTLE_SECONDS)
 
+        after_wid, after_rect = _find_updater_window(display)
+        if (
+            win_rect is not None
+            and after_rect is not None
+            and (
+                abs(after_rect[0] - win_rect[0]) > WINDOW_MOVE_TOLERANCE_PX
+                or abs(after_rect[1] - win_rect[1]) > WINDOW_MOVE_TOLERANCE_PX
+            )
+        ):
+            if logger:
+                logger.log(
+                    f"[!] Updater window moved during click (attempt {attempt}/{max_attempts}): "
+                    f"before={win_rect} after={after_rect} target={target}; recentering and retrying."
+                )
+            _ensure_window_on_screen(display, after_wid or wid, after_rect)
+            if attempt < max_attempts:
+                time.sleep(1.0)
+            else:
+                save_debug_screenshot(display, "last_click_failed.png", out_dir=diag_dir, logger=logger)
+            continue
+
         after_img = capture_display_image(display)
         if session is not None and after_img is not None:
             session.publish_live_frame(after_img)
-        after_state, _ = detect_ui_state(after_img, win_rect=win_rect, templates_dir=templates_dir)
+        after_state, _ = detect_ui_state(
+            after_img, win_rect=after_rect or win_rect, templates_dir=templates_dir
+        )
         after_bytes = _crop_bytes(after_img, region)
         if after_state == "UPDATED" or (before_bytes is not None and after_bytes is not None and after_bytes != before_bytes):
             return True
@@ -2003,6 +2104,8 @@ def run_update_workflow(args: argparse.Namespace, logger: _StatusLogger) -> int:
 
                 while time.monotonic() < deadline:
                     wid, win_rect = _find_updater_window(vdisp.display)
+                    if _ensure_window_on_screen(vdisp.display, wid, win_rect):
+                        wid, win_rect = _find_updater_window(vdisp.display)
                     shot = capture_display_image(vdisp.display)
                     if shot is not None:
                         vdisp.publish_live_frame(shot)
@@ -2022,9 +2125,16 @@ def run_update_workflow(args: argparse.Namespace, logger: _StatusLogger) -> int:
                         else:
                             updater_exited = True
                         break
-                    if not clicked and time.monotonic() >= next_reclick:
+                    if time.monotonic() >= next_reclick:
                         next_reclick = time.monotonic() + CLICK_RETRY_INTERVAL
-                        if state == "UPDATING" or detected_btn is not None:
+                        should_reclick = (
+                            not clicked and (state == "UPDATING" or detected_btn is not None)
+                        ) or (
+                            clicked
+                            and state == "UPDATING"
+                            and _is_update_still_unstarted(shot, win_rect)
+                        )
+                        if should_reclick:
                             clicked = click_update_button(
                                 vdisp.display,
                                 templates_dir=templates_dir,
