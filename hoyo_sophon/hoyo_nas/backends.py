@@ -228,6 +228,9 @@ def run_streaming_command(
             combined = text_tail + decoded.replace("\r\n", "\n").replace("\r", "\n")
             parts = combined.split("\n")
             text_tail = parts.pop()
+            if len(text_tail) > 16384:
+                parts.append(text_tail[:16384])
+                text_tail = text_tail[16384:]
             for raw_line in parts:
                 line = raw_line.strip()
                 if line:

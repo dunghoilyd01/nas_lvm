@@ -18,6 +18,7 @@ Zero external Python package dependencies (Python 3.10+ standard library only).
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import signal
 import sys
@@ -43,7 +44,18 @@ from hoyo_nas.scanner import (
     normalize_audio_langs,
     refresh_armed_marker,
 )
-from hoyo_nas.tui import HoyoNasTui
+
+
+def _resolve_default_threads() -> int:
+    raw = os.environ.get("HOYO_THREADS", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val >= 0:
+                return val
+        except ValueError:
+            pass
+    return 0
 
 
 def log_stdout(msg: str) -> None:
@@ -163,8 +175,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--threads",
         type=int,
-        default=0,
-        help="Concurrent download worker threads passed to Sophon backend (0 = backend default)",
+        default=_resolve_default_threads(),
+        help="Concurrent download worker threads passed to Sophon backend (default: HOYO_THREADS env or 0 = backend default)",
     )
     parser.add_argument(
         "--staging-reflink",
@@ -248,6 +260,8 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     if use_tui:
+        from hoyo_nas.tui import HoyoNasTui
+
         tui = HoyoNasTui(
             engine=engine,
             backend_choice=args.backend,

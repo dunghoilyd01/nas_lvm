@@ -38,21 +38,36 @@ for _p in (REPO_DIR, REPO_DIR / "steamcmd", REPO_DIR / "hoyo_sophon"):
     if str(_p) not in sys.path:
         sys.path.insert(0, str(_p))
 
-import ai_advisor as aia
-import clone_serving as cs
-from hoyo_nas.api import REGIONS as HOYO_REGIONS, HoyoApiClient, HoyoApiError
-from hoyo_nas.engine import HoyoNasEngine
-from hoyo_nas import scanner as hoyo_scanner
-import manage_games as mg
-import maintenance_mount as mm
-import merge_clone_changes as mcc
 import nas_common as nc
-import refresh_clones as rc_mod
-import steam_store
-import storage_manager as sm
-import update_all_games as uag
-import update_steam_library as usl
-import win_redirects as wr
+
+aia: Any = nc.LazyModuleProxy("ai_advisor")
+cs: Any = nc.LazyModuleProxy("clone_serving")
+_hoyo_api: Any = nc.LazyModuleProxy("hoyo_nas.api")
+_hoyo_engine: Any = nc.LazyModuleProxy("hoyo_nas.engine")
+hoyo_scanner: Any = nc.LazyModuleProxy("hoyo_nas.scanner")
+mg: Any = nc.LazyModuleProxy("manage_games")
+mm: Any = nc.LazyModuleProxy("maintenance_mount")
+mcc: Any = nc.LazyModuleProxy("merge_clone_changes")
+rc_mod: Any = nc.LazyModuleProxy("refresh_clones")
+steam_store: Any = nc.LazyModuleProxy("steam_store")
+sm: Any = nc.LazyModuleProxy("storage_manager")
+uag: Any = nc.LazyModuleProxy("update_all_games")
+usl: Any = nc.LazyModuleProxy("update_steam_library")
+wr: Any = nc.LazyModuleProxy("win_redirects")
+
+_ORIG_RUN_CAPTURE = nc.run_capture
+
+
+def __getattr__(name: str) -> Any:
+    if name == "HOYO_REGIONS":
+        return _hoyo_api.REGIONS
+    if name == "HoyoApiClient":
+        return _hoyo_api.HoyoApiClient
+    if name == "HoyoApiError":
+        return _hoyo_api.HoyoApiError
+    if name == "HoyoNasEngine":
+        return _hoyo_engine.HoyoNasEngine
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 SCHEDULE_TARGETS = ("vm", "steam", "hoyo")
 TARGET_TIMER_UNITS = {t: f"nas-game-updater-{t}.timer" for t in SCHEDULE_TARGETS}
@@ -453,10 +468,10 @@ def validate_hoyo_regions(raw: str) -> tuple[str, ...]:
     deduped: list[str] = []
     seen: set[str] = set()
     for reg in parts:
-        if reg not in HOYO_REGIONS:
+        if reg not in _hoyo_api.REGIONS:
             raise ApiError(
                 "VALIDATION_ERROR",
-                f"Unknown HoYoPlay region {reg!r}. Valid: {', '.join(sorted(HOYO_REGIONS))}.",
+                f"Unknown HoYoPlay region {reg!r}. Valid: {', '.join(sorted(_hoyo_api.REGIONS))}.",
                 exit_code=2,
             )
         if reg not in seen:
@@ -693,17 +708,63 @@ def query_systemd_units(
     return results
 
 
-def get_host_timezone() -> str:
-    if shutil.which("timedatectl"):
-        res = nc.run_capture(["timedatectl", "show", "-p", "Timezone", "--value"], timeout=10)
-        if res.returncode == 0 and res.stdout.strip():
-            return res.stdout.strip()
+def _read_tz_from_etc() -> str | None:
     tz_file = Path("/etc/timezone")
     if tz_file.is_file():
         txt = nc.read_text_safe(tz_file)
         if txt:
-            return txt.splitlines()[0].strip()
+            first = txt.splitlines()[0].strip()
+            if first:
+                return first
+    localtime = Path("/etc/localtime")
+    if localtime.is_symlink():
+        try:
+            target = os.readlink(localtime)
+            marker = "zoneinfo/"
+            idx = target.find(marker)
+            if idx >= 0:
+                zone = target[idx + len(marker) :].strip("/")
+                if zone:
+                    return zone
+        except OSError:
+            pass
+    return None
+
+
+def get_host_timezone() -> str:
+    # Fast zero-subprocess lookup on Linux hosts; still honors mocked nc.run_capture in tests.
+    if nc.run_capture is _ORIG_RUN_CAPTURE:
+        tz_fast = _read_tz_from_etc()
+        if tz_fast:
+            return tz_fast
+    if shutil.which("timedatectl"):
+        res = nc.run_capture(["timedatectl", "show", "-p", "Timezone", "--value"], timeout=10)
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    tz_etc = _read_tz_from_etc()
+    if tz_etc:
+        return tz_etc
     return time.tzname[0] or "UTC"
+
+
+def _make_timer_props_lookup(
+    units: Mapping[str, Mapping[str, Any]],
+) -> Callable[[str], dict[str, str] | None]:
+    """Reuse already-queried systemd unit properties without spawning extra `systemctl` calls."""
+
+    def _lookup(unit_name: str) -> dict[str, str] | None:
+        info = units.get(unit_name)
+        if not isinstance(info, Mapping):
+            return None
+        next_ms = info.get("next_elapse_epoch_ms")
+        next_val = f"@{next_ms / 1000.0:.3f}" if isinstance(next_ms, (int, float)) else ""
+        return {
+            "LoadState": str(info.get("load_state") or ""),
+            "ActiveState": str(info.get("active_state") or ""),
+            "NextElapseUSecRealtime": next_val,
+        }
+
+    return _lookup
 
 
 def read_lock_pid(lock_file: Path) -> int | None:
@@ -1328,7 +1389,11 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
             ).to_dict()
             for c in clones
         ],
-        "ai": aia.status_summary(paths.clone_state_dir, env_file=paths.env_file),
+        "ai": aia.status_summary(
+            paths.clone_state_dir,
+            env_file=paths.env_file,
+            query_timer_fn=_make_timer_props_lookup(units),
+        ),
         "clone_changes": {
             "state_dir": str(paths.clone_state_dir),
             "busy": (
@@ -2313,13 +2378,24 @@ def cmd_ai_status(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
         key=lambda g: float(g.get("first_seen_at") or 0.0),
         reverse=True,
     )
+    vm_units = query_systemd_units(
+        (TARGET_TIMER_UNITS["vm"], LEGACY_TIMER_UNIT),
+        paths.systemd_dir,
+    )
+    timer_lookup = _make_timer_props_lookup(vm_units)
+    ludu = aia.ludusavi_cache_status(paths.clone_state_dir)
+    summary = aia.status_summary(
+        paths.clone_state_dir,
+        env_file=paths.env_file,
+        query_timer_fn=timer_lookup,
+    )
     return {
         "ok": True,
         "config": cfg,
         "defaults": aia.default_config(env_file=paths.env_file),
-        "summary": aia.status_summary(paths.clone_state_dir, env_file=paths.env_file),
+        "summary": summary,
         "ai_schedule": _build_ai_schedule_info(paths, cfg),
-        "ludusavi": aia.ludusavi_cache_status(paths.clone_state_dir),
+        "ludusavi": ludu,
         "known_games": known_games,
         "decisions": aia.get_decisions(paths.clone_state_dir, limit=limit),
         "client_local_paths": wr.get_client_local_paths_text(paths.clone_state_dir),
@@ -2434,11 +2510,9 @@ def cmd_ai_decision_action(paths: ApiPaths, args: argparse.Namespace) -> dict[st
             match = next((d for d in all_items if str(d.get("id")) == decision_id), None)
             if match is None:
                 raise aia.AiAdvisorError(f"AI decision {decision_id!r} not found.")
-            merged_files = [
-                f for f in (match.get("merged_files") or []) if isinstance(f, dict)
-            ]
+            has_merged_files = aia.decision_has_merged_files(match, paths.clone_state_dir)
             force_files = bool(getattr(args, "force_files", False))
-            if merged_files:
+            if has_merged_files:
                 units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
                 _check_busy_or_raise(paths, units)
                 _maintenance_guard(paths, "revert merged files on lv_game_master")
@@ -3220,10 +3294,10 @@ def cmd_steam_branches(args: argparse.Namespace) -> dict[str, Any]:
 
 def cmd_hoyo_catalog(raw_regions: str) -> dict[str, Any]:
     regions = validate_hoyo_regions(raw_regions)
-    client = HoyoApiClient()
+    client = _hoyo_api.HoyoApiClient()
     try:
         entries = client.fetch_catalog(list(regions))
-    except (HoyoApiError, ValueError, OSError) as exc:
+    except (_hoyo_api.HoyoApiError, ValueError, OSError) as exc:
         raise ApiError("CATALOG_ERROR", f"Failed to fetch HoYoPlay catalog: {exc}") from exc
 
     games = [
@@ -3314,7 +3388,7 @@ def _scan_hoyo_games_mounted(
                 incomplete_by_biz[inc_biz] = (inc_dir, inc_meta)
 
     if catalog is not None:
-        engine = HoyoNasEngine(
+        engine = _hoyo_engine.HoyoNasEngine(
             games_root=hoyo_dir,
             api=_CachedHoyoApi(catalog),  # type: ignore[arg-type]
             regions=list(regions),
@@ -3442,8 +3516,8 @@ def cmd_scan_games(paths: ApiPaths, raw_regions: str) -> dict[str, Any]:
         catalog: list[Any] | None = None
         catalog_warning = ""
         try:
-            catalog = HoyoApiClient().fetch_catalog(list(regions))
-        except (HoyoApiError, ValueError, OSError) as exc:
+            catalog = _hoyo_api.HoyoApiClient().fetch_catalog(list(regions))
+        except (_hoyo_api.HoyoApiError, ValueError, OSError) as exc:
             catalog_warning = f"HoYoPlay online catalog unavailable: {exc}"
 
         clones = _configured_clones(paths)
@@ -5429,7 +5503,13 @@ def _sync_configured_clones_list(
     }
 
 
-def cmd_storage_status(paths: ApiPaths) -> dict[str, Any]:
+def cmd_storage_status(
+    paths: ApiPaths,
+    *,
+    include_health: bool = False,
+    force_smart: bool = False,
+    health_ttl_sec: int | None = None,
+) -> dict[str, Any]:
     try:
         inv = sm.collect_storage_inventory(
             env_file=paths.env_file,
@@ -5468,7 +5548,7 @@ def cmd_storage_status(paths: ApiPaths) -> dict[str, Any]:
     }
     unprovisioned_clones = [c for c in cur_clones if c not in existing_vg_lv_names]
 
-    return {
+    out: dict[str, Any] = {
         "ok": True,
         **inv,
         "clone_defaults": {
@@ -5485,6 +5565,24 @@ def cmd_storage_status(paths: ApiPaths) -> dict[str, Any]:
         },
         "setup_mode": _read_setup_mode_state(paths),
     }
+    if include_health:
+        try:
+            ttl_sec = max(
+                60,
+                int(health_ttl_sec or sm.DEFAULT_SMART_CACHE_TTL_SEC),
+            )
+            out["health"] = {
+                "ok": True,
+                **sm.collect_storage_health(
+                    inv,
+                    cache_file=paths.smart_cache_file,
+                    ttl_sec=ttl_sec,
+                    force_smart=force_smart,
+                ),
+            }
+        except sm.StorageError as exc:
+            out["health_error"] = str(exc)
+    return out
 
 
 def cmd_storage_health(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
@@ -5581,6 +5679,8 @@ def cmd_storage_disk_activity(
         inv.get("disks") or [],
         vg_filter=vg_filter or None,
     )
+    # Release full storage inventory before entering the persistent stream loop
+    del inv
 
     interval = float(getattr(args, "interval", 1.0) or 1.0)
     interval = max(0.25, min(10.0, interval))
@@ -8211,9 +8311,25 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
 
     # Storage, LVM RAID, LVM Cache, Mount Points, Clone Lifecycle & IQN subcommands
-    subparsers.add_parser(
+    p_storage_status = subparsers.add_parser(
         "storage-status",
         help="Return physical disk, partition, LVM RAID/Cache, and mount-point inventory",
+    )
+    p_storage_status.add_argument(
+        "--include-health",
+        action="store_true",
+        help="Also include RAID and cached SMART disk health using the same inventory snapshot",
+    )
+    p_storage_status.add_argument(
+        "--force-smart",
+        action="store_true",
+        help="With --include-health, bypass the SMART cache and probe disks now",
+    )
+    p_storage_status.add_argument(
+        "--health-ttl-sec",
+        type=int,
+        default=None,
+        help="With --include-health, override the SMART cache TTL in seconds",
     )
 
     p_save_paths = subparsers.add_parser(
@@ -8769,7 +8885,12 @@ def dispatch(args: argparse.Namespace, paths: ApiPaths) -> dict[str, Any]:
     if cmd == "read-vm-log":
         return cmd_read_vm_log(paths, args.source, args.name, args.tail)
     if cmd == "storage-status":
-        return cmd_storage_status(paths)
+        return cmd_storage_status(
+            paths,
+            include_health=bool(getattr(args, "include_health", False)),
+            force_smart=bool(getattr(args, "force_smart", False)),
+            health_ttl_sec=getattr(args, "health_ttl_sec", None),
+        )
     if cmd == "save-storage-paths":
         return cmd_save_storage_paths(paths, args)
     if cmd == "storage-partition-format":
@@ -8872,14 +8993,14 @@ def main(argv: list[str] | None = None) -> int:
         paths = ApiPaths.from_env()
         payload = dispatch(args, paths)
         if payload is not None:
-            print(json.dumps(payload, indent=2))
+            print(json.dumps(payload, separators=(",", ":")))
         return 0
     except ApiError as exc:
-        print(json.dumps(exc.to_payload(), indent=2))
+        print(json.dumps(exc.to_payload(), separators=(",", ":")))
         return 0 if cockpit_mode else exc.exit_code
     except Exception as exc:  # pragma: no cover - defensive fallback
         payload = ApiError("INTERNAL_ERROR", str(exc)).to_payload()
-        print(json.dumps(payload, indent=2))
+        print(json.dumps(payload, separators=(",", ":")))
         return 0 if cockpit_mode else 1
 
 

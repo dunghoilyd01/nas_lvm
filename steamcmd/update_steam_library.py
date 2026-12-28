@@ -496,13 +496,18 @@ def get_ci(mapping: dict[str, Any] | None, key: str, default: Any = None) -> Any
     return default
 
 
-def extract_app_vdf_blocks(raw_output: str, target_appids: set[str]) -> dict[str, str]:
+def extract_app_vdf_blocks(
+    raw_output: str,
+    target_appids: set[str],
+    *,
+    already_stripped: bool = False,
+) -> dict[str, str]:
     """
     Extract top-level `"<appid>" { ... }` VDF blocks from SteamCMD's `app_info_print` output.
     Uses column-0 anchoring and quote-aware balanced brace matching so nested depot/DLC
     sub-blocks matching another appid and braces inside strings never break parsing.
     """
-    text = strip_ansi(raw_output)
+    text = raw_output if already_stripped else strip_ansi(raw_output)
     blocks: dict[str, str] = {}
     n = len(text)
 
@@ -1729,6 +1734,7 @@ def fetch_appinfo_via_steamcmd(
     )
 
     cleaned = strip_ansi(raw_output)
+    del raw_output
     login_err = _detect_login_error(cleaned)
     if login_err:
         raise RuntimeError(
@@ -1737,13 +1743,17 @@ def fetch_appinfo_via_steamcmd(
         )
 
     target_ids = {app.appid for app in apps}
-    vdf_blocks = extract_app_vdf_blocks(raw_output, target_ids)
+    vdf_blocks = extract_app_vdf_blocks(cleaned, target_ids, already_stripped=True)
+    snippet = cleaned.strip()[-600:]
+    del cleaned
 
     results: dict[str, RemoteAppInfo] = {}
     branch_by_id = {app.appid: app.branch for app in apps}
 
-    for appid, block_text in vdf_blocks.items():
+    for appid in list(vdf_blocks.keys()):
+        block_text = vdf_blocks.pop(appid)
         parsed = parse_vdf(block_text)
+        del block_text
         app_node = get_ci(parsed, appid)
         if not isinstance(app_node, dict) or not app_node:
             continue
@@ -1759,7 +1769,6 @@ def fetch_appinfo_via_steamcmd(
             results[appid] = info
 
     if not results:
-        snippet = cleaned.strip()[-600:]
         raise RuntimeError(
             f"SteamCMD exited with code {ret} and returned no app info.\nOutput tail:\n{snippet}"
         )
@@ -2700,6 +2709,44 @@ class DownloadStaging:
         raw = Path(os.readlink(link_path))
         return (link_path.parent / raw).resolve() if not raw.is_absolute() else raw.resolve()
 
+    @staticmethod
+    def _copy_file_pagecache_friendly(src: str, dst: str) -> str:
+        """Cross-FS copy helper that evicts large files from Linux page cache via POSIX_FADV_DONTNEED."""
+        buf_size = 4 * 1024 * 1024
+        dontneed_min = 4 * 1024 * 1024
+        fadvise = getattr(os, "posix_fadvise", None)
+        fadv_seq = getattr(os, "POSIX_FADV_SEQUENTIAL", None)
+        fadv_dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+        copied = 0
+        with open(src, "rb") as f_src, open(dst, "wb") as f_dst:
+            if callable(fadvise) and fadv_seq is not None:
+                try:
+                    fadvise(f_src.fileno(), 0, 0, fadv_seq)
+                except OSError:
+                    pass
+            while True:
+                chunk = f_src.read(buf_size)
+                if not chunk:
+                    break
+                f_dst.write(chunk)
+                copied += len(chunk)
+            f_dst.flush()
+            if callable(fadvise) and fadv_dontneed is not None and copied >= dontneed_min:
+                try:
+                    fadvise(f_src.fileno(), 0, 0, fadv_dontneed)
+                except OSError:
+                    pass
+                try:
+                    os.fsync(f_dst.fileno())
+                    fadvise(f_dst.fileno(), 0, 0, fadv_dontneed)
+                except OSError:
+                    pass
+        try:
+            shutil.copystat(src, dst, follow_symlinks=False)
+        except OSError:
+            pass
+        return dst
+
     @classmethod
     def _migrate_existing(cls, source: Path, target: Path) -> int:
         moved = 0
@@ -2710,7 +2757,7 @@ class DownloadStaging:
                     f"Cannot migrate {entry} to {dest}: destination already exists. "
                     "Clean the staging directory and retry."
                 )
-            shutil.move(str(entry), str(dest))
+            shutil.move(str(entry), str(dest), copy_function=cls._copy_file_pagecache_friendly)
             moved += 1
         return moved
 

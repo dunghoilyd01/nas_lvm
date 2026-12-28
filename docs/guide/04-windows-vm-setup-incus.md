@@ -47,6 +47,8 @@ Check Incus readiness from the terminal (or open **Incus** in Cockpit's sidebar)
 
 A stripped-down Windows 10 image (such as Tiny10 or Windows 10 LTSC) runs comfortably with **2–4 vCPUs**, **2.5–4 GiB RAM**, and a **35–50 GiB OS disk**.
 
+> **Low-RAM tip (8 GB NAS hosts):** Keep a Windows **pagefile** enabled (`System managed` or 2–4 GiB on `C:`) inside `tiny10` so `limits.memory=2.5GiB` or `3GiB` never hits guest OOM during large FC Online patch extractions.
+
 ### 2.1 Prepare a Repacked Windows ISO (with VirtIO Drivers)
 
 Incus VMs use VirtIO SCSI/network devices, so Windows Setup needs VirtIO drivers. The easiest approach is `distrobuilder` (repacks a Windows ISO with VirtIO drivers slipstreamed) or attaching the `virtio-win.iso` as a second CD-ROM during installation:

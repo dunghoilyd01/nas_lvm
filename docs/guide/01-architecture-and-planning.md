@@ -112,11 +112,22 @@ NTFS is **not** a cluster filesystem. If two kernels (for example, Linux `ntfs3`
 > **Why keep the OS disk separate from game disks?**
 > `storage_manager.py` deliberately protects the OS/root/boot/swap disk from destructive partitioning or RAID creation. Keeping the OS on its own small SSD makes wiping, rebuilding, or expanding your game storage array completely safe.
 
-### RAM Budget Note for 8 GB NAS Hosts
+### RAM Budget & Host Tuning for 8 GB NAS Hosts
 
-If your NAS has 8 GB RAM and you plan to enable **AI Mode** (`qwen3.5:2b` ≈ 2.1 GB RAM) alongside `tiny10` (≈ 2.6 GB RAM):
-- `ai_advisor.py` is specifically tuned for 4-core / 8 GB NAS hardware: `num_ctx=2048`, `num_thread=3`, `keep_alive=5m`, `skip_when_vm_running=True`, `unload_after_batch=True`, and a **30-minute VM pre-start guard** (`vm_schedule_guard_minutes=30`).
-- Right before `tiny10` starts (whether manually in Cockpit or during scheduled `nas-game-updater-vm.timer`), `nas_updater` calls `unload_llm_before_vm_start()` so Ollama frees RAM before QEMU allocates memory.
+If your NAS has 8 GB RAM and you plan to enable **AI Mode** (`qwen3.5:2b` ≈ 2.1 GB RAM) alongside `tiny10` (≈ 2.6–3.3 GB QEMU host RSS):
+- `ai_advisor.py` is specifically tuned for 4-core / 8 GB NAS hardware: `num_ctx=2048`, `num_thread=3`, `keep_alive=5m`, `skip_when_vm_running=True`, `unload_after_batch=True`, a **30-minute VM pre-start guard** (`vm_schedule_guard_minutes=30`), SQLite-backed Ludusavi lookup (`ludusavi_index.sqlite`), and externalized per-decision merge rollback manifests.
+- Right before `tiny10` starts (whether manually in Cockpit, via `fco/update-fco.sh`, or during scheduled `nas-game-updater-vm.timer`), `nas_updater` queries Ollama's `/api/ps`, unloads **all** resident local models (`keep_alive: 0`), and waits until Ollama releases RAM before QEMU allocates memory.
+- Generated systemd units (`install_watcher.sh`, `install_schedule.sh`, `ai_advisor.py`) apply cgroup `MemoryHigh=` / `MemoryMax=` / `MemorySwapMax=` limits, `MALLOC_ARENA_MAX=2`, and I/O nice priorities so updaters never starve live iSCSI gaming or OOM-kill `tiny10`.
+- **Recommended Linux host tuning for 8 GB hosts:**
+  - Enable compressed RAM swap (`sudo apt install -y zram-tools` or `systemd-zram-generator`, 2–4 GiB zram) so idle daemons and kernel caches compress cleanly during `tiny10` runs.
+  - Add `/etc/sysctl.d/99-nas-updater-memory.conf` to reclaim `ntfs3` inode/dentry slab quickly after scanning 1M+ game files and cap dirty writeback spikes:
+    ```ini
+    vm.vfs_cache_pressure = 150
+    vm.dirty_background_bytes = 67108864
+    vm.dirty_bytes = 268435456
+    ```
+    Apply with `sudo sysctl --system`.
+  - Optionally set `HOYO_THREADS=4` (and `DOTNET_gcServer=0` + `DOTNET_GCHeapHardLimit=0x18000000` if using the `.NET` Sophon backend) in `.env` to cap Sophon peak RAM.
 
 ---
 

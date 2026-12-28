@@ -288,7 +288,17 @@ class _HttpConnectionPool:
         self._idle: dict[
             tuple[str, str, int], list[tuple[http.client.HTTPConnection, float]]
         ] = {}
-        self._ssl_ctx = _create_https_ssl_context()
+        self._ssl_ctx: ssl.SSLContext | None = None
+
+    def _get_ssl_ctx(self) -> ssl.SSLContext:
+        ctx = self._ssl_ctx
+        if ctx is None:
+            with self._lock:
+                ctx = self._ssl_ctx
+                if ctx is None:
+                    ctx = _create_https_ssl_context()
+                    self._ssl_ctx = ctx
+        return ctx
 
     def acquire(
         self,
@@ -329,7 +339,7 @@ class _HttpConnectionPool:
         if scheme == "https":
             return (
                 _PooledHTTPSConnection(
-                    host, port, timeout=timeout_sec, context=self._ssl_ctx
+                    host, port, timeout=timeout_sec, context=self._get_ssl_ctx()
                 ),
                 False,
             )

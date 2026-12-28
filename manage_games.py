@@ -14,9 +14,9 @@ Optionally offers to refresh idle iSCSI thin clones (`lv_game_pc1..3`) via
 
 from __future__ import annotations
 
-import argparse
 import builtins
 import getpass
+import importlib
 import json
 import os
 from pathlib import Path
@@ -27,9 +27,6 @@ import stat
 import subprocess
 import sys
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from typing import Any
 
 # Avoid writing root-owned __pycache__/*.pyc inside the user's repo when invoked via sudo
@@ -47,9 +44,10 @@ if str(SCRIPT_DIR / "hoyo_sophon") not in sys.path:
 import clone_serving as cs
 import nas_common as nc
 import refresh_clones as rc_mod
-import steam_store
 import update_all_games as uag
-import update_steam_library as usl
+
+steam_store: Any = nc.LazyModuleProxy("steam_store")
+usl: Any = nc.LazyModuleProxy("update_steam_library")
 
 
 
@@ -1143,7 +1141,9 @@ def interactive_main_menu(
 # ---------------------------------------------------------------------------
 
 
-def build_arg_parser() -> argparse.ArgumentParser:
+def build_arg_parser():
+    import argparse
+
     parser = argparse.ArgumentParser(
         description=(
             "Safely mount lv_game_master, interactively install/manage Steam or HoYoPlay "

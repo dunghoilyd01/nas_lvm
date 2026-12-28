@@ -1035,22 +1035,34 @@ class AiModesAndSecurityTests(unittest.TestCase):
                 fetch_fn=lambda _u, _t: SAMPLE_LUDUSAVI_YAML.encode("utf-8"),
             )
 
-            # 1) Ludusavi index is parsed from disk once and reused in memory
+            # 1) Ludusavi index is backed by SQLite (zero monolithic JSON reads) and
+            #    repeated lookups hit the bounded in-memory lookup cache
             orig_read_json = aia._read_json
-            ludu_reads = 0
+            orig_sqlite_lookup = aia._lookup_ludusavi_sqlite
+            ludu_json_reads = 0
+            sqlite_queries = 0
 
             def counting_read_json(p: Path):
-                nonlocal ludu_reads
+                nonlocal ludu_json_reads
                 if p.name == aia.LUDUSAVI_INDEX_FILENAME:
-                    ludu_reads += 1
+                    ludu_json_reads += 1
                 return orig_read_json(p)
 
-            with mock.patch.object(aia, "_read_json", side_effect=counting_read_json):
+            def counting_sqlite_lookup(*args, **kwargs):
+                nonlocal sqlite_queries
+                sqlite_queries += 1
+                return orig_sqlite_lookup(*args, **kwargs)
+
+            with (
+                mock.patch.object(aia, "_read_json", side_effect=counting_read_json),
+                mock.patch.object(aia, "_lookup_ludusavi_sqlite", side_effect=counting_sqlite_lookup),
+            ):
                 h1 = aia.lookup_ludusavi("Wuthering Waves", appid="3513350", base=base)
                 h2 = aia.lookup_ludusavi("Wuthering Waves", appid="3513350", base=base)
                 h3 = aia.lookup_ludusavi("Elden Ring", appid="1245620", base=base)
             self.assertTrue(h1["matched"] and h2["matched"] and h3["matched"])
-            self.assertEqual(ludu_reads, 1)
+            self.assertEqual(ludu_json_reads, 0)
+            self.assertEqual(sqlite_queries, 2)
 
             # 2) Parallel SearXNG pre-fetch skips fast-rule folders, runs once per ambiguous
             #    folder, and batches the Incus VM state check to a single call

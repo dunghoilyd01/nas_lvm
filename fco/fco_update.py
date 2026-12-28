@@ -271,14 +271,75 @@ def wait_for_internet(host: str = "game.garena.com", port: int = 443, timeout: i
             time.sleep(sleep_for)
 
 
+_TEMPLATE_CACHE: dict[str, tuple[int, int, object]] = {}
+
+
+def _load_template(path: str):
+    """Cache small template PNGs in memory so polling avoids disk I/O + PNG re-decode every 2-5s."""
+    try:
+        st = os.stat(path)
+        sig = (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return path
+    cached = _TEMPLATE_CACHE.get(path)
+    if cached is not None and cached[0] == sig[0] and cached[1] == sig[1]:
+        return cached[2]
+    try:
+        from PIL import Image
+
+        with Image.open(path) as im:
+            im.load()
+            copy = im.copy()
+        _TEMPLATE_CACHE[path] = (sig[0], sig[1], copy)
+        return copy
+    except Exception:
+        return path
+
+
+def _updater_search_region() -> tuple[int, int, int, int] | None:
+    """Return the visible Garena Update window region (left, top, w, h) to shrink OpenCV buffers."""
+    try:
+        hwnd = _find_updater_hwnd()
+        if not hwnd:
+            return None
+        rect = _window_rect(hwnd)
+        if not rect:
+            return None
+        left, top, right, bottom = rect
+        w, h = right - left, bottom - top
+        if w < 160 or h < 120:
+            return None
+        scale = _click_scale()
+        return (
+            max(0, int(left / scale[0])),
+            max(0, int(top / scale[1])),
+            max(1, int(w / scale[0])),
+            max(1, int(h / scale[1])),
+        )
+    except Exception:
+        return None
+
+
 def find_center(img_name: str, confidence: float = IMAGE_CONFIDENCE, region=None):
     """Return the (x, y) center of a template image on screen, or None if not visible."""
     path = os.path.join(BASE_DIR, img_name)
     if not os.path.exists(path):
         return None
+    tpl = _load_template(path)
     img_not_found = getattr(pyautogui, "ImageNotFoundException", ())
+
+    if region is None:
+        win_region = _updater_search_region()
+        if win_region is not None:
+            try:
+                hit = pyautogui.locateCenterOnScreen(tpl, confidence=confidence, region=win_region)
+                if hit is not None:
+                    return hit
+            except Exception:
+                pass
+
     try:
-        return pyautogui.locateCenterOnScreen(path, confidence=confidence, region=region)
+        return pyautogui.locateCenterOnScreen(tpl, confidence=confidence, region=region)
     except img_not_found:
         return None
     except Exception as exc:
@@ -384,6 +445,7 @@ def _click_scale() -> tuple[float, float]:
     They are identical with per-monitor DPI awareness; without it (or when the virtual
     desktop is larger than the primary screen) a blindly reused match point lands offset.
     """
+    image = None
     try:
         screen_w, screen_h = pyautogui.size()
         image = pyautogui.screenshot()
@@ -392,6 +454,12 @@ def _click_scale() -> tuple[float, float]:
             return (screen_w / img_w, screen_h / img_h)
     except Exception:
         pass
+    finally:
+        if image is not None and hasattr(image, "close"):
+            try:
+                image.close()
+            except Exception:
+                pass
     return (1.0, 1.0)
 
 
@@ -560,10 +628,18 @@ def _snapshot(region) -> bytes | None:
     """Raw pixels of a screenshot region (None when it cannot be captured)."""
     if not region:
         return None
+    image = None
     try:
-        return pyautogui.screenshot(region=tuple(region)).tobytes()
+        image = pyautogui.screenshot(region=tuple(region))
+        return image.tobytes()
     except Exception:
         return None
+    finally:
+        if image is not None and hasattr(image, "close"):
+            try:
+                image.close()
+            except Exception:
+                pass
 
 
 def _region_signature(center) -> bytes | None:

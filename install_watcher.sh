@@ -412,16 +412,28 @@ render_service() {
 Description=NAS iSCSI Clone Disconnect Watcher (Auto-Refresh Idle Clones on Client Disconnect)
 After=network-online.target local-fs.target rtslib-fb-targetctl.service target.service
 Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
 
 [Service]
 Type=simple
 User=root
 WorkingDirectory=${SCRIPT_DIR}
 Environment="PYTHONDONTWRITEBYTECODE=1"
+Environment="MALLOC_ARENA_MAX=2"
 Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/snap/bin"
 EnvironmentFile=-${SCRIPT_DIR}/.env
 EnvironmentFile=-${CONFIG_PATH}
 ExecStart=${PYTHON_BIN} ${WATCHER} --run-as ${RUN_AS_USER}${EXTRA_SUFFIX}
+Nice=5
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+MemoryHigh=256M
+MemoryMax=512M
+MemorySwapMax=128M
+OOMPolicy=kill
+OOMScoreAdjust=200
+TasksMax=64
 KillMode=mixed
 TimeoutStopSec=120
 Restart=on-failure
@@ -432,6 +444,32 @@ StandardError=journal
 [Install]
 WantedBy=multi-user.target
 EOF
+}
+
+precompile_python_bytecode() {
+  # Precompile .pyc files as RUN_AS_USER so root systemd runs (with PYTHONDONTWRITEBYTECODE=1)
+  # avoid AST-compiling ~20k lines into heap on startup without creating root-owned __pycache__.
+  local py_files=(
+    "${SCRIPT_DIR}/nas_common.py"
+    "${SCRIPT_DIR}/clone_serving.py"
+    "${SCRIPT_DIR}/merge_clone_changes.py"
+    "${SCRIPT_DIR}/watch_clones.py"
+    "${SCRIPT_DIR}/refresh_clones.py"
+    "${SCRIPT_DIR}/maintenance_mount.py"
+    "${SCRIPT_DIR}/win_redirects.py"
+    "${SCRIPT_DIR}/ai_advisor.py"
+  )
+  local existing=()
+  local f
+  for f in "${py_files[@]}"; do
+    [[ -f "$f" ]] && existing+=("$f")
+  done
+  [[ ${#existing[@]} -eq 0 ]] && return 0
+  if [[ "${EUID:-$(id -u)}" -eq 0 && -n "${RUN_AS_USER:-}" && "$RUN_AS_USER" != "root" ]] && command -v runuser >/dev/null 2>&1; then
+    runuser -u "$RUN_AS_USER" -- "$PYTHON_BIN" -m py_compile "${existing[@]}" 2>/dev/null || true
+  elif [[ -w "$SCRIPT_DIR" ]]; then
+    "$PYTHON_BIN" -m py_compile "${existing[@]}" 2>/dev/null || true
+  fi
 }
 
 ensure_path_writable() {
@@ -502,6 +540,7 @@ fi
 ensure_path_writable "$CONFIG_PATH"
 ensure_path_writable "$SERVICE_PATH"
 make_executable_if_writable "$WATCHER" "$REFRESHER" "$SERVING" "$COMMON"
+precompile_python_bytecode
 sync_config_file
 mkdir -p "$(dirname "$SERVICE_PATH")"
 tmp_svc="$(mktemp "$(dirname "$SERVICE_PATH")/.${UNIT_NAME}.service.XXXXXX")"

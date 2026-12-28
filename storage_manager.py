@@ -30,7 +30,7 @@ commands that would be executed without modifying the host.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+import importlib
 import importlib.util
 import json
 import math
@@ -55,7 +55,8 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import nas_common as nc
-import update_all_games as uag
+
+uag: Any = nc.LazyModuleProxy("update_all_games")
 
 # GPT partition type GUIDs
 GPT_GUID_MS_BASIC_DATA = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"
@@ -8597,6 +8598,8 @@ def collect_smart_health_cached(
     runner = smart_runner or query_disk_smart
     fresh_disks: dict[str, dict[str, Any]] = {}
     if smart_runner is None and len(disk_names) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+
         max_workers = min(6, len(disk_names))
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             futures = {dn: pool.submit(runner, dn) for dn in disk_names}

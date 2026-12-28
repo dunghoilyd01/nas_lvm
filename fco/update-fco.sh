@@ -256,7 +256,64 @@ if [[ "$INITIAL_STATE" != "STOPPED" ]]; then
   exit 1
 fi
 
+unload_local_ollama_if_running() {
+  # Best-effort: release any local Ollama model RAM before booting the Windows VM
+  # (important when update-fco.sh is invoked directly outside update_all_games.py).
+  if [[ -n "${NAS_FCO_SKIP_OLLAMA_UNLOAD:-}" ]]; then
+    return 0
+  fi
+  command -v curl >/dev/null 2>&1 || return 0
+  local ollama_url="${NAS_AI_OLLAMA_URL:-http://127.0.0.1:11434}"
+  ollama_url="${ollama_url%/}"
+  case "$ollama_url" in
+    http://127.0.0.1:*|http://localhost:*|http://\[::1\]:*) ;;
+    *) return 0 ;;
+  esac
+
+  local ps_json=""
+  ps_json=$(curl -fsS --connect-timeout 1 --max-time 3 "${ollama_url}/api/ps" 2>/dev/null || true)
+  [[ -n "$ps_json" ]] || return 0
+
+  local models=""
+  if command -v python3 >/dev/null 2>&1; then
+    models=$(python3 -c '
+import json, sys
+try:
+    d = json.loads(sys.stdin.read())
+    for m in d.get("models") or []:
+        n = str((m or {}).get("name") or (m or {}).get("model") or "").strip()
+        if n:
+            print(n)
+except Exception:
+    pass
+' <<< "$ps_json" 2>/dev/null || true)
+  fi
+  [[ -n "$models" ]] || return 0
+
+  local model_name=""
+  while IFS= read -r model_name; do
+    [[ -n "$model_name" ]] || continue
+    log "Unloading local Ollama model '${model_name}' to free RAM before VM start..."
+    local payload=""
+    payload=$(python3 -c 'import json, sys; print(json.dumps({"model": sys.argv[1], "keep_alive": 0, "messages": []}))' "$model_name" 2>/dev/null || true)
+    [[ -n "$payload" ]] && curl -fsS --connect-timeout 1 --max-time 5 \
+      -H 'Content-Type: application/json' -d "$payload" \
+      "${ollama_url}/api/chat" >/dev/null 2>&1 || true
+  done <<< "$models"
+
+  local _i=0
+  for _i in $(seq 1 15); do
+    ps_json=$(curl -fsS --connect-timeout 1 --max-time 3 "${ollama_url}/api/ps" 2>/dev/null || true)
+    if [[ -z "$ps_json" ]] || ! grep -q '"name"' <<< "$ps_json"; then
+      return 0
+    fi
+    sleep 1
+  done
+  log "WARN: Local Ollama still reported resident model(s) after 15s unload wait."
+}
+
 ensure_host_unmounted
+unload_local_ollama_if_running
 
 # Remove previous COM1 log instead of pre-creating it as non-root in sticky /tmp
 # (pre-creating as non-root would block root QEMU open(O_CREAT) under fs.protected_regular=2;

@@ -29,9 +29,9 @@ access the NTFS volume at the same time:
 
 from __future__ import annotations
 
-import argparse
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+import importlib
 import os
 from pathlib import Path
 import re
@@ -39,6 +39,7 @@ import shutil
 import signal
 import sys
 import time
+from typing import Any
 
 # Avoid writing root-owned __pycache__/*.pyc inside the user's repo when invoked via sudo/systemd
 if os.geteuid() == 0:
@@ -49,10 +50,11 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import clone_serving as cs
-import merge_clone_changes as mcc
 import nas_common as nc
-import refresh_clones as rc_mod
-import win_redirects as wr
+
+mcc: Any = nc.LazyModuleProxy("merge_clone_changes")
+rc_mod: Any = nc.LazyModuleProxy("refresh_clones")
+wr: Any = nc.LazyModuleProxy("win_redirects")
 
 DEFAULT_VG = nc.DEFAULT_VG
 DEFAULT_MASTER_LV = nc.DEFAULT_MASTER_LV
@@ -838,7 +840,9 @@ def resolve_run_clones(
     )
 
 
-def build_arg_parser() -> argparse.ArgumentParser:
+def build_arg_parser():
+    import argparse
+
     parser = argparse.ArgumentParser(
         description=(
             "Unified NAS game updater (HoYoPlay + SteamLibrary + FC Online via tiny10) "
@@ -1203,8 +1207,8 @@ def _orchestrate_inner(cfg: OrchestratorConfig, logger: nc.RunLogger, start_ts: 
                                     base=getattr(cfg, "clone_state_dir", None),
                                     logger=logger,
                                 )
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                logger.log(f"[AI] WARN: Pre-VM Ollama unload failed: {exc}")
                             wr.recover_swapped_links_if_needed(
                                 cfg, logger, base=getattr(cfg, "clone_state_dir", None)
                             )

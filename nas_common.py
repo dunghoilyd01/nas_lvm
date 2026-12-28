@@ -13,17 +13,16 @@ update schedules (systemd `OnCalendar=` and cron lines) consistently.
 
 from __future__ import annotations
 
-import argparse
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import fcntl
+import io
 import json
 import math
 import os
 from pathlib import Path
 import pwd
 import re
-import secrets
 import shutil
 import stat
 import subprocess
@@ -41,6 +40,40 @@ if os.geteuid() == 0:
 ENRICHED_PATH = (
     "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/snap/bin"
 )
+
+
+class LazyModuleProxy:
+    """
+    Lightweight lazy module proxy that defers `importlib.import_module()` until
+    first attribute access while transparently forwarding `setattr`/`delattr`
+    (so `unittest.mock.patch.object(mod_proxy, ...)` works identically to a real module).
+    """
+
+    __slots__ = ("_name",)
+
+    def __init__(self, name: str) -> None:
+        object.__setattr__(self, "_name", name)
+
+    def _load(self) -> Any:
+        name = object.__getattribute__(self, "_name")
+        mod = sys.modules.get(name)
+        if mod is None:
+            import importlib
+
+            mod = importlib.import_module(name)
+        return mod
+
+    def __getattr__(self, attr: str) -> Any:
+        return getattr(self._load(), attr)
+
+    def __setattr__(self, attr: str, value: Any) -> None:
+        setattr(self._load(), attr, value)
+
+    def __delattr__(self, attr: str) -> None:
+        delattr(self._load(), attr)
+
+    def __dir__(self) -> list[str]:
+        return dir(self._load())
 
 DEFAULT_VG = "vg_raid0"
 DEFAULT_MASTER_LV = "lv_game_master"
@@ -465,7 +498,7 @@ def install_queue_secrets_dir_for_path(queue_path: Path) -> Path:
 def new_queue_item_id(prefix: str = "q") -> str:
     """Generate a safe unique identifier for a queued game operation."""
     safe_prefix = re.sub(r"[^A-Za-z0-9_-]", "", prefix or "q")[:8] or "q"
-    return f"{safe_prefix}-{int(time.time() * 1000)}-{secrets.token_hex(4)}"
+    return f"{safe_prefix}-{int(time.time() * 1000)}-{os.urandom(4).hex()}"
 
 
 def _validate_queue_item_id(item_id: str) -> str:
@@ -1717,6 +1750,21 @@ def resolve_default_run_as(
 _SENSITIVE_ENV_KEY_TOKENS = ("PASSWORD", "SECRET", "TOKEN", "PASSWD")
 
 
+_USER_ENV_PASSTHROUGH_KEYS: tuple[str, ...] = (
+    "TERM",
+    "COLORTERM",
+    "HOYO_THREADS",
+    "SOPHON_TOOLS_BIN",
+    "SOPHON_TOOLS_DOWNLOAD_CMD",
+    "SOPHON_TOOLS_UPDATE_CMD",
+    "SOPHON_TOOLS_PREDOWNLOAD_CMD",
+    "DOTNET_GCHeapHardLimit",
+    "DOTNET_gcServer",
+    "DOTNET_GCConserveMemory",
+    "MALLOC_ARENA_MAX",
+)
+
+
 def build_user_command(
     cmd: list[str],
     run_as_user: str,
@@ -1738,7 +1786,10 @@ def build_user_command(
             f"LOGNAME={run_as_user}",
             f"PATH={base_env['PATH']}",
         ]
-        for passthrough in ("TERM", "COLORTERM"):
+        extra_keys = set(extra_env.keys()) if extra_env else set()
+        for passthrough in _USER_ENV_PASSTHROUGH_KEYS:
+            if passthrough in extra_keys:
+                continue
             val = os.environ.get(passthrough)
             if val:
                 env_pairs.append(f"{passthrough}={val}")
@@ -1962,30 +2013,57 @@ def get_lvs_info(vg: str, lvs: Sequence[str]) -> dict[str, LvInfo | None]:
     return {lv: get_lv_info(vg, lv) for lv in unique_lvs}
 
 
+def _parse_thin_delta_stream(stream: Any) -> int | None:
+    """Stream-parse `thin_delta` XML output in O(1) memory via `ET.iterparse`."""
+    import xml.etree.ElementTree as ET
+
+    diff_depth = 0
+    saw_diff = False
+    changed = 0
+    root_el = None
+    diff_el = None
+    try:
+        for event, elem in ET.iterparse(stream, events=("start", "end")):
+            if event == "start":
+                if root_el is None:
+                    root_el = elem
+                if elem.tag == "diff":
+                    diff_depth += 1
+                    saw_diff = True
+                    diff_el = elem
+            else:
+                if elem.tag == "diff":
+                    diff_depth = max(0, diff_depth - 1)
+                    elem.clear()
+                    diff_el = None
+                    if root_el is not None and elem is not root_el:
+                        root_el.clear()
+                elif diff_depth > 0:
+                    if elem.tag in {"different", "left_only", "right_only"}:
+                        raw_len = elem.attrib.get("length", "0")
+                        try:
+                            changed += max(0, int(raw_len))
+                        except ValueError:
+                            return None
+                    elem.clear()
+                    if diff_el is not None and elem is not diff_el:
+                        diff_el.clear()
+                else:
+                    elem.clear()
+                    if root_el is not None and elem is not root_el:
+                        root_el.clear()
+    except ET.ParseError:
+        return None
+    if not saw_diff:
+        return None
+    return changed
+
+
 def parse_thin_delta_changed_blocks(xml_text: str) -> int | None:
     """Count total differing/unique thin chunks reported by `thin_delta` XML output."""
     if not xml_text or not xml_text.strip():
         return None
-    import xml.etree.ElementTree as ET
-
-    try:
-        root = ET.fromstring(xml_text)
-    except ET.ParseError:
-        return None
-    diff_el = root.find(".//diff")
-    if diff_el is None and root.tag == "diff":
-        diff_el = root
-    if diff_el is None:
-        return None
-    changed = 0
-    for child in diff_el:
-        if child.tag in {"different", "left_only", "right_only"}:
-            raw_len = child.attrib.get("length", "0")
-            try:
-                changed += max(0, int(raw_len))
-            except ValueError:
-                return None
-    return changed
+    return _parse_thin_delta_stream(io.StringIO(xml_text))
 
 
 def query_thin_delta_changed_blocks(
@@ -1996,7 +2074,7 @@ def query_thin_delta_changed_blocks(
 ) -> int | None:
     """
     Query exact changed thin-pool chunk count between two thin volumes via
-    `thin_delta` + live metadata snapshot.
+    `thin_delta` + live metadata snapshot, streaming XML in O(1) memory.
 
     Returns an integer count (`0` means provably zero block differences), or
     `None` whenever `thin_delta`/`dmsetup` is unavailable, lacks privileges, or
@@ -2025,19 +2103,53 @@ def query_thin_delta_changed_blocks(
         if res_reserve.returncode != 0:
             return None
         reserved = True
-        res_delta = run_capture(
-            [
-                "thin_delta",
-                "-m",
-                f"--snap1={int(snap1_thin_id)}",
-                f"--snap2={int(snap2_thin_id)}",
-                tmeta_dev,
-            ],
-            timeout=30,
+        cmd = [
+            "thin_delta",
+            "-m",
+            f"--snap1={int(snap1_thin_id)}",
+            f"--snap2={int(snap2_thin_id)}",
+            tmeta_dev,
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
         )
-        if res_delta.returncode != 0:
+        timed_out = False
+
+        def _kill_on_timeout() -> None:
+            nonlocal timed_out
+            timed_out = True
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+        timer = threading.Timer(30.0, _kill_on_timeout)
+        timer.daemon = True
+        timer.start()
+        try:
+            assert proc.stdout is not None
+            changed = _parse_thin_delta_stream(proc.stdout)
+        finally:
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            except OSError:
+                pass
+            try:
+                rc = proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except OSError:
+                    pass
+                rc = -1
+            timer.cancel()
+        if timed_out or rc != 0:
             return None
-        return parse_thin_delta_changed_blocks(res_delta.stdout)
+        return changed
     except Exception:
         return None
     finally:
@@ -2185,38 +2297,40 @@ def find_process_holders(
     my_pid = os.getpid()
     found: list[tuple[int, str, str]] = []
     try:
-        proc_entries = list(proc_root.iterdir())
+        proc_it = os.scandir(proc_root)
     except OSError:
         return []
 
-    for proc_dir in proc_entries:
-        if not proc_dir.name.isdigit():
-            continue
-        pid = int(proc_dir.name)
-        if pid == my_pid:
-            continue
-        fd_dir = proc_dir / "fd"
-        try:
-            fds = list(fd_dir.iterdir())
-        except OSError:
-            continue
-        for fd_entry in fds:
+    with proc_it:
+        for proc_entry in proc_it:
+            if not proc_entry.name.isdigit():
+                continue
+            pid = int(proc_entry.name)
+            if pid == my_pid:
+                continue
+            fd_dir = os.path.join(proc_entry.path, "fd")
             try:
-                link = os.readlink(fd_entry)
+                fd_it = os.scandir(fd_dir)
             except OSError:
                 continue
-            clean_link = link[:-10] if link.endswith(" (deleted)") else link
-            matched = clean_link in target_paths
-            if not matched and target_rdevs and clean_link.startswith(("/dev/", "/run/", "/var/", "/tmp/")):
-                try:
-                    fd_st = os.stat(fd_entry)
-                    matched = stat.S_ISBLK(fd_st.st_mode) and fd_st.st_rdev in target_rdevs
-                except OSError:
-                    matched = False
-            if matched:
-                comm = read_text_safe(proc_dir / "comm") or "unknown"
-                found.append((pid, comm, link))
-                break
+            with fd_it:
+                for fd_entry in fd_it:
+                    try:
+                        link = os.readlink(fd_entry.path)
+                    except OSError:
+                        continue
+                    clean_link = link[:-10] if link.endswith(" (deleted)") else link
+                    matched = clean_link in target_paths
+                    if not matched and target_rdevs and clean_link.startswith(("/dev/", "/run/", "/var/", "/tmp/")):
+                        try:
+                            fd_st = os.stat(fd_entry.path)
+                            matched = stat.S_ISBLK(fd_st.st_mode) and fd_st.st_rdev in target_rdevs
+                        except OSError:
+                            matched = False
+                    if matched:
+                        comm = read_text_safe(Path(proc_entry.path) / "comm") or "unknown"
+                        found.append((pid, comm, link))
+                        break
 
     found.sort(key=lambda item: item[0])
     return found
@@ -2456,7 +2570,9 @@ def format_cron_interval(minutes: int) -> str:
     return f"0 */{hours} * * *"
 
 
-def _build_cli_parser() -> argparse.ArgumentParser:
+def _build_cli_parser():
+    import argparse
+
     parser = argparse.ArgumentParser(
         description="Validate and render NAS updater schedule times."
     )

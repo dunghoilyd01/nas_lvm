@@ -186,7 +186,7 @@ ls -lt ./logs/ ./fco/*.log
 | `<repo>/logs/` | Rotated timestamped logs (`vm-update-*.log`, `steam-update-*.log`, `hoyo-update-*.log`, `update-*.log`, `refresh-*.log`, `clone-scan-*.log`). |
 | `<repo>/fco/*.log` | Per-run FC Online VM wrapper logs (`dd-mm-yy-HHMMSS.log`). |
 | `/var/lib/nas-game-updater/` | `NAS_CLONE_STATE_DIR` root: `clone_whitelist.json`, `master_state.json`, `vendor_hashes.json`, `win_redirects.json`, `client_local_paths.txt`, `win_links_swapped.json`, `clones/*.json`, `maintenance/*.json`, `smart_health_cache.json`. |
-| `/var/lib/nas-game-updater/ai_*` | AI Mode state: `ai_config.json`, `ai_decisions.json`, `ai_known_games.json`, `ai_reverted_guards.json`, `ai_cache/` (`ludusavi_index.json`, `search_cache.json`, `folder_decisions.json`). |
+| `/var/lib/nas-game-updater/ai_*` | AI Mode state: `ai_config.json`, `ai_decisions.json`, `ai_known_games.json`, `ai_reverted_guards.json`, `ai_cache/` (`ludusavi_index.sqlite`, `ludusavi_meta.json`, `merged_files/*.json`, `search_cache.json`, `folder_decisions.json`). |
 | `<master>/.nas_winlinks/` | Temporary NTFS same-volume rename-stash used while Linux mounts `lv_game_master` RW. |
 | `<master>/.nas_redirects.json` & `.nas_client_local_paths.txt` | Client-readable redirect manifests synced onto `lv_game_master` for Windows & Linux gaming PCs. |
 | `<master>/.nas_defaults/<id>/` | Seed default config files copied to fresh Windows/Linux clients on first boot. |

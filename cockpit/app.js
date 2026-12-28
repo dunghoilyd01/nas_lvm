@@ -90,6 +90,10 @@
         steamDlcSelectedIds: [],
         steamDlcCache: Object.create(null),
         steamBranchCache: Object.create(null),
+        consoleChunks: [],
+        consoleChars: 0,
+        cloneChangesReportQueue: [],
+        cloneChangesQueueDraining: false,
         steamInstallBranchData: null,
         steamInstallBranchAppid: "",
         steamInstallBranchLoading: false,
@@ -713,6 +717,18 @@
         if (resolved !== "storage") {
             stopStorageIoStream();
         }
+        if (resolved !== "updates") {
+            stopJournalStream();
+        }
+        if (resolved !== "clone-changes") {
+            // Release large per-clone file arrays when leaving the Clone Changes tab;
+            // compact summaries remain in state.cloneChangesStates.
+            state.cloneChangesReports = Object.create(null);
+            state.cloneChangesReportQueue = [];
+        }
+        if (state.status) {
+            renderActiveTab(state.status);
+        }
         if (resolved === "steam") {
             onSteamTabActivated();
         } else if (resolved === "hoyo") {
@@ -1233,31 +1249,42 @@
         return state.statusInFlight;
     }
 
+    function renderActiveTab(st) {
+        if (!st) {
+            return;
+        }
+        const tabRenderers = {
+            clones: () => renderTabClones(st),
+            "clone-changes": () => renderTabCloneChanges(st),
+            "ai-advisor": () => renderTabAiAdvisor(st),
+            steam: () => renderTabSteam(st),
+            hoyo: () => renderTabHoyo(st),
+            vm: () => renderTabVm(st),
+            updates: () => renderTabUpdates(st),
+            settings: () => renderTabSettings(st),
+            storage: () => renderTabStorage(st),
+        };
+        const fn = tabRenderers[state.activeTab];
+        if (fn) {
+            try {
+                fn();
+            } catch (err) {
+                console.error(`Failed to render ${state.activeTab} panel:`, err);
+            }
+        }
+    }
+
     function renderAll() {
         const st = state.status;
         if (!st) {
             return;
         }
-        const renderers = [
-            ["header", () => renderHeaderAndBanners(st)],
-            ["clones", () => renderTabClones(st)],
-            ["clone-changes", () => renderTabCloneChanges(st)],
-            ["ai-advisor", () => renderTabAiAdvisor(st)],
-            ["steam", () => renderTabSteam(st)],
-            ["hoyo", () => renderTabHoyo(st)],
-            ["vm", () => renderTabVm(st)],
-            ["updates", () => renderTabUpdates(st)],
-            ["settings", () => renderTabSettings(st)],
-            ["storage", () => renderTabStorage(st)],
-        ];
-        for (const [name, render] of renderers) {
-            try {
-                render();
-            } catch (err) {
-                // One broken panel must not block the rest of the UI or mutating actions.
-                console.error(`Failed to render ${name} panel:`, err);
-            }
+        try {
+            renderHeaderAndBanners(st);
+        } catch (err) {
+            console.error("Failed to render header panel:", err);
         }
+        renderActiveTab(st);
         closeRowActionMenuIfDetached();
     }
 
@@ -2269,6 +2296,19 @@
     }
 
     function onCloneChangesTabActivated() {
+        const validClones = new Set(
+            (state.cloneChangesStates || []).map((it) => it && it.clone).filter(Boolean)
+        );
+        for (const key of Object.keys(state.cloneChangesExpanded)) {
+            if (!validClones.has(key)) {
+                delete state.cloneChangesExpanded[key];
+            }
+        }
+        for (const key of Object.keys(state.cloneChangesSelected)) {
+            if (!validClones.has(key)) {
+                delete state.cloneChangesSelected[key];
+            }
+        }
         for (const item of state.cloneChangesStates || []) {
             maybeFetchCloneChangesReport(item);
         }
@@ -2283,6 +2323,43 @@
             }
             renderTabCloneChanges(state.status);
         }
+    }
+
+    function drainCloneChangesReportQueue() {
+        if (state.cloneChangesQueueDraining) {
+            return;
+        }
+        const nextClone = state.cloneChangesReportQueue.shift();
+        if (!nextClone) {
+            return;
+        }
+        if (state.activeTab !== "clone-changes") {
+            state.cloneChangesReportQueue = [];
+            return;
+        }
+        if (state.cloneChangesFetching[nextClone]) {
+            drainCloneChangesReportQueue();
+            return;
+        }
+        state.cloneChangesQueueDraining = true;
+        state.cloneChangesFetching[nextClone] = true;
+        runApi(["clone-changes-report", "--clone", nextClone], { requireAdmin: false })
+            .then((payload) => {
+                if (state.activeTab === "clone-changes") {
+                    state.cloneChangesReports[nextClone] = payload.report || null;
+                    if (state.status) {
+                        renderTabCloneChanges(state.status);
+                    }
+                }
+            })
+            .catch((err) => {
+                console.warn(`Unable to load clone change report for ${nextClone}:`, err);
+            })
+            .finally(() => {
+                state.cloneChangesFetching[nextClone] = false;
+                state.cloneChangesQueueDraining = false;
+                drainCloneChangesReportQueue();
+            });
     }
 
     function maybeFetchCloneChangesReport(item) {
@@ -2303,23 +2380,11 @@
         ) {
             return;
         }
-        if (state.cloneChangesFetching[clone]) {
+        if (state.cloneChangesFetching[clone] || state.cloneChangesReportQueue.includes(clone)) {
             return;
         }
-        state.cloneChangesFetching[clone] = true;
-        runApi(["clone-changes-report", "--clone", clone], { requireAdmin: false })
-            .then((payload) => {
-                state.cloneChangesReports[clone] = payload.report || null;
-                if (state.status && state.activeTab === "clone-changes") {
-                    renderTabCloneChanges(state.status);
-                }
-            })
-            .catch((err) => {
-                console.warn(`Unable to load clone change report for ${clone}:`, err);
-            })
-            .finally(() => {
-                state.cloneChangesFetching[clone] = false;
-            });
+        state.cloneChangesReportQueue.push(clone);
+        drainCloneChangesReportQueue();
     }
 
     function formatHoldRemaining(item) {
@@ -4663,6 +4728,10 @@
                 return;
             }
             if (!Array.isArray(res.warnings) || res.warnings.length === 0) {
+                const dlcKeys = Object.keys(state.steamDlcCache);
+                if (dlcKeys.length >= 50) {
+                    delete state.steamDlcCache[dlcKeys[0]];
+                }
                 state.steamDlcCache[appidKey] = {
                     fetchedAtMs: Date.now(),
                     installedKey,
@@ -4868,6 +4937,10 @@
             return cached.data;
         }
         const res = await runApi(["steam-branches", "--appid", key], { requireAdmin: false });
+        const branchKeys = Object.keys(state.steamBranchCache);
+        if (branchKeys.length >= 50) {
+            delete state.steamBranchCache[branchKeys[0]];
+        }
         state.steamBranchCache[key] = {
             fetchedAtMs: Date.now(),
             data: res,
@@ -6895,12 +6968,25 @@
     }
 
     function appendConsoleText(chunk) {
-        const pre = dom["log-output"];
-        let nextText = pre.textContent + chunk;
-        if (nextText.length > MAX_CONSOLE_CHARS) {
-            nextText = nextText.slice(nextText.length - MAX_CONSOLE_CHARS);
+        if (!chunk) {
+            return;
         }
-        pre.textContent = nextText;
+        const pre = dom["log-output"];
+        const piece = chunk.length > MAX_CONSOLE_CHARS
+            ? chunk.slice(chunk.length - MAX_CONSOLE_CHARS)
+            : chunk;
+        state.consoleChunks.push(piece);
+        state.consoleChars += piece.length;
+        while (state.consoleChars > MAX_CONSOLE_CHARS && state.consoleChunks.length > 1) {
+            const removed = state.consoleChunks.shift();
+            state.consoleChars -= removed.length;
+        }
+        if (state.consoleChars > MAX_CONSOLE_CHARS && state.consoleChunks.length === 1) {
+            const trimmed = state.consoleChunks[0].slice(state.consoleChars - MAX_CONSOLE_CHARS);
+            state.consoleChunks[0] = trimmed;
+            state.consoleChars = trimmed.length;
+        }
+        pre.textContent = state.consoleChunks.join("");
         if (dom["log-autoscroll-toggle"].checked) {
             pre.scrollTop = pre.scrollHeight;
         }
@@ -6914,6 +7000,8 @@
             return;
         }
         stopJournalStream();
+        state.consoleChunks = [];
+        state.consoleChars = 0;
         dom["log-output"].textContent = "";
         dom["log-meta-text"].textContent = `Streaming live journal for ${unit}`;
         dom["log-live-badge"].hidden = false;
@@ -7360,8 +7448,8 @@
     // --- Storage & Disks Tab ---
 
     function onStorageTabActivated() {
-        loadStorageStatus({ quiet: true });
-        loadStorageHealth({ quiet: true, force: false });
+        // Combine inventory + RAID/SMART health into one API call to avoid redundant scans
+        loadStorageStatus({ quiet: true, includeHealth: true });
         if (!state.storageIoPaused) {
             startStorageIoStream();
         }
@@ -7931,13 +8019,23 @@
         }
         state.storageLoading = true;
         try {
-            const payload = await runApi(["storage-status"], { requireAdmin: false });
+            const args = ["storage-status"];
+            if (opts.includeHealth) {
+                args.push("--include-health");
+            }
+            const payload = await runApi(args, { requireAdmin: false });
             state.storageData = payload;
             state.storageLoadedOnce = true;
+            if (payload && payload.health && typeof payload.health === "object") {
+                state.storageHealthData = payload.health;
+            }
             if (!state.storagePathsDirty) {
                 syncStoragePathsForm();
             }
             renderTabStorage(state.status);
+            if (payload && payload.health) {
+                renderStorageHealthCard();
+            }
         } catch (err) {
             if (!opts.quiet) {
                 showToast(`Failed to load storage inventory: ${H.formatCockpitError(err)}`, "error");
@@ -12958,13 +13056,20 @@
             if (g.ludusavi_matched) {
                 gRow.appendChild(createPill("Ludusavi Hit", "ok"));
             }
-            if (Array.isArray(item.merged_files) && item.merged_files.length) {
-                const bkCnt = item.merged_files.filter((f) => f && f.existed_before).length;
+            const mergedTotal = Number.isFinite(Number(item.merged_file_count)) && Number(item.merged_file_count) > 0
+                ? Number(item.merged_file_count)
+                : (Array.isArray(item.merged_files) ? item.merged_files.length : 0);
+            if (mergedTotal > 0) {
+                const bkCnt = Number.isFinite(Number(item.merged_overwritten_count))
+                    ? Number(item.merged_overwritten_count)
+                    : (Array.isArray(item.merged_files)
+                        ? item.merged_files.filter((f) => f && f.existed_before).length
+                        : 0);
                 gRow.appendChild(
                     createPill(
                         bkCnt > 0
-                            ? `${item.merged_files.length} merged (${bkCnt} backup)`
-                            : `${item.merged_files.length} merged`,
+                            ? `${mergedTotal} merged (${bkCnt} backup)`
+                            : `${mergedTotal} merged`,
                         "info"
                     )
                 );
@@ -13864,8 +13969,12 @@
 
     function confirmRevertAiDecision(item) {
         const mergedFiles = Array.isArray(item.merged_files) ? item.merged_files : [];
-        const addedCnt = mergedFiles.filter((f) => f && !f.existed_before).length;
-        const replacedCnt = mergedFiles.filter((f) => f && f.existed_before).length;
+        const addedCnt = Number.isFinite(Number(item.merged_added_count))
+            ? Number(item.merged_added_count)
+            : mergedFiles.filter((f) => f && !f.existed_before).length;
+        const replacedCnt = Number.isFinite(Number(item.merged_overwritten_count))
+            ? Number(item.merged_overwritten_count)
+            : mergedFiles.filter((f) => f && f.existed_before).length;
         const details = [];
         if (item.action === "add_win_redirect") {
             details.push("remove the AI-added Windows redirect from win_redirects.json and client_local_paths.txt");
@@ -15460,16 +15569,28 @@
                     state.pollTimer = null;
                 }
                 stopStorageIoStream();
+                stopJournalStream();
             } else {
                 refreshStatus({ quiet: true });
                 if (state.activeTab === "storage" && !state.storageIoPaused) {
                     startStorageIoStream();
+                }
+                if (state.activeTab === "updates") {
+                    syncActiveLogFollowState();
                 }
             }
         });
         window.addEventListener("beforeunload", () => {
             stopJournalStream();
             stopStorageIoStream();
+            if (state.aiPullProc) {
+                try {
+                    state.aiPullProc.close("terminated");
+                } catch (_err) {
+                    // ignore
+                }
+                state.aiPullProc = null;
+            }
         });
     }
 

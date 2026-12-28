@@ -165,6 +165,35 @@ if [[ ! -x "$API_SCRIPT" && -w "$API_SCRIPT" ]]; then
   chmod +x "$API_SCRIPT"
 fi
 
+# Precompile .pyc bytecode as the repo owner so Cockpit's PYTHONDONTWRITEBYTECODE=1
+# invocations load bytecode directly without AST-compiling on every poll.
+if command -v python3 >/dev/null 2>&1; then
+  PY_COMPILE_TARGETS=(
+    "${REPO_DIR}/nas_common.py"
+    "${REPO_DIR}/clone_serving.py"
+    "${REPO_DIR}/storage_manager.py"
+    "${REPO_DIR}/merge_clone_changes.py"
+    "${REPO_DIR}/ai_advisor.py"
+    "${REPO_DIR}/win_redirects.py"
+    "${REPO_DIR}/maintenance_mount.py"
+    "${REPO_DIR}/refresh_clones.py"
+    "${REPO_DIR}/update_all_games.py"
+    "${REPO_DIR}/manage_games.py"
+    "${API_SCRIPT}"
+  )
+  EXISTING_PY=()
+  for _pyf in "${PY_COMPILE_TARGETS[@]}"; do
+    [[ -f "$_pyf" ]] && EXISTING_PY+=("$_pyf")
+  done
+  if [[ ${#EXISTING_PY[@]} -gt 0 ]]; then
+    if [[ "${EUID:-$(id -u)}" -eq 0 && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]] && command -v runuser >/dev/null 2>&1; then
+      runuser -u "$SUDO_USER" -- python3 -m py_compile "${EXISTING_PY[@]}" 2>/dev/null || true
+    elif [[ -w "$REPO_DIR" ]]; then
+      python3 -m py_compile "${EXISTING_PY[@]}" 2>/dev/null || true
+    fi
+  fi
+fi
+
 mkdir -p "$(dirname "$DEST_DIR")" 2>/dev/null || true
 ensure_path_writable "$DEST_DIR"
 

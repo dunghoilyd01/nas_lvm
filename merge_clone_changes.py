@@ -28,7 +28,6 @@ CLI examples::
 
 from __future__ import annotations
 
-import argparse
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -36,6 +35,7 @@ from datetime import datetime
 import fcntl
 import fnmatch
 import hashlib
+import importlib
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -57,10 +57,11 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-import ai_advisor as aia
 import clone_serving as cs
 import nas_common as nc
-import win_redirects as wr
+
+aia: Any = nc.LazyModuleProxy("ai_advisor")
+wr: Any = nc.LazyModuleProxy("win_redirects")
 
 DEFAULT_STATE_DIR = Path("/var/lib/nas-game-updater")
 DEFAULT_HOLD_SECONDS = 30.0 * 60.0
@@ -338,7 +339,8 @@ def _read_json(path: Path) -> dict[str, Any] | None:
     if not path.is_file():
         return None
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        with path.open("r", encoding="utf-8") as fp:
+            raw = json.load(fp)
     except (OSError, ValueError):
         return None
     return raw if isinstance(raw, dict) else None
@@ -1281,6 +1283,9 @@ def report_summary(report: Mapping[str, Any] | None) -> dict[str, Any] | None:
     }
 
 
+_HISTORY_MAX_ITEMS_PER_ENTRY = 200
+
+
 def append_history(
     clone_lv: str,
     record: Mapping[str, Any],
@@ -1289,16 +1294,37 @@ def append_history(
     root = state_dir(base)
     path = _clone_path(root, clone_lv, "history")
     path.parent.mkdir(parents=True, exist_ok=True)
-    line = json.dumps(dict(record), sort_keys=True) + "\n"
+    payload = dict(record)
+    for key in ("merged", "failed"):
+        items = payload.get(key)
+        if isinstance(items, list) and len(items) > _HISTORY_MAX_ITEMS_PER_ENTRY:
+            payload[key] = items[:_HISTORY_MAX_ITEMS_PER_ENTRY]
+            payload[f"{key}_truncated"] = True
+    line = json.dumps(payload, separators=(",", ":"), sort_keys=True) + "\n"
     try:
         with path.open("a", encoding="utf-8") as fp:
             fp.write(line)
         if path.stat().st_size > _HISTORY_LIMIT_BYTES:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-            keep = lines[-500:]
-            path.write_text("\n".join(keep) + "\n", encoding="utf-8")
-            if os.geteuid() == 0:
-                os.chmod(path, 0o644)
+            from collections import deque
+
+            keep: deque[str] = deque(maxlen=500)
+            with path.open("r", encoding="utf-8", errors="replace") as fp:
+                for raw_line in fp:
+                    s = raw_line.rstrip("\r\n")
+                    if s:
+                        keep.append(s)
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as out_fp:
+                    for item_line in keep:
+                        out_fp.write(item_line)
+                        out_fp.write("\n")
+                os.chmod(tmp_path, 0o644)
+                os.replace(tmp_path, path)
+            except BaseException:
+                tmp_path.unlink(missing_ok=True)
+                raise
     except OSError:
         pass
 
@@ -1337,9 +1363,11 @@ def collect_states(
 
 _FORBIDDEN_COMPONENT_CHARS_RE = re.compile(r"[\x00-\x1f\x7f\\:/]")
 _SUPPORTS_STAT_DIR_FD = os.stat in getattr(os, "supports_dir_fd", set())
-_SCANDIR_INODE_BATCH = 32768
+_SCANDIR_INODE_BATCH = 8192
 _COPY_BUFFER_BYTES = 4 * 1024 * 1024
 _DONTNEED_MIN_BYTES = 4 * 1024 * 1024
+_DIR_CASE_CACHE_MAX_DIR_ENTRIES = 8192
+_DIR_CASE_CACHE_MAX_TOTAL_ENTRIES = 32768
 
 
 def _is_blocked_top_level(name: str) -> bool:
@@ -1718,13 +1746,18 @@ def _files_identical_content(src: Path, dst: Path, size: int) -> bool:
                 f_src.seek(0)
                 f_dst.seek(0)
             chunk_size = 1024 * 1024
-            while True:
-                b1 = f_src.read(chunk_size)
-                b2 = f_dst.read(chunk_size)
-                if b1 != b2:
-                    return False
-                if not b1:
-                    return True
+            try:
+                while True:
+                    b1 = f_src.read(chunk_size)
+                    b2 = f_dst.read(chunk_size)
+                    if b1 != b2:
+                        return False
+                    if not b1:
+                        return True
+            finally:
+                if size >= _DONTNEED_MIN_BYTES:
+                    _fadvise_dontneed(f_src.fileno())
+                    _fadvise_dontneed(f_dst.fileno())
     except OSError:
         return False
     finally:
@@ -1894,6 +1927,7 @@ def _scan_mounted_roots(
     seen_paths: set[str] = set()
     single_file_roots: set[str] = set()
     seen_dirs: set[str] = set()
+    track_seen_dirs = False
     folded_exclude_globs = tuple(g.casefold() for g in exclude_globs if g)
 
     def _note_incomplete(rel_path: str, reason: str) -> None:
@@ -1986,9 +2020,10 @@ def _scan_mounted_roots(
                 report["cancel_requested_at"] = _now()
                 return
             src_dir_str, dst_dir_str, rel_dir, dst_may_exist = stack.pop()
-            if rel_dir in seen_dirs:
-                continue
-            seen_dirs.add(rel_dir)
+            if track_seen_dirs:
+                if rel_dir in seen_dirs:
+                    continue
+                seen_dirs.add(rel_dir)
 
             dst_fd = -1
             child_dst_exists = False
@@ -2170,6 +2205,7 @@ def _scan_mounted_roots(
                     )
 
     roots = list(explicit_roots) if explicit_roots is not None else resolve_scan_roots(clone_root, cfg.scan_roots)
+    track_seen_dirs = len(roots) > 1
     report["roots"] = roots
     if not roots:
         if explicit_roots is None:
@@ -2421,7 +2457,7 @@ def _ensure_safe_parent(
     root: Path,
     rel_path: str,
     verified_dirs: set[Path] | None = None,
-    dir_case_cache: dict[Path, dict[str, str]] | None = None,
+    dir_case_cache: dict[Path, dict[str, str] | None] | None = None,
 ) -> Path:
     """Create parent directories under `root`, refusing symlinked components."""
     current = root
@@ -2443,8 +2479,10 @@ def _ensure_safe_parent(
                     f"case-insensitive directory conflict {conflict!r} under {parent_dir}"
                 )
             current.mkdir(mode=0o755)
-            if dir_case_cache is not None and parent_dir in dir_case_cache:
-                dir_case_cache[parent_dir][part.casefold()] = part
+            if dir_case_cache is not None:
+                cached_parent = dir_case_cache.get(parent_dir)
+                if cached_parent is not None:
+                    cached_parent[part.casefold()] = part
             st = current.lstat()
         if stat.S_ISLNK(st.st_mode):
             raise CloneChangesError(f"refusing symlinked destination directory {current}")
@@ -2459,23 +2497,42 @@ def _case_insensitive_conflict(
     parent: Path,
     name: str,
     *,
-    dir_case_cache: dict[Path, dict[str, str]] | None = None,
+    dir_case_cache: dict[Path, dict[str, str] | None] | None = None,
 ) -> str | None:
     """Return an existing sibling whose name differs only by case, if any."""
     folded = name.casefold()
     if dir_case_cache is not None:
-        cached = dir_case_cache.get(parent)
-        if cached is None:
-            cached = {}
+        if parent in dir_case_cache:
+            cached = dir_case_cache[parent]
+            if cached is not None:
+                existing = cached.get(folded)
+                return existing if (existing is not None and existing != name) else None
+            # Sentinel None: directory exceeds cache cap; fall through to streaming scan.
+        else:
+            total_cached = sum(len(v) for v in dir_case_cache.values() if v is not None)
+            if total_cached >= _DIR_CASE_CACHE_MAX_TOTAL_ENTRIES:
+                dir_case_cache.clear()
+            cached_map: dict[str, str] | None = {}
+            conflict_found: str | None = None
             try:
                 with os.scandir(parent) as iterator:
                     for entry in iterator:
-                        cached.setdefault(entry.name.casefold(), entry.name)
+                        ename = entry.name
+                        efold = ename.casefold()
+                        if efold == folded and ename != name and conflict_found is None:
+                            conflict_found = ename
+                        if cached_map is not None:
+                            if len(cached_map) >= _DIR_CASE_CACHE_MAX_DIR_ENTRIES:
+                                # Huge flat directory (e.g. PGR 1M files): abort caching to save RAM.
+                                cached_map = None
+                                if conflict_found is not None:
+                                    break
+                            else:
+                                cached_map.setdefault(efold, ename)
             except OSError:
                 return None
-            dir_case_cache[parent] = cached
-        existing = cached.get(folded)
-        return existing if (existing is not None and existing != name) else None
+            dir_case_cache[parent] = cached_map
+            return conflict_found
 
     try:
         with os.scandir(parent) as iterator:
@@ -2742,7 +2799,7 @@ def _merge_mounted_selection(
     failed: list[dict[str, Any]] = []
     verified_dest_dirs: set[Path] = set()
     verified_src_dirs: set[Path] = set()
-    dir_case_cache: dict[Path, dict[str, str]] = {}
+    dir_case_cache: dict[Path, dict[str, str] | None] = {}
 
     # Pre-stat in bulk and sort by source NTFS MFT record (st_ino) for sequential HDD reads.
     ordered: list[tuple[int, os.stat_result | None, OSError | None, dict[str, Any]]] = []
@@ -2835,10 +2892,9 @@ def _merge_mounted_selection(
             )
             destination_exists = destination_state["exists"]
             backup_rel = f"{backup_spec[1]}/{rel}" if (destination_exists and backup_spec) else ""
-            if destination.parent in dir_case_cache:
-                dir_case_cache[destination.parent][
-                    destination.name.casefold()
-                ] = destination.name
+            cached_parent = dir_case_cache.get(destination.parent)
+            if cached_parent is not None:
+                cached_parent[destination.name.casefold()] = destination.name
             merged.append(
                 {
                     "path": rel,
@@ -2872,19 +2928,21 @@ def _finalize_merge_report(
     logger: nc.RunLogger,
 ) -> dict[str, Any]:
     now_ts = _now()
-    report["files"] = [
-        (dict(item) if isinstance(item, Mapping) else item)
-        for item in (report.get("files") or [])
-    ]
+    raw_files = report.get("files") or []
+    files_list = list(raw_files) if not isinstance(raw_files, list) else raw_files
     merged_by_path = {str(entry["path"]): entry for entry in merged}
-    for item in report["files"]:
-        if not isinstance(item, dict):
+    for idx, item in enumerate(files_list):
+        if not isinstance(item, Mapping):
             continue
         entry = merged_by_path.get(str(item.get("path") or ""))
         if entry is not None:
+            if not isinstance(item, dict):
+                item = dict(item)
+                files_list[idx] = item
             item["status"] = "merged"
             item["merged_at"] = now_ts
             item["sha256"] = entry["sha256"]
+    report["files"] = files_list
     report["last_merge_at"] = now_ts
     report["last_merge_merged"] = len(merged)
     report["last_merge_failed"] = len(failed)
@@ -3913,6 +3971,7 @@ def auto_merge_clone(
                                     extra_copy["status"] = "skipped"
                                     extra_copy["reason"] = "AI advisory scan (outside static whitelist)"
                                     changed_records.append(extra_copy)
+                            ai_extra_records.clear()
 
                             if ai_mode == "advisory":
                                 if ai_eval_inputs:
@@ -4249,7 +4308,7 @@ def auto_merge_clone(
 # ---------------------------------------------------------------------------
 
 
-def _build_config(args: argparse.Namespace) -> CloneChangeConfig:
+def _build_config(args: Any) -> CloneChangeConfig:
     raw_maint_dir = getattr(args, "maintenance_state_dir", None)
     return CloneChangeConfig(
         vg=args.vg,
@@ -4324,7 +4383,9 @@ def _run_with_lock(
         lock.release()
 
 
-def build_arg_parser() -> argparse.ArgumentParser:
+def build_arg_parser():
+    import argparse
+
     parser = argparse.ArgumentParser(
         description=(
             "Scan thin-clone changes, manage the review hold, and merge "

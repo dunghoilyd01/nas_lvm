@@ -137,7 +137,7 @@ When you install a brand-new game, you normally have to figure out manually:
 ### 4.2 How the 2-Pass Scanning Pipeline Works
 
 1. **Pass 1 — Deterministic Fast-Path (`< 1 ms`, zero LLM / zero network):**
-   - Checks the **Ludusavi PCGamingWiki manifest** (`ludusavi_index.json`), existing redirect rules, and deterministic rule tables (known shader cache folder names/extensions, crash/telemetry/log folders, executable safety blocks).
+   - Checks the **Ludusavi PCGamingWiki manifest** (`ludusavi_index.sqlite` + `ludusavi_meta.json`), existing redirect rules, and deterministic rule tables (known shader cache folder names/extensions, crash/telemetry/log folders, executable safety blocks).
    - Resolves obvious cases immediately without waking Ollama or touching SearXNG!
 2. **Pass 2 — Grounded Local LLM (only for remaining unknown folders):**
    - Checks the persistent **folder decision cache** (`folder_decisions.json`) first (`Cached` badge in Cockpit).

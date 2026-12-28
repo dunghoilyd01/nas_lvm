@@ -688,15 +688,31 @@ sync_config_file() {
 render_service() {
   local target="$1"
   local desc args
+  local mem_high="512M"
+  local mem_max="1024M"
+  local mem_swap="256M"
+  local tasks_max="128"
   case "$target" in
     vm)
       desc="NAS Game Auto-Updater (FC Online VM / tiny10)"
+      mem_high="256M"
+      mem_max="512M"
+      mem_swap="128M"
+      tasks_max="64"
       ;;
     steam)
       desc="NAS Game Auto-Updater (SteamLibrary)"
+      mem_high="768M"
+      mem_max="1536M"
+      mem_swap="256M"
+      tasks_max="128"
       ;;
     hoyo)
       desc="NAS Game Auto-Updater (HoYoPlay)"
+      mem_high="512M"
+      mem_max="1024M"
+      mem_swap="256M"
+      tasks_max="128"
       ;;
   esac
   args="$(target_args_for "$target")"
@@ -712,21 +728,60 @@ Type=oneshot
 User=root
 WorkingDirectory=${SCRIPT_DIR}
 Environment="PYTHONDONTWRITEBYTECODE=1"
+Environment="MALLOC_ARENA_MAX=2"
 Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/snap/bin"
 EnvironmentFile=-${SCRIPT_DIR}/.env
 EnvironmentFile=-${CONFIG_PATH}
 ExecStart=${PYTHON_BIN} ${ORCHESTRATOR} ${args} --run-as ${RUN_AS_USER}${EXTRA_SUFFIX}
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+MemoryHigh=${mem_high}
+MemoryMax=${mem_max}
+MemorySwapMax=${mem_swap}
+OOMPolicy=kill
+OOMScoreAdjust=300
+TasksMax=${tasks_max}
 KillMode=mixed
 TimeoutStartSec=infinity
+TimeoutStopSec=120
 StandardOutput=journal
 StandardError=journal
 EOF
+}
+
+precompile_python_bytecode() {
+  local py_files=(
+    "${SCRIPT_DIR}/nas_common.py"
+    "${SCRIPT_DIR}/clone_serving.py"
+    "${SCRIPT_DIR}/update_all_games.py"
+    "${SCRIPT_DIR}/refresh_clones.py"
+    "${SCRIPT_DIR}/merge_clone_changes.py"
+    "${SCRIPT_DIR}/win_redirects.py"
+    "${SCRIPT_DIR}/ai_advisor.py"
+    "${SCRIPT_DIR}/manage_games.py"
+    "${SCRIPT_DIR}/steamcmd/update_steam_library.py"
+    "${SCRIPT_DIR}/steamcmd/steam_store.py"
+    "${SCRIPT_DIR}/hoyo_sophon/hoyo_nas_updater.py"
+  )
+  local existing=()
+  local f
+  for f in "${py_files[@]}"; do
+    [[ -f "$f" ]] && existing+=("$f")
+  done
+  [[ ${#existing[@]} -eq 0 ]] && return 0
+  if [[ "${EUID:-$(id -u)}" -eq 0 && -n "${RUN_AS_USER:-}" && "$RUN_AS_USER" != "root" ]] && command -v runuser >/dev/null 2>&1; then
+    runuser -u "$RUN_AS_USER" -- "$PYTHON_BIN" -m py_compile "${existing[@]}" 2>/dev/null || true
+  elif [[ -w "$SCRIPT_DIR" ]]; then
+    "$PYTHON_BIN" -m py_compile "${existing[@]}" 2>/dev/null || true
+  fi
 }
 
 render_timer() {
   local target="$1"
   local desc=""
   local cal_lines=""
+  local extra_timer_opts=""
 
   case "$target" in
     vm)
@@ -751,6 +806,8 @@ render_timer() {
     hoyo)
       desc="Run NAS HoYoPlay Auto-Updater every ${HOYO_INTERVAL_MIN} minute(s)"
       cal_lines="OnCalendar=$("$PYTHON_BIN" "$COMMON" --systemd-interval-calendar "$HOYO_INTERVAL_MIN")"
+      # Stagger HoYo timer relative to Steam so both do not launch simultaneously every interval
+      extra_timer_opts="RandomizedDelaySec=45s"
       ;;
   esac
 
@@ -761,7 +818,7 @@ Description=${desc}
 [Timer]
 ${cal_lines}
 Persistent=false
-AccuracySec=1min
+AccuracySec=1min${extra_timer_opts:+$'\n'${extra_timer_opts}}
 
 [Install]
 WantedBy=timers.target
@@ -1038,6 +1095,7 @@ if [[ "$BACKEND" == "systemd" ]]; then
     ensure_path_writable "$(timer_path_for "$t")"
   done
   make_executable_if_writable "$ORCHESTRATOR" "$COMMON" "$SERVING" "$REFRESHER"
+  precompile_python_bytecode
   sync_config_file
 
   mkdir -p "$SYSTEMD_DIR"

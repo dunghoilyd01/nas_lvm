@@ -21,9 +21,9 @@ Invoked automatically by `watch_clones.py` after a client disconnects, by
 
 from __future__ import annotations
 
-import argparse
 from contextlib import nullcontext
 from dataclasses import dataclass, field
+import importlib
 import os
 from pathlib import Path
 import signal
@@ -40,10 +40,11 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import clone_serving as cs
-import maintenance_mount as mm
 import merge_clone_changes as mcc
 import nas_common as nc
-import win_redirects as wr
+
+mm: Any = nc.LazyModuleProxy("maintenance_mount")
+wr: Any = nc.LazyModuleProxy("win_redirects")
 
 _UNSET_RTSLIB: Any = object()
 
@@ -424,7 +425,9 @@ def _run_refresh_inner(cfg: RefreshConfig, logger: nc.RunLogger, start_ts: float
 # ---------------------------------------------------------------------------
 
 
-def build_arg_parser() -> argparse.ArgumentParser:
+def build_arg_parser():
+    import argparse
+
     parser = argparse.ArgumentParser(
         description=(
             "Safely refresh idle LVM/iSCSI thin clones from lv_game_master "

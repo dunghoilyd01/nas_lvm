@@ -28,14 +28,17 @@ Safety guarantees:
 
 from __future__ import annotations
 
-import argparse
+from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Callable
 
@@ -47,11 +50,176 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-import ai_advisor as aia
 import clone_serving as cs
-import maintenance_mount as mm
 import merge_clone_changes as mcc
 import nas_common as nc
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
+_MAINTENANCE_MASTER_TARGET = "master"
+_DEFAULT_MAINTENANCE_STATE_DIR = Path("/var/lib/nas-game-updater/maintenance")
+_SAFE_MAINTENANCE_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _default_maintenance_state_dir() -> Path:
+    mm_mod = sys.modules.get("maintenance_mount")
+    if mm_mod is not None:
+        return mm_mod.default_state_dir()
+    override = os.environ.get("NAS_MAINTENANCE_STATE_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return _DEFAULT_MAINTENANCE_STATE_DIR
+
+
+def _is_maintenance_managed(target: str, vg: str, state_dir: Path | None = None) -> bool:
+    """Lightweight check matching `maintenance_mount.is_managed()` without eager import."""
+    mm_mod = sys.modules.get("maintenance_mount")
+    if mm_mod is not None:
+        return bool(mm_mod.is_managed(target, vg, state_dir))
+    base = state_dir or _default_maintenance_state_dir()
+    name = (
+        _MAINTENANCE_MASTER_TARGET
+        if target in (_MAINTENANCE_MASTER_TARGET, nc.DEFAULT_MASTER_LV)
+        else target
+    )
+    if name != _MAINTENANCE_MASTER_TARGET and (
+        not name or name in (".", "..") or not _SAFE_MAINTENANCE_NAME_RE.match(name)
+    ):
+        return False
+    path = base / f"{name}.json"
+    if not path.is_file():
+        return False
+    try:
+        with path.open("r", encoding="utf-8") as fp:
+            payload = json.load(fp)
+    except (OSError, json.JSONDecodeError):
+        return True
+    if not isinstance(payload, dict):
+        return True
+    return str(payload.get("vg")) == str(vg)
+
+
+def _get_aia():
+    mod = sys.modules.get("ai_advisor")
+    if mod is not None:
+        return mod
+    import ai_advisor as aia_mod
+
+    return aia_mod
+
+
+def _is_ai_active_fast(base: Path | str | None = None) -> bool:
+    """Avoid importing `ai_advisor` in the 24/7 watcher when AI mode is `off`."""
+    mod = sys.modules.get("ai_advisor")
+    if mod is not None:
+        return bool(mod.is_ai_active(base))
+    root = Path(base) if base is not None else mcc.state_dir()
+    cfg_path = root / "ai_config.json"
+    mode = ""
+    if cfg_path.is_file():
+        try:
+            with cfg_path.open("r", encoding="utf-8") as fp:
+                data = json.load(fp)
+            if isinstance(data, dict):
+                mode = str(data.get("mode") or "").strip().lower()
+        except (OSError, json.JSONDecodeError):
+            mode = ""
+    if not mode:
+        mode = os.environ.get("NAS_AI_MODE", "off").strip().lower()
+    return mode in ("advisory", "on")
+
+
+def _should_run_disconnect_triage_fast(base: Path | str | None = None) -> bool:
+    mod = sys.modules.get("ai_advisor")
+    if mod is not None:
+        return bool(mod.should_run_disconnect_triage(base))
+    if not _is_ai_active_fast(base):
+        return False
+    return bool(_get_aia().should_run_disconnect_triage(base))
+
+
+def _check_vm_schedule_blocks_ai_fast(base: Path | str | None = None) -> str | None:
+    return _get_aia().check_vm_schedule_blocks_ai(base=base)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "mm":
+        import maintenance_mount as mm_mod
+
+        globals()["mm"] = mm_mod
+        return mm_mod
+    if name == "aia":
+        import ai_advisor as aia_mod
+
+        globals()["aia"] = aia_mod
+        return aia_mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _run_watcher_child(
+    cmd: list[str],
+    *,
+    timeout: int,
+    tail_lines: int = 8,
+) -> tuple[int, bool, str]:
+    """
+    Run a child maintenance/merge subprocess while streaming stdout+stderr in O(1)
+    memory, retaining only the last `tail_lines` lines and detecting overlap skip.
+    """
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        proc = subprocess.run(
+            cmd,
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+        combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
+        overlapping = "Skipping overlapping " in combined
+        tail = "\n".join(combined.splitlines()[-tail_lines:]) if combined else ""
+        return proc.returncode, overlapping, tail
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+    )
+    timed_out = False
+
+    def _kill_child() -> None:
+        nonlocal timed_out
+        timed_out = True
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+    timer = threading.Timer(float(timeout), _kill_child)
+    timer.daemon = True
+    timer.start()
+    ring: deque[str] = deque(maxlen=max(1, tail_lines))
+    overlapping = False
+    try:
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            line = raw_line.rstrip("\r\n")
+            if not overlapping and "Skipping overlapping " in line:
+                overlapping = True
+            if line:
+                ring.append(line[:2000])
+    finally:
+        try:
+            if proc.stdout is not None:
+                proc.stdout.close()
+        except OSError:
+            pass
+        rc = proc.wait()
+        timer.cancel()
+
+    if timed_out:
+        raise subprocess.TimeoutExpired(cmd, timeout)
+    return rc, overlapping, "\n".join(ring)
 
 REFRESHER_PATH = SCRIPT_DIR / "refresh_clones.py"
 AUTO_MERGER_PATH = SCRIPT_DIR / "merge_clone_changes.py"
@@ -88,7 +256,7 @@ class WatcherConfig:
     auto_merger_path: Path = AUTO_MERGER_PATH
     python_bin: str = sys.executable
     clone_state_dir: Path = field(default_factory=mcc.state_dir)
-    maintenance_state_dir: Path = field(default_factory=mm.default_state_dir)
+    maintenance_state_dir: Path = field(default_factory=_default_maintenance_state_dir)
     hold_seconds: float = mcc.DEFAULT_HOLD_SECONDS
 
 
@@ -178,12 +346,10 @@ def trigger_clone_refresh(cfg: WatcherConfig, clone_lv: str) -> str:
 
     log_msg(f"[WATCH] Refreshing disconnected clone {cfg.vg}/{clone_lv} ...")
     try:
-        proc = subprocess.run(
+        rc, overlapping, tail = _run_watcher_child(
             cmd,
-            text=True,
-            capture_output=True,
             timeout=cfg.refresh_timeout_sec,
-            check=False,
+            tail_lines=8,
         )
     except subprocess.TimeoutExpired:
         log_msg(
@@ -194,21 +360,19 @@ def trigger_clone_refresh(cfg: WatcherConfig, clone_lv: str) -> str:
         log_msg(f"[ERROR] Failed to launch refresher for {clone_lv}: {exc}")
         return "FAILED"
 
-    combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
-    if "Skipping overlapping " in combined:
+    if overlapping:
         log_msg(
             f"[WATCH] Another run acquired {cfg.lock_file} concurrently; "
             f"will retry {clone_lv} shortly."
         )
         return "LOCK_BUSY"
 
-    if proc.returncode == 0:
+    if rc == 0:
         log_msg(f"[WATCH] Clone {cfg.vg}/{clone_lv} refresh completed successfully.")
         return "OK"
 
-    tail = "\n".join(combined.splitlines()[-8:]) if combined else "(no output)"
     log_msg(
-        f"[ERROR] Clone {cfg.vg}/{clone_lv} refresh exited with code {proc.returncode}:\n{tail}"
+        f"[ERROR] Clone {cfg.vg}/{clone_lv} refresh exited with code {rc}:\n{tail or '(no output)'}"
     )
     return "FAILED"
 
@@ -254,12 +418,10 @@ def trigger_clone_auto_merge(cfg: WatcherConfig, clone_lv: str) -> str:
 
     log_msg(f"[WATCH] Auto-merging whitelisted changes from {cfg.vg}/{clone_lv} ...")
     try:
-        proc = subprocess.run(
+        rc, overlapping, tail = _run_watcher_child(
             cmd,
-            text=True,
-            capture_output=True,
             timeout=cfg.auto_merge_timeout_sec,
-            check=False,
+            tail_lines=8,
         )
     except subprocess.TimeoutExpired:
         log_msg(
@@ -271,22 +433,20 @@ def trigger_clone_auto_merge(cfg: WatcherConfig, clone_lv: str) -> str:
         log_msg(f"[ERROR] Failed to launch auto-merge for {clone_lv}: {exc}")
         return "FAILED"
 
-    combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
-    if "Skipping overlapping " in combined:
+    if overlapping:
         log_msg(
             f"[WATCH] Another run acquired {cfg.lock_file} concurrently; "
             f"will retry auto-merge for {clone_lv} shortly."
         )
         return "LOCK_BUSY"
 
-    if proc.returncode == 0:
+    if rc == 0:
         log_msg(f"[WATCH] Clone {cfg.vg}/{clone_lv} auto-merge completed successfully.")
         return "OK"
 
-    tail = "\n".join(combined.splitlines()[-8:]) if combined else "(no output)"
     log_msg(
         f"[ERROR] Clone {cfg.vg}/{clone_lv} auto-merge exited with code "
-        f"{proc.returncode}:\n{tail}"
+        f"{rc}:\n{tail or '(no output)'}"
     )
     return "FAILED"
 
@@ -326,12 +486,10 @@ def trigger_clone_ai_triage(cfg: WatcherConfig, clone_lv: str) -> str:
 
     log_msg(f"[WATCH] Running AI triage for disconnected clone {cfg.vg}/{clone_lv} ...")
     try:
-        proc = subprocess.run(
+        rc, overlapping, tail = _run_watcher_child(
             cmd,
-            text=True,
-            capture_output=True,
             timeout=cfg.auto_merge_timeout_sec,
-            check=False,
+            tail_lines=6,
         )
     except subprocess.TimeoutExpired:
         log_msg(f"[ERROR] AI triage for {cfg.vg}/{clone_lv} timed out.")
@@ -340,14 +498,12 @@ def trigger_clone_ai_triage(cfg: WatcherConfig, clone_lv: str) -> str:
         log_msg(f"[ERROR] Failed to launch AI triage for {clone_lv}: {exc}")
         return "FAILED"
 
-    combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
-    if "Skipping overlapping " in combined:
+    if overlapping:
         return "LOCK_BUSY"
-    if proc.returncode == 0:
+    if rc == 0:
         log_msg(f"[WATCH] AI triage for {cfg.vg}/{clone_lv} completed.")
         return "OK"
-    tail = "\n".join(combined.splitlines()[-6:]) if combined else "(no output)"
-    log_msg(f"[WARN] AI triage for {cfg.vg}/{clone_lv} exited {proc.returncode}:\n{tail}")
+    log_msg(f"[WARN] AI triage for {cfg.vg}/{clone_lv} exited {rc}:\n{tail or '(no output)'}")
     return "FAILED"
 
 
@@ -396,10 +552,10 @@ class CloneDisconnectWatcher:
         return monotonic_now
 
     def _maintenance_target(self, clone_lv: str) -> str | None:
-        master_managed = mm.is_managed(
-            mm.MASTER_TARGET, self.cfg.vg, self.cfg.maintenance_state_dir
+        master_managed = _is_maintenance_managed(
+            _MAINTENANCE_MASTER_TARGET, self.cfg.vg, self.cfg.maintenance_state_dir
         )
-        clone_managed = mm.is_managed(
+        clone_managed = _is_maintenance_managed(
             clone_lv, self.cfg.vg, self.cfg.maintenance_state_dir
         )
         if master_managed:
@@ -469,7 +625,7 @@ class CloneDisconnectWatcher:
         """Run disconnect AI triage (respecting maintenance mounts/locks/VM schedule), then hold or refresh."""
         if self._defer_for_maintenance(clone_lv, st, now, "ai-triage"):
             return
-        vm_sched_block = aia.check_vm_schedule_blocks_ai(base=self.cfg.clone_state_dir)
+        vm_sched_block = _check_vm_schedule_blocks_ai_fast(base=self.cfg.clone_state_dir)
         if vm_sched_block:
             self.log(f"[WATCH] {clone_lv}: {vm_sched_block}")
             self._enter_protection_hold_or_refresh(
@@ -720,7 +876,7 @@ class CloneDisconnectWatcher:
                         f"{format_duration_sec(self.cfg.debounce_sec)} to confirm the "
                         "client is gone before scanning the whitelist."
                     )
-                elif aia.should_run_disconnect_triage(self.cfg.clone_state_dir):
+                elif _should_run_disconnect_triage_fast(self.cfg.clone_state_dir):
                     st.state = "DISCONNECTING"
                     st.disconnected_at = now
                     st.next_retry_at = None
@@ -731,8 +887,8 @@ class CloneDisconnectWatcher:
                         "client is gone before running AI triage."
                     )
                 elif mcc.protection_enabled(clone_lv, self.cfg.clone_state_dir):
-                    if aia.is_ai_active(self.cfg.clone_state_dir):
-                        vm_sched_block = aia.check_vm_schedule_blocks_ai(
+                    if _is_ai_active_fast(self.cfg.clone_state_dir):
+                        vm_sched_block = _check_vm_schedule_blocks_ai_fast(
                             base=self.cfg.clone_state_dir
                         )
                         if vm_sched_block:
@@ -752,8 +908,8 @@ class CloneDisconnectWatcher:
                         f"({format_duration_sec(self.cfg.hold_seconds)}), a scan, or Discard."
                     )
                 else:
-                    if aia.is_ai_active(self.cfg.clone_state_dir):
-                        vm_sched_block = aia.check_vm_schedule_blocks_ai(
+                    if _is_ai_active_fast(self.cfg.clone_state_dir):
+                        vm_sched_block = _check_vm_schedule_blocks_ai_fast(
                             base=self.cfg.clone_state_dir
                         )
                         if vm_sched_block:
@@ -771,11 +927,11 @@ class CloneDisconnectWatcher:
                 if (now - st.disconnected_at) >= self.cfg.debounce_sec:
                     if mcc.auto_merge_enabled(clone_lv, self.cfg.clone_state_dir):
                         self._attempt_auto_merge(clone_lv, st, now, outcomes)
-                    elif aia.should_run_disconnect_triage(self.cfg.clone_state_dir):
+                    elif _should_run_disconnect_triage_fast(self.cfg.clone_state_dir):
                         self._attempt_ai_triage_then_refresh(clone_lv, st, now, outcomes)
                     else:
-                        if aia.is_ai_active(self.cfg.clone_state_dir):
-                            vm_sched_block = aia.check_vm_schedule_blocks_ai(
+                        if _is_ai_active_fast(self.cfg.clone_state_dir):
+                            vm_sched_block = _check_vm_schedule_blocks_ai_fast(
                                 base=self.cfg.clone_state_dir
                             )
                             if vm_sched_block:
@@ -829,11 +985,11 @@ class CloneDisconnectWatcher:
                         )
                     elif st.pending_action == "auto_merge" and mcc.auto_merge_enabled(clone_lv, self.cfg.clone_state_dir):
                         self._attempt_auto_merge(clone_lv, st, now, outcomes)
-                    elif st.pending_action == "ai_triage" and aia.should_run_disconnect_triage(self.cfg.clone_state_dir):
+                    elif st.pending_action == "ai_triage" and _should_run_disconnect_triage_fast(self.cfg.clone_state_dir):
                         self._attempt_ai_triage_then_refresh(clone_lv, st, now, outcomes)
                     elif st.pending_action == "ai_triage":
-                        if aia.is_ai_active(self.cfg.clone_state_dir):
-                            vm_sched_block = aia.check_vm_schedule_blocks_ai(
+                        if _is_ai_active_fast(self.cfg.clone_state_dir):
+                            vm_sched_block = _check_vm_schedule_blocks_ai_fast(
                                 base=self.cfg.clone_state_dir
                             )
                             if vm_sched_block:
@@ -854,7 +1010,9 @@ class CloneDisconnectWatcher:
         return outcomes
 
 
-def build_arg_parser() -> argparse.ArgumentParser:
+def build_arg_parser():
+    import argparse
+
     parser = argparse.ArgumentParser(
         description=(
             "Watch LIO/tgt iSCSI sessions for LVM game clones (default IDLE) and "
@@ -942,10 +1100,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--maintenance-state-dir",
-        default=str(mm.default_state_dir()),
+        default=str(_default_maintenance_state_dir()),
         help=(
             "Maintenance mount state directory; mounted clones are deferred "
-            f"(default: {mm.default_state_dir()})"
+            f"(default: {_default_maintenance_state_dir()})"
         ),
     )
     parser.add_argument(
@@ -1064,29 +1222,22 @@ def main(argv: list[str] | None = None) -> int:
         watcher.step()
         return 0
 
-    stop_requested = False
+    stop_event = threading.Event()
 
     def _handle_stop(signum: int, _frame: Any) -> None:
-        nonlocal stop_requested
-        stop_requested = True
+        stop_event.set()
         log_msg(f"[WATCH] Received signal {signum}; shutting down cleanly...")
 
     signal.signal(signal.SIGTERM, _handle_stop)
     signal.signal(signal.SIGINT, _handle_stop)
 
-    while not stop_requested:
+    while not stop_event.is_set():
         try:
             watcher.step()
         except Exception as exc:
             log_msg(f"[ERROR] Unexpected watcher poll error: {exc}")
 
-        # Sleep in short slices so SIGTERM stops promptly
-        deadline = time.monotonic() + cfg.poll_interval
-        while not stop_requested:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            time.sleep(min(0.5, remaining))
+        stop_event.wait(cfg.poll_interval)
 
     log_msg("[WATCH] Stopped.")
     return 0

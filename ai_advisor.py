@@ -34,12 +34,11 @@ Design constraints for a 4-core / 8 GB RAM NAS:
 
 from __future__ import annotations
 
-import argparse
-from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
+import io
 import json
 import math
 import os
@@ -53,9 +52,7 @@ import tempfile
 import threading
 import time
 from typing import Any
-from urllib import error as urlerror
 from urllib import parse as urlparse
-from urllib import request as urlrequest
 
 # Avoid writing root-owned __pycache__/*.pyc inside the user's repo when invoked via sudo/systemd
 if os.geteuid() == 0:
@@ -102,9 +99,12 @@ AI_DECISIONS_FILENAME = "ai_decisions.json"
 AI_KNOWN_GAMES_FILENAME = "ai_known_games.json"
 AI_REVERTED_GUARDS_FILENAME = "ai_reverted_guards.json"
 AI_CACHE_DIRNAME = "ai_cache"
+AI_MERGED_FILES_DIRNAME = "merged_files"
 AI_BACKUP_DIR_NAME = ".nas_ai_backups"
 LUDUSAVI_RAW_FILENAME = "ludusavi_manifest.yaml"
 LUDUSAVI_INDEX_FILENAME = "ludusavi_index.json"
+LUDUSAVI_DB_FILENAME = "ludusavi_index.sqlite"
+LUDUSAVI_META_FILENAME = "ludusavi_meta.json"
 SEARCH_CACHE_FILENAME = "search_cache.json"
 FOLDER_DECISION_CACHE_FILENAME = "folder_decisions.json"
 AI_SERVICE_UNIT = "nas-game-updater-ai.service"
@@ -435,15 +435,24 @@ def _read_json(path: Path) -> Any:
         return None
 
 
-def _atomic_write_json(path: Path, payload: Any, mode: int = 0o644) -> None:
+def _atomic_write_json(
+    path: Path,
+    payload: Any,
+    mode: int = 0o644,
+    *,
+    compact: bool = False,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
     tmp_path = Path(tmp_name)
     try:
         os.fchmod(fd, mode)
         with os.fdopen(fd, "w", encoding="utf-8") as fp:
-            json.dump(payload, fp, indent=2, sort_keys=True)
-            fp.write("\n")
+            if compact:
+                json.dump(payload, fp, separators=(",", ":"))
+            else:
+                json.dump(payload, fp, indent=2, sort_keys=True)
+                fp.write("\n")
             fp.flush()
             os.fsync(fp.fileno())
         os.replace(tmp_path, path)
@@ -819,9 +828,12 @@ def get_decisions(
 
 
 def decision_stats(base: Path | str | None = None) -> dict[str, int]:
-    items = get_decisions(base, limit=0)
+    raw = _read_json(decisions_path(base))
+    items = raw.get("decisions") if isinstance(raw, Mapping) else None
+    if not isinstance(items, list):
+        items = []
     stats = {
-        "total": len(items),
+        "total": 0,
         "pending_llm": 0,
         "advisory_logged": 0,
         "applied": 0,
@@ -834,6 +846,9 @@ def decision_stats(base: Path | str | None = None) -> dict[str, int]:
         "error": 0,
     }
     for entry in items:
+        if not isinstance(entry, Mapping):
+            continue
+        stats["total"] += 1
         st = str(entry.get("status") or "")
         if st in stats:
             stats[st] += 1
@@ -858,12 +873,18 @@ def record_decision(
     rec["applied"] = bool(rec.get("applied", False))
     rec["reason"] = _sanitize_text(rec.get("reason") or "", max_len=600)
 
+    pruned_ids: list[str] = []
     fp = _state_lock_fd(root)
     try:
         raw = _read_json(decisions_path(root))
         existing = list(raw.get("decisions") or []) if isinstance(raw, Mapping) else []
         existing.insert(0, rec)
         if len(existing) > MAX_DECISIONS_LOG:
+            for old in existing[MAX_DECISIONS_LOG:]:
+                if isinstance(old, Mapping):
+                    old_id = str(old.get("id") or "").strip()
+                    if old_id:
+                        pruned_ids.append(old_id)
             existing = existing[:MAX_DECISIONS_LOG]
         _atomic_write_json(
             decisions_path(root),
@@ -871,6 +892,8 @@ def record_decision(
         )
     finally:
         _release_lock(fp)
+    for old_id in pruned_ids:
+        _cleanup_merged_files_manifest(old_id, root)
     return rec
 
 
@@ -1157,6 +1180,9 @@ def _http_request_bytes(
     timeout: float = 15.0,
     max_bytes: int = MAX_HTTP_JSON_BYTES,
 ) -> tuple[int, bytes]:
+    from urllib import error as urlerror
+    from urllib import request as urlrequest
+
     req_headers = {"User-Agent": "nas-game-updater-ai/1.0"}
     if headers:
         req_headers.update(headers)
@@ -1184,6 +1210,49 @@ def _http_request_bytes(
         except Exception:
             pass
         raise AiAdvisorError(f"HTTP {exc.code} {exc.reason}{detail}") from exc
+
+
+def _http_stream_to_tempfile(
+    url: str,
+    *,
+    dir_path: Path,
+    timeout: float = 30.0,
+    max_bytes: int = MAX_MANIFEST_BYTES,
+) -> Path:
+    """Stream an HTTP GET response directly to a temp file in 64 KiB chunks."""
+    from urllib import error as urlerror
+    from urllib import request as urlrequest
+
+    dir_path.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".ludusavi-dl-", suffix=".tmp", dir=str(dir_path))
+    tmp_path = Path(tmp_name)
+    req = urlrequest.Request(url, headers={"User-Agent": "nas-game-updater-ai/1.0"}, method="GET")
+    try:
+        with os.fdopen(fd, "wb") as out_fp:
+            with urlrequest.urlopen(req, timeout=timeout) as resp:
+                total = 0
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise AiAdvisorError(f"HTTP response from {url} exceeded {max_bytes} bytes.")
+                    out_fp.write(chunk)
+        return tmp_path
+    except urlerror.HTTPError as exc:
+        tmp_path.unlink(missing_ok=True)
+        detail = ""
+        try:
+            err_body = exc.read(512).decode("utf-8", errors="replace").strip()
+            if err_body:
+                detail = f": {_sanitize_text(err_body, max_len=240)}"
+        except Exception:
+            pass
+        raise AiAdvisorError(f"HTTP {exc.code} {exc.reason}{detail}") from exc
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _http_json(
@@ -1285,71 +1354,10 @@ def _classify_ludusavi_path(raw_path: str) -> tuple[str, str]:
     return ("install_dir", norm.lstrip("/"))
 
 
-def parse_ludusavi_manifest_text(raw_text: str) -> dict[str, Any]:
-    """
-    Parse ``mtkennerly/ludusavi-manifest`` YAML (or JSON) with Python stdlib only.
-
-    Produces a compact lookup index keyed by normalized game name and Steam AppID
-    containing install-dir paths (relevant for NAS redirects/merges) and
-    client-local paths (already on each client PC's C: drive).
-    """
-    stripped_start = raw_text.lstrip()
-    by_name: dict[str, dict[str, Any]] = {}
-    by_steam: dict[str, str] = {}
-
-    if stripped_start.startswith("{"):
-        parsed = json.loads(raw_text)
-        if not isinstance(parsed, Mapping):
-            raise AiAdvisorError("Ludusavi JSON manifest must be an object.")
-        for game_name, body in parsed.items():
-            if not isinstance(body, Mapping):
-                continue
-            key = _normalize_game_key(str(game_name))
-            if not key:
-                continue
-            steam_block = body.get("steam")
-            steam_id = ""
-            if isinstance(steam_block, Mapping) and steam_block.get("id") is not None:
-                steam_id = str(steam_block["id"]).strip()
-            install_entries: list[dict[str, Any]] = []
-            client_entries: list[dict[str, Any]] = []
-            files_block = body.get("files")
-            if isinstance(files_block, Mapping):
-                for raw_p, meta in files_block.items():
-                    tags: list[str] = []
-                    if isinstance(meta, Mapping) and isinstance(meta.get("tags"), list):
-                        tags = [str(t).strip().lower() for t in meta["tags"] if str(t).strip()]
-                    kind, cleaned = _classify_ludusavi_path(str(raw_p))
-                    item = {"path": cleaned, "tags": tags}
-                    if kind == "install_dir":
-                        install_entries.append(item)
-                    else:
-                        client_entries.append(item)
-            rec = {
-                "name": str(game_name),
-                "steam_id": steam_id,
-                "install_dir_paths": install_entries[:40],
-                "client_local_paths": client_entries[:25],
-            }
-            by_name[key] = rec
-            if steam_id.isdigit():
-                by_steam[steam_id] = key
-        return {
-            "version": 1,
-            "game_count": len(by_name),
-            "steam_index_count": len(by_steam),
-            "by_name": by_name,
-            "by_steam": by_steam,
-        }
-
-    # Streaming stdlib parser for Ludusavi's canonical 2-space indented YAML schema:
-    #   Game Name:
-    #     files:
-    #       "<base>/Saved/Config":
-    #         tags:
-    #           - config
-    #     steam:
-    #       id: 12345
+def _iter_ludusavi_yaml_lines(
+    lines: Iterable[str],
+) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Stream-parse Ludusavi's 2-space indented YAML line-by-line (O(1) memory)."""
     cur_game: str | None = None
     cur_steam_id = ""
     cur_install: list[dict[str, Any]] = []
@@ -1358,26 +1366,24 @@ def parse_ludusavi_manifest_text(raw_text: str) -> dict[str, Any]:
     cur_file_entry: dict[str, Any] | None = None
     in_tags = False
 
-    def _flush_game() -> None:
-        nonlocal cur_game, cur_steam_id, cur_install, cur_client
+    def _build_current() -> tuple[str, dict[str, Any]] | None:
         if cur_game is None:
-            return
+            return None
         key = _normalize_game_key(cur_game)
         if key and (cur_install or cur_client or cur_steam_id):
-            by_name[key] = {
-                "name": cur_game,
-                "steam_id": cur_steam_id,
-                "install_dir_paths": cur_install[:40],
-                "client_local_paths": cur_client[:25],
-            }
-            if cur_steam_id.isdigit():
-                by_steam[cur_steam_id] = key
-        cur_game = None
-        cur_steam_id = ""
-        cur_install = []
-        cur_client = []
+            return (
+                key,
+                {
+                    "name": cur_game,
+                    "steam_id": cur_steam_id,
+                    "install_dir_paths": cur_install[:40],
+                    "client_local_paths": cur_client[:25],
+                },
+            )
+        return None
 
-    for line in raw_text.splitlines():
+    for raw_line in lines:
+        line = raw_line.rstrip("\r\n")
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         indent = len(line) - len(line.lstrip(" "))
@@ -1389,8 +1395,13 @@ def parse_ludusavi_manifest_text(raw_text: str) -> dict[str, Any]:
             kv = _split_yaml_key(stripped)
             if kv is None:
                 continue
-            _flush_game()
+            built = _build_current()
+            if built is not None:
+                yield built
             cur_game = kv[0]
+            cur_steam_id = ""
+            cur_install = []
+            cur_client = []
             cur_section = ""
             cur_file_entry = None
             in_tags = False
@@ -1447,7 +1458,73 @@ def parse_ludusavi_manifest_text(raw_text: str) -> dict[str, Any]:
                 if tag:
                     cur_file_entry["tags"].append(tag)
 
-    _flush_game()
+    built = _build_current()
+    if built is not None:
+        yield built
+
+
+def _iter_ludusavi_json_obj(parsed: Mapping[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
+    for game_name, body in parsed.items():
+        if not isinstance(body, Mapping):
+            continue
+        key = _normalize_game_key(str(game_name))
+        if not key:
+            continue
+        steam_block = body.get("steam")
+        steam_id = ""
+        if isinstance(steam_block, Mapping) and steam_block.get("id") is not None:
+            steam_id = str(steam_block["id"]).strip()
+        install_entries: list[dict[str, Any]] = []
+        client_entries: list[dict[str, Any]] = []
+        files_block = body.get("files")
+        if isinstance(files_block, Mapping):
+            for raw_p, meta in files_block.items():
+                tags: list[str] = []
+                if isinstance(meta, Mapping) and isinstance(meta.get("tags"), list):
+                    tags = [str(t).strip().lower() for t in meta["tags"] if str(t).strip()]
+                kind, cleaned = _classify_ludusavi_path(str(raw_p))
+                item = {"path": cleaned, "tags": tags}
+                if kind == "install_dir":
+                    install_entries.append(item)
+                else:
+                    client_entries.append(item)
+        yield (
+            key,
+            {
+                "name": str(game_name),
+                "steam_id": steam_id,
+                "install_dir_paths": install_entries[:40],
+                "client_local_paths": client_entries[:25],
+            },
+        )
+
+
+def parse_ludusavi_manifest_text(raw_text: str) -> dict[str, Any]:
+    """
+    Parse ``mtkennerly/ludusavi-manifest`` YAML (or JSON) with Python stdlib only.
+
+    Produces a compact lookup index keyed by normalized game name and Steam AppID
+    containing install-dir paths (relevant for NAS redirects/merges) and
+    client-local paths (already on each client PC's C: drive).
+    """
+    stripped_start = raw_text.lstrip()
+    by_name: dict[str, dict[str, Any]] = {}
+    by_steam: dict[str, str] = {}
+
+    if stripped_start.startswith("{"):
+        parsed = json.loads(raw_text)
+        if not isinstance(parsed, Mapping):
+            raise AiAdvisorError("Ludusavi JSON manifest must be an object.")
+        entries = _iter_ludusavi_json_obj(parsed)
+    else:
+        entries = _iter_ludusavi_yaml_lines(io.StringIO(raw_text))
+
+    for key, rec in entries:
+        by_name[key] = rec
+        steam_id = str(rec.get("steam_id") or "")
+        if steam_id.isdigit():
+            by_steam[steam_id] = key
+
     return {
         "version": 1,
         "game_count": len(by_name),
@@ -1457,27 +1534,240 @@ def parse_ludusavi_manifest_text(raw_text: str) -> dict[str, Any]:
     }
 
 
-def ludusavi_cache_status(base: Path | str | None = None) -> dict[str, Any]:
-    idx_path = cache_dir(base) / LUDUSAVI_INDEX_FILENAME
+def _ludusavi_db_path(base: Path | str | None = None) -> Path:
+    return cache_dir(base) / LUDUSAVI_DB_FILENAME
+
+
+def _ludusavi_meta_path(base: Path | str | None = None) -> Path:
+    return cache_dir(base) / LUDUSAVI_META_FILENAME
+
+
+def _write_ludusavi_sqlite(
+    db_path: Path,
+    entries: Iterable[tuple[str, Mapping[str, Any]]],
+    *,
+    synced_at: float,
+    source_url: str,
+) -> dict[str, Any]:
+    """Stream Ludusavi game entries into an indexed SQLite database atomically."""
+    import sqlite3
+
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{db_path.name}.", suffix=".tmp", dir=str(db_path.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        os.chmod(tmp_path, 0o644)
+        conn = sqlite3.connect(str(tmp_path))
+        try:
+            conn.execute("PRAGMA journal_mode=OFF")
+            conn.execute("PRAGMA synchronous=OFF")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            conn.execute(
+                """
+                CREATE TABLE games (
+                    norm_key TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    steam_id TEXT NOT NULL,
+                    install_json TEXT NOT NULL,
+                    client_json TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+
+            batch: list[tuple[str, str, str, str, str]] = []
+            for key, rec in entries:
+                steam_id = str(rec.get("steam_id") or "").strip()
+                if not steam_id.isdigit():
+                    steam_id = ""
+                batch.append(
+                    (
+                        key,
+                        str(rec.get("name") or ""),
+                        steam_id,
+                        json.dumps(rec.get("install_dir_paths") or [], separators=(",", ":")),
+                        json.dumps(rec.get("client_local_paths") or [], separators=(",", ":")),
+                    )
+                )
+                if len(batch) >= 500:
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO games VALUES (?, ?, ?, ?, ?)",
+                        batch,
+                    )
+                    batch.clear()
+            if batch:
+                conn.executemany(
+                    "INSERT OR REPLACE INTO games VALUES (?, ?, ?, ?, ?)",
+                    batch,
+                )
+                batch.clear()
+
+            conn.execute("CREATE INDEX idx_games_steam_id ON games(steam_id) WHERE steam_id != ''")
+            game_count = int(conn.execute("SELECT COUNT(*) FROM games").fetchone()[0])
+            steam_index_count = int(
+                conn.execute("SELECT COUNT(DISTINCT steam_id) FROM games WHERE steam_id != ''").fetchone()[0]
+            )
+            synced_at_iso = _iso(synced_at) or ""
+            conn.executemany(
+                "INSERT OR REPLACE INTO meta VALUES (?, ?)",
+                [
+                    ("version", "2"),
+                    ("synced_at", repr(float(synced_at))),
+                    ("synced_at_iso", synced_at_iso),
+                    ("game_count", str(game_count)),
+                    ("steam_index_count", str(steam_index_count)),
+                    ("source_url", source_url),
+                ],
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        os.replace(tmp_path, db_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    st = db_path.stat()
+    meta = {
+        "version": 2,
+        "backend": "sqlite",
+        "synced_at": synced_at,
+        "synced_at_iso": _iso(synced_at),
+        "game_count": game_count,
+        "steam_index_count": steam_index_count,
+        "source_url": source_url,
+        "data_file": db_path.name,
+        "data_mtime_ns": int(st.st_mtime_ns),
+        "data_size": int(st.st_size),
+    }
+    try:
+        _atomic_write_json(db_path.parent / LUDUSAVI_META_FILENAME, meta, compact=True)
+    except OSError:
+        pass
+    return meta
+
+
+def _read_ludusavi_sqlite_meta(db_path: Path) -> dict[str, Any] | None:
+    import sqlite3
+
+    try:
+        st = db_path.stat()
+    except OSError:
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+        try:
+            rows = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+    try:
+        synced_at: float | None = float(rows["synced_at"]) if "synced_at" in rows else None
+    except (TypeError, ValueError):
+        synced_at = None
+    return {
+        "version": 2,
+        "backend": "sqlite",
+        "synced_at": synced_at,
+        "synced_at_iso": _iso(synced_at) if synced_at is not None else None,
+        "game_count": int(rows.get("game_count") or 0),
+        "steam_index_count": int(rows.get("steam_index_count") or 0),
+        "source_url": str(rows.get("source_url") or ""),
+        "data_file": db_path.name,
+        "data_mtime_ns": int(st.st_mtime_ns),
+        "data_size": int(st.st_size),
+    }
+
+
+def _read_ludusavi_meta_fast(base: Path | str | None = None) -> tuple[dict[str, Any] | None, Path | None]:
+    """Read tiny Ludusavi metadata sidecar without ever parsing a multi-MB JSON index."""
+    cdir = cache_dir(base)
+    db_path = cdir / LUDUSAVI_DB_FILENAME
+    idx_path = cdir / LUDUSAVI_INDEX_FILENAME
+    meta_path = cdir / LUDUSAVI_META_FILENAME
+
+    active_data: Path | None = None
+    active_st: os.stat_result | None = None
+    if db_path.is_file():
+        try:
+            active_st = db_path.stat()
+            active_data = db_path
+        except OSError:
+            active_data = None
+    if active_data is None and idx_path.is_file():
+        try:
+            active_st = idx_path.stat()
+            active_data = idx_path
+        except OSError:
+            active_data = None
+    if active_data is None or active_st is None:
+        return (None, None)
+
+    meta = _read_json(meta_path)
+    if (
+        isinstance(meta, Mapping)
+        and str(meta.get("data_file") or "") == active_data.name
+        and int(meta.get("data_mtime_ns") or -1) == int(active_st.st_mtime_ns)
+        and int(meta.get("data_size") or -1) == int(active_st.st_size)
+    ):
+        return (dict(meta), active_data)
+
+    if active_data == db_path:
+        db_meta = _read_ludusavi_sqlite_meta(db_path)
+        if db_meta is not None:
+            try:
+                _atomic_write_json(meta_path, db_meta, compact=True)
+            except OSError:
+                pass
+            return (db_meta, db_path)
+        return (None, None)
+
+    # Legacy JSON-only fallback: read once and cache tiny sidecar for future polls
     raw = _read_json(idx_path)
     if not isinstance(raw, Mapping):
-        return {
-            "cached": False,
-            "path": str(idx_path),
-            "synced_at": None,
-            "synced_at_iso": None,
-            "game_count": 0,
-            "steam_index_count": 0,
-        }
+        return (None, None)
     synced_at = raw.get("synced_at")
-    return {
-        "cached": True,
-        "path": str(idx_path),
+    leg_meta = {
+        "version": 1,
+        "backend": "json",
         "synced_at": synced_at,
         "synced_at_iso": _iso(synced_at) if isinstance(synced_at, (int, float)) else None,
         "game_count": int(raw.get("game_count") or 0),
         "steam_index_count": int(raw.get("steam_index_count") or 0),
         "source_url": str(raw.get("source_url") or ""),
+        "data_file": idx_path.name,
+        "data_mtime_ns": int(active_st.st_mtime_ns),
+        "data_size": int(active_st.st_size),
+    }
+    try:
+        _atomic_write_json(meta_path, leg_meta, compact=True)
+    except OSError:
+        pass
+    return (leg_meta, idx_path)
+
+
+def ludusavi_cache_status(base: Path | str | None = None) -> dict[str, Any]:
+    meta, data_path = _read_ludusavi_meta_fast(base)
+    if not isinstance(meta, Mapping) or data_path is None:
+        return {
+            "cached": False,
+            "path": str(_ludusavi_db_path(base)),
+            "synced_at": None,
+            "synced_at_iso": None,
+            "game_count": 0,
+            "steam_index_count": 0,
+        }
+    synced_at = meta.get("synced_at")
+    return {
+        "cached": True,
+        "path": str(data_path),
+        "synced_at": synced_at,
+        "synced_at_iso": _iso(synced_at) if isinstance(synced_at, (int, float)) else None,
+        "game_count": int(meta.get("game_count") or 0),
+        "steam_index_count": int(meta.get("steam_index_count") or 0),
+        "source_url": str(meta.get("source_url") or ""),
     }
 
 
@@ -1493,32 +1783,74 @@ def sync_ludusavi_manifest(
         str(active_cfg.get("ludusavi_url") or DEFAULT_LUDUSAVI_URL),
         label="Ludusavi manifest URL",
     )
+    cdir = cache_dir(root)
+    cdir.mkdir(parents=True, exist_ok=True)
+    db_path = cdir / LUDUSAVI_DB_FILENAME
+    legacy_idx_path = cdir / LUDUSAVI_INDEX_FILENAME
+    now = _now()
+
     if fetch_fn is not None:
         raw_bytes = fetch_fn(url, 30.0)
+        text = raw_bytes.decode("utf-8", errors="replace")
+        del raw_bytes
+        if text.lstrip().startswith("{"):
+            parsed = json.loads(text)
+            if not isinstance(parsed, Mapping):
+                raise AiAdvisorError("Ludusavi JSON manifest must be an object.")
+            entries: Iterable[tuple[str, Mapping[str, Any]]] = _iter_ludusavi_json_obj(parsed)
+        else:
+            entries = _iter_ludusavi_yaml_lines(io.StringIO(text))
+        meta = _write_ludusavi_sqlite(db_path, entries, synced_at=now, source_url=url)
     else:
-        _status, raw_bytes = _http_request_bytes(
+        tmp_dl = _http_stream_to_tempfile(
             url,
+            dir_path=cdir,
             timeout=30.0,
             max_bytes=MAX_MANIFEST_BYTES,
         )
-    text = raw_bytes.decode("utf-8", errors="replace")
-    parsed = parse_ludusavi_manifest_text(text)
-    now = _now()
-    parsed["synced_at"] = now
-    parsed["synced_at_iso"] = _iso(now)
-    parsed["source_url"] = url
+        try:
+            with open(tmp_dl, "r", encoding="utf-8", errors="replace") as fp:
+                first_non_ws = ""
+                while True:
+                    ch = fp.read(1)
+                    if not ch:
+                        break
+                    if not ch.isspace():
+                        first_non_ws = ch
+                        break
+                fp.seek(0)
+                if first_non_ws == "{":
+                    parsed = json.load(fp)
+                    if not isinstance(parsed, Mapping):
+                        raise AiAdvisorError("Ludusavi JSON manifest must be an object.")
+                    meta = _write_ludusavi_sqlite(
+                        db_path,
+                        _iter_ludusavi_json_obj(parsed),
+                        synced_at=now,
+                        source_url=url,
+                    )
+                else:
+                    meta = _write_ludusavi_sqlite(
+                        db_path,
+                        _iter_ludusavi_yaml_lines(fp),
+                        synced_at=now,
+                        source_url=url,
+                    )
+        finally:
+            tmp_dl.unlink(missing_ok=True)
 
-    cdir = cache_dir(root)
-    cdir.mkdir(parents=True, exist_ok=True)
-    idx_path = cdir / LUDUSAVI_INDEX_FILENAME
-    _atomic_write_json(idx_path, parsed)
-    _invalidate_ludusavi_mem_cache(idx_path)
+    # Clean up legacy monolithic JSON index so disk & memory aren't duplicated
+    try:
+        legacy_idx_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    _invalidate_ludusavi_mem_cache()
     return {
         "ok": True,
         "synced_at": now,
-        "synced_at_iso": parsed["synced_at_iso"],
-        "game_count": parsed["game_count"],
-        "steam_index_count": parsed["steam_index_count"],
+        "synced_at_iso": meta["synced_at_iso"],
+        "game_count": meta["game_count"],
+        "steam_index_count": meta["steam_index_count"],
         "source_url": url,
     }
 
@@ -1573,6 +1905,82 @@ def _clone_ludusavi_result(res: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
+def _lookup_ludusavi_sqlite(
+    db_path: Path,
+    clean_appid: str,
+    norm: str,
+    game_name: str,
+) -> dict[str, Any]:
+    import sqlite3
+
+    row: tuple[str, str, str, str, str] | None = None
+    match_via = ""
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+        try:
+            if clean_appid:
+                row = conn.execute(
+                    "SELECT norm_key, name, steam_id, install_json, client_json "
+                    "FROM games WHERE steam_id = ? LIMIT 1",
+                    (clean_appid,),
+                ).fetchone()
+                if row is not None:
+                    match_via = f"steam_appid:{clean_appid}"
+
+            if row is None and norm:
+                row = conn.execute(
+                    "SELECT norm_key, name, steam_id, install_json, client_json "
+                    "FROM games WHERE norm_key = ? LIMIT 1",
+                    (norm,),
+                ).fetchone()
+                if row is not None:
+                    match_via = "exact_name"
+
+            if row is None and norm and len(norm) >= 4:
+                row = conn.execute(
+                    "SELECT norm_key, name, steam_id, install_json, client_json "
+                    "FROM games WHERE length(norm_key) >= 4 "
+                    "AND (instr(?, norm_key) > 0 OR instr(norm_key, ?) > 0) LIMIT 1",
+                    (norm, norm),
+                ).fetchone()
+                if row is not None:
+                    match_via = "fuzzy_name"
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return {
+            "matched": False,
+            "source": "ludusavi_miss",
+            "install_dir_paths": [],
+            "client_local_paths": [],
+        }
+
+    if row is None:
+        return {
+            "matched": False,
+            "source": "ludusavi_miss",
+            "install_dir_paths": [],
+            "client_local_paths": [],
+        }
+
+    try:
+        install_paths = json.loads(row[3])
+    except json.JSONDecodeError:
+        install_paths = []
+    try:
+        client_paths = json.loads(row[4])
+    except json.JSONDecodeError:
+        client_paths = []
+    return {
+        "matched": True,
+        "source": f"ludusavi:{match_via}",
+        "game_name": str(row[1] or game_name),
+        "steam_id": str(row[2] or ""),
+        "install_dir_paths": list(install_paths) if isinstance(install_paths, list) else [],
+        "client_local_paths": list(client_paths) if isinstance(client_paths, list) else [],
+    }
+
+
 def lookup_ludusavi(
     game_name: str,
     *,
@@ -1586,73 +1994,80 @@ def lookup_ludusavi(
     if not active_cfg.get("ludusavi_enabled", True):
         return {"matched": False, "source": "disabled", "install_dir_paths": [], "client_local_paths": []}
 
-    idx_path = cache_dir(root) / LUDUSAVI_INDEX_FILENAME
-    index, file_sig = _load_ludusavi_index_cached(idx_path)
     ttl_sec = float(active_cfg.get("ludusavi_cache_ttl_hours") or DEFAULT_CACHE_TTL_HOURS) * 3600.0
+    meta, data_path = _read_ludusavi_meta_fast(root)
     is_stale = (
-        not isinstance(index, Mapping)
-        or not isinstance(index.get("synced_at"), (int, float))
-        or (_now() - float(index["synced_at"])) > ttl_sec
+        not isinstance(meta, Mapping)
+        or data_path is None
+        or not isinstance(meta.get("synced_at"), (int, float))
+        or (_now() - float(meta["synced_at"])) > ttl_sec
     )
     if is_stale and auto_sync:
         try:
             sync_ludusavi_manifest(active_cfg, root)
-            index, file_sig = _load_ludusavi_index_cached(idx_path)
+            meta, data_path = _read_ludusavi_meta_fast(root)
         except Exception:
             pass
 
-    if not isinstance(index, Mapping) or file_sig is None:
+    if not isinstance(meta, Mapping) or data_path is None:
         return {"matched": False, "source": "not_cached", "install_dir_paths": [], "client_local_paths": []}
 
     clean_appid = str(appid or "").strip()
     norm = _normalize_game_key(game_name)
+    file_sig = (str(data_path), int(meta.get("data_mtime_ns") or 0), int(meta.get("data_size") or 0))
     lookup_key = (file_sig[0], file_sig[1], file_sig[2], clean_appid, norm)
     with _LUDUSAVI_MEM_LOCK:
         hit_cached = _LUDUSAVI_LOOKUP_CACHE.get(lookup_key)
         if hit_cached is not None:
             return _clone_ludusavi_result(hit_cached)
 
-    by_steam = index.get("by_steam") or {}
-    by_name = index.get("by_name") or {}
-    rec: Mapping[str, Any] | None = None
-    match_via = ""
-
-    if clean_appid and clean_appid in by_steam:
-        name_key = by_steam[clean_appid]
-        if name_key in by_name:
-            rec = by_name[name_key]
-            match_via = f"steam_appid:{clean_appid}"
-
-    if rec is None:
-        if norm and norm in by_name:
-            rec = by_name[norm]
-            match_via = "exact_name"
-        elif norm and len(norm) >= 4:
-            # Conservative prefix/substring fallback for Steam folder aliases (e.g. "Wuthering Waves")
-            for cand_key, cand_rec in by_name.items():
-                if cand_key == norm or (
-                    len(cand_key) >= 4 and (cand_key in norm or norm in cand_key)
-                ):
-                    rec = cand_rec
-                    match_via = "fuzzy_name"
-                    break
-
-    if not isinstance(rec, Mapping):
-        result: dict[str, Any] = {
-            "matched": False,
-            "source": "ludusavi_miss",
-            "install_dir_paths": [],
-            "client_local_paths": [],
-        }
+    if data_path.name == LUDUSAVI_DB_FILENAME:
+        result = _lookup_ludusavi_sqlite(data_path, clean_appid, norm, game_name)
     else:
-        result = {
-            "matched": True,
-            "source": f"ludusavi:{match_via}",
-            "game_name": str(rec.get("name") or game_name),
-            "steam_id": str(rec.get("steam_id") or ""),
-            "install_dir_paths": list(rec.get("install_dir_paths") or []),
-            "client_local_paths": list(rec.get("client_local_paths") or []),
-        }
+        # Legacy JSON fallback (also try one-time migration to SQLite if writable)
+        index, json_sig = _load_ludusavi_index_cached(data_path)
+        if not isinstance(index, Mapping) or json_sig is None:
+            return {"matched": False, "source": "not_cached", "install_dir_paths": [], "client_local_paths": []}
+        by_steam = index.get("by_steam") or {}
+        by_name = index.get("by_name") or {}
+        rec: Mapping[str, Any] | None = None
+        match_via = ""
+
+        if clean_appid and clean_appid in by_steam:
+            name_key = by_steam[clean_appid]
+            if name_key in by_name:
+                rec = by_name[name_key]
+                match_via = f"steam_appid:{clean_appid}"
+
+        if rec is None:
+            if norm and norm in by_name:
+                rec = by_name[norm]
+                match_via = "exact_name"
+            elif norm and len(norm) >= 4:
+                for cand_key, cand_rec in by_name.items():
+                    if cand_key == norm or (
+                        len(cand_key) >= 4 and (cand_key in norm or norm in cand_key)
+                    ):
+                        rec = cand_rec
+                        match_via = "fuzzy_name"
+                        break
+
+        if not isinstance(rec, Mapping):
+            result = {
+                "matched": False,
+                "source": "ludusavi_miss",
+                "install_dir_paths": [],
+                "client_local_paths": [],
+            }
+        else:
+            result = {
+                "matched": True,
+                "source": f"ludusavi:{match_via}",
+                "game_name": str(rec.get("name") or game_name),
+                "steam_id": str(rec.get("steam_id") or ""),
+                "install_dir_paths": list(rec.get("install_dir_paths") or []),
+                "client_local_paths": list(rec.get("client_local_paths") or []),
+            }
 
     with _LUDUSAVI_MEM_LOCK:
         if len(_LUDUSAVI_LOOKUP_CACHE) >= 512:
@@ -2382,18 +2797,51 @@ def warmup_llm(
     }
 
 
+def _query_ollama_running_models(
+    llm_url: str,
+    headers: Mapping[str, str],
+    *,
+    timeout: float = 3.0,
+    http_json_fn: Callable[..., Any] | None = None,
+) -> list[str] | None:
+    """Return list of currently resident Ollama model names via ``GET /api/ps``, or None if unavailable."""
+    caller = http_json_fn or _http_json
+    try:
+        resp = caller(
+            f"{llm_url}/api/ps",
+            method="GET",
+            headers=dict(headers),
+            timeout=timeout,
+        )
+    except Exception:
+        return None
+    if not isinstance(resp, Mapping):
+        return None
+    models_raw = resp.get("models")
+    if not isinstance(models_raw, list):
+        return None
+    names: list[str] = []
+    for item in models_raw:
+        if isinstance(item, Mapping):
+            nm = str(item.get("name") or item.get("model") or "").strip()
+            if nm and nm not in names:
+                names.append(nm)
+    return names
+
+
 def unload_llm(
     cfg: Mapping[str, Any] | None = None,
     base: Path | str | None = None,
     *,
+    model_override: str | None = None,
     timeout: float = 5.0,
     http_json_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Immediately evict the configured Ollama model from RAM (``keep_alive: 0``)."""
+    """Immediately evict an Ollama model from RAM (``keep_alive: 0``)."""
     root = state_dir(base)
     active_cfg = dict(cfg or get_config(root))
     provider = str(active_cfg.get("provider") or "ollama")
-    model = str(active_cfg.get("model") or DEFAULT_AI_MODEL)
+    model = str(model_override or active_cfg.get("model") or DEFAULT_AI_MODEL)
     if provider != "ollama":
         return {
             "ok": True,
@@ -2446,21 +2894,136 @@ def unload_llm_before_vm_start(
     base: Path | str | None = None,
     *,
     logger: Any = None,
+    wait_sec: float = 15.0,
     http_json_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Best-effort hook called right before starting ``tiny10`` so Ollama frees RAM first."""
+    """
+    Evict ALL resident local Ollama models before starting ``tiny10`` and verify
+    via ``GET /api/ps`` that runner memory has been released.
+    """
     root = state_dir(base)
     cfg = get_config(root)
     if cfg.get("provider") != "ollama":
         return {"ok": True, "unloaded": False, "skipped": True}
-    llm_url = str(cfg.get("llm_url") or "")
+    llm_url = _llm_base_url(cfg.get("llm_url"), "ollama")
     host = (urlparse.urlsplit(llm_url).hostname or "").lower()
     if host not in ("127.0.0.1", "localhost", "::1"):
         return {"ok": True, "unloaded": False, "skipped": True}
-    res = unload_llm(cfg, root, timeout=5.0, http_json_fn=http_json_fn)
+
+    headers: dict[str, str] = {}
+    api_key = _resolve_api_key(cfg)
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    running = _query_ollama_running_models(
+        llm_url,
+        headers,
+        timeout=3.0,
+        http_json_fn=http_json_fn,
+    )
+    if running is None:
+        # Older Ollama or test mock without /api/ps: unload configured model directly
+        res = unload_llm(cfg, root, timeout=5.0, http_json_fn=http_json_fn)
+        if res.get("unloaded") and logger and hasattr(logger, "log"):
+            logger.log(f"[AI] Unloaded local Ollama model '{res.get('model')}' before VM start.")
+        elif not res.get("ok") and logger and hasattr(logger, "log"):
+            logger.log(f"[AI] WARN: Failed to unload Ollama model before VM start: {res.get('error')}")
+        return res
+
+    if not running:
+        return {
+            "ok": True,
+            "unloaded": False,
+            "unloaded_models": [],
+            "remaining_models": [],
+            "verified_empty": True,
+            "provider": "ollama",
+            "model": str(cfg.get("model") or DEFAULT_AI_MODEL),
+            "message": "No local Ollama models currently loaded in RAM.",
+        }
+
+    unloaded_models: list[str] = []
+    errors: list[str] = []
+    for m_name in running:
+        res_m = unload_llm(
+            cfg,
+            root,
+            model_override=m_name,
+            timeout=5.0,
+            http_json_fn=http_json_fn,
+        )
+        if res_m.get("unloaded"):
+            unloaded_models.append(m_name)
+        elif res_m.get("error"):
+            errors.append(f"{m_name}: {res_m['error']}")
+
+    # Poll /api/ps until Ollama releases runner RAM (or wait_sec elapses)
+    remaining: list[str] = []
+    deadline = time.monotonic() + max(0.0, float(wait_sec))
+    while True:
+        check = _query_ollama_running_models(
+            llm_url,
+            headers,
+            timeout=3.0,
+            http_json_fn=http_json_fn,
+        )
+        if check is None or len(check) == 0:
+            remaining = []
+            break
+        remaining = check
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.5)
+
+    verified_empty = len(remaining) == 0
+    if logger and hasattr(logger, "log"):
+        if unloaded_models and verified_empty:
+            logger.log(
+                f"[AI] Unloaded local Ollama model(s) {', '.join(unloaded_models)} "
+                "and verified RAM released before VM start."
+            )
+        elif remaining:
+            logger.log(
+                f"[AI] WARN: Ollama model(s) still resident after {wait_sec:.0f}s wait: "
+                f"{', '.join(remaining)}"
+            )
+        elif errors:
+            logger.log(f"[AI] WARN: Ollama unload error(s) before VM start: {'; '.join(errors)}")
+
+    return {
+        "ok": verified_empty and not errors,
+        "unloaded": bool(unloaded_models),
+        "unloaded_models": unloaded_models,
+        "remaining_models": remaining,
+        "verified_empty": verified_empty,
+        "provider": "ollama",
+        "model": unloaded_models[0] if unloaded_models else str(cfg.get("model") or DEFAULT_AI_MODEL),
+        "error": "; ".join(errors) if errors else (
+            f"Still resident: {', '.join(remaining)}" if remaining else None
+        ),
+    }
+
+
+def _maybe_unload_after_realtime_llm(
+    cfg: Mapping[str, Any],
+    root: Path,
+    *,
+    logger: Any = None,
+) -> None:
+    """Release local Ollama model RAM after one-off triage unless explicitly pinned (`keep_alive='-1'`)."""
+    if cfg.get("provider") != "ollama":
+        return
+    if not cfg.get("unload_after_batch", True):
+        return
+    if str(cfg.get("keep_alive") or "").strip() == "-1":
+        return
+    llm_url = _llm_base_url(cfg.get("llm_url"), "ollama")
+    host = (urlparse.urlsplit(llm_url).hostname or "").lower()
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        return
+    res = unload_llm(cfg, root, timeout=5.0)
     if res.get("unloaded") and logger and hasattr(logger, "log"):
-        logger.log(f"[AI] Unloaded local Ollama model '{res.get('model')}' before VM start.")
-    return res
+        logger.log(f"[AI] Unloaded Ollama model '{res.get('model')}' after triage to save RAM.")
 
 
 def test_connections(
@@ -3593,15 +4156,82 @@ def apply_decision_to_configs(
     return (ok, summary)
 
 
+def merged_files_dir(base: Path | str | None = None) -> Path:
+    return cache_dir(base) / AI_MERGED_FILES_DIRNAME
+
+
+def _merged_files_manifest_path(decision_id: str, base: Path | str | None = None) -> Path | None:
+    dec_id = str(decision_id or "").strip()
+    if not _SAFE_DECISION_ID_RE.fullmatch(dec_id):
+        return None
+    return merged_files_dir(base) / f"{dec_id}.json"
+
+
+def _cleanup_merged_files_manifest(decision_id: str, base: Path | str | None = None) -> None:
+    mpath = _merged_files_manifest_path(decision_id, base)
+    if mpath is None:
+        return
+    try:
+        mpath.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def get_decision_merged_files(
+    decision: Mapping[str, Any],
+    base: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Load per-file merge rollback metadata for an AI decision.
+
+    Supports both the external ``ai_cache/merged_files/<decision_id>.json``
+    manifest (keeps ``ai_decisions.json`` tiny even on 50k-file merges) and
+    legacy inline ``decision["merged_files"]`` arrays.
+    """
+    inline = [dict(f) for f in (decision.get("merged_files") or []) if isinstance(f, Mapping)]
+    if inline:
+        return inline
+    dec_id = str(decision.get("id") or "").strip()
+    mpath = _merged_files_manifest_path(dec_id, base)
+    if mpath is None:
+        return []
+    raw = _read_json(mpath)
+    if isinstance(raw, list):
+        return [dict(f) for f in raw if isinstance(f, Mapping)]
+    if isinstance(raw, Mapping) and isinstance(raw.get("files"), list):
+        return [dict(f) for f in raw["files"] if isinstance(f, Mapping)]
+    return []
+
+
+def decision_has_merged_files(
+    decision: Mapping[str, Any],
+    base: Path | str | None = None,
+) -> bool:
+    """Fast O(1) check for whether reverting ``decision`` must roll back master files."""
+    if int(decision.get("merged_file_count") or 0) > 0:
+        return True
+    inline = decision.get("merged_files")
+    if isinstance(inline, list) and len(inline) > 0:
+        return True
+    if decision.get("merged_files_ref"):
+        mpath = _merged_files_manifest_path(str(decision.get("id") or ""), base)
+        if mpath is not None and mpath.is_file():
+            return True
+    return False
+
+
 def attach_merged_files_to_decisions(
     merged: Sequence[Mapping[str, Any]],
     decision_id_by_path: Mapping[str, str],
     base: Path | str | None = None,
 ) -> int:
     """
-    Record per-file merge + `.nas_ai_backups/<decision_id>` metadata on each AI
-    decision whose files were merged into `lv_game_master` so Revert can delete
+    Record per-file merge + ``.nas_ai_backups/<decision_id>`` metadata for each AI
+    decision whose files were merged into ``lv_game_master`` so Revert can delete
     newly added files and restore overwritten files atomically.
+
+    Per-file lists are written to ``ai_cache/merged_files/<decision_id>.json`` so
+    ``ai_decisions.json`` stays small even when a decision merges 50,000+ files.
     """
     by_dec: dict[str, list[dict[str, Any]]] = {}
     for entry in merged:
@@ -3632,9 +4262,7 @@ def attach_merged_files_to_decisions(
             did = str(item.get("id") or "")
             if did not in by_dec:
                 continue
-            existing_files = [
-                f for f in (item.get("merged_files") or []) if isinstance(f, Mapping)
-            ]
+            existing_files = get_decision_merged_files(item, root)
             seen = {str(f.get("path") or "").casefold(): idx for idx, f in enumerate(existing_files)}
             for mf in by_dec[did]:
                 k = mf["path"].casefold()
@@ -3643,9 +4271,24 @@ def attach_merged_files_to_decisions(
                 else:
                     seen[k] = len(existing_files)
                     existing_files.append(mf)
-            item["merged_files"] = existing_files
             added_cnt = sum(1 for f in existing_files if not f.get("existed_before"))
             over_cnt = sum(1 for f in existing_files if f.get("existed_before"))
+
+            mpath = _merged_files_manifest_path(did, root)
+            if mpath is not None:
+                _atomic_write_json(
+                    mpath,
+                    {"version": 1, "decision_id": did, "files": existing_files},
+                    compact=True,
+                )
+                item.pop("merged_files", None)
+                item["merged_files_ref"] = f"{AI_CACHE_DIRNAME}/{AI_MERGED_FILES_DIRNAME}/{did}.json"
+            else:
+                item["merged_files"] = existing_files
+            item["merged_file_count"] = len(existing_files)
+            item["merged_added_count"] = added_cnt
+            item["merged_overwritten_count"] = over_cnt
+
             note = f"Merged {len(existing_files)} file(s) ({added_cnt} new, {over_cnt} replaced w/ backup)."
             prev_sum = str(item.get("applied_summary") or "").strip()
             if note not in prev_sum:
@@ -3723,6 +4366,7 @@ def revert_merged_files_on_mount(
     master_root: Path,
     decision: Mapping[str, Any],
     *,
+    base: Path | str | None = None,
     force: bool = False,
     logger: Any = None,
 ) -> dict[str, Any]:
@@ -3741,7 +4385,7 @@ def revert_merged_files_on_mount(
     if not _SAFE_DECISION_ID_RE.fullmatch(dec_id):
         raise AiAdvisorError(f"Invalid decision id for backup rollback: {dec_id!r}")
 
-    merged_files = [f for f in (decision.get("merged_files") or []) if isinstance(f, Mapping)]
+    merged_files = get_decision_merged_files(decision, base)
     deleted_added = 0
     restored_overwritten = 0
     already_missing = 0
@@ -3957,7 +4601,7 @@ def revert_decision_by_id(
     if not match.get("applied") and st not in ("applied", "approved_by_user", "applied_ignored"):
         raise AiAdvisorError(f"Decision status '{st}' has no applied changes to revert.")
 
-    merged_files = [f for f in (match.get("merged_files") or []) if isinstance(f, Mapping)]
+    merged_files = get_decision_merged_files(match, root)
     file_result: dict[str, Any] | None = None
     summary_parts: list[str] = []
 
@@ -3968,8 +4612,10 @@ def revert_decision_by_id(
                 "revert requires mounting lv_game_master RW to roll back files."
             )
         file_result = revert_merged_files_on_mount(
-            master_mount_root, match, force=force_files, logger=logger
+            master_mount_root, match, base=root, force=force_files, logger=logger
         )
+        if file_result.get("ok"):
+            _cleanup_merged_files_manifest(decision_id, root)
         if file_result["deleted_added"]:
             summary_parts.append(f"Deleted {file_result['deleted_added']} newly merged file(s)")
         if file_result["restored_overwritten"]:
@@ -4150,6 +4796,7 @@ def reevaluate_decision_by_id(
     root.mkdir(parents=True, exist_ok=True)
     triage_lock_path = root / AI_TRIAGE_LOCK_FILENAME
     triage_fp = open(triage_lock_path, "a+", encoding="utf-8")
+    classification: dict[str, Any] | None = None
     try:
         fcntl.flock(triage_fp.fileno(), fcntl.LOCK_EX)
         classification = classify_folder_with_ai(
@@ -4175,6 +4822,12 @@ def reevaluate_decision_by_id(
             fcntl.flock(triage_fp.fileno(), fcntl.LOCK_UN)
         finally:
             triage_fp.close()
+        if (
+            llm_fn is None
+            and isinstance(classification, Mapping)
+            and not (classification.get("grounding") or {}).get("fast_rule")
+        ):
+            _maybe_unload_after_realtime_llm(cfg, root)
 
     outcome = _compute_decision_outcome(
         mode=mode,
@@ -5187,6 +5840,8 @@ def evaluate_clone_changes(
                     {"ok": False, "cached": False, "query": query_str, "results": [], "error": str(exc)},
                 )
 
+        from concurrent.futures import ThreadPoolExecutor
+
         with ThreadPoolExecutor(max_workers=min(4, len(queries_to_prefetch))) as pool:
             for q_str, q_res in pool.map(_fetch_one, queries_to_prefetch):
                 prefetched_searches[q_str] = q_res
@@ -5295,6 +5950,11 @@ def triage_saved_clone_report(
         llm_fn=llm_fn,
         searxng_fn=searxng_fn,
     )
+    if llm_fn is None and any(
+        not (d.get("grounding") or {}).get("fast_rule") and d.get("status") != "pending_llm"
+        for d in result.get("decisions") or []
+    ):
+        _maybe_unload_after_realtime_llm(cfg, root)
     return {
         "ok": True,
         "clone": clone_lv,
@@ -5381,6 +6041,11 @@ def triage_payload_file(
             llm_fn=llm_fn,
             searxng_fn=searxng_fn,
         )
+        if llm_fn is None and any(
+            not (d.get("grounding") or {}).get("fast_rule") and d.get("status") != "pending_llm"
+            for d in res.get("decisions") or []
+        ):
+            _maybe_unload_after_realtime_llm(cfg, root, logger=logger)
         if awaiting_scopes:
             mark_games_first_play_reviewed(awaiting_scopes, root)
         return {
@@ -5443,9 +6108,10 @@ def spawn_background_advisory_triage(
             "vm_name": vm_name,
             "run_as_user": run_as_user or "",
             "awaiting_scopes": list(awaiting_scopes),
-            "records": [dict(r) for r in changed_records],
+            "records": list(changed_records),
         },
         mode=0o600,
+        compact=True,
     )
     cmd = [
         python_bin or sys.executable,
@@ -5609,6 +6275,8 @@ def process_pending_decisions(
                             q_str,
                             {"ok": False, "cached": False, "query": q_str, "results": [], "error": str(exc)},
                         )
+
+                from concurrent.futures import ThreadPoolExecutor
 
                 with ThreadPoolExecutor(max_workers=min(4, len(queries))) as pool:
                     for q_str, q_res in pool.map(_fetch_one, queries):
@@ -5800,11 +6468,18 @@ def render_ai_systemd_units(
         "[Service]\n"
         "Type=oneshot\n"
         "Environment=PYTHONDONTWRITEBYTECODE=1\n"
+        "Environment=MALLOC_ARENA_MAX=2\n"
         f"WorkingDirectory={repo}\n"
         f"ExecStart={exec_line}\n"
         "Nice=10\n"
         "IOSchedulingClass=best-effort\n"
         "IOSchedulingPriority=6\n"
+        "MemoryHigh=256M\n"
+        "MemoryMax=512M\n"
+        "MemorySwapMax=128M\n"
+        "OOMPolicy=kill\n"
+        "OOMScoreAdjust=300\n"
+        "TasksMax=32\n"
     )
     cal_lines = "\n".join(f"OnCalendar={line}" for line in on_cals)
     timer = (
@@ -5924,14 +6599,19 @@ def manage_ai_schedule(
     }
 
 
-def status_summary(base: Path | str | None = None, *, env_file: Path | None = None) -> dict[str, Any]:
+def status_summary(
+    base: Path | str | None = None,
+    *,
+    env_file: Path | None = None,
+    query_timer_fn: Callable[[str], Mapping[str, str] | None] | None = None,
+) -> dict[str, Any]:
     root = state_dir(base)
     cfg = get_config(root, env_file=env_file)
     stats = decision_stats(root)
     games = get_known_games(root)
     awaiting = sum(1 for g in games.values() if g.get("status") == "awaiting_first_play")
     ludu = ludusavi_cache_status(root)
-    vm_sched_reason = check_vm_schedule_blocks_ai(cfg, root)
+    vm_sched_reason = check_vm_schedule_blocks_ai(cfg, root, query_timer_fn=query_timer_fn)
     return {
         "mode": cfg["mode"],
         "provider": cfg["provider"],
@@ -5959,7 +6639,9 @@ def status_summary(base: Path | str | None = None, *, env_file: Path | None = No
 # ---------------------------------------------------------------------------
 
 
-def build_arg_parser() -> argparse.ArgumentParser:
+def build_arg_parser():
+    import argparse
+
     parser = argparse.ArgumentParser(
         description="AI Mode configuration, grounding (Ludusavi + SearXNG), and decision engine."
     )
