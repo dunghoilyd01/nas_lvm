@@ -29,7 +29,7 @@ access the NTFS volume at the same time:
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import importlib
 import os
@@ -158,8 +158,11 @@ def select_largest_ntfs_partition(candidates: list[str]) -> str | None:
     return ntfs_parts[0][1]
 
 
+_KPARTX_DM_UUID_RE = re.compile(r"^part\d+-")
+
+
 def _dm_map_name(dev_path: str) -> str:
-    """Return the device-mapper name backing `dev_path` (for example vg-lv)."""
+    """Return the device-mapper name backing `dev_path` (for example vg-lv), or '' for non-DM devices."""
     real_name = Path(os.path.realpath(dev_path)).name
     name = nc.read_text_safe(Path("/sys/block") / real_name / "dm" / "name")
     if name:
@@ -172,16 +175,38 @@ def _dm_map_name(dev_path: str) -> str:
     return ""
 
 
+def _kpartx_parent_prefixes(dev_path: str) -> list[str]:
+    """Candidate kpartx map prefixes for LVM DM devices or non-DM devices (e.g. ZFS ZVOLs)."""
+    parent = _dm_map_name(dev_path)
+    if parent:
+        return [parent]
+    prefixes: list[str] = []
+    for candidate in (Path(dev_path).name, Path(os.path.realpath(dev_path)).name):
+        cleaned = candidate.strip()
+        if cleaned and cleaned not in prefixes:
+            prefixes.append(cleaned)
+    return prefixes
+
+
+def _is_kpartx_holder(name: str, kernel_name: str, prefixes: Sequence[str]) -> bool:
+    if any(re.match(rf"^{re.escape(prefix)}(?:p)?\d+$", name) for prefix in prefixes):
+        return True
+    if kernel_name:
+        dm_uuid = nc.read_text_safe(Path("/sys/block") / kernel_name / "dm" / "uuid")
+        if dm_uuid and _KPARTX_DM_UUID_RE.match(dm_uuid):
+            return True
+    return False
+
+
 def _kpartx_map_names(master_dev: str) -> list[str]:
     """Names of kpartx partition maps directly layered on `master_dev`."""
-    parent = _dm_map_name(master_dev)
-    if not parent:
+    prefixes = _kpartx_parent_prefixes(master_dev)
+    if not prefixes:
         return []
-    pattern = re.compile(rf"^{re.escape(parent)}(?:p)?\d+$")
     return [
         name
-        for name, _kernel_name in nc.find_sysfs_dm_holders(master_dev)
-        if pattern.match(name)
+        for name, kernel_name in nc.find_sysfs_dm_holders(master_dev)
+        if _is_kpartx_holder(name, kernel_name, prefixes)
     ]
 
 
@@ -233,11 +258,13 @@ def _are_stale_kpartx_maps(master_dev: str, holders: nc.OpenLvHolders) -> bool:
         or holders.processes
     ):
         return False
-    parent = _dm_map_name(master_dev)
-    if not parent:
+    prefixes = _kpartx_parent_prefixes(master_dev)
+    if not prefixes:
         return False
-    pattern = re.compile(rf"^{re.escape(parent)}(?:p)?\d+$")
-    return all(pattern.match(name) for name, _kernel_name in holders.dm_holders)
+    return all(
+        _is_kpartx_holder(name, kernel_name, prefixes)
+        for name, kernel_name in holders.dm_holders
+    )
 
 
 def detect_ntfs_driver() -> tuple[str, str]:

@@ -415,6 +415,48 @@ class TestUpdateAllGames(unittest.TestCase):
         self.assertTrue(detached)
         self.assertEqual(err, "")
 
+    def test_detach_kpartx_maps_removes_zfs_zvol_non_dm_partition_maps(self) -> None:
+        # ZFS ZVOLs (/dev/zvol/zpool_games/lv_game_pc1 -> /dev/zd16) are non-DM devices,
+        # so _dm_map_name returns "" while kpartx creates /dev/mapper/lv_game_pc1p1.
+        holders_state = [[("lv_game_pc1p1", "dm-0")], []]
+        removed: list[str] = []
+
+        def fake_holders(_dev: str):
+            return holders_state.pop(0) if holders_state else []
+
+        def fake_run_capture(cmd: list[str], env=None, timeout=None):
+            if cmd[:2] == ["dmsetup", "remove"]:
+                removed.append(cmd[2])
+            return _cp(0)
+
+        with (
+            patch.object(nc, "find_sysfs_dm_holders", side_effect=fake_holders),
+            patch.object(uag, "_dm_map_name", return_value=""),
+            patch.object(nc, "run_capture", side_effect=fake_run_capture),
+        ):
+            detached, err = uag.detach_kpartx_maps("/dev/zvol/zpool_games/lv_game_pc1")
+
+        self.assertTrue(detached)
+        self.assertEqual(err, "")
+        self.assertEqual(removed, ["lv_game_pc1p1"])
+
+        with (
+            patch.object(uag, "_dm_map_name", return_value=""),
+            patch.object(nc, "read_text_safe", return_value=""),
+        ):
+            self.assertTrue(
+                uag._are_stale_kpartx_maps(
+                    "/dev/zvol/zpool_games/lv_game_pc1",
+                    nc.OpenLvHolders(dm_holders=[("lv_game_pc1p1", "dm-0")]),
+                )
+            )
+            self.assertFalse(
+                uag._are_stale_kpartx_maps(
+                    "/dev/zvol/zpool_games/lv_game_pc1",
+                    nc.OpenLvHolders(dm_holders=[("unrelated_crypt", "dm-9")]),
+                )
+            )
+
     def test_master_mount_reports_other_mountpoint_and_open_lv_holders(self) -> None:
         cfg = uag.OrchestratorConfig(mount_dir=self.tmp_path / "game_master_open")
         open_master = nc.LvInfo("vg_raid0", "lv_game_master", "Vwi-aotz--", "", "thinpool_game", 50.62, None)

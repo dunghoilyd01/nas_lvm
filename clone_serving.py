@@ -912,7 +912,11 @@ def format_open_lv_error(
         desc = ", ".join(f"{name} (/dev/{kern})" for name, kern in info.dm_holders)
         details.append(f"dm-holder: {desc}")
         escaped_prefix = f"{vg.replace('-', '--')}-{lv.replace('-', '--')}"
-        if any(name.startswith(escaped_prefix) for name, _ in info.dm_holders):
+        zvol_prefixes = (lv, Path(os.path.realpath(dev_path)).name)
+        if any(
+            name.startswith(escaped_prefix) or any(name.startswith(f"{p}p") or name.startswith(p) and name[len(p):].isdigit() for p in zvol_prefixes if p)
+            for name, _ in info.dm_holders
+        ):
             hints.append(f"detach partition maps (`sudo kpartx -dvs {dev_path}`)")
         else:
             dm_names = " ".join(name for name, _ in info.dm_holders)
