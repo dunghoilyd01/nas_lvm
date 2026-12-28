@@ -92,8 +92,9 @@ IMAGE_CONFIDENCE = 0.80
 CLICK_ATTEMPTS = 3
 CLICK_SETTLE_SECONDS = 2.0
 CLICK_RETRY_INTERVAL = 60.0
+HOVER_SETTLE_SECONDS = 0.6
 TITLE_BAR_CLICK_OFFSET = 12
-MOUSE_PRESS_SECONDS = 0.08
+MOUSE_PRESS_SECONDS = 0.10
 
 BUTTON_BAR_HEIGHT_RATIO = 0.14
 BUTTON_BAR_MIN_HEIGHT = 28
@@ -102,6 +103,8 @@ BUTTON_BAR_MAX_HEIGHT = 96
 VERIFY_REGION_LEFT_RATIO = 0.40
 VERIFY_REGION_TOP_RATIO = 0.35
 VERIFY_REGION_BORDER_INSET = 4
+VERIFY_PIXEL_DIFF_THRESHOLD = 12
+VERIFY_MIN_CHANGED_PIXELS = 24
 WINDOW_MOVE_TOLERANCE_PX = 4
 
 DEFAULT_RUNTIME_DIR = Path("/run/nas-game-updater")
@@ -1294,20 +1297,38 @@ def _x_env(display: str) -> dict[str, str]:
     return env
 
 
+def _run_xdotool(
+    cmd: list[str],
+    *,
+    env: dict[str, str],
+    timeout: float = 5.0,
+    text: bool = False,
+) -> subprocess.CompletedProcess | None:
+    """Execute an `xdotool` command safely without allowing `TimeoutExpired` to crash the run."""
+    try:
+        return subprocess.run(
+            cmd,
+            env=env,
+            capture_output=True,
+            text=text,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
 def _find_updater_window(display: str, title: str = UPDATER_WINDOW_TITLE) -> tuple[str, tuple[int, int, int, int]] | tuple[None, None]:
     xdotool_bin = shutil.which("xdotool")
     if not xdotool_bin or not display:
         return None, None
     env = _x_env(display)
-    res = subprocess.run(
+    res = _run_xdotool(
         [xdotool_bin, "search", "--onlyvisible", "--name", title],
         env=env,
-        capture_output=True,
         text=True,
-        timeout=5,
-        check=False,
     )
-    if res.returncode != 0 or not res.stdout.strip():
+    if res is None or res.returncode != 0 or not res.stdout.strip():
         return None, None
 
     best_wid = None
@@ -1317,15 +1338,12 @@ def _find_updater_window(display: str, title: str = UPDATER_WINDOW_TITLE) -> tup
         wid = wid.strip()
         if not wid:
             continue
-        geom = subprocess.run(
+        geom = _run_xdotool(
             [xdotool_bin, "getwindowgeometry", "--shell", wid],
             env=env,
-            capture_output=True,
             text=True,
-            timeout=5,
-            check=False,
         )
-        if geom.returncode != 0:
+        if geom is None or geom.returncode != 0:
             continue
         vals: dict[str, int] = {}
         for ln in geom.stdout.splitlines():
@@ -1365,24 +1383,24 @@ def _ensure_window_on_screen(
         return False
     nx = max(0, (screen_width - w) // 2)
     ny = max(0, (screen_height - h) // 2)
-    subprocess.run(
-        [xdotool_bin, "windowmove", "--sync", wid, str(nx), str(ny)],
+    # Never pass `--sync` here: xdotool `--sync` hangs indefinitely if geometry already matches.
+    _run_xdotool(
+        [xdotool_bin, "windowmove", wid, str(nx), str(ny)],
         env=_x_env(display),
-        capture_output=True,
-        timeout=5,
-        check=False,
     )
     time.sleep(0.2)
     return True
 
 
 def _activate_window(display: str, wid: str | None, rect: tuple[int, int, int, int] | None) -> None:
-    """Raise and focus the Garena Update X11 window without clicking its custom title bar.
+    """Raise and activate the Garena Update X11 window without clicking its custom title bar.
 
     Clicking Garena Update's frameless title bar (`HTCAPTION`) causes Wine (`winex11.drv`)
     to post `_NET_WM_MOVERESIZE` to Openbox; because `xdotool`'s synthetic `ButtonRelease`
     can fire before Openbox grabs the pointer, Openbox stays latched in window-move mode
     and the subsequent `mousemove` to the button drags the window off-screen.
+    We also avoid `--sync` and raw `windowfocus`, which can block or conflict with Wine's
+    `WM_TAKE_FOCUS` (`WM_HINTS.input = False`) focus model.
     """
     xdotool_bin = shutil.which("xdotool")
     if not xdotool_bin or not display:
@@ -1390,27 +1408,8 @@ def _activate_window(display: str, wid: str | None, rect: tuple[int, int, int, i
     env = _x_env(display)
     _ensure_window_on_screen(display, wid, rect)
     if wid:
-        subprocess.run(
-            [xdotool_bin, "windowraise", wid],
-            env=env,
-            capture_output=True,
-            timeout=5,
-            check=False,
-        )
-        subprocess.run(
-            [xdotool_bin, "windowactivate", "--sync", wid],
-            env=env,
-            capture_output=True,
-            timeout=5,
-            check=False,
-        )
-        subprocess.run(
-            [xdotool_bin, "windowfocus", "--sync", wid],
-            env=env,
-            capture_output=True,
-            timeout=5,
-            check=False,
-        )
+        _run_xdotool([xdotool_bin, "windowraise", wid], env=env)
+        _run_xdotool([xdotool_bin, "windowactivate", wid], env=env)
         time.sleep(0.2)
 
 
@@ -1679,7 +1678,11 @@ def detect_ui_state(
             return "UPDATED", None
         if "no app needs to update" in text or "no app needs" in text or "no app need" in text:
             return "NO_UPDATE", None
-        if "update app selected" in text or "update selected" in text:
+        if (
+            "update app selected" in text
+            or "update selected" in text
+            or re.search(r"\bupdate\s+\S+\s+selected\b", text)
+        ):
             btn_pt = _find_ocr_phrase_center(words, ("update", "app", "selected"), offset_xy)
             if btn_pt is None:
                 btn_pt = _find_ocr_phrase_center(words, ("update", "selected"), offset_xy)
@@ -1738,6 +1741,36 @@ def _crop_bytes(image, region: tuple[int, int, int, int] | None) -> bytes | None
     return image.crop((x0, y0, x1, y1)).tobytes()
 
 
+def _region_changed(
+    before_img,
+    after_img,
+    region: tuple[int, int, int, int] | None,
+    *,
+    pixel_threshold: int = VERIFY_PIXEL_DIFF_THRESHOLD,
+    min_changed_pixels: int = VERIFY_MIN_CHANGED_PIXELS,
+) -> bool:
+    """Return True when `region` changed beyond subtle hover-fade tail or compression noise."""
+    if before_img is None or after_img is None or region is None:
+        return False
+    x, y, w, h = region
+    x0 = max(0, x)
+    y0 = max(0, y)
+    x1 = min(before_img.width, after_img.width, x0 + max(1, w))
+    y1 = min(before_img.height, after_img.height, y0 + max(1, h))
+    if x1 <= x0 or y1 <= y0:
+        return False
+    from PIL import ImageChops
+
+    c1 = before_img.crop((x0, y0, x1, y1)).convert("RGB")
+    c2 = after_img.crop((x0, y0, x1, y1)).convert("RGB")
+    if c1.tobytes() == c2.tobytes():
+        return False
+    diff_gray = ImageChops.difference(c1, c2).convert("L")
+    hist = diff_gray.histogram()
+    changed_px = sum(hist[pixel_threshold + 1 :])
+    return changed_px >= min_changed_pixels
+
+
 def _is_update_still_unstarted(
     image,
     win_rect: tuple[int, int, int, int] | None = None,
@@ -1757,7 +1790,12 @@ def _is_update_still_unstarted(
     text, _ = _ocr_image_tsv(search_img)
     if not text or "pending" not in text:
         return False
-    if "update app selected" not in text and "update selected" not in text:
+    has_btn_text = (
+        "update app selected" in text
+        or "update selected" in text
+        or bool(re.search(r"\bupdate\s+\S+\s+selected\b", text))
+    )
+    if not has_btn_text:
         return False
     active_markers = ("downloading", "updating", "installing", "extracting", "checking", "%")
     return not any(marker in text for marker in active_markers)
@@ -1813,25 +1851,18 @@ def click_update_button(
             return False
 
         region = _reaction_region(win_rect, target)
-        # Hover first so hover highlight isn't mistaken for an accepted click
-        subprocess.run(
-            [xdotool_bin, "mousemove", "--sync", str(target[0]), str(target[1])],
+        # Hover first (WITHOUT `--sync`: `xdotool mousemove --sync` hangs forever when the
+        # cursor is already at `target`!) and wait for Garena's ~0.5s hover fade-in to finish.
+        _run_xdotool(
+            [xdotool_bin, "mousemove", str(target[0]), str(target[1])],
             env=env,
-            capture_output=True,
-            timeout=5,
-            check=False,
         )
-        time.sleep(0.3)
+        time.sleep(HOVER_SETTLE_SECONDS)
         before_img = capture_display_image(display)
-        before_bytes = _crop_bytes(before_img, region)
 
-        subprocess.run(
+        _run_xdotool(
             [
                 xdotool_bin,
-                "mousemove",
-                "--sync",
-                str(target[0]),
-                str(target[1]),
                 "mousedown",
                 "1",
                 "sleep",
@@ -1840,9 +1871,6 @@ def click_update_button(
                 "1",
             ],
             env=env,
-            capture_output=True,
-            timeout=5,
-            check=False,
         )
         time.sleep(CLICK_SETTLE_SECONDS)
 
@@ -1873,8 +1901,7 @@ def click_update_button(
         after_state, _ = detect_ui_state(
             after_img, win_rect=after_rect or win_rect, templates_dir=templates_dir
         )
-        after_bytes = _crop_bytes(after_img, region)
-        if after_state == "UPDATED" or (before_bytes is not None and after_bytes is not None and after_bytes != before_bytes):
+        if after_state == "UPDATED" or _region_changed(before_img, after_img, region):
             return True
 
         if logger:
