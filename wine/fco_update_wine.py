@@ -36,6 +36,7 @@ import secrets
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -63,14 +64,28 @@ except ImportError:  # pragma: no cover - standalone copy fallback
 
 GARENA_REL_DIR = Path("drive_c") / "Program Files (x86)" / "Garena" / "Garena"
 GARENA_PDATA_REL = Path("drive_c") / "ProgramData" / "Garena"
+GARENA_LOG_REL = GARENA_PDATA_REL / "gxx" / "log"
 GAME_PDATA_DIR_NAME = "_garena_pdata"
 REG_EXPORT_FILENAME = "_garena_reg.reg"
 APP_BACKUP_DIR_NAME = "_garena_app"
 INSTALLER_SUBDIR_NAME = "_garena_installer"
 
+# Garena 2.0.1909.2618's libs\FSFileSytem.dll hardcodes libtorrent's
+# session_settings.max_metadata_size to 100 MiB (0x06400000), while FC Online VN's
+# live CDN patch-pool metadata exceeds 132 MiB and aborts with EFBIG ("File too large").
+# Raising the signed int32 cap to 512 MiB fixes both HTTP /metadata=1 and ut_metadata.
+GARENA_METADATA_LIMIT_BYTES = 512 * 1024 * 1024
+_FSFILESYSTEM_PATCH_PREFIX = (
+    b"\xc7\x84\x24\x18\x01\x00\x00\x10\x27\x00\x00"  # mov dword ptr [esp+0x118], 10000
+    b"\xc7\x84\x24\x1c\x01\x00\x00"                  # mov dword ptr [esp+0x11c], <max_metadata_size>
+)
+_FSFILESYSTEM_PATCH_SUFFIX = b"\x83\xfe\x02\x75\x14"  # cmp esi, 2; jne +0x14
+
 GARENA_REGION = "VN"
 GAME_API_URL = "https://game.garena.com/api/"
 UPDATER_WINDOW_TITLE = "Garena Update"
+ERROR_UI_CONFIRM_POLLS = 2
+CLOSE_EXIT_WAIT_SECONDS = 4.0
 
 DEFAULT_DISPLAY_NUM = 99
 SCREEN_WIDTH = 1280
@@ -624,6 +639,201 @@ def build_winepath(ver_dir: Path, prefix_root: Path) -> str:
         except ValueError:
             win_paths.append(str(d))
     return ";".join(dict.fromkeys(win_paths))
+
+
+def _update_pe_checksum(buf: bytearray) -> None:
+    """Recompute PE OptionalHeader.CheckSum in-place if a valid PE header has a non-zero checksum."""
+    if len(buf) < 0x40 or buf[:2] != b"MZ":
+        return
+    pe_off = struct.unpack_from("<I", buf, 0x3C)[0]
+    checksum_off = pe_off + 24 + 64
+    if pe_off < 0x40 or checksum_off + 4 > len(buf):
+        return
+    if buf[pe_off : pe_off + 4] != b"PE\x00\x00":
+        return
+    if struct.unpack_from("<I", buf, checksum_off)[0] == 0:
+        return
+
+    acc = 0
+    end_even = len(buf) & ~1
+    for off in range(0, end_even, 2):
+        if off == checksum_off or off == checksum_off + 2:
+            continue
+        acc += buf[off] | (buf[off + 1] << 8)
+        acc = (acc & 0xFFFF) + (acc >> 16)
+    if len(buf) & 1:
+        acc += buf[-1]
+        acc = (acc & 0xFFFF) + (acc >> 16)
+    acc = (acc & 0xFFFF) + (acc >> 16)
+    checksum = (acc + len(buf)) & 0xFFFFFFFF
+    struct.pack_into("<I", buf, checksum_off, checksum)
+
+
+def _find_fsfilesystem_dll(ver_dir: Path) -> Path | None:
+    libs_dir = ver_dir / "libs"
+    if not libs_dir.is_dir():
+        return None
+    for name in ("FSFileSytem.dll", "FSFileSystem.dll"):
+        cand = libs_dir / name
+        if cand.is_file():
+            return cand
+    try:
+        for cand in libs_dir.iterdir():
+            if cand.is_file() and cand.name.lower() in ("fsfilesytem.dll", "fsfilesystem.dll"):
+                return cand
+    except OSError:
+        return None
+    return None
+
+
+def ensure_fsfilesystem_metadata_limit(
+    ver_dir: Path,
+    *,
+    min_limit_bytes: int = GARENA_METADATA_LIMIT_BYTES,
+    logger: _StatusLogger | None = None,
+) -> str:
+    """Raise Garena's hardcoded 100 MiB libtorrent max_metadata_size in FSFileSytem.dll.
+
+    Returns one of: 'patched', 'already_ok', 'not_found', 'skipped_symlink',
+    'pattern_not_found', or 'write_failed'.
+    """
+    if min_limit_bytes <= 0 or min_limit_bytes >= 0x7FFFFFFF:
+        raise ValueError(
+            f"min_limit_bytes must be a positive signed 32-bit int (< 2 GiB), got {min_limit_bytes}"
+        )
+
+    dll_path = _find_fsfilesystem_dll(ver_dir)
+    if dll_path is None:
+        return "not_found"
+    if dll_path.is_symlink():
+        if logger:
+            logger.log(f"[!] Refusing to patch symlinked DLL: {dll_path}")
+        return "skipped_symlink"
+
+    try:
+        raw = dll_path.read_bytes()
+    except OSError as exc:
+        if logger:
+            logger.log(f"[!] Could not read {dll_path.name} for metadata-limit check: {exc}")
+        return "write_failed"
+
+    prefix = _FSFILESYSTEM_PATCH_PREFIX
+    suffix = _FSFILESYSTEM_PATCH_SUFFIX
+    plen = len(prefix)
+    slen = len(suffix)
+    matches: list[int] = []
+    pos = 0
+    while True:
+        idx = raw.find(prefix, pos)
+        if idx == -1:
+            break
+        imm_off = idx + plen
+        suf_off = imm_off + 4
+        if suf_off + slen <= len(raw) and raw[suf_off : suf_off + slen] == suffix:
+            matches.append(imm_off)
+        pos = idx + 1
+
+    if len(matches) != 1:
+        if logger:
+            logger.log(
+                f"[*] {dll_path.name}: metadata-limit opcode signature matched {len(matches)} time(s); "
+                "leaving DLL untouched."
+            )
+        return "pattern_not_found"
+
+    imm_off = matches[0]
+    current = struct.unpack_from("<I", raw, imm_off)[0]
+    if current >= min_limit_bytes:
+        return "already_ok"
+
+    backup_path = dll_path.with_name(f"{dll_path.name}.orig")
+    if not backup_path.exists() and not backup_path.is_symlink():
+        if not _atomic_write_bytes(backup_path, raw, mode=0o644):
+            if logger:
+                logger.log(f"[!] Failed to write backup '{backup_path}'; leaving {dll_path.name} untouched.")
+            return "write_failed"
+
+    buf = bytearray(raw)
+    struct.pack_into("<I", buf, imm_off, min_limit_bytes)
+    _update_pe_checksum(buf)
+    try:
+        orig_mode = (dll_path.stat().st_mode & 0o777) or 0o644
+    except OSError:
+        orig_mode = 0o644
+    if not _atomic_write_bytes(dll_path, bytes(buf), mode=orig_mode):
+        if logger:
+            logger.log(f"[!] Failed to write patched '{dll_path}'.")
+        return "write_failed"
+
+    if logger:
+        logger.log(
+            f"[*] Patched {dll_path.name} max_metadata_size: "
+            f"{current // (1024 * 1024)} MiB -> {min_limit_bytes // (1024 * 1024)} MiB "
+            f"(backup: {backup_path.name})."
+        )
+    return "patched"
+
+
+def _snapshot_garena_log_offsets(prefix_root: Path) -> dict[str, int]:
+    """Record current byte offsets of Garena's updater/downloader logs before launch."""
+    log_dir = prefix_root / GARENA_LOG_REL
+    offsets: dict[str, int] = {}
+    for name in ("gxxupdate.exe.log", "gxxsvc.exe.log", "torrent_common.log"):
+        path = log_dir / name
+        try:
+            offsets[name] = path.stat().st_size if path.is_file() and not path.is_symlink() else 0
+        except OSError:
+            offsets[name] = 0
+    return offsets
+
+
+def _read_new_log_text(path: Path, start_offset: int, *, max_bytes: int = 262144) -> str:
+    if not path.is_file() or path.is_symlink():
+        return ""
+    try:
+        size = path.stat().st_size
+        offset = start_offset if 0 <= start_offset <= size else 0
+        if size - offset > max_bytes:
+            offset = size - max_bytes
+        if size <= offset:
+            return ""
+        with path.open("rb") as fp:
+            fp.seek(offset)
+            data = fp.read(max_bytes)
+        return data.decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _detect_garena_log_error(prefix_root: Path, log_offsets: dict[str, int]) -> str | None:
+    """Inspect newly appended Garena updater logs for fatal install_failed errors."""
+    log_dir = prefix_root / GARENA_LOG_REL
+    upd_text = _read_new_log_text(
+        log_dir / "gxxupdate.exe.log", log_offsets.get("gxxupdate.exe.log", 0)
+    )
+    if not upd_text:
+        return None
+    matches = re.findall(r"GxxAppUpdate\s+install_failed\|([^\r\n]+)", upd_text)
+    if not matches:
+        return None
+
+    detail_parts = [f"install_failed ({matches[-1].strip()})"]
+
+    svc_text = _read_new_log_text(
+        log_dir / "gxxsvc.exe.log", log_offsets.get("gxxsvc.exe.log", 0)
+    )
+    if svc_text:
+        job_matches = re.findall(r"GasPipeClient\s+job_error\|([^\r\n]+)", svc_text)
+        if job_matches:
+            detail_parts.append(f"job_error ({job_matches[-1].strip()})")
+
+    tor_text = _read_new_log_text(
+        log_dir / "torrent_common.log", log_offsets.get("torrent_common.log", 0)
+    )
+    if tor_text and "File too large" in tor_text:
+        detail_parts.append("HTTP metadata 'File too large' (>max_metadata_size)")
+
+    return "; ".join(detail_parts)
 
 
 def stop_wineserver(
@@ -1656,7 +1866,7 @@ def detect_ui_state(
     win_rect: tuple[int, int, int, int] | None = None,
     templates_dir: Path | None = None,
 ) -> tuple[str | None, tuple[int, int] | None]:
-    """Inspect `image` and return `(state, button_center)` where state is NO_UPDATE|UPDATING|UPDATED|None."""
+    """Inspect `image` and return `(state, button_center)` where state is NO_UPDATE|UPDATING|UPDATED|ERROR|None."""
     if image is None:
         return None, None
 
@@ -1687,6 +1897,21 @@ def detect_ui_state(
             if btn_pt is None:
                 btn_pt = _find_ocr_phrase_center(words, ("update", "selected"), offset_xy)
             return "UPDATING", btn_pt
+        active_markers = (
+            "downloading",
+            "building manifest",
+            "optimize resource",
+            "optimizing",
+            "installing",
+            "extracting",
+            "checking",
+            "pending",
+            "%",
+        )
+        if not any(marker in text for marker in active_markers):
+            if re.search(r"\berror\b", text) or re.search(r"\bfailed\b", text):
+                close_pt = _find_ocr_phrase_center(words, ("close",), offset_xy)
+                return "ERROR", close_pt
 
     # Optional OpenCV template fallback
     tpl_congrats = resolve_template_path("msg_congrats.png", templates_dir)
@@ -1700,6 +1925,9 @@ def detect_ui_state(
         pt = _template_match_center(image, tpl_btn)
         if pt:
             return "UPDATING", pt
+    tpl_err = resolve_template_path("msg_error.png", templates_dir)
+    if tpl_err and _template_match_center(image, tpl_err):
+        return "ERROR", None
 
     return None, None
 
@@ -1845,6 +2073,8 @@ def click_update_button(
         state, detected_btn = detect_ui_state(shot, win_rect=win_rect, templates_dir=templates_dir)
         if state == "UPDATED":
             return True
+        if state == "ERROR":
+            return False
 
         target = resolve_update_button(win_rect, detected_btn)
         if not target:
@@ -1901,6 +2131,8 @@ def click_update_button(
         after_state, _ = detect_ui_state(
             after_img, win_rect=after_rect or win_rect, templates_dir=templates_dir
         )
+        if after_state == "ERROR":
+            return False
         if after_state == "UPDATED" or _region_changed(before_img, after_img, region):
             return True
 
@@ -1914,6 +2146,50 @@ def click_update_button(
         else:
             save_debug_screenshot(display, "last_click_failed.png", out_dir=diag_dir, logger=logger)
     return False
+
+
+def click_close_button(
+    display: str,
+    win_rect: tuple[int, int, int, int] | None,
+    detected_btn: tuple[int, int] | None = None,
+    *,
+    proc: subprocess.Popen | None = None,
+    logger: _StatusLogger | None = None,
+) -> bool:
+    """Click the bottom 'Close' action bar on Garena Update and wait briefly for exit."""
+    xdotool_bin = shutil.which("xdotool")
+    if not xdotool_bin or not display:
+        return False
+    wid, refreshed_rect = _find_updater_window(display)
+    rect = refreshed_rect or win_rect
+    target = resolve_update_button(rect, detected_btn)
+    if not target:
+        return False
+    env = _x_env(display)
+    _activate_window(display, wid, rect)
+    _run_xdotool([xdotool_bin, "mousemove", str(target[0]), str(target[1])], env=env)
+    time.sleep(0.2)
+    _run_xdotool(
+        [
+            xdotool_bin,
+            "mousedown",
+            "1",
+            "sleep",
+            str(MOUSE_PRESS_SECONDS),
+            "mouseup",
+            "1",
+        ],
+        env=env,
+    )
+    if logger:
+        logger.log(f"[*] Clicked 'Close' on Garena Update dialog at {target}.")
+    if proc is not None:
+        deadline = time.monotonic() + CLOSE_EXIT_WAIT_SECONDS
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                return True
+            time.sleep(0.25)
+    return True
 
 
 def save_debug_screenshot(
@@ -1966,6 +2242,7 @@ def launch_gxxupdate(
     *,
     display: str,
     region: str = GARENA_REGION,
+    patch_metadata_limit: bool = True,
     logger: _StatusLogger | None = None,
 ) -> subprocess.Popen:
     stop_wineserver(runtime, prefix_root, logger=logger)
@@ -1976,6 +2253,8 @@ def launch_gxxupdate(
             "Run setup mode (--mode setup) or import from master (--mode import) first."
         )
     ver_dir = exe_path.parent
+    if patch_metadata_limit:
+        ensure_fsfilesystem_metadata_limit(ver_dir, logger=logger)
     winepath = build_winepath(ver_dir, prefix_root)
     env = runtime.build_env(prefix_root, winepath=winepath, display=display)
 
@@ -2064,11 +2343,14 @@ def run_update_workflow(args: argparse.Namespace, logger: _StatusLogger) -> int:
         logger=logger,
     ) as vdisp:
         try:
+            log_offsets = _snapshot_garena_log_offsets(prefix_root)
+            patch_meta = not getattr(args, "no_patch_metadata_limit", False)
             proc = launch_gxxupdate(
                 runtime,
                 prefix_root,
                 display=vdisp.display,
                 region=args.region,
+                patch_metadata_limit=patch_meta,
                 logger=logger,
             )
             time.sleep(3.0)
@@ -2076,11 +2358,15 @@ def run_update_workflow(args: argparse.Namespace, logger: _StatusLogger) -> int:
             logger.log(f"[*] Checking FC Online update status (timeout: {args.detect_timeout}s)...")
             action: str | None = None
             detected_btn: tuple[int, int] | None = None
+            last_win_rect: tuple[int, int, int, int] | None = None
+            initial_error_detail: str | None = None
+            initial_error_hits = 0
             exited_early = False
             deadline_check = time.monotonic() + args.detect_timeout
 
             while time.monotonic() < deadline_check:
                 wid, win_rect = _find_updater_window(vdisp.display)
+                last_win_rect = win_rect or last_win_rect
                 shot = capture_display_image(vdisp.display)
                 if shot is not None:
                     vdisp.publish_live_frame(shot)
@@ -2090,6 +2376,19 @@ def run_update_workflow(args: argparse.Namespace, logger: _StatusLogger) -> int:
                 if state in ("NO_UPDATE", "UPDATING", "UPDATED"):
                     action = state
                     break
+                log_err = _detect_garena_log_error(prefix_root, log_offsets)
+                if state == "ERROR":
+                    initial_error_hits += 1
+                    if log_err or detected_btn is not None or initial_error_hits >= ERROR_UI_CONFIRM_POLLS:
+                        action = "ERROR"
+                        initial_error_detail = log_err or "Garena Update UI reported 'Error'"
+                        break
+                else:
+                    initial_error_hits = 0
+                    if log_err:
+                        action = "ERROR"
+                        initial_error_detail = log_err
+                        break
                 if proc.poll() is not None:
                     exited_early = True
                     break
@@ -2104,6 +2403,17 @@ def run_update_workflow(args: argparse.Namespace, logger: _StatusLogger) -> int:
                 sync_pdata_to_master(prefix_root, game_mount, logger=logger)
                 logger.log("STATUS=UPDATED")
                 return args.changed_exit_code
+
+            if action == "ERROR":
+                logger.log(
+                    f"[-] Error: Garena Update reported a failure ({initial_error_detail})."
+                )
+                save_debug_screenshot(vdisp.display, "last_error.png", out_dir=diag_dir, logger=logger)
+                click_close_button(
+                    vdisp.display, last_win_rect, detected_btn, proc=proc, logger=logger
+                )
+                logger.log("STATUS=ERROR_UPDATER_FAILED")
+                return 1
 
             if action == "UPDATING":
                 clicked = click_update_button(
@@ -2128,20 +2438,38 @@ def run_update_workflow(args: argparse.Namespace, logger: _StatusLogger) -> int:
                 next_reclick = time.monotonic() + CLICK_RETRY_INTERVAL
                 updated_ok = False
                 updater_exited = False
+                updater_error_detail: str | None = None
+                error_ui_hits = 0
+                error_btn_pt: tuple[int, int] | None = None
+                last_win_rect = None
 
                 while time.monotonic() < deadline:
                     wid, win_rect = _find_updater_window(vdisp.display)
                     if _ensure_window_on_screen(vdisp.display, wid, win_rect):
                         wid, win_rect = _find_updater_window(vdisp.display)
+                    if win_rect is not None:
+                        last_win_rect = win_rect
                     shot = capture_display_image(vdisp.display)
                     if shot is not None:
                         vdisp.publish_live_frame(shot)
-                    state, _ = detect_ui_state(
+                    state, state_btn = detect_ui_state(
                         shot, win_rect=win_rect, templates_dir=templates_dir
                     )
                     if state == "UPDATED":
                         updated_ok = True
                         break
+                    log_err = _detect_garena_log_error(prefix_root, log_offsets)
+                    if state == "ERROR":
+                        error_ui_hits += 1
+                        if log_err or state_btn is not None or error_ui_hits >= ERROR_UI_CONFIRM_POLLS:
+                            updater_error_detail = log_err or "Garena Update UI reported 'Error'"
+                            error_btn_pt = state_btn
+                            break
+                    else:
+                        error_ui_hits = 0
+                        if log_err:
+                            updater_error_detail = log_err
+                            break
                     if proc.poll() is not None:
                         shot2 = capture_display_image(vdisp.display)
                         st2, _ = detect_ui_state(
@@ -2183,6 +2511,17 @@ def run_update_workflow(args: argparse.Namespace, logger: _StatusLogger) -> int:
                     sync_pdata_to_master(prefix_root, game_mount, logger=logger)
                     logger.log("STATUS=UPDATED")
                     return args.changed_exit_code
+
+                if updater_error_detail:
+                    logger.log(
+                        f"[-] Error: Garena Update reported a failure ({updater_error_detail})."
+                    )
+                    save_debug_screenshot(vdisp.display, "last_error.png", out_dir=diag_dir, logger=logger)
+                    click_close_button(
+                        vdisp.display, last_win_rect, error_btn_pt, proc=proc, logger=logger
+                    )
+                    logger.log("STATUS=ERROR_UPDATER_FAILED")
+                    return 1
 
                 if updater_exited:
                     logger.log(
@@ -2330,6 +2669,10 @@ def run_setup_workflow(args: argparse.Namespace, logger: _StatusLogger) -> int:
                             break
 
             if garena_exe is not None:
+                if not getattr(args, "no_patch_metadata_limit", False):
+                    latest_upd = find_latest_gxxupdate(prefix_root)
+                    if latest_upd is not None:
+                        ensure_fsfilesystem_metadata_limit(latest_upd.parent, logger=logger)
                 logger.log(f"[*] Launching Garena client: {garena_exe}")
                 logger.log(
                     "[*] Log into Garena in VNC/noVNC, choose FC Online, and select/install on E:\\ (which points to your NAS master drive)."
@@ -2482,6 +2825,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--archive-log-dir",
         default="",
         help="Optional directory to save archived fco-wine-*.log files",
+    )
+    parser.add_argument(
+        "--no-patch-metadata-limit",
+        action="store_true",
+        default=not _env_bool("FCO_GARENA_PATCH_METADATA_LIMIT", True),
+        help="Disable auto-patching Garena FSFileSytem.dll's hardcoded 100 MiB metadata limit",
     )
     parser.add_argument("--changed-exit-code", type=int, default=CHANGED_EXIT_CODE, help="Exit code when FC Online was updated (default: 20)")
     parser.add_argument("--internet-timeout", type=int, default=INTERNET_TIMEOUT)

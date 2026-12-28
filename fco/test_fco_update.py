@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -612,6 +613,55 @@ fi
             sticky_dir.chmod(0o755)
             status_log.chmod(0o644)
             lock_file.chmod(0o644)
+
+    def test_ensure_fsfilesystem_metadata_limit_and_log_error_fast_fail(self) -> None:
+        ver_dir = self.tmp_path / "2.0.1909.2618"
+        libs_dir = ver_dir / "libs"
+        libs_dir.mkdir(parents=True)
+        dll_path = libs_dir / "FSFileSytem.dll"
+        raw = (
+            b"\x90" * 16
+            + self.fco._FSFILESYSTEM_PATCH_PREFIX
+            + struct.pack("<I", 100 * 1024 * 1024)
+            + self.fco._FSFILESYSTEM_PATCH_SUFFIX
+            + b"\x90" * 16
+        )
+        dll_path.write_bytes(raw)
+        self.assertEqual(self.fco.ensure_fsfilesystem_metadata_limit(str(ver_dir)), "patched")
+        self.assertEqual(self.fco.ensure_fsfilesystem_metadata_limit(str(ver_dir)), "already_ok")
+        self.assertTrue((libs_dir / "FSFileSytem.dll.orig").is_file())
+
+        # Log error fast-fail during update loop
+        self._seed_templates()
+        log_dir = self.tmp_path / "pdata" / "gxx" / "log"
+        log_dir.mkdir(parents=True)
+        upd_log = log_dir / "gxxupdate.exe.log"
+        upd_log.write_text("", encoding="utf-8")
+
+        def fake_find_center(name: str, confidence: float = 0.8):
+            if name == "btn_update.png":
+                return (100, 200)
+            if name == "msg_congrats.png":
+                upd_log.write_text(
+                    "2026-12-29 4:57:03 ERROR GxxAppUpdate install_failed|app=32837, err=5\n",
+                    encoding="utf-8",
+                )
+            return None
+
+        with (
+            patch.object(self.fco, "GARENA_PDATA_SRC", str(self.tmp_path / "pdata")),
+            patch.object(self.fco, "wait_for_internet", return_value=True),
+            patch.object(self.fco, "launch_gxxupdate", return_value=MagicMock()),
+            patch.object(self.fco, "find_center", side_effect=fake_find_center),
+            patch.object(self.fco, "_snapshot", side_effect=[b"before", b"after"]),
+            patch.object(self.fco, "save_debug_screenshot"),
+            patch.object(self.fco, "terminate_updater"),
+            patch.object(self.fco.time, "sleep", return_value=None),
+        ):
+            self.fco.main()
+
+        com_lines = self.status_file.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(com_lines[-1], "STATUS=ERROR_UPDATER_FAILED")
 
 
 if __name__ == "__main__":

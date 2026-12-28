@@ -18,9 +18,12 @@ Required template images in the same folder as this script:
 import ctypes
 import glob
 import os
+import re
 import socket
+import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 import pyautogui
@@ -57,6 +60,17 @@ COM_PORT = r"\\.\COM1"
 # Garena regional update API parameters
 GARENA_REGION = "VN"
 GAME_API_URL = "https://game.garena.com/api/"
+
+# Garena 2.0.1909.2618's libs\FSFileSytem.dll hardcodes libtorrent's
+# session_settings.max_metadata_size to 100 MiB (0x06400000), causing HTTP
+# metadata downloads >100 MiB (e.g. FC Online VN's >132 MiB patch pool) to fail
+# with EFBIG ("File too large"). Raise the signed int32 cap to 512 MiB.
+GARENA_METADATA_LIMIT_BYTES = 512 * 1024 * 1024
+_FSFILESYSTEM_PATCH_PREFIX = (
+    b"\xc7\x84\x24\x18\x01\x00\x00\x10\x27\x00\x00"
+    b"\xc7\x84\x24\x1c\x01\x00\x00"
+)
+_FSFILESYSTEM_PATCH_SUFFIX = b"\x83\xfe\x02\x75\x14"
 
 # Timeouts and thresholds
 INTERNET_TIMEOUT = 60       # Seconds to wait for network connectivity after boot
@@ -828,6 +842,184 @@ def _version_sort_key(exe_path: str) -> tuple:
     return (parts, ver_str)
 
 
+def _update_pe_checksum(buf: bytearray) -> None:
+    """Recompute PE OptionalHeader.CheckSum in-place when a valid PE has a non-zero checksum."""
+    if len(buf) < 0x40 or buf[:2] != b"MZ":
+        return
+    pe_off = struct.unpack_from("<I", buf, 0x3C)[0]
+    checksum_off = pe_off + 24 + 64
+    if pe_off < 0x40 or checksum_off + 4 > len(buf):
+        return
+    if buf[pe_off : pe_off + 4] != b"PE\x00\x00":
+        return
+    if struct.unpack_from("<I", buf, checksum_off)[0] == 0:
+        return
+
+    acc = 0
+    end_even = len(buf) & ~1
+    for off in range(0, end_even, 2):
+        if off == checksum_off or off == checksum_off + 2:
+            continue
+        acc += buf[off] | (buf[off + 1] << 8)
+        acc = (acc & 0xFFFF) + (acc >> 16)
+    if len(buf) & 1:
+        acc += buf[-1]
+        acc = (acc & 0xFFFF) + (acc >> 16)
+    acc = (acc & 0xFFFF) + (acc >> 16)
+    struct.pack_into("<I", buf, checksum_off, (acc + len(buf)) & 0xFFFFFFFF)
+
+
+def ensure_fsfilesystem_metadata_limit(
+    ver_dir: str,
+    *,
+    min_limit_bytes: int = GARENA_METADATA_LIMIT_BYTES,
+) -> str:
+    """Raise Garena's hardcoded 100 MiB libtorrent max_metadata_size in FSFileSytem.dll."""
+    if min_limit_bytes <= 0 or min_limit_bytes >= 0x7FFFFFFF:
+        raise ValueError(f"Invalid min_limit_bytes: {min_limit_bytes}")
+    libs_dir = os.path.join(ver_dir, "libs")
+    if not os.path.isdir(libs_dir):
+        return "not_found"
+    dll_path = None
+    for name in ("FSFileSytem.dll", "FSFileSystem.dll"):
+        cand = os.path.join(libs_dir, name)
+        if os.path.isfile(cand):
+            dll_path = cand
+            break
+    if dll_path is None:
+        return "not_found"
+    if os.path.islink(dll_path):
+        return "skipped_symlink"
+    try:
+        with open(dll_path, "rb") as fp:
+            raw = fp.read()
+    except OSError as exc:
+        print(f"[!] Could not read {os.path.basename(dll_path)}: {exc}")
+        return "write_failed"
+
+    prefix = _FSFILESYSTEM_PATCH_PREFIX
+    suffix = _FSFILESYSTEM_PATCH_SUFFIX
+    plen, slen = len(prefix), len(suffix)
+    matches = []
+    pos = 0
+    while True:
+        idx = raw.find(prefix, pos)
+        if idx == -1:
+            break
+        imm_off = idx + plen
+        suf_off = imm_off + 4
+        if suf_off + slen <= len(raw) and raw[suf_off : suf_off + slen] == suffix:
+            matches.append(imm_off)
+        pos = idx + 1
+    if len(matches) != 1:
+        return "pattern_not_found"
+
+    imm_off = matches[0]
+    current = struct.unpack_from("<I", raw, imm_off)[0]
+    if current >= min_limit_bytes:
+        return "already_ok"
+
+    # Stop gxxsvc.exe on Windows if running so FSFileSytem.dll is not locked during replacement
+    if sys.platform == "win32":
+        try:
+            subprocess.run(["taskkill", "/F", "/IM", "gxxsvc.exe"], capture_output=True, shell=False)
+            time.sleep(1)
+        except OSError:
+            pass
+
+    backup_path = dll_path + ".orig"
+    if not os.path.exists(backup_path) and not os.path.islink(backup_path):
+        try:
+            with open(backup_path, "wb") as bfp:
+                bfp.write(raw)
+        except OSError as exc:
+            print(f"[!] Could not write backup '{backup_path}': {exc}")
+            return "write_failed"
+
+    buf = bytearray(raw)
+    struct.pack_into("<I", buf, imm_off, min_limit_bytes)
+    _update_pe_checksum(buf)
+    tmp_path = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix=".fsfile_", suffix=".tmp", dir=libs_dir)
+        with os.fdopen(fd, "wb") as tfp:
+            tfp.write(buf)
+        os.replace(tmp_path, dll_path)
+        tmp_path = None
+    except OSError as exc:
+        print(f"[!] Could not patch '{dll_path}': {exc}")
+        return "write_failed"
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+    print(
+        f"[*] Patched {os.path.basename(dll_path)} max_metadata_size: "
+        f"{current // (1024 * 1024)} MiB -> {min_limit_bytes // (1024 * 1024)} MiB "
+        f"(backup: {os.path.basename(backup_path)})."
+    )
+    return "patched"
+
+
+def _snapshot_garena_log_offsets() -> dict[str, int]:
+    log_dir = os.path.join(GARENA_PDATA_SRC, "gxx", "log")
+    offsets: dict[str, int] = {}
+    for name in ("gxxupdate.exe.log", "gxxsvc.exe.log", "torrent_common.log"):
+        path = os.path.join(log_dir, name)
+        try:
+            offsets[name] = os.path.getsize(path) if os.path.isfile(path) else 0
+        except OSError:
+            offsets[name] = 0
+    return offsets
+
+
+def _read_new_log_text(path: str, start_offset: int, *, max_bytes: int = 262144) -> str:
+    if not os.path.isfile(path) or os.path.islink(path):
+        return ""
+    try:
+        size = os.path.getsize(path)
+        offset = start_offset if 0 <= start_offset <= size else 0
+        if size - offset > max_bytes:
+            offset = size - max_bytes
+        if size <= offset:
+            return ""
+        with open(path, "rb") as fp:
+            fp.seek(offset)
+            data = fp.read(max_bytes)
+        return data.decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _detect_garena_log_error(log_offsets: dict[str, int]) -> str | None:
+    log_dir = os.path.join(GARENA_PDATA_SRC, "gxx", "log")
+    upd_text = _read_new_log_text(
+        os.path.join(log_dir, "gxxupdate.exe.log"), log_offsets.get("gxxupdate.exe.log", 0)
+    )
+    if not upd_text:
+        return None
+    matches = re.findall(r"GxxAppUpdate\s+install_failed\|([^\r\n]+)", upd_text)
+    if not matches:
+        return None
+    parts = [f"install_failed ({matches[-1].strip()})"]
+    svc_text = _read_new_log_text(
+        os.path.join(log_dir, "gxxsvc.exe.log"), log_offsets.get("gxxsvc.exe.log", 0)
+    )
+    if svc_text:
+        job_matches = re.findall(r"GasPipeClient\s+job_error\|([^\r\n]+)", svc_text)
+        if job_matches:
+            parts.append(f"job_error ({job_matches[-1].strip()})")
+    tor_text = _read_new_log_text(
+        os.path.join(log_dir, "torrent_common.log"), log_offsets.get("torrent_common.log", 0)
+    )
+    if tor_text and "File too large" in tor_text:
+        parts.append("HTTP metadata 'File too large' (>max_metadata_size)")
+    return "; ".join(parts)
+
+
 def launch_gxxupdate() -> subprocess.Popen:
     """Locate the latest gxxupdate.exe build, configure DLL paths, and launch it."""
     # Terminate any lingering instance (gxxupdate enforces single-instance execution)
@@ -846,6 +1038,7 @@ def launch_gxxupdate() -> subprocess.Popen:
 
     exe_path = exes[-1]
     ver_dir = os.path.dirname(exe_path)
+    ensure_fsfilesystem_metadata_limit(ver_dir)
 
     # Collect all subdirectories containing DLLs (libs\, libs\platforms\, etc.)
     dll_dirs = sorted({
@@ -966,6 +1159,7 @@ def main() -> int:
             report_to_nas("STATUS=ERROR_NO_INTERNET")
             sys.exit(1)
 
+        log_offsets = _snapshot_garena_log_offsets()
         proc = launch_gxxupdate()
         time.sleep(3)
         # The updater starts behind the Python console; activate it so template checks see its UI
@@ -1018,9 +1212,14 @@ def main() -> int:
             next_reclick = time.monotonic() + CLICK_RETRY_INTERVAL
             updated_ok = False
             updater_exited = False
+            updater_error_detail = None
             while time.monotonic() < deadline:
                 if find_center("msg_congrats.png"):
                     updated_ok = True
+                    break
+                log_err = _detect_garena_log_error(log_offsets)
+                if log_err:
+                    updater_error_detail = log_err
                     break
                 if proc is not None and isinstance(proc.poll(), int):
                     # Re-check congrats once in case the window closed just after finishing
@@ -1050,7 +1249,9 @@ def main() -> int:
                 report_to_nas("STATUS=UPDATED")
             else:
                 exit_code = 1
-                if updater_exited:
+                if updater_error_detail:
+                    print(f"[-] Error: Garena Update reported a failure ({updater_error_detail}).")
+                elif updater_exited:
                     print(
                         f"[-] Error: gxxupdate.exe exited prematurely (code={proc.returncode}) "
                         "before completion screen appeared."
@@ -1062,7 +1263,9 @@ def main() -> int:
                 # Capture screenshot BEFORE terminating gxxupdate.exe so the UI state is visible
                 save_debug_screenshot("last_error.png")
                 terminate_updater(proc)
-                if not clicked:
+                if updater_error_detail:
+                    report_to_nas("STATUS=ERROR_UPDATER_FAILED")
+                elif not clicked:
                     report_to_nas("STATUS=ERROR_CLICK_FAILED")
                 elif updater_exited:
                     report_to_nas("STATUS=ERROR_UPDATER_EXITED")

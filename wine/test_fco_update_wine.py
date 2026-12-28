@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -801,6 +802,195 @@ class TestFcoWineHelpers(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(events, ["quiesce", "mount", "unmount:skip=None", "unquiesce"])
         mock_bump.assert_called_once()
+
+    def test_ensure_fsfilesystem_metadata_limit_patches_idempotently_with_backup(self) -> None:
+        ver_dir = self.root / "2.0.1909.2618"
+        libs_dir = ver_dir / "libs"
+        libs_dir.mkdir(parents=True)
+        dll_path = libs_dir / "FSFileSytem.dll"
+
+        # Construct minimal valid PE32 header (CheckSum at 0x80 + 24 + 64 = 0xD8) + opcode anchor
+        pe = bytearray(0x200)
+        pe[0:2] = b"MZ"
+        struct.pack_into("<I", pe, 0x3C, 0x80)
+        pe[0x80:0x84] = b"PE\x00\x00"
+        struct.pack_into("<I", pe, 0x80 + 24 + 64, 0x12345678)
+        payload = (
+            bytes(pe)
+            + b"\x90" * 32
+            + fcow._FSFILESYSTEM_PATCH_PREFIX
+            + struct.pack("<I", 100 * 1024 * 1024)
+            + fcow._FSFILESYSTEM_PATCH_SUFFIX
+            + b"\x90" * 32
+        )
+        dll_path.write_bytes(payload)
+
+        # First call patches 100 MiB -> 512 MiB, writes .orig backup, updates PE checksum
+        res1 = fcow.ensure_fsfilesystem_metadata_limit(ver_dir)
+        self.assertEqual(res1, "patched")
+        backup = libs_dir / "FSFileSytem.dll.orig"
+        self.assertTrue(backup.is_file())
+        self.assertEqual(backup.read_bytes(), payload)
+
+        patched_bytes = dll_path.read_bytes()
+        imm_off = len(pe) + 32 + len(fcow._FSFILESYSTEM_PATCH_PREFIX)
+        self.assertEqual(struct.unpack_from("<I", patched_bytes, imm_off)[0], fcow.GARENA_METADATA_LIMIT_BYTES)
+        new_csum = struct.unpack_from("<I", patched_bytes, 0x80 + 24 + 64)[0]
+        self.assertNotEqual(new_csum, 0x12345678)
+        # Re-running checksum on patched image produces the same checksum
+        verify_buf = bytearray(patched_bytes)
+        fcow._update_pe_checksum(verify_buf)
+        self.assertEqual(struct.unpack_from("<I", verify_buf, 0x80 + 24 + 64)[0], new_csum)
+
+        # Second call is idempotent and leaves original backup intact
+        res2 = fcow.ensure_fsfilesystem_metadata_limit(ver_dir)
+        self.assertEqual(res2, "already_ok")
+        self.assertEqual(backup.read_bytes(), payload)
+
+        # Duplicate / missing pattern must leave DLL untouched
+        dup_dir = self.root / "dup"
+        (dup_dir / "libs").mkdir(parents=True)
+        dup_dll = dup_dir / "libs" / "FSFileSytem.dll"
+        dup_bytes = payload + payload
+        dup_dll.write_bytes(dup_bytes)
+        self.assertEqual(fcow.ensure_fsfilesystem_metadata_limit(dup_dir), "pattern_not_found")
+        self.assertEqual(dup_dll.read_bytes(), dup_bytes)
+
+        # Symlinked DLL is refused
+        sym_dir = self.root / "sym"
+        (sym_dir / "libs").mkdir(parents=True)
+        (sym_dir / "libs" / "FSFileSytem.dll").symlink_to(dll_path)
+        self.assertEqual(fcow.ensure_fsfilesystem_metadata_limit(sym_dir), "skipped_symlink")
+
+        # Invalid limits are rejected
+        with self.assertRaises(ValueError):
+            fcow.ensure_fsfilesystem_metadata_limit(ver_dir, min_limit_bytes=0x80000000)
+
+    def test_detect_ui_state_error_and_garena_log_error_detection(self) -> None:
+        img = Image.new("RGB", (1280, 720), color=(30, 30, 30))
+        rect = (340, 210, 940, 510)
+
+        close_words = [
+            {"text": "32837", "left": 180, "top": 110, "width": 40, "height": 16},
+            {"text": "error", "left": 350, "top": 110, "width": 36, "height": 16},
+            {"text": "close", "left": 280, "top": 270, "width": 40, "height": 18},
+        ]
+        with patch.object(
+            fcow,
+            "_ocr_image_tsv",
+            return_value=("garena update games status 32837 error close", close_words),
+        ):
+            st, btn = fcow.detect_ui_state(img, win_rect=rect)
+        self.assertEqual(st, "ERROR")
+        self.assertEqual(btn, (340 + 300, 210 + 279))
+
+        # Active progress screen with '%' must not false-trigger ERROR
+        with patch.object(
+            fcow,
+            "_ocr_image_tsv",
+            return_value=("garena update 32837 optimize resource 10%", []),
+        ):
+            st_prog, _ = fcow.detect_ui_state(img, win_rect=rect)
+        self.assertIsNone(st_prog)
+
+        # Log monitor ignores historical errors before snapshot and detects newly appended install_failed
+        pfx = self.root / "pfx_logs"
+        log_dir = pfx / fcow.GARENA_LOG_REL
+        log_dir.mkdir(parents=True)
+        upd_log = log_dir / "gxxupdate.exe.log"
+        svc_log = log_dir / "gxxsvc.exe.log"
+        tor_log = log_dir / "torrent_common.log"
+        upd_log.write_text("2026-12-29 4:40:00 ERROR GxxAppUpdate install_failed|app=32837, err=5\n", encoding="utf-8")
+        svc_log.write_text("2026-12-29 4:40:00 INFO GasPipeClient job_error|app=32837, job=4, err=5, act=3\n", encoding="utf-8")
+        tor_log.write_text("2026-12-29 4:40:00 http_connection: finished http://cdn/metadata=1 File too large\n", encoding="utf-8")
+
+        offsets = fcow._snapshot_garena_log_offsets(pfx)
+        self.assertIsNone(fcow._detect_garena_log_error(pfx, offsets))
+
+        with upd_log.open("a", encoding="utf-8") as fp:
+            fp.write("2026-12-29 4:57:03 ERROR GxxAppUpdate install_failed|app=32837, err=5\n")
+        with svc_log.open("a", encoding="utf-8") as fp:
+            fp.write("2026-12-29 4:57:02 INFO GasPipeClient job_error|app=32837, job=4, err=5, act=3\n")
+        with tor_log.open("a", encoding="utf-8") as fp:
+            fp.write("2026-12-29 4:56:40 http_connection: finished http://cdn/metadata=1 File too large\n")
+
+        err_msg = fcow._detect_garena_log_error(pfx, offsets)
+        self.assertIsNotNone(err_msg)
+        self.assertIn("app=32837, err=5", err_msg)
+        self.assertIn("job=4", err_msg)
+        self.assertIn("File too large", err_msg)
+
+    def test_run_update_workflow_fails_fast_and_clicks_close_on_error_ui(self) -> None:
+        pfx = self.root / "pfx_err"
+        mnt = self.root / "mnt_err"
+        mnt.mkdir()
+        (pfx / fcow.GARENA_PDATA_REL).mkdir(parents=True)
+        (pfx / fcow.GARENA_PDATA_REL / "meta.dat").write_text("v1", encoding="utf-8")
+        status_log = self.root / "status_err.log"
+        diag_dir = self.root / "diag_err"
+
+        img = Image.new("RGB", (1280, 720), color=(40, 40, 40))
+        rt = fcow.WineRuntime(kind="umu", executable="/usr/bin/umu-run", proton_path="UMU-Proton")
+
+        class FakeVDisp:
+            def __init__(self, **kwargs) -> None:
+                self.display = ":99"
+
+            def __enter__(self):
+                return self
+
+            def publish_live_frame(self, _img) -> None:
+                pass
+
+            def __exit__(self, *_a) -> None:
+                pass
+
+        fake_proc = MagicMock()
+        fake_proc.poll.return_value = None
+
+        # UPDATING -> clicked -> Optimize resource (None) -> Error (2 consecutive polls) -> Close & fail fast
+        with (
+            patch.object(fcow, "has_ui_detector", return_value=(True, "tesseract OCR")),
+            patch.object(fcow, "resolve_wine_runtime", return_value=rt),
+            patch.object(fcow, "wait_for_internet", return_value=True),
+            patch.object(fcow, "VirtualDisplaySession", FakeVDisp),
+            patch.object(fcow, "launch_gxxupdate", return_value=fake_proc),
+            patch.object(fcow, "_find_updater_window", return_value=("10", (340, 210, 940, 510))),
+            patch.object(fcow, "capture_display_image", return_value=img),
+            patch.object(
+                fcow,
+                "detect_ui_state",
+                side_effect=[
+                    ("UPDATING", (640, 490)),
+                    (None, None),
+                    ("ERROR", None),
+                    ("ERROR", None),
+                ],
+            ),
+            patch.object(fcow, "click_update_button", return_value=True),
+            patch.object(fcow, "click_close_button", return_value=True) as mock_close,
+            patch.object(fcow, "stop_wineserver"),
+            patch.object(fcow.time, "sleep"),
+        ):
+            rc = fcow.main(
+                [
+                    "--mode",
+                    "update",
+                    "--game-mount",
+                    str(mnt),
+                    "--prefix",
+                    str(pfx),
+                    "--status-log",
+                    str(status_log),
+                    "--video-dir",
+                    str(diag_dir),
+                ]
+            )
+        self.assertEqual(rc, 1)
+        mock_close.assert_called_once()
+        self.assertTrue((diag_dir / "last_error.png").is_file())
+        log_txt = status_log.read_text(encoding="utf-8")
+        self.assertIn("STATUS=ERROR_UPDATER_FAILED", log_txt)
 
 
 if __name__ == "__main__":
