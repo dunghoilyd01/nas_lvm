@@ -343,7 +343,9 @@
             const sub = document.createElement("div");
             sub.className = "item-sub mono";
             sub.textContent = H.formatFingerprintShort(cert.fingerprint);
-            sub.title = cert.fingerprint || "";
+            if (cert.fingerprint) {
+                sub.dataset.tip = `Full Certificate Fingerprint\n\n${cert.fingerprint}`;
+            }
 
             main.appendChild(titleLine);
             main.appendChild(sub);
@@ -352,6 +354,7 @@
             revokeBtn.type = "button";
             revokeBtn.className = "btn btn-sm btn-danger";
             revokeBtn.textContent = "Revoke";
+            revokeBtn.dataset.tip = `Revoke Trusted Certificate\n\nRemoves "${cert.name || "this client"}" from Incus's trust store so this browser or CLI can no longer authenticate without re-trusting.`;
             revokeBtn.setAttribute("data-admin-only", "true");
             revokeBtn.disabled = !state.adminAllowed || state.busy;
             revokeBtn.addEventListener("click", () => handleRemoveCert(cert));
@@ -417,6 +420,7 @@
                 rmBtn.type = "button";
                 rmBtn.className = "btn btn-sm btn-danger";
                 rmBtn.textContent = "Remove";
+                rmBtn.dataset.tip = `Remove Image Remote\n\nRemoves "${rem.name}" (${rem.addr || ""}) from Incus's configured image registries. Existing containers and VMs are unaffected.`;
                 rmBtn.setAttribute("data-admin-only", "true");
                 rmBtn.disabled = !state.adminAllowed || state.busy;
                 rmBtn.addEventListener("click", () => handleRemoveRemote(rem.name));
@@ -430,7 +434,11 @@
     function renderReadiness(payload) {
         els["meta-version"].textContent = payload.server_version || "-";
         els["meta-fingerprint"].textContent = H.formatFingerprintShort(payload.certificate_fingerprint);
-        els["meta-fingerprint"].title = payload.certificate_fingerprint || "";
+        if (payload.certificate_fingerprint) {
+            els["meta-fingerprint"].dataset.tip = `Incus Server Certificate Fingerprint\n\n${payload.certificate_fingerprint}`;
+        } else {
+            delete els["meta-fingerprint"].dataset.tip;
+        }
         els["meta-pools"].textContent = (payload.storage_pools && payload.storage_pools.length > 0)
             ? payload.storage_pools.join(", ")
             : "None";
@@ -921,7 +929,26 @@
         function hideTip() {
             activeAnchor = null;
             tipEl.hidden = true;
-            tipEl.textContent = "";
+            tipEl.replaceChildren();
+        }
+
+        function setTipContent(text) {
+            const raw = String(text || "").trim();
+            const splitIdx = raw.indexOf("\n\n");
+            if (splitIdx > 0) {
+                const titleDiv = document.createElement("div");
+                titleDiv.className = "tip-title";
+                titleDiv.textContent = raw.slice(0, splitIdx).trim();
+                const bodyDiv = document.createElement("div");
+                bodyDiv.className = "tip-body";
+                bodyDiv.textContent = raw.slice(splitIdx + 2).trim();
+                tipEl.replaceChildren(titleDiv, bodyDiv);
+            } else {
+                const bodyDiv = document.createElement("div");
+                bodyDiv.className = "tip-body";
+                bodyDiv.textContent = raw;
+                tipEl.replaceChildren(bodyDiv);
+            }
         }
 
         function showTip(anchor) {
@@ -931,7 +958,7 @@
                 return;
             }
             activeAnchor = anchor;
-            tipEl.textContent = text;
+            setTipContent(text);
             tipEl.hidden = false;
 
             const rect = anchor.getBoundingClientRect();

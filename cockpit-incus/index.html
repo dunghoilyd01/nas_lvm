@@ -14,19 +14,19 @@
         <span
           id="status-badge"
           class="pill pill-neutral"
-          data-tip="Shows whether the Incus daemon and Web UI are running and reachable."
+          data-tip="Incus Daemon &amp; Web UI Status&#10;&#10;Shows whether the local Incus virtualization daemon and its HTTPS Web UI listener are active and reachable."
         >
           <span class="status-dot"></span>
           <span id="status-badge-text">Checking...</span>
         </span>
         <div class="count-pills" aria-label="Incus resource counts">
-          <span class="pill pill-meta" data-tip="Number of Incus virtual machines currently created on this host.">
+          <span class="pill pill-meta" data-tip="Virtual Machines&#10;&#10;Total number of Incus virtual machines currently created on this NAS host.">
             VMs: <strong id="count-vms">0</strong>
           </span>
-          <span class="pill pill-meta" data-tip="Number of Incus system and OCI/Docker containers currently created on this host.">
+          <span class="pill pill-meta" data-tip="Containers&#10;&#10;Total number of Linux system containers and OCI/Docker containers running or stopped on this host.">
             Containers: <strong id="count-containers">0</strong>
           </span>
-          <span class="pill pill-meta" data-tip="Number of configured OCI / Docker image registries (like Docker Hub or GHCR).">
+          <span class="pill pill-meta" data-tip="OCI / Docker Remotes&#10;&#10;Number of configured OCI container image registries (such as Docker Hub, GHCR, or Quay.io).">
             Remotes: <strong id="count-oci">0</strong>
           </span>
         </div>
@@ -39,7 +39,7 @@
           class="btn btn-secondary"
           aria-expanded="false"
           aria-controls="settings-drawer"
-          data-tip="Open the settings drawer to configure HTTPS access, browser mTLS certificates, Docker/OCI image remotes, and container nesting."
+          data-tip="Open Incus Settings Drawer&#10;&#10;Configure HTTPS listening address, manage browser mTLS certificates and trust tokens, add Docker/OCI registries, and toggle container nesting."
         >
           Settings
         </button>
@@ -47,7 +47,7 @@
           id="btn-reload"
           type="button"
           class="btn btn-ghost"
-          data-tip="Re-check Incus daemon status and reload the embedded Incus Web UI."
+          data-tip="Reload Status &amp; Embedded UI&#10;&#10;Re-checks the Incus daemon status and reloads the embedded Incus Web UI pane."
         >
           Reload
         </button>
@@ -55,7 +55,7 @@
           id="btn-fullscreen"
           type="button"
           class="btn btn-ghost"
-          data-tip="Expand the embedded Incus Web UI to fill your entire screen."
+          data-tip="Toggle Fullscreen&#10;&#10;Expands the embedded Incus Web UI to fill your entire display for easier console and VM management."
         >
           Fullscreen
         </button>
@@ -65,7 +65,7 @@
           href="#"
           target="_blank"
           rel="noopener noreferrer"
-          data-tip="Open the Incus Web UI directly in a standalone browser tab (also useful the first time to accept Incus's self-signed HTTPS certificate)."
+          data-tip="Open Incus UI in a New Browser Tab&#10;&#10;Launches the Incus Web UI directly in its own tab. Use this the first time to accept Incus's self-signed HTTPS certificate if the embedded pane is blocked."
         >
           New Tab &#8599;
         </a>

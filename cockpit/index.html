@@ -15,7 +15,7 @@
           <span
             id="hdr-lock-badge"
             class="pill pill-neutral has-tip"
-            data-tip="Shows whether an update, game install, clone refresh, or scan is currently running on the NAS."
+            data-tip="NAS Activity Lock&#10;&#10;Shows whether a game update, install, clone refresh, or change scan is currently running on the NAS.&#10;Only one job runs at a time so the master NTFS game drive is never modified by two things simultaneously."
           >
             <span class="status-dot"></span>
             <span id="hdr-lock-text">Idle</span>
@@ -24,14 +24,14 @@
             id="hdr-ai-badge"
             type="button"
             class="pill pill-neutral hdr-ai-pill-btn"
-            data-tip="Shows the current AI assistant mode (OFF, ADVISORY, or ON). Click to open AI settings and review or approve suggested folder decisions."
+            data-tip="AI Assistant Status&#10;&#10;Shows whether the local AI folder classifier is OFF, in ADVISORY (suggest-only) mode, or ON (auto-apply safe rules).&#10;Click this badge to jump straight to the AI tab and review or approve suggested folder decisions."
           >
             <span id="hdr-ai-text">AI: OFF</span>
           </button>
         </div>
         <div class="header-meta">
-          <span class="meta-item" data-tip="Server local timezone used for all scheduled updates and timestamps.">TZ: <strong id="hdr-timezone">-</strong></span>
-          <span class="meta-item" data-tip="The last time this page received fresh status data from the NAS.">Updated: <strong id="hdr-last-updated">-</strong></span>
+          <span class="meta-item" data-tip="Server Timezone&#10;&#10;The NAS host's local timezone. All daily schedule times (like Windows VM update hours) and log timestamps use this timezone.">TZ: <strong id="hdr-timezone">-</strong></span>
+          <span class="meta-item" data-tip="Last Status Sync&#10;&#10;The most recent time this dashboard received fresh clone, storage, schedule, and job status data from the NAS.">Updated: <strong id="hdr-last-updated">-</strong></span>
         </div>
       </div>
 
@@ -40,7 +40,7 @@
           id="btn-hdr-force-update"
           type="button"
           class="btn btn-primary"
-          data-tip="Start a full game update right now across HoYoPlay, Steam, and the Windows VM. Safe to run anytime—it updates the master drive and optionally refreshes idle PC clones afterward."
+          data-tip="Run Full Game Update Now&#10;&#10;Checks and downloads updates across HoYoPlay, Steam, and the Windows VM onto the master game drive right away.&#10;Safe to click anytime: connected PCs keep playing uninterrupted on their own clones, and idle PC clones refresh automatically afterward."
         >
           Update Now
         </button>
@@ -48,7 +48,7 @@
           id="btn-hdr-force-refresh"
           type="button"
           class="btn btn-secondary"
-          data-tip="Reset all idle PC clones back to the latest master game drive right now. PCs that are currently connected and playing will not be touched."
+          data-tip="Refresh All Idle PC Clones&#10;&#10;Immediately resets every disconnected PC's thin clone back to a clean snapshot of the latest master game drive.&#10;PCs that are currently powered on and connected over iSCSI will NOT be touched."
         >
           Refresh Clones
         </button>
@@ -56,7 +56,7 @@
           id="btn-hdr-reload"
           type="button"
           class="btn btn-ghost"
-          data-tip="Fetch the latest status from the NAS right away, including clones, storage, jobs, and schedules."
+          data-tip="Reload Dashboard Data&#10;&#10;Fetches fresh live status from the NAS right now, including active iSCSI sessions, thin-pool usage, running jobs, and systemd timers."
         >
           Reload
         </button>
@@ -157,7 +157,7 @@
         aria-selected="true"
         aria-controls="panel-clones"
         data-tab="clones"
-        data-tip="View the master game drive, thin pool space, disconnect watcher, and all iSCSI PC clones."
+        data-tip="PC Clones &amp; Master Overview&#10;&#10;Check the master game drive status, thin-pool storage space, disconnect watcher, and all iSCSI gaming PC clones."
       >
         Clones
       </button>
@@ -169,7 +169,7 @@
         aria-selected="false"
         aria-controls="panel-clone-changes"
         data-tab="clone-changes"
-        data-tip="Inspect files a PC changed in its clone, merge safe game data back to the master drive, and manage auto-merge rules and Windows local redirects."
+        data-tip="Clone Changes &amp; Cherry-Pick Merge&#10;&#10;Inspect files added or updated by a gaming PC inside its clone, safely merge approved game data back to the master drive, and manage auto-merge rules and per-PC local SSD redirects."
       >
         Changes
       </button>
@@ -181,7 +181,7 @@
         aria-selected="false"
         aria-controls="panel-ai-advisor"
         data-tab="ai-advisor"
-        data-tip="Configure the local AI assistant that classifies unknown game folders (shared patches, shader caches, configs, or junk) and review or approve its decisions."
+        data-tip="Local AI Folder Assistant&#10;&#10;Configure the local LLM assistant that classifies unknown game folders into shared patches, GPU shader caches, user configs, or junk—and review, approve, or revert its decisions."
       >
         AI <span id="tab-ai-badge" class="pill pill-neutral tab-inline-badge" hidden>0</span>
       </button>
@@ -193,7 +193,7 @@
         aria-selected="false"
         aria-controls="panel-steam"
         data-tab="steam"
-        data-tip="Manage installed Steam games on the master drive, install games or free DLCs by AppID, browse Steam Store, and configure the Steam update schedule."
+        data-tip="Steam Library Manager&#10;&#10;View installed Steam games, modify branches/languages, browse free DLCs, install by AppID, search the Steam Store, and configure the automatic Steam update interval."
       >
         Steam
       </button>
@@ -205,7 +205,7 @@
         aria-selected="false"
         aria-controls="panel-hoyo"
         data-tab="hoyo"
-        data-tip="Manage HoYoPlay games (Genshin, HSR, ZZZ, etc.) and voice packs via Sophon, and set their automatic update interval."
+        data-tip="HoYoPlay Library Manager (Sophon)&#10;&#10;Install, update, remove, and manage voice-over packs for HoYoPlay titles (Genshin Impact, Honkai: Star Rail, Zenless Zone Zero, etc.) and configure their automatic check interval."
       >
         HoYoPlay
       </button>
@@ -217,7 +217,7 @@
         aria-selected="false"
         aria-controls="panel-vm"
         data-tab="vm"
-        data-tip="Control the Windows updater VM (tiny10), run Windows-only game updates like FC Online, set daily VM update times, and read COM1 serial logs."
+        data-tip="Windows Updater VM&#10;&#10;Power-control the Windows updater VM (tiny10), run Windows-only game updates such as FC Online, schedule daily update hours, and read live COM1 serial logs."
       >
         Windows VM
       </button>
@@ -229,7 +229,7 @@
         aria-selected="false"
         aria-controls="panel-updates"
         data-tab="updates"
-        data-tip="Trigger custom manual updates (choose specific phases and options), see a schedule overview, and read live or archived service logs."
+        data-tip="Manual Updates &amp; Service Logs&#10;&#10;Launch custom manual update runs with specific platforms or options, check all timers at a glance, and stream live or archived service logs."
       >
         Logs
       </button>
@@ -241,7 +241,7 @@
         aria-selected="false"
         aria-controls="panel-settings"
         data-tab="settings"
-        data-tip="Review all update schedules, configure auto-refresh behavior, fine-tune the clone disconnect watcher, and inspect system paths."
+        data-tip="Schedules &amp; Watcher Timing&#10;&#10;Review all automatic update timers, configure clone auto-refresh behavior, fine-tune the clone disconnect watcher, and inspect active system paths."
       >
         Schedule
       </button>
@@ -253,7 +253,7 @@
         aria-selected="false"
         aria-controls="panel-storage"
         data-tab="storage"
-        data-tip="Manage physical disks, partitions, MD/LVM RAID arrays, LVM volumes, SSD/NVMe cache, SMART/RAID health, live disk I/O, and .env paths."
+        data-tip="Storage, RAID &amp; Disk Management&#10;&#10;Monitor live disk I/O and SMART/RAID health, partition drives, build MD or LVM RAID arrays, tune SSD/NVMe dm-cache, and manage host mounts and .env paths."
       >
         Storage
       </button>
@@ -382,77 +382,76 @@
                   <dd id="watcher-card-retry">-</dd>
                 </div>
               </dl>
-              <div class="watcher-quick-adjust">
-                <div class="watcher-slider-header">
-                  <label for="watcher-card-delay-range" class="form-label" data-tip="Slide or tap a preset to adjust how long the NAS waits after a PC logs off before wiping and resetting its clone. Click Apply to save.">
-                    Delay
-                    <span class="info-tip" tabindex="0" role="note" data-tip="How long to wait after a PC disconnects from iSCSI before resetting its clone to match the master drive (5 seconds to 15 minutes, or enter any custom value below).">?</span>
-                  </label>
-                  <div class="pill-group">
+              <details class="sub-details">
+                <summary data-tip="Quick Disconnect Delay&#10;&#10;Expand to adjust how long the NAS waits after a gaming PC disconnects from iSCSI before resetting its clone back to the master drive.&#10;Short delays (5s–30s) reclaim storage quickly; longer delays (5m–15m) give PCs time to reboot without losing session files.">
+                  <span class="sub-details-label">Adjust delay</span>
+                  <span class="pill-group">
                     <span id="watcher-card-dirty-badge" class="pill pill-warn" hidden>Unsaved</span>
                     <span id="watcher-card-slider-value" class="pill pill-info">5s</span>
-                  </div>
-                </div>
-                <input
-                  id="watcher-card-delay-range"
-                  type="range"
-                  min="5"
-                  max="900"
-                  step="5"
-                  value="5"
-                  class="range-slider"
-                  aria-label="Disconnect delay slider from 5 seconds to 15 minutes"
-                >
-                <div class="range-scale" aria-hidden="true">
-                  <span>5s</span>
-                  <span>5m</span>
-                  <span>10m</span>
-                  <span>15m</span>
-                </div>
-                <div class="watcher-presets" role="group" aria-label="Quick disconnect delay presets">
-                  <button type="button" class="btn btn-preset" data-watcher-card-preset="5">5s</button>
-                  <button type="button" class="btn btn-preset" data-watcher-card-preset="30">30s</button>
-                  <button type="button" class="btn btn-preset" data-watcher-card-preset="60">1m</button>
-                  <button type="button" class="btn btn-preset" data-watcher-card-preset="300">5m</button>
-                  <button type="button" class="btn btn-preset" data-watcher-card-preset="600">10m</button>
-                  <button type="button" class="btn btn-preset" data-watcher-card-preset="900">15m</button>
-                </div>
-                <div class="watcher-card-custom-row">
+                  </span>
+                </summary>
+                <div class="sub-details-body">
                   <input
-                    id="watcher-card-delay-input"
-                    type="number"
-                    min="0"
-                    step="any"
-                    class="form-control form-control-sm"
+                    id="watcher-card-delay-range"
+                    type="range"
+                    min="5"
+                    max="900"
+                    step="5"
                     value="5"
-                    aria-label="Quick disconnect delay value"
+                    class="range-slider"
+                    aria-label="Disconnect delay slider from 5 seconds to 15 minutes"
                   >
-                  <select
-                    id="watcher-card-delay-unit"
-                    class="form-control form-control-sm"
-                    aria-label="Quick disconnect delay unit"
-                  >
-                    <option value="sec">sec</option>
-                    <option value="min">min</option>
-                  </select>
-                  <button
-                    id="btn-watcher-card-apply"
-                    type="button"
-                    class="btn btn-sm btn-primary"
-                    disabled
-                    data-tip="Save this new disconnect delay and reload the watcher service."
-                  >
-                    Apply
-                  </button>
+                  <div class="range-scale" aria-hidden="true">
+                    <span>5s</span>
+                    <span>5m</span>
+                    <span>10m</span>
+                    <span>15m</span>
+                  </div>
+                  <div class="watcher-presets" role="group" aria-label="Quick disconnect delay presets">
+                    <button type="button" class="btn btn-preset" data-watcher-card-preset="5">5s</button>
+                    <button type="button" class="btn btn-preset" data-watcher-card-preset="30">30s</button>
+                    <button type="button" class="btn btn-preset" data-watcher-card-preset="60">1m</button>
+                    <button type="button" class="btn btn-preset" data-watcher-card-preset="300">5m</button>
+                    <button type="button" class="btn btn-preset" data-watcher-card-preset="600">10m</button>
+                    <button type="button" class="btn btn-preset" data-watcher-card-preset="900">15m</button>
+                  </div>
+                  <div class="watcher-card-custom-row">
+                    <input
+                      id="watcher-card-delay-input"
+                      type="number"
+                      min="0"
+                      step="any"
+                      class="form-control form-control-sm"
+                      value="5"
+                      aria-label="Quick disconnect delay value"
+                    >
+                    <select
+                      id="watcher-card-delay-unit"
+                      class="form-control form-control-sm"
+                      aria-label="Quick disconnect delay unit"
+                    >
+                      <option value="sec">sec</option>
+                      <option value="min">min</option>
+                    </select>
+                    <button
+                      id="btn-watcher-card-apply"
+                      type="button"
+                      class="btn btn-sm btn-primary"
+                      disabled
+                      data-tip="Apply New Disconnect Delay&#10;&#10;Saves this delay to /etc/default/nas-clone-watcher and reloads the disconnect watcher service immediately."
+                    >
+                      Apply
+                    </button>
+                  </div>
+                  <p id="watcher-card-validation-msg" class="validation-msg watcher-card-validation"></p>
                 </div>
-                <p id="watcher-card-validation-msg" class="validation-msg watcher-card-validation"></p>
-              </div>
+              </details>
               <div class="btn-row">
                 <button
                   id="btn-watcher-card-primary"
                   type="button"
                   class="btn btn-sm btn-secondary"
-                  data-tip="Start, stop, or install the automatic disconnect watcher service."
+                  data-tip="Start, Stop, or Install Watcher&#10;&#10;Controls the automatic background service (nas-clone-watcher.service) that resets PC clones after gaming PCs disconnect."
                 >
                   Start
                 </button>
@@ -460,7 +459,7 @@
                   id="btn-watcher-card-restart"
                   type="button"
                   class="btn btn-sm btn-ghost"
-                  data-tip="Restart the disconnect watcher service to reload its configuration."
+                  data-tip="Restart Watcher Service&#10;&#10;Restarts nas-clone-watcher.service cleanly so it reloads its timing and watched-clone configuration."
                 >
                   Restart
                 </button>
@@ -468,7 +467,7 @@
                   id="btn-watcher-card-settings"
                   type="button"
                   class="btn btn-sm btn-ghost"
-                  data-tip="Open the Schedule tab to edit poll interval, lock retry, and watched clone list."
+                  data-tip="Open Full Timing Settings&#10;&#10;Jumps to the Schedule tab where you can configure poll interval, lock retry interval, and which clones are watched."
                 >
                   Timing
                 </button>
@@ -482,7 +481,7 @@
             <div>
               <h2>
                 PC Clones
-                <span class="info-tip" tabindex="0" role="note" data-tip="Each gaming PC gets its own instant, writable thin snapshot of the master drive over iSCSI.&#10;• Idle clones refresh safely without interrupting anyone.&#10;• Force Refresh on a connected clone disconnects that PC, recreates a fresh snapshot from master, and re-serves it.">?</span>
+                <span class="info-tip" tabindex="0" role="note" data-tip="PC Clones (iSCSI Thin Snapshots)&#10;&#10;Each gaming PC receives its own instant, writable thin snapshot of the master game drive over iSCSI.&#10;• Idle clones can be refreshed safely in seconds without affecting anyone.&#10;• Refreshing an active clone briefly disconnects that PC, recreates a clean snapshot from the latest master drive, and re-serves it.">?</span>
               </h2>
             </div>
             <div class="btn-row">
@@ -490,7 +489,7 @@
                 id="btn-clones-add"
                 type="button"
                 class="btn btn-secondary"
-                data-tip="Create a new thin snapshot clone for another gaming PC, expose it over iSCSI, and add it to the disconnect watcher."
+                data-tip="Add a New PC Clone&#10;&#10;Creates a new writable LVM thin snapshot for an additional gaming PC, sets up its iSCSI target, and registers it with the disconnect watcher."
               >
                 + Clone
               </button>
@@ -498,7 +497,7 @@
                 id="btn-clones-force-refresh"
                 type="button"
                 class="btn btn-primary"
-                data-tip="Immediately recreate all idle (disconnected) PC clones from the latest master drive. Connected PCs are skipped."
+                data-tip="Refresh All Idle Clones&#10;&#10;Recreates every disconnected PC clone from the latest master game drive right now.&#10;Gaming PCs that are currently connected and playing are automatically skipped."
               >
                 Refresh Idle
               </button>
@@ -506,7 +505,7 @@
                 id="btn-clones-dry-refresh"
                 type="button"
                 class="btn btn-secondary"
-                data-tip="Test which clones would be refreshed right now without actually modifying or recreating any volumes."
+                data-tip="Dry-Run Clone Refresh&#10;&#10;Previews which PC clones are eligible to refresh right now without disconnecting any PCs or modifying any storage volumes."
               >
                 Dry Run
               </button>
@@ -516,19 +515,17 @@
             <table class="data-table">
               <thead>
                 <tr>
-                  <th data-tip="The LVM thin snapshot volume name assigned to this PC.">Clone</th>
-                  <th data-tip="IDLE means no PC is connected (safe to refresh). ACTIVE means a PC is currently connected over iSCSI.">State</th>
-                  <th data-tip="The iSCSI target server software serving this clone (such as LIO or tgt).">Backend</th>
-                  <th data-tip="LVM volume attributes and whether the block device is currently open.">LV</th>
-                  <th data-tip="The iSCSI Target IQN address that the client PC connects to.">Target IQN</th>
-                  <th data-tip="Client PCs currently logged into this iSCSI target.">Sessions</th>
-                  <th data-tip="Mount this clone directly on the Linux NAS host to inspect or repair its files. Automatically pauses its iSCSI export while mounted.">Host Mount</th>
+                  <th data-tip="Clone Volume&#10;&#10;The LVM thin snapshot volume name assigned to this PC, along with its iSCSI backend and LVM state flags underneath.">Clone</th>
+                  <th data-tip="Connection State&#10;&#10;IDLE means no PC is logged in (safe to refresh anytime). ACTIVE means a PC is currently connected over iSCSI. MISSING means the LV needs to be created.">State</th>
+                  <th data-tip="iSCSI Target IQN&#10;&#10;The unique iSCSI target address that this gaming PC's Windows iSCSI Initiator connects to.">Target IQN</th>
+                  <th data-tip="Active PC Sessions&#10;&#10;Lists any client PCs currently logged into this clone's iSCSI target.">Sessions</th>
+                  <th data-tip="Host Maintenance Mount&#10;&#10;Temporarily mounts this PC's clone directly on the Linux NAS so you can browse or fix its files. Automatically pauses its iSCSI share while mounted and restores it when turned off.">Host Mount</th>
                   <th class="col-actions">Actions</th>
                 </tr>
               </thead>
               <tbody id="clones-tbody">
                 <tr>
-                  <td colspan="8" class="empty-cell">Loading...</td>
+                  <td colspan="6" class="empty-cell">Loading...</td>
                 </tr>
               </tbody>
             </table>
@@ -549,7 +546,7 @@
             <div>
               <h2>
                 Clone Changes
-                <span class="info-tip" tabindex="0" role="note" data-tip="Review files a gaming PC added or updated inside its thin clone (like in-game hotfixes or extra voice packs), and merge safe game data back into the master drive.&#10;• Scanning is read-only and temporarily detaches the iSCSI LUNs while comparing.&#10;• Merging never deletes files and never copies whole folders blindly—every selected file is re-validated and atomically moved into place.&#10;• Executables (.exe/.dll/.bat), scripts, and symlinks are always blocked for security.">?</span>
+                <span class="info-tip" tabindex="0" role="note" data-tip="Inspect & Merge PC Clone Changes&#10;&#10;Review files that a gaming PC added or updated inside its clone (such as in-game hotfixes, patches, or extra voice packs) and safely copy selected game data back into the master drive.&#10;• Scanning is read-only and never modifies your master drive.&#10;• Merging never deletes existing files and strictly blocks executables (.exe/.dll/.bat), scripts, and symlinks for security.">?</span>
               </h2>
             </div>
             <div class="btn-row">
@@ -557,183 +554,190 @@
                 id="btn-clone-changes-reload"
                 type="button"
                 class="btn btn-secondary"
-                data-tip="Refresh the list of held clones, saved scan reports, whitelist rules, and Windows redirects."
+                data-tip="Reload Clone Changes&#10;&#10;Refreshes held clones, saved scan reports, auto-merge whitelist entries, and Windows local redirect rules."
               >
                 Reload
               </button>
             </div>
           </div>
-          <div class="card-body">
-            <div
-              id="clone-changes-notice"
-              class="log-status-bar muted"
-              data-tip="Turn on 'Hold for review' or 'Auto-merge' on a clone below before the PC disconnects so its changes are inspected instead of immediately wiped."
-            >
-              Enable <strong>Hold for review</strong> or <strong>Auto-merge</strong> on a clone before the PC disconnects.
-            </div>
-
-            <div class="clone-whitelist-panel">
-              <div class="clone-whitelist-header">
-                <h3>
-                  Auto-Merge Whitelist
-                  <span class="info-tip" tabindex="0" role="note" data-tip="Folders allowed to auto-merge back into the master drive when a PC disconnects (if Auto-merge is turned on for that clone).&#10;Smart conflict protection: if 2 PCs update the same game simultaneously, only the first clean PC merges, while separate voice packs (like Lang_ja and Lang_ko) are both kept.&#10;Logs, configs, shader caches, incomplete downloads, and executables are always skipped automatically.">?</span>
-                </h3>
-                <div class="pill-group">
-                  <span id="clone-master-gen-pill" class="pill pill-neutral" data-tip="Master generation counter. Increments each time the master drive is updated so stale clones cannot overwrite newer game data.">gen 0</span>
-                  <span id="clone-whitelist-source" class="pill pill-neutral" data-tip="Shows whether you are using the built-in default whitelist or a custom saved file.">defaults</span>
-                </div>
-              </div>
-              <div id="clone-master-scopes-list" class="clone-master-scopes"></div>
-              <div id="clone-whitelist-list" class="clone-whitelist-list"></div>
-              <div class="inline-input-row clone-whitelist-add">
-                <input
-                  id="clone-whitelist-input"
-                  type="text"
-                  class="form-control form-control-sm"
-                  placeholder="SteamLibrary/steamapps/common/... or hoyo"
-                  aria-label="Add an auto-merge whitelist entry"
-                  data-tip="Enter a relative folder path on the master drive (for example 'hoyo' or 'SteamLibrary/steamapps/common/MyGame') to allow safe game-data auto-merges inside it."
-                >
-                <button
-                  id="btn-clone-whitelist-add"
-                  type="button"
-                  class="btn btn-sm btn-secondary"
-                  data-tip="Add the typed folder path to the list above. Click Save afterward to keep your changes."
-                >
-                  Add
-                </button>
-                <button
-                  id="btn-clone-whitelist-save"
-                  type="button"
-                  class="btn btn-sm btn-primary"
-                  data-tip="Save the current whitelist entries to disk so the disconnect watcher uses them."
-                >
-                  Save
-                </button>
-                <button
-                  id="btn-clone-whitelist-reset"
-                  type="button"
-                  class="btn btn-sm btn-ghost"
-                  data-tip="Restore the built-in default whitelist folders."
-                >
-                  Defaults
-                </button>
-              </div>
-              <p id="clone-whitelist-msg" class="helper-text"></p>
-            </div>
-
-            <div class="clone-whitelist-panel win-redirects-panel">
-              <div class="clone-whitelist-header">
-                <h3>
-                  Local Redirects
-                  <span class="info-tip" tabindex="0" role="note" data-tip="Redirects per-PC config files and GPU-specific shader caches off the shared master drive onto each PC's own local SSD (C:\GameData\... on Windows, local SSD on Linux) using Windows NTFS junctions (mklink /J).&#10;When the Linux NAS mounts the master drive read-write for updates, it safely stashes Windows junctions in .nas_winlinks/, swaps in temporary Linux symlinks, and restores them bit-for-bit on unmount.">?</span>
-                </h3>
-                <div class="pill-group">
-                  <span id="win-redirects-swapped-warn" class="pill pill-warn" hidden data-tip="A previous Linux mount was interrupted while junctions were stashed. They will be restored automatically on the next mount/recovery.">recovery pending</span>
-                  <span id="win-redirects-source" class="pill pill-neutral" data-tip="Shows whether redirects come from built-in defaults or your custom saved configuration.">defaults</span>
-                </div>
-              </div>
-              <div id="win-redirects-list" class="clone-whitelist-list"></div>
-              <div class="win-redirect-form">
-                <input
-                  id="win-redirect-id"
-                  type="text"
-                  class="form-control form-control-sm"
-                  placeholder="ID (e.g. wuwa_pso)"
-                  aria-label="Redirect ID"
-                  data-tip="Short unique identifier for this redirect rule (letters, numbers, underscores)."
-                >
-                <select
-                  id="win-redirect-kind"
-                  class="form-control form-control-sm"
-                  aria-label="Redirect type"
-                  data-tip="Choose whether this folder stores per-PC user settings (config) or GPU-specific compiled shaders (shader_cache)."
-                >
-                  <option value="config">config</option>
-                  <option value="shader_cache">shader_cache</option>
-                </select>
-                <input
-                  id="win-redirect-master-path"
-                  type="text"
-                  class="form-control form-control-sm"
-                  placeholder="Master path (e.g. SteamLibrary/steamapps/shadercache)"
-                  aria-label="Master relative path"
-                  data-tip="Folder path inside the master game drive that should point to each PC's local SSD instead of being shared."
-                >
-                <input
-                  id="win-redirect-win-target"
-                  type="text"
-                  class="form-control form-control-sm"
-                  placeholder="Local target (e.g. C:\GameData\Steam\shadercache)"
-                  aria-label="Windows target path"
-                  data-tip="Local folder path on each Windows gaming PC (usually under C:\GameData\...) where that PC stores its own copy."
-                >
-                <label class="check-label" data-tip="If checked, the client setup script copies starter default files into each PC's local folder the first time it is created.">
-                  <input id="win-redirect-seed-defaults" type="checkbox">
-                  <span>Seed</span>
-                </label>
-                <button
-                  id="btn-win-redirect-add"
-                  type="button"
-                  class="btn btn-sm btn-secondary"
-                  data-tip="Add this redirect rule to the list above. Click Save afterward to store it."
-                >
-                  Add
-                </button>
-              </div>
-              <div class="inline-input-row win-redirect-actions">
-                <button
-                  id="btn-win-redirects-save"
-                  type="button"
-                  class="btn btn-sm btn-primary"
-                  data-tip="Save all local redirect rules to win_redirects.json."
-                >
-                  Save
-                </button>
-                <button
-                  id="btn-win-redirects-reset"
-                  type="button"
-                  class="btn btn-sm btn-ghost"
-                  data-tip="Reset redirect rules back to the built-in defaults."
-                >
-                  Defaults
-                </button>
-                <span class="muted" data-tip="The Windows drive letter assigned to the iSCSI game drive on your PCs (used when generating PowerShell helper scripts).">Drive:</span>
-                <input
-                  id="win-redirect-drive"
-                  type="text"
-                  class="form-control form-control-sm win-drive-input"
-                  value="E:"
-                  maxlength="2"
-                  aria-label="Windows game drive letter"
-                >
-                <button
-                  id="btn-win-script-master"
-                  type="button"
-                  class="btn btn-sm btn-secondary"
-                  data-tip="Generate a PowerShell script to run once on the master drive (creates the NTFS mklink /J junctions)."
-                >
-                  Master Script
-                </button>
-                <button
-                  id="btn-win-script-client"
-                  type="button"
-                  class="btn btn-sm btn-secondary"
-                  data-tip="Generate a PowerShell script for each Windows gaming PC (creates the C:\GameData folders on its local SSD)."
-                >
-                  Client Script
-                </button>
-              </div>
-              <p id="win-redirects-msg" class="helper-text"></p>
-              <pre id="win-redirect-script-preview" class="code-preview" hidden></pre>
-            </div>
+          <div
+            id="clone-changes-notice"
+            class="log-status-bar muted"
+            data-tip="How Clone Review Works&#10;&#10;Turn on 'Hold for review' on a clone below before the PC disconnects to pause automatic cleanup until you inspect its changes. Or turn on 'Auto-merge' to automatically keep safe whitelisted game updates."
+          >
+            Enable <strong>Hold for review</strong> or <strong>Auto-merge</strong> on a clone before the PC disconnects.
           </div>
         </article>
+
         <div id="clone-changes-sections" class="clone-changes-sections">
           <article class="card card-full">
             <div class="card-body muted">Loading...</div>
           </article>
         </div>
+
+        <details class="card card-full card-collapsible">
+          <summary class="card-collapsible-summary" data-tip="Auto-Merge Whitelist&#10;&#10;Expand to view or edit which game folders are allowed to auto-merge back into the master drive when a PC disconnects with Auto-merge enabled.&#10;Smart conflict protection prevents stale clones from overwriting newer data while allowing independent voice packs to merge together. Logs, configs, shader caches, and executables are always skipped.">
+            <span class="card-collapsible-title">
+              <h2>
+                Auto-Merge Whitelist
+                <span class="info-tip" tabindex="0" role="note" data-tip="Auto-Merge Whitelist Rules&#10;&#10;Lists folders inside the master drive where safe non-executable game data (like in-game patches and voice packs) may auto-merge when a PC disconnects.&#10;Executables, scripts, logs, configs, and shader caches are always excluded automatically.">?</span>
+              </h2>
+            </span>
+            <span class="card-collapsible-meta">
+              <span id="clone-master-gen-pill" class="pill pill-neutral" data-tip="Master Generation Counter&#10;&#10;Increments each time the master drive is updated so older clones cannot accidentally overwrite newer game files.">gen 0</span>
+              <span id="clone-whitelist-source" class="pill pill-neutral" data-tip="Whitelist Source&#10;&#10;Shows whether the NAS is using the built-in default folder whitelist or your custom saved whitelist file.">defaults</span>
+            </span>
+          </summary>
+          <div class="card-body">
+            <div id="clone-master-scopes-list" class="clone-master-scopes"></div>
+            <div id="clone-whitelist-list" class="clone-whitelist-list"></div>
+            <div class="inline-input-row clone-whitelist-add">
+              <input
+                id="clone-whitelist-input"
+                type="text"
+                class="form-control form-control-sm"
+                placeholder="SteamLibrary/steamapps/common/... or hoyo"
+                aria-label="Add an auto-merge whitelist entry"
+                data-tip="Whitelist Folder Path&#10;&#10;Type a relative folder path inside the master drive (for example 'hoyo' or 'SteamLibrary/steamapps/common/Wuthering Waves') to allow safe game-data auto-merges in that folder."
+              >
+              <button
+                id="btn-clone-whitelist-add"
+                type="button"
+                class="btn btn-sm btn-secondary"
+                data-tip="Add Folder to Draft&#10;&#10;Appends the folder path to the list above. Click Save afterward to store your changes to disk."
+              >
+                Add
+              </button>
+              <button
+                id="btn-clone-whitelist-save"
+                type="button"
+                class="btn btn-sm btn-primary"
+                data-tip="Save Whitelist Rules&#10;&#10;Writes the current auto-merge whitelist to disk so the disconnect watcher uses these folders."
+              >
+                Save
+              </button>
+              <button
+                id="btn-clone-whitelist-reset"
+                type="button"
+                class="btn btn-sm btn-ghost"
+                data-tip="Restore Built-in Defaults&#10;&#10;Replaces your custom whitelist entries with the recommended built-in default folders."
+              >
+                Defaults
+              </button>
+            </div>
+            <p id="clone-whitelist-msg" class="helper-text"></p>
+          </div>
+        </details>
+
+        <details class="card card-full card-collapsible">
+          <summary class="card-collapsible-summary" data-tip="Per-PC Local Redirects (NTFS Junctions)&#10;&#10;Expand to redirect GPU-specific shader caches and per-PC user config folders off the shared master drive onto each PC's own local SSD (C:\GameData\...).&#10;This stops PCs with different GPUs or settings from conflicting and keeps clones lean. During Linux NAS updates, junctions are automatically stashed and restored safely.">
+            <span class="card-collapsible-title">
+              <h2>
+                Local Redirects
+                <span class="info-tip" tabindex="0" role="note" data-tip="Local SSD Redirects&#10;&#10;Uses Windows NTFS directory junctions (mklink /J) so per-PC config files and GPU shader caches live on each gaming PC's local SSD instead of the shared master drive.&#10;When the Linux NAS mounts the master drive for updates, it safely stashes these junctions in .nas_winlinks/ and restores them bit-for-bit on unmount.">?</span>
+              </h2>
+            </span>
+            <span class="card-collapsible-meta">
+              <span id="win-redirects-swapped-warn" class="pill pill-warn" hidden data-tip="Junction Recovery Pending&#10;&#10;A previous Linux mount was interrupted while Windows junctions were temporarily stashed. They will be restored automatically on the next mount or recovery pass.">recovery pending</span>
+              <span id="win-redirects-source" class="pill pill-neutral" data-tip="Redirect Config Source&#10;&#10;Shows whether local redirects come from built-in defaults or your custom saved win_redirects.json file.">defaults</span>
+            </span>
+          </summary>
+          <div class="card-body">
+            <div id="win-redirects-list" class="clone-whitelist-list"></div>
+            <div class="win-redirect-form">
+              <input
+                id="win-redirect-id"
+                type="text"
+                class="form-control form-control-sm"
+                placeholder="ID (e.g. wuwa_pso)"
+                aria-label="Redirect ID"
+                data-tip="Rule Identifier&#10;&#10;Short unique name for this redirect rule using letters, numbers, and underscores (for example: wuwa_pso)."
+              >
+              <select
+                id="win-redirect-kind"
+                class="form-control form-control-sm"
+                aria-label="Redirect type"
+                data-tip="Redirect Category&#10;&#10;Choose 'config' for per-PC user settings/saves, or 'shader_cache' for GPU-specific compiled shaders."
+              >
+                <option value="config">config</option>
+                <option value="shader_cache">shader_cache</option>
+              </select>
+              <input
+                id="win-redirect-master-path"
+                type="text"
+                class="form-control form-control-sm"
+                placeholder="Master path (e.g. SteamLibrary/steamapps/shadercache)"
+                aria-label="Master relative path"
+                data-tip="Master Drive Folder Path&#10;&#10;Relative folder path inside the shared master game drive that should point to each PC's own local SSD."
+              >
+              <input
+                id="win-redirect-win-target"
+                type="text"
+                class="form-control form-control-sm"
+                placeholder="Local target (e.g. C:\GameData\Steam\shadercache)"
+                aria-label="Windows target path"
+                data-tip="Client Local SSD Path&#10;&#10;Folder path on each Windows gaming PC (typically under C:\GameData\...) where that PC stores its own copy."
+              >
+              <label class="check-label" data-tip="Seed Default Files&#10;&#10;When checked, the client setup script copies starter default files into a PC's local folder the first time it is created.">
+                <input id="win-redirect-seed-defaults" type="checkbox">
+                <span>Seed</span>
+              </label>
+              <button
+                id="btn-win-redirect-add"
+                type="button"
+                class="btn btn-sm btn-secondary"
+                data-tip="Add Redirect Rule&#10;&#10;Adds this rule to the draft list above. Click Save afterward to write it to win_redirects.json."
+              >
+                Add
+              </button>
+            </div>
+            <div class="inline-input-row win-redirect-actions">
+              <button
+                id="btn-win-redirects-save"
+                type="button"
+                class="btn btn-sm btn-primary"
+                data-tip="Save Redirect Rules&#10;&#10;Saves all configured local redirect rules to win_redirects.json."
+              >
+                Save
+              </button>
+              <button
+                id="btn-win-redirects-reset"
+                type="button"
+                class="btn btn-sm btn-ghost"
+                data-tip="Reset to Built-in Defaults&#10;&#10;Replaces your custom local redirects with the built-in default rules."
+              >
+                Defaults
+              </button>
+              <span class="muted" data-tip="Windows Game Drive Letter&#10;&#10;The drive letter assigned to the iSCSI game drive on your gaming PCs (used when generating the PowerShell scripts below).">Drive:</span>
+              <input
+                id="win-redirect-drive"
+                type="text"
+                class="form-control form-control-sm win-drive-input"
+                value="E:"
+                maxlength="2"
+                aria-label="Windows game drive letter"
+              >
+              <button
+                id="btn-win-script-master"
+                type="button"
+                class="btn btn-sm btn-secondary"
+                data-tip="Generate Master Setup Script&#10;&#10;Creates a PowerShell script you run once against the master drive to set up the NTFS directory junctions (mklink /J)."
+              >
+                Master Script
+              </button>
+              <button
+                id="btn-win-script-client"
+                type="button"
+                class="btn btn-sm btn-secondary"
+                data-tip="Generate Client PC Script&#10;&#10;Creates a PowerShell script to run on each Windows gaming PC so it creates the local C:\GameData folders on its SSD."
+              >
+                Client Script
+              </button>
+            </div>
+            <p id="win-redirects-msg" class="helper-text"></p>
+            <pre id="win-redirect-script-preview" class="code-preview" hidden></pre>
+          </div>
+        </details>
       </section>
 
       <!-- TAB 3: Steam -->
@@ -741,24 +745,24 @@
         <article class="card card-full">
           <div class="card-body games-toolbar">
             <div class="games-toolbar-left">
-              <span id="steam-master-badge" class="pill pill-neutral" data-tip="Shows whether the master drive is currently idle (QUIESCENT) or in use (BUSY).">-</span>
-              <span id="steam-iscsi-badge" class="pill pill-neutral" data-tip="Shows whether the master drive is shared over iSCSI right now.">-</span>
-              <label class="toggle-switch toggle-switch-sm" data-tip="Share the master game drive directly over iSCSI so a Windows PC can access it for manual maintenance. Turn OFF before running updates.">
+              <span id="steam-master-badge" class="pill pill-neutral" data-tip="Master Drive Lock State&#10;&#10;QUIESCENT means nothing is using the master drive right now so Steam installs and updates can run safely. BUSY means the Windows VM, a host mount, or iSCSI export currently holds it.">-</span>
+              <span id="steam-iscsi-badge" class="pill pill-neutral" data-tip="Master iSCSI Share State&#10;&#10;Shows whether the master drive is currently shared directly over iSCSI to a Windows PC. It must be unexposed before Linux SteamCMD updates can run.">-</span>
+              <label class="toggle-switch toggle-switch-sm" data-tip="Expose Master Over iSCSI&#10;&#10;Temporarily shares the master game drive directly over iSCSI so a Windows PC can connect and manage games manually.&#10;Remember to turn this OFF when finished so automatic updates can run.">
                 <input id="steam-toggle-master-expose" type="checkbox">
                 <span class="toggle-slider" aria-hidden="true"></span>
                 <span>Expose Master</span>
               </label>
-              <span class="muted" data-tip="When the NAS last scanned the SteamLibrary folder on the master drive.">Scan: <strong id="steam-last-scanned">Never</strong></span>
-              <span id="steam-staging-badge" class="pill pill-neutral" data-tip="A fast Linux ext4 folder used for temporary SteamCMD downloads so large Steam patches don't stall on NTFS case-insensitive directories.">Staging: -</span>
+              <span class="muted" data-tip="Last Library Scan&#10;&#10;Shows when the NAS last read SteamLibrary/steamapps on the master drive to list installed games, builds, and disk sizes.">Scan: <strong id="steam-last-scanned">Never</strong></span>
+              <span id="steam-staging-badge" class="pill pill-neutral" data-tip="SteamCMD Download Staging&#10;&#10;A fast Linux ext4 folder where SteamCMD downloads temporary update files before moving them to NTFS. Prevents huge Steam patches from stalling on NTFS case-insensitive folders.">Staging: -</span>
               <button
                 id="btn-steam-open-staging"
                 type="button"
                 class="btn btn-sm btn-ghost"
-                data-tip="Set up or change the fast Linux ext4 temporary download folder (STEAM_DOWNLOAD_STAGING) used by SteamCMD."
+                data-tip="Configure Steam Download Staging&#10;&#10;Opens the wizard to set up or change the fast Linux ext4 folder (STEAM_DOWNLOAD_STAGING) used for temporary SteamCMD downloads."
               >
                 Staging...
               </button>
-              <label class="check-label" data-tip="When checked, idle gaming PC clones are automatically refreshed after you install, modify, or uninstall a game so PCs see the changes right away.">
+              <label class="check-label" data-tip="Auto-Refresh Idle PC Clones&#10;&#10;When checked, every disconnected PC clone is automatically refreshed right after a Steam install, modify, repair, or uninstall finishes so gaming PCs immediately see the updated library.">
                 <input id="steam-refresh-clones" type="checkbox" checked>
                 <span>Auto-refresh clones</span>
               </label>
@@ -768,7 +772,7 @@
                 id="btn-steam-scan"
                 type="button"
                 class="btn btn-secondary"
-                data-tip="Temporarily mount the master drive read-only and read all installed Steam games, build IDs, branches, and disk sizes."
+                data-tip="Scan Installed Steam Library&#10;&#10;Briefly mounts the master drive read-only and inspects every Steam manifest (.acf) to update the table of installed games, branches, build numbers, and disk sizes."
               >
                 Scan
               </button>
@@ -776,7 +780,7 @@
                 id="btn-steam-update-all"
                 type="button"
                 class="btn btn-primary"
-                data-tip="Run SteamCMD to check and download updates for every Steam game installed on the master drive."
+                data-tip="Update All Installed Steam Games&#10;&#10;Runs SteamCMD to check every installed Steam game on the master drive and download any new patches or build updates."
               >
                 Update All
               </button>
@@ -789,70 +793,40 @@
           <div class="card-header">
             <div>
               <h2>
-                Schedule
-                <span class="info-tip" tabindex="0" role="note" data-tip="Automatically checks Steam for game updates on a repeating interval using nas-game-updater-steam.timer.&#10;Idle PC clones are refreshed only when at least one game actually updated (follows AUTO_REFRESH_CLONES).">?</span>
+                Installed Games
+                <span class="info-tip" tabindex="0" role="note" data-tip="Installed Steam Library&#10;&#10;Lists all Steam games detected in SteamLibrary/steamapps on your master game drive.&#10;• Click Modify to switch release/beta branches, depot languages, or add DLCs.&#10;• Click the ⋯ menu on any row to browse Free DLCs, validate/repair game files, or uninstall a game.&#10;• Check multiple games to validate or uninstall them together in one mount session.">?</span>
               </h2>
             </div>
-            <div class="pill-group">
-              <span id="steam-sched-dirty-badge" class="pill pill-warn" hidden>Unsaved</span>
-              <span id="steam-sched-active-badge" class="pill pill-neutral" data-tip="Current state of the Steam update systemd timer.">-</span>
-              <span id="steam-sched-enabled-badge" class="pill pill-neutral" data-tip="Whether the Steam update timer starts automatically on NAS boot.">-</span>
+            <span id="steam-count-badge" class="pill pill-neutral">0 games</span>
+          </div>
+          <div id="steam-installed-batch-bar" class="batch-action-bar" hidden>
+            <span id="steam-installed-batch-count" class="batch-action-summary">0 selected</span>
+            <div class="btn-row">
+              <button id="btn-steam-installed-batch-validate" type="button" class="btn btn-sm btn-secondary" data-tip="Validate All Selected Games&#10;&#10;Runs SteamCMD --validate across every checked game in one master-drive mount session to verify file hashes and repair damaged or missing files.">Validate...</button>
+              <button id="btn-steam-installed-batch-uninstall" type="button" class="btn btn-sm btn-danger" data-tip="Uninstall Selected Games&#10;&#10;Permanently removes all checked Steam games and their manifests from the master game drive to reclaim storage space.">Uninstall...</button>
+              <button id="btn-steam-installed-batch-combined" type="button" class="btn btn-sm btn-primary" hidden data-tip="Run Combined Steam + HoYoPlay Batch&#10;&#10;Runs all selected Steam and HoYoPlay installs and removals together inside a single mount session (removals run first to free space).">Combined Batch...</button>
+              <button id="btn-steam-installed-batch-clear" type="button" class="btn btn-sm btn-ghost" data-tip="Clear Selection&#10;&#10;Unchecks all selected Steam games.">Clear</button>
             </div>
           </div>
-          <div class="card-body">
-            <div class="cards-grid cards-grid-2">
-              <div class="form-row">
-                <label for="steam-sched-interval" class="form-label">
-                  Interval
-                  <span class="info-tip" tabindex="0" role="note" data-tip="How often the NAS checks Steam for updates. Checking is fast and skips mounting/refreshing if nothing changed.">?</span>
-                </label>
-                <select id="steam-sched-interval" class="form-control">
-                  <option value="5">5 min</option>
-                  <option value="10" selected>10 min (default)</option>
-                  <option value="15">15 min</option>
-                  <option value="20">20 min</option>
-                  <option value="30">30 min</option>
-                  <option value="60">1 h</option>
-                  <option value="120">2 h</option>
-                  <option value="180">3 h</option>
-                  <option value="240">4 h</option>
-                  <option value="360">6 h</option>
-                  <option value="480">8 h</option>
-                  <option value="720">12 h</option>
-                  <option value="1440">24 h</option>
-                </select>
-                <span class="form-label" data-tip="The systemd timer expression written to /etc/default/nas-game-updater.">Calendar</span>
-                <pre id="steam-sched-oncalendar" class="code-preview">OnCalendar=*-*-* *:00/10:00</pre>
-              </div>
-              <dl class="kv-list">
-                <div class="kv-row">
-                  <dt data-tip="The next time the automatic Steam update check is scheduled to run.">Next Run</dt>
-                  <dd id="steam-sched-next">-</dd>
-                </div>
-                <div class="kv-row">
-                  <dt data-tip="The last time the Steam update timer triggered.">Last Run</dt>
-                  <dd id="steam-sched-last">-</dd>
-                </div>
-                <div class="kv-row">
-                  <dt data-tip="Outcome of the most recent Steam update service run.">Result</dt>
-                  <dd id="steam-sched-result">-</dd>
-                </div>
-              </dl>
-            </div>
-            <div class="btn-row">
-              <button id="btn-steam-sched-save" type="button" class="btn btn-primary" data-tip="Save the selected interval to /etc/default/nas-game-updater and apply it to the systemd timer.">
-                Save
-              </button>
-              <button id="btn-steam-sched-install" type="button" class="btn btn-secondary" data-tip="Install and enable the Steam systemd timer unit so automatic checks start running.">
-                Install Timer
-              </button>
-              <button id="btn-steam-sched-toggle" type="button" class="btn btn-secondary" data-tip="Pause or resume automatic scheduled Steam updates.">
-                Disable
-              </button>
-              <button id="btn-steam-sched-reset" type="button" class="btn btn-ghost" data-tip="Discard unsaved interval changes and reload the saved setting.">
-                Reset
-              </button>
-            </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th class="col-select">
+                    <input id="steam-installed-select-all" type="checkbox" aria-label="Select all installed Steam games">
+                  </th>
+                  <th data-tip="Game Title, AppID &amp; Folder&#10;&#10;The game's Steam name, unique numeric AppID badge, and installation folder inside SteamLibrary/steamapps/common.">Game</th>
+                  <th data-tip="Release Branch &amp; Build&#10;&#10;Shows the currently installed Steam branch (such as public or beta), build ID, depot language, and installed DLC AppIDs.">Branch &amp; Build</th>
+                  <th class="col-num" data-tip="Size on Master Drive&#10;&#10;Total disk space currently occupied by this game on the master game drive.">Size</th>
+                  <th class="col-actions">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="steam-installed-tbody">
+                <tr>
+                  <td colspan="5" class="empty-cell">Click "Scan" to load installed games.</td>
+                </tr>
+              </tbody>
+            </table>
           </div>
         </article>
 
@@ -861,50 +835,8 @@
             <div class="card-header">
               <div>
                 <h2>
-                  Installed
-                  <span class="info-tip" tabindex="0" role="note" data-tip="Steam games found in SteamLibrary/steamapps on the master drive.&#10;Select multiple games with the checkboxes to validate or uninstall them together in one mount session.">?</span>
-                </h2>
-              </div>
-              <span id="steam-count-badge" class="pill pill-neutral">0 games</span>
-            </div>
-            <div id="steam-installed-batch-bar" class="batch-action-bar" hidden>
-              <span id="steam-installed-batch-count" class="batch-action-summary">0 selected</span>
-              <div class="btn-row">
-                <button id="btn-steam-installed-batch-validate" type="button" class="btn btn-sm btn-secondary" data-tip="Verify and repair game files (--validate) for all selected Steam games in one session.">Validate...</button>
-                <button id="btn-steam-installed-batch-uninstall" type="button" class="btn btn-sm btn-danger" data-tip="Uninstall all selected Steam games from the master drive to free disk space.">Uninstall...</button>
-                <button id="btn-steam-installed-batch-combined" type="button" class="btn btn-sm btn-primary" hidden data-tip="Run all selected Steam and HoYoPlay installs and removals together in a single mount session.">Combined Batch...</button>
-                <button id="btn-steam-installed-batch-clear" type="button" class="btn btn-sm btn-ghost" data-tip="Uncheck all selected games.">Clear</button>
-              </div>
-            </div>
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th class="col-select">
-                      <input id="steam-installed-select-all" type="checkbox" aria-label="Select all installed Steam games">
-                    </th>
-                    <th data-tip="Unique numeric Steam AppID for this game.">AppID</th>
-                    <th data-tip="Game title and installation folder name inside SteamLibrary/steamapps/common.">Game</th>
-                    <th data-tip="Installed Steam branch (e.g. public or beta) and current build number.">Branch</th>
-                    <th data-tip="Disk space currently used by this game on the master drive.">Size</th>
-                    <th class="col-actions">Actions</th>
-                  </tr>
-                </thead>
-                <tbody id="steam-installed-tbody">
-                  <tr>
-                    <td colspan="6" class="empty-cell">Click "Scan" to load installed games.</td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-          </article>
-
-          <article class="card">
-            <div class="card-header">
-              <div>
-                <h2>
                   Install by AppID
-                  <span class="info-tip" tabindex="0" role="note" data-tip="Directly install any Steam game or DLC onto the master drive by entering its Steam AppID.&#10;You can also load available beta branches, pick a depot language, or look up free DLCs before installing.">?</span>
+                  <span class="info-tip" tabindex="0" role="note" data-tip="Direct Steam Install by AppID&#10;&#10;Install any Steam game or DLC onto the master drive directly using its numeric Steam AppID.&#10;You can also query available beta branches, select a language depot, or browse free DLCs before starting the download.">?</span>
                 </h2>
               </div>
             </div>
@@ -912,7 +844,7 @@
               <div class="form-row">
                 <label for="steam-install-appid" class="form-label">
                   AppID(s)
-                  <span class="info-tip" tabindex="0" role="note" data-tip="Enter one Steam AppID (like 730 for CS2) or multiple AppIDs separated by commas to install several games or DLCs in a single batch.">?</span>
+                  <span class="info-tip" tabindex="0" role="note" data-tip="Steam AppID(s)&#10;&#10;Enter a single numeric Steam AppID (like 730 for CS2) or multiple AppIDs separated by commas to install several games or DLCs together in one batch.">?</span>
                 </label>
                 <div class="inline-input-row">
                   <input
@@ -925,7 +857,7 @@
                     id="btn-steam-load-branches"
                     type="button"
                     class="btn btn-secondary"
-                    data-tip="Query Steam for available release/beta branches, build IDs, and depot languages for the entered AppID."
+                    data-tip="Load Available Branches &amp; Languages&#10;&#10;Queries Steam for this AppID's public and beta branches, build numbers, and language-specific depots so you can pick the right build before installing."
                   >
                     Branches
                   </button>
@@ -935,7 +867,7 @@
               <div class="form-row">
                 <label for="steam-install-branch-select" class="form-label">
                   Branch
-                  <span class="info-tip" tabindex="0" role="note" data-tip="Choose which Steam release branch to download (usually 'public'). Click 'Branches' above to see beta branches and build IDs.">?</span>
+                  <span class="info-tip" tabindex="0" role="note" data-tip="Steam Release Branch&#10;&#10;Select which release or beta branch to download (most games use 'public'). Click Branches above to load live beta branches and build IDs.">?</span>
                 </label>
                 <select
                   id="steam-install-branch-select"
@@ -953,7 +885,7 @@
               <div id="steam-install-custom-branch-row" class="form-row" hidden>
                 <label for="steam-install-branch" class="form-label">
                   Custom Branch
-                  <span class="info-tip" tabindex="0" role="note" data-tip="Type the exact name of an unlisted or private Steam beta branch.">?</span>
+                  <span class="info-tip" tabindex="0" role="note" data-tip="Custom / Unlisted Branch Name&#10;&#10;Enter the exact name of an unlisted or private Steam beta branch if it did not appear in the public list.">?</span>
                 </label>
                 <input
                   id="steam-install-branch"
@@ -967,7 +899,7 @@
               <div id="steam-install-password-row" class="form-row" hidden>
                 <label for="steam-install-beta-password" class="form-label">
                   Beta Password
-                  <span class="info-tip" tabindex="0" role="note" data-tip="Access password required for locked Steam beta branches. Leave blank if SteamCMD already cached it.">?</span>
+                  <span class="info-tip" tabindex="0" role="note" data-tip="Private Beta Access Code&#10;&#10;Only needed for password-protected Steam beta branches. Leave blank if SteamCMD has already cached access to this branch.">?</span>
                 </label>
                 <input
                   id="steam-install-beta-password"
@@ -981,7 +913,7 @@
               <div id="steam-install-language-row" class="form-row" hidden>
                 <label for="steam-install-language" class="form-label">
                   Language
-                  <span class="info-tip" tabindex="0" role="note" data-tip="Select which language-specific Steam depot files to download for this game.">?</span>
+                  <span class="info-tip" tabindex="0" role="note" data-tip="Depot Language Pack&#10;&#10;Some Steam games split voice or text assets into separate language depots. Pick the language you want downloaded onto the master drive.">?</span>
                 </label>
                 <select
                   id="steam-install-language"
@@ -991,7 +923,7 @@
                 <p id="steam-install-language-hint" class="helper-text"></p>
               </div>
 
-              <label class="check-label" data-tip="Pass --validate to SteamCMD to check every file hash and repair corrupted or missing files. Takes longer than a normal update.">
+              <label class="check-label" data-tip="Verify Every File (--validate)&#10;&#10;Instructs SteamCMD to hash-check every file against Steam's manifest and repair missing or damaged files. Thorough, but slower on very large games.">
                 <input id="steam-install-validate" type="checkbox">
                 <span>Verify files</span>
               </label>
@@ -1001,7 +933,7 @@
                   id="btn-steam-install"
                   type="button"
                   class="btn btn-primary"
-                  data-tip="Download and install the entered Steam AppID(s) onto the master drive (or add to the install queue if another job is busy)."
+                  data-tip="Install Steam AppID(s)&#10;&#10;Downloads and installs the entered Steam AppID(s) onto the master game drive. If another job is already running, this install is automatically added to the queue."
                 >
                   Install
                 </button>
@@ -1009,9 +941,78 @@
                   id="btn-steam-check-dlcs"
                   type="button"
                   class="btn btn-secondary"
-                  data-tip="Look up all free (and optionally paid) DLCs available for this AppID so you can pick which ones to install."
+                  data-tip="Browse Available DLCs&#10;&#10;Looks up all free (and optionally paid) DLCs for this AppID so you can choose add-ons to install alongside the base game."
                 >
                   Free DLCs
+                </button>
+              </div>
+            </div>
+          </article>
+
+          <article class="card">
+            <div class="card-header">
+              <div>
+                <h2>
+                  Update Schedule
+                  <span class="info-tip" tabindex="0" role="note" data-tip="Automatic Steam Update Timer&#10;&#10;Checks Steam on a repeating interval using nas-game-updater-steam.timer.&#10;Checks are fast and lightweight: if no game has a newer build, the master drive is never even mounted and PC clones are left untouched.">?</span>
+                </h2>
+              </div>
+              <div class="pill-group">
+                <span id="steam-sched-dirty-badge" class="pill pill-warn" hidden>Unsaved</span>
+                <span id="steam-sched-active-badge" class="pill pill-neutral" data-tip="Timer Active State&#10;&#10;Shows whether nas-game-updater-steam.timer is currently running and counting down to the next check.">-</span>
+                <span id="steam-sched-enabled-badge" class="pill pill-neutral" data-tip="Boot Auto-Start State&#10;&#10;Shows whether the Steam update timer starts automatically whenever the NAS boots up.">-</span>
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="form-row">
+                <label for="steam-sched-interval" class="form-label">
+                  Check Interval
+                  <span class="info-tip" tabindex="0" role="note" data-tip="How Often to Check Steam&#10;&#10;Controls how frequently the NAS polls Steam for new game builds. Checking only queries build metadata and skips mounting when everything is already up to date.">?</span>
+                </label>
+                <select id="steam-sched-interval" class="form-control">
+                  <option value="5">Every 5 min</option>
+                  <option value="10" selected>Every 10 min (default)</option>
+                  <option value="15">Every 15 min</option>
+                  <option value="20">Every 20 min</option>
+                  <option value="30">Every 30 min</option>
+                  <option value="60">Every 1 hour</option>
+                  <option value="120">Every 2 hours</option>
+                  <option value="180">Every 3 hours</option>
+                  <option value="240">Every 4 hours</option>
+                  <option value="360">Every 6 hours</option>
+                  <option value="480">Every 8 hours</option>
+                  <option value="720">Every 12 hours</option>
+                  <option value="1440">Every 24 hours</option>
+                </select>
+                <span class="form-label" data-tip="Systemd Timer Expression&#10;&#10;The exact OnCalendar schedule written into /etc/default/nas-game-updater when you click Save.">Calendar</span>
+                <pre id="steam-sched-oncalendar" class="code-preview">OnCalendar=*-*-* *:00/10:00</pre>
+              </div>
+              <dl class="kv-list">
+                <div class="kv-row">
+                  <dt data-tip="Next Scheduled Check&#10;&#10;When the Steam update timer will next wake up to check for new builds.">Next Run</dt>
+                  <dd id="steam-sched-next">-</dd>
+                </div>
+                <div class="kv-row">
+                  <dt data-tip="Previous Check&#10;&#10;The last time the automatic Steam update check ran.">Last Run</dt>
+                  <dd id="steam-sched-last">-</dd>
+                </div>
+                <div class="kv-row">
+                  <dt data-tip="Last Run Outcome&#10;&#10;Whether the most recent automatic Steam update job succeeded or reported an error.">Result</dt>
+                  <dd id="steam-sched-result">-</dd>
+                </div>
+              </dl>
+              <div class="btn-row">
+                <button id="btn-steam-sched-save" type="button" class="btn btn-primary" data-tip="Save Schedule Interval&#10;&#10;Writes the selected check interval to /etc/default/nas-game-updater and updates the active systemd timer.">
+                  Save
+                </button>
+                <button id="btn-steam-sched-install" type="button" class="btn btn-secondary" data-tip="Install &amp; Enable Timer&#10;&#10;Creates and enables nas-game-updater-steam.timer so automatic Steam checks run continuously.">
+                  Install Timer
+                </button>
+                <button id="btn-steam-sched-toggle" type="button" class="btn btn-secondary" data-tip="Pause or Resume Timer&#10;&#10;Temporarily disables or re-enables automatic scheduled Steam updates without removing your configuration.">
+                  Disable
+                </button>
+                <button id="btn-steam-sched-reset" type="button" class="btn btn-ghost" data-tip="Reset Unsaved Changes&#10;&#10;Discards your pending interval change and restores the currently saved setting.">
+                  Reset
                 </button>
               </div>
             </div>
@@ -1023,7 +1024,7 @@
             <div>
               <h2>
                 Store Search
-                <span class="info-tip" tabindex="0" role="note" data-tip="Browse popular Windows Free-to-Play games or search the Steam Store by name.&#10;Note: Most Free-to-Play games and free DLCs require a cached Steam account login in SteamCMD (anonymous login only works for a small subset of apps).">?</span>
+                <span class="info-tip" tabindex="0" role="note" data-tip="Browse &amp; Search Steam Store&#10;&#10;Find popular Windows Free-to-Play games or search the Steam catalog by title and genre.&#10;Note: Most Free-to-Play games and free DLCs require a cached Steam account login in SteamCMD—anonymous downloads only cover a small subset of dedicated-server apps.">?</span>
               </h2>
             </div>
             <span id="steam-browse-count-badge" class="pill pill-neutral">-</span>
@@ -1036,9 +1037,9 @@
               class="form-control"
               placeholder="Search game name (blank = top F2P)"
               aria-label="Filter or search Steam Store games"
-              data-tip="Type a game name to search Steam Store, or leave blank to browse popular Free-to-Play games."
+              data-tip="Search Steam Catalog&#10;&#10;Enter a game title to search the Steam Store, or leave empty to browse the most popular Free-to-Play games."
             >
-            <select id="steam-browse-tag" class="form-control form-control-sm" aria-label="Steam Store genre" data-tip="Filter Steam Store results by genre.">
+            <select id="steam-browse-tag" class="form-control form-control-sm" aria-label="Steam Store genre" data-tip="Filter by Genre&#10;&#10;Narrow Steam Store results to a specific genre like Action, FPS, RPG, or Co-op.">
               <option value="">All Genres</option>
               <option value="action">Action</option>
               <option value="fps">FPS</option>
@@ -1048,17 +1049,17 @@
               <option value="coop">Co-op</option>
               <option value="anime">Anime</option>
             </select>
-            <select id="steam-browse-sort" class="form-control form-control-sm" aria-label="Sort Steam results" data-tip="Choose how to sort the Steam Store results.">
+            <select id="steam-browse-sort" class="form-control form-control-sm" aria-label="Sort Steam results" data-tip="Sort Store Results&#10;&#10;Choose whether to sort results by popularity, user reviews, release date, or alphabetically.">
               <option value="popular">Popular</option>
               <option value="reviews">Top Rated</option>
               <option value="released">Newest</option>
               <option value="name">Name A–Z</option>
             </select>
-            <label class="check-label" data-tip="Show only Free-to-Play titles. Uncheck to include paid games (requires a Steam account that owns them).">
+            <label class="check-label" data-tip="Free-to-Play Filter&#10;&#10;When checked, shows only Free-to-Play titles. Uncheck to include paid games (your cached SteamCMD account must own paid games to download them).">
               <input id="steam-browse-free-only" type="checkbox" checked>
               <span>F2P only</span>
             </label>
-            <button id="btn-steam-browse" type="button" class="btn btn-secondary" data-tip="Query the Steam Store with your current search text, genre, and sort options.">
+            <button id="btn-steam-browse" type="button" class="btn btn-secondary" data-tip="Search Steam Store&#10;&#10;Queries Steam Store using your current search text, genre, price filter, and sort order.">
               Search
             </button>
           </div>
@@ -1066,9 +1067,9 @@
           <div id="steam-browse-batch-bar" class="batch-action-bar" hidden>
             <span id="steam-browse-batch-count" class="batch-action-summary">0 selected</span>
             <div class="btn-row">
-              <button id="btn-steam-browse-batch-install" type="button" class="btn btn-sm btn-primary" data-tip="Install all selected games from the store list in one batch.">Install...</button>
-              <button id="btn-steam-browse-batch-combined" type="button" class="btn btn-sm btn-secondary" hidden data-tip="Run all selected Steam and HoYoPlay tasks together in one mount session.">Combined Batch...</button>
-              <button id="btn-steam-browse-batch-clear" type="button" class="btn btn-sm btn-ghost" data-tip="Uncheck all selected store results.">Clear</button>
+              <button id="btn-steam-browse-batch-install" type="button" class="btn btn-sm btn-primary" data-tip="Batch Install Selected Games&#10;&#10;Installs every checked game from the store search in one mount session (or queues them if another job is busy).">Install...</button>
+              <button id="btn-steam-browse-batch-combined" type="button" class="btn btn-sm btn-secondary" hidden data-tip="Combined Steam + HoYoPlay Batch&#10;&#10;Runs all selected Steam and HoYoPlay installs/removals together in a single mount session.">Combined Batch...</button>
+              <button id="btn-steam-browse-batch-clear" type="button" class="btn btn-sm btn-ghost" data-tip="Clear Selection&#10;&#10;Unchecks all selected store search results.">Clear</button>
             </div>
           </div>
 
@@ -1079,10 +1080,10 @@
                   <th class="col-select">
                     <input id="steam-browse-select-all" type="checkbox" aria-label="Select all visible Steam Store games">
                   </th>
-                  <th>Game</th>
-                  <th>Price</th>
-                  <th>Reviews</th>
-                  <th>Released</th>
+                  <th data-tip="Game Title &amp; AppID&#10;&#10;Shows the game's name, install status pill (if already installed or queued), and Steam AppID.">Game</th>
+                  <th data-tip="Steam Store Price&#10;&#10;Shows whether the title is Free-to-Play or paid.">Price</th>
+                  <th data-tip="User Reviews&#10;&#10;Overall player review rating reported by the Steam Store.">Reviews</th>
+                  <th data-tip="Release Date&#10;&#10;Original release date listed on Steam.">Released</th>
                   <th class="col-actions">Actions</th>
                 </tr>
               </thead>
@@ -1097,10 +1098,10 @@
           <div class="steam-browse-footer">
             <span id="steam-browse-page-info" class="helper-text">0 results</span>
             <div class="btn-row">
-              <button id="btn-steam-browse-prev" type="button" class="btn btn-sm btn-secondary" disabled data-tip="Go to the previous page of Steam Store results.">
+              <button id="btn-steam-browse-prev" type="button" class="btn btn-sm btn-secondary" disabled data-tip="Previous Page&#10;&#10;Loads the previous page of Steam Store search results.">
                 Prev
               </button>
-              <button id="btn-steam-browse-next" type="button" class="btn btn-sm btn-secondary" disabled data-tip="Go to the next page of Steam Store results.">
+              <button id="btn-steam-browse-next" type="button" class="btn btn-sm btn-secondary" disabled data-tip="Next Page&#10;&#10;Loads the next page of Steam Store search results.">
                 Next
               </button>
             </div>
@@ -1113,24 +1114,24 @@
         <article class="card card-full">
           <div class="card-body games-toolbar">
             <div class="games-toolbar-left">
-              <span id="hoyo-master-badge" class="pill pill-neutral" data-tip="Shows whether the master drive is currently idle (QUIESCENT) or in use (BUSY).">-</span>
-              <span id="hoyo-iscsi-badge" class="pill pill-neutral" data-tip="Shows whether the master drive is shared over iSCSI right now.">-</span>
-              <label class="toggle-switch toggle-switch-sm" data-tip="Share the master game drive directly over iSCSI so a Windows PC can access it for manual maintenance. Turn OFF before running updates.">
+              <span id="hoyo-master-badge" class="pill pill-neutral" data-tip="Master Drive Lock State&#10;&#10;QUIESCENT means nothing is using the master drive right now so HoYoPlay updates can run safely. BUSY means the Windows VM, a host mount, or iSCSI export holds it.">-</span>
+              <span id="hoyo-iscsi-badge" class="pill pill-neutral" data-tip="Master iSCSI Share State&#10;&#10;Shows whether the master drive is currently shared directly over iSCSI. Must be unexposed before running HoYoPlay updates.">-</span>
+              <label class="toggle-switch toggle-switch-sm" data-tip="Expose Master Over iSCSI&#10;&#10;Temporarily shares the master game drive directly over iSCSI so a Windows PC can connect for manual maintenance. Turn OFF before running updates.">
                 <input id="hoyo-toggle-master-expose" type="checkbox">
                 <span class="toggle-slider" aria-hidden="true"></span>
                 <span>Expose Master</span>
               </label>
-              <span class="muted" data-tip="When the NAS last scanned the hoyo/ folder on the master drive.">Scan: <strong id="hoyo-last-scanned">Never</strong></span>
-              <label class="check-label" data-tip="When checked, idle gaming PC clones are automatically refreshed after you install, add voices, or remove a HoYoPlay game.">
+              <span class="muted" data-tip="Last HoYoPlay Scan&#10;&#10;When the NAS last scanned the hoyo/ folder on the master drive for installed titles, versions, and voice packs.">Scan: <strong id="hoyo-last-scanned">Never</strong></span>
+              <label class="check-label" data-tip="Auto-Refresh Idle PC Clones&#10;&#10;When checked, idle gaming PC clones are refreshed automatically after installing, updating voice packs, or removing a HoYoPlay game.">
                 <input id="hoyo-refresh-clones" type="checkbox" checked>
                 <span>Auto-refresh clones</span>
               </label>
             </div>
             <div class="games-toolbar-right btn-row">
-              <button id="btn-hoyo-scan" type="button" class="btn btn-secondary" data-tip="Mount the master drive read-only and detect all installed HoYoPlay games, versions, and voice packs.">
+              <button id="btn-hoyo-scan" type="button" class="btn btn-secondary" data-tip="Scan Installed HoYoPlay Games&#10;&#10;Mounts the master drive read-only and detects every installed HoYoPlay title, its local patch version, and installed voice-over packs.">
                 Scan
               </button>
-              <button id="btn-hoyo-update-all" type="button" class="btn btn-primary" data-tip="Update every installed HoYoPlay game on the master drive using the fast native Sophon downloader.">
+              <button id="btn-hoyo-update-all" type="button" class="btn btn-primary" data-tip="Update All HoYoPlay Games&#10;&#10;Checks and downloads updates for every installed HoYoPlay game on the master drive using the fast native Sophon chunk downloader.">
                 Update All
               </button>
             </div>
@@ -1142,88 +1143,17 @@
           <div class="card-header">
             <div>
               <h2>
-                Schedule
-                <span class="info-tip" tabindex="0" role="note" data-tip="Automatically checks HoYoPlay Sophon servers for new patches on a repeating interval using nas-game-updater-hoyo.timer.&#10;Idle PC clones refresh only when updates were actually applied (follows AUTO_REFRESH_CLONES).">?</span>
-              </h2>
-            </div>
-            <div class="pill-group">
-              <span id="hoyo-sched-dirty-badge" class="pill pill-warn" hidden>Unsaved</span>
-              <span id="hoyo-sched-active-badge" class="pill pill-neutral" data-tip="Current state of the HoYoPlay update systemd timer.">-</span>
-              <span id="hoyo-sched-enabled-badge" class="pill pill-neutral" data-tip="Whether the HoYoPlay update timer starts automatically on boot.">-</span>
-            </div>
-          </div>
-          <div class="card-body">
-            <div class="cards-grid cards-grid-2">
-              <div class="form-row">
-                <label for="hoyo-sched-interval" class="form-label">
-                  Interval
-                  <span class="info-tip" tabindex="0" role="note" data-tip="How often the NAS checks HoYoPlay servers for new game updates.">?</span>
-                </label>
-                <select id="hoyo-sched-interval" class="form-control">
-                  <option value="5">5 min</option>
-                  <option value="10" selected>10 min (default)</option>
-                  <option value="15">15 min</option>
-                  <option value="20">20 min</option>
-                  <option value="30">30 min</option>
-                  <option value="60">1 h</option>
-                  <option value="120">2 h</option>
-                  <option value="180">3 h</option>
-                  <option value="240">4 h</option>
-                  <option value="360">6 h</option>
-                  <option value="480">8 h</option>
-                  <option value="720">12 h</option>
-                  <option value="1440">24 h</option>
-                </select>
-                <span class="form-label" data-tip="The systemd timer expression written to /etc/default/nas-game-updater.">Calendar</span>
-                <pre id="hoyo-sched-oncalendar" class="code-preview">OnCalendar=*-*-* *:00/10:00</pre>
-              </div>
-              <dl class="kv-list">
-                <div class="kv-row">
-                  <dt data-tip="Next scheduled HoYoPlay update check.">Next Run</dt>
-                  <dd id="hoyo-sched-next">-</dd>
-                </div>
-                <div class="kv-row">
-                  <dt data-tip="Last time the HoYoPlay update timer ran.">Last Run</dt>
-                  <dd id="hoyo-sched-last">-</dd>
-                </div>
-                <div class="kv-row">
-                  <dt data-tip="Outcome of the most recent HoYoPlay update run.">Result</dt>
-                  <dd id="hoyo-sched-result">-</dd>
-                </div>
-              </dl>
-            </div>
-            <div class="btn-row">
-              <button id="btn-hoyo-sched-save" type="button" class="btn btn-primary" data-tip="Save the selected interval and update the systemd timer.">
-                Save
-              </button>
-              <button id="btn-hoyo-sched-install" type="button" class="btn btn-secondary" data-tip="Install and enable the HoYoPlay systemd timer unit.">
-                Install Timer
-              </button>
-              <button id="btn-hoyo-sched-toggle" type="button" class="btn btn-secondary" data-tip="Pause or resume automatic scheduled HoYoPlay updates.">
-                Disable
-              </button>
-              <button id="btn-hoyo-sched-reset" type="button" class="btn btn-ghost" data-tip="Discard unsaved interval changes.">
-                Reset
-              </button>
-            </div>
-          </div>
-        </article>
-
-        <article class="card card-full">
-          <div class="card-header">
-            <div>
-              <h2>
-                Games
-                <span class="info-tip" tabindex="0" role="note" data-tip="Install, update, add voice packs, or remove HoYoPlay titles stored in hoyo/ on the master drive using the Sophon protocol.">?</span>
+                HoYoPlay Games
+                <span class="info-tip" tabindex="0" role="note" data-tip="HoYoPlay Game Library (Sophon)&#10;&#10;Install, update, manage voice-over packs, or uninstall HoYoPlay games stored in hoyo/ on the master drive using HoYoverse's native Sophon differential protocol.">?</span>
               </h2>
             </div>
             <div class="btn-row">
-              <select id="hoyo-region-select" class="form-control form-control-sm" aria-label="HoYoPlay Region" data-tip="Choose which HoYoPlay server region catalog to load (Global OSREL, China CNREL, or both).">
+              <select id="hoyo-region-select" class="form-control form-control-sm" aria-label="HoYoPlay Region" data-tip="Server Region Catalog&#10;&#10;Choose which HoYoPlay server catalog to list: Global (OSREL), China (CNREL), or both side-by-side.">
                 <option value="OSREL">Global</option>
                 <option value="CNREL">China</option>
                 <option value="OSREL,CNREL">Global + China</option>
               </select>
-              <button id="btn-hoyo-reload-catalog" type="button" class="btn btn-sm btn-secondary" data-tip="Fetch the latest available games and live versions from HoYoPlay servers.">
+              <button id="btn-hoyo-reload-catalog" type="button" class="btn btn-sm btn-secondary" data-tip="Load Live HoYoPlay Catalog&#10;&#10;Fetches the latest list of HoYoPlay games and live patch versions directly from HoYoverse's Sophon API.">
                 Load Catalog
               </button>
             </div>
@@ -1232,10 +1162,10 @@
           <div id="hoyo-batch-bar" class="batch-action-bar" hidden>
             <span id="hoyo-batch-count" class="batch-action-summary">0 selected</span>
             <div class="btn-row">
-              <button id="btn-hoyo-batch-install" type="button" class="btn btn-sm btn-primary" data-tip="Install all selected HoYoPlay games or add voice packs in one batch.">Install / Voices...</button>
-              <button id="btn-hoyo-batch-uninstall" type="button" class="btn btn-sm btn-danger" data-tip="Remove all selected HoYoPlay games from the master drive.">Uninstall...</button>
-              <button id="btn-hoyo-batch-combined" type="button" class="btn btn-sm btn-secondary" hidden data-tip="Run all selected Steam and HoYoPlay tasks together in one mount session.">Combined Batch...</button>
-              <button id="btn-hoyo-batch-clear" type="button" class="btn btn-sm btn-ghost" data-tip="Uncheck all selected games.">Clear</button>
+              <button id="btn-hoyo-batch-install" type="button" class="btn btn-sm btn-primary" data-tip="Install or Add Voices to Selected&#10;&#10;Installs all checked HoYoPlay games (or adds voice packs to already-installed ones) inside one mount session.">Install / Voices...</button>
+              <button id="btn-hoyo-batch-uninstall" type="button" class="btn btn-sm btn-danger" data-tip="Uninstall Selected Games&#10;&#10;Permanently removes all checked HoYoPlay games from the master game drive to free disk space.">Uninstall...</button>
+              <button id="btn-hoyo-batch-combined" type="button" class="btn btn-sm btn-secondary" hidden data-tip="Combined Steam + HoYoPlay Batch&#10;&#10;Runs all selected Steam and HoYoPlay installs and removals together in one mount session.">Combined Batch...</button>
+              <button id="btn-hoyo-batch-clear" type="button" class="btn btn-sm btn-ghost" data-tip="Clear Selection&#10;&#10;Unchecks all selected HoYoPlay games.">Clear</button>
             </div>
           </div>
 
@@ -1246,10 +1176,10 @@
                   <th class="col-select">
                     <input id="hoyo-select-all" type="checkbox" aria-label="Select all HoYoPlay games">
                   </th>
-                  <th data-tip="Game title and HoYoPlay biz identifier (e.g. hk4e_global, hkrpg_global, nap_global).">Game</th>
-                  <th data-tip="Whether this game is installed on the master drive and whether an update is available.">Status</th>
-                  <th data-tip="Currently installed version on the master drive vs. the latest live version on HoYoPlay servers.">Version</th>
-                  <th data-tip="Voice-over language packs installed for this game (ja-jp, en-us, zh-cn, ko-kr).">Voices</th>
+                  <th data-tip="Game Title &amp; Biz ID&#10;&#10;Displays the game's title, HoYoPlay biz identifier (like hk4e_global or nap_global), server region, and folder name.">Game</th>
+                  <th data-tip="Install &amp; Update Status&#10;&#10;Shows whether this game is installed, up to date, has a new patch or pre-download available, or is currently queued/downloading.">Status</th>
+                  <th data-tip="Local vs. Live Version&#10;&#10;Compares the version currently installed on your master drive against the latest live version on HoYoPlay servers.">Version</th>
+                  <th data-tip="Installed Voice Packs&#10;&#10;Lists the audio language packs (ja-jp, en-us, zh-cn, ko-kr) installed for this game.">Voices</th>
                   <th class="col-actions">Actions</th>
                 </tr>
               </thead>
@@ -1264,7 +1194,7 @@
           <div class="direct-install-bar">
             <label for="hoyo-direct-biz" class="form-label">
               Direct Install
-              <span class="info-tip" tabindex="0" role="note" data-tip="Install one or more HoYoPlay games directly by their biz ID or short alias (comma-separated, e.g. nap_global, hkrpg_global, hk4e_global).">?</span>
+              <span class="info-tip" tabindex="0" role="note" data-tip="Install by HoYoPlay Biz ID&#10;&#10;Type one or more HoYoPlay biz IDs or aliases separated by commas (for example: nap_global, hkrpg_global, hk4e_global) to install them directly onto the master drive.">?</span>
             </label>
             <input
               id="hoyo-direct-biz"
@@ -1272,11 +1202,82 @@
               class="form-control form-control-sm"
               placeholder="e.g. nap_global, hkrpg_global"
             >
-            <button id="btn-hoyo-direct-install" type="button" class="btn btn-sm btn-secondary" data-tip="Choose voice packs and install the entered HoYoPlay biz ID(s) onto the master drive.">
+            <button id="btn-hoyo-direct-install" type="button" class="btn btn-sm btn-secondary" data-tip="Pick Voice Packs &amp; Install&#10;&#10;Opens the voice-pack picker and starts installing the entered HoYoPlay biz ID(s) onto the master drive.">
               Install...
             </button>
           </div>
         </article>
+
+        <details class="card card-full card-collapsible">
+          <summary class="card-collapsible-summary" data-tip="Automatic HoYoPlay Update Schedule&#10;&#10;Expand to configure how often nas-game-updater-hoyo.timer checks HoYoPlay Sophon servers for new game updates.&#10;Idle PC clones are refreshed only when an update is actually downloaded.">
+            <span class="card-collapsible-title">
+              <h2>
+                Update Schedule
+                <span class="info-tip" tabindex="0" role="note" data-tip="HoYoPlay Automatic Schedule&#10;&#10;Runs nas-game-updater-hoyo.timer on a repeating interval to check HoYoPlay Sophon servers.&#10;If nothing changed, the master drive stays unmounted and clones stay untouched.">?</span>
+              </h2>
+            </span>
+            <span class="card-collapsible-meta">
+              <span id="hoyo-sched-dirty-badge" class="pill pill-warn" hidden>Unsaved</span>
+              <span id="hoyo-sched-active-badge" class="pill pill-neutral" data-tip="Timer Active State&#10;&#10;Shows whether nas-game-updater-hoyo.timer is currently running.">-</span>
+              <span id="hoyo-sched-enabled-badge" class="pill pill-neutral" data-tip="Boot Auto-Start State&#10;&#10;Shows whether the HoYoPlay update timer starts automatically on boot.">-</span>
+            </span>
+          </summary>
+          <div class="card-body">
+            <div class="cards-grid cards-grid-2">
+              <div class="form-row">
+                <label for="hoyo-sched-interval" class="form-label">
+                  Check Interval
+                  <span class="info-tip" tabindex="0" role="note" data-tip="How Often to Check HoYoPlay&#10;&#10;Sets how frequently the NAS queries HoYoPlay Sophon servers for new game patches or pre-downloads.">?</span>
+                </label>
+                <select id="hoyo-sched-interval" class="form-control">
+                  <option value="5">Every 5 min</option>
+                  <option value="10" selected>Every 10 min (default)</option>
+                  <option value="15">Every 15 min</option>
+                  <option value="20">Every 20 min</option>
+                  <option value="30">Every 30 min</option>
+                  <option value="60">Every 1 hour</option>
+                  <option value="120">Every 2 hours</option>
+                  <option value="180">Every 3 hours</option>
+                  <option value="240">Every 4 hours</option>
+                  <option value="360">Every 6 hours</option>
+                  <option value="480">Every 8 hours</option>
+                  <option value="720">Every 12 hours</option>
+                  <option value="1440">Every 24 hours</option>
+                </select>
+                <span class="form-label" data-tip="Systemd Timer Expression&#10;&#10;The OnCalendar schedule written to /etc/default/nas-game-updater when you click Save.">Calendar</span>
+                <pre id="hoyo-sched-oncalendar" class="code-preview">OnCalendar=*-*-* *:00/10:00</pre>
+              </div>
+              <dl class="kv-list">
+                <div class="kv-row">
+                  <dt data-tip="Next Scheduled Check&#10;&#10;When the HoYoPlay update timer will next run.">Next Run</dt>
+                  <dd id="hoyo-sched-next">-</dd>
+                </div>
+                <div class="kv-row">
+                  <dt data-tip="Previous Check&#10;&#10;The last time the HoYoPlay update timer ran.">Last Run</dt>
+                  <dd id="hoyo-sched-last">-</dd>
+                </div>
+                <div class="kv-row">
+                  <dt data-tip="Last Run Outcome&#10;&#10;Result of the most recent automatic HoYoPlay update service run.">Result</dt>
+                  <dd id="hoyo-sched-result">-</dd>
+                </div>
+              </dl>
+            </div>
+            <div class="btn-row">
+              <button id="btn-hoyo-sched-save" type="button" class="btn btn-primary" data-tip="Save Interval&#10;&#10;Saves your selected HoYoPlay check interval and reloads the systemd timer.">
+                Save
+              </button>
+              <button id="btn-hoyo-sched-install" type="button" class="btn btn-secondary" data-tip="Install &amp; Enable Timer&#10;&#10;Installs and enables nas-game-updater-hoyo.timer so automatic checks run continuously.">
+                Install Timer
+              </button>
+              <button id="btn-hoyo-sched-toggle" type="button" class="btn btn-secondary" data-tip="Pause or Resume Timer&#10;&#10;Temporarily pauses or resumes automatic HoYoPlay update checks.">
+                Disable
+              </button>
+              <button id="btn-hoyo-sched-reset" type="button" class="btn btn-ghost" data-tip="Reset Unsaved Changes&#10;&#10;Discards pending interval edits and reloads the saved schedule.">
+                Reset
+              </button>
+            </div>
+          </div>
+        </details>
       </section>
 
       <!-- TAB 5: Windows VM -->
@@ -1361,97 +1362,8 @@
           <div class="card-header">
             <div>
               <h2>
-                Schedule
-                <span class="info-tip" tabindex="0" role="note" data-tip="Daily clock times when the Windows VM automatically boots to run Windows-only game updates (nas-game-updater-vm.timer).&#10;Pick quiet off-peak hours (like 04:00) so the VM doesn't compete with gaming or AI triage.">?</span>
-              </h2>
-            </div>
-            <div class="pill-group">
-              <span id="sched-dirty-badge" class="pill pill-warn" hidden>Unsaved</span>
-              <span id="vm-sched-active-badge" class="pill pill-neutral" data-tip="Current state of the VM update systemd timer.">-</span>
-              <span id="vm-sched-enabled-badge" class="pill pill-neutral" data-tip="Whether the VM update timer starts automatically on boot.">-</span>
-            </div>
-          </div>
-          <div class="card-body">
-            <div class="cards-grid cards-grid-2">
-              <div class="form-row">
-                <span class="form-label">
-                  Times (<span id="sched-tz-note">-</span>)
-                  <span class="info-tip" tabindex="0" role="note" data-tip="List of daily times (in the NAS server's local timezone) when the Windows VM update will trigger. Click an X on a chip to remove it.">?</span>
-                </span>
-                <div id="sched-chips" class="chips-editor" aria-live="polite"></div>
-
-                <label for="sched-time-picker" class="form-label">Add Time</label>
-                <div class="inline-input-row">
-                  <input id="sched-time-picker" type="time" class="form-control" value="04:00">
-                  <button id="btn-sched-add-time" type="button" class="btn btn-secondary" data-tip="Add the picked time to the daily schedule list above.">
-                    Add
-                  </button>
-                </div>
-
-                <label for="sched-times-input" class="form-label">
-                  Bulk Input
-                  <span class="info-tip" tabindex="0" role="note" data-tip="Type multiple times separated by commas in 24-hour (04:00, 06:00) or 12-hour (4AM, 6:30AM) format, then click Apply.">?</span>
-                </label>
-                <div class="inline-input-row">
-                  <input
-                    id="sched-times-input"
-                    type="text"
-                    class="form-control"
-                    placeholder="04:00, 06:00 or 4AM, 6:30AM"
-                  >
-                  <button id="btn-sched-apply-input" type="button" class="btn btn-secondary" data-tip="Parse the comma-separated times and replace the chips list above.">
-                    Apply
-                  </button>
-                  <button id="btn-sched-default-times" type="button" class="btn btn-ghost" data-tip="Restore the default VM update times.">
-                    Defaults
-                  </button>
-                </div>
-                <p id="sched-validation-msg" class="validation-msg"></p>
-              </div>
-
-              <div class="form-row">
-                <dl class="kv-list">
-                  <div class="kv-row">
-                    <dt data-tip="Next scheduled Windows VM update run.">Next Run</dt>
-                    <dd id="vm-sched-next">-</dd>
-                  </div>
-                  <div class="kv-row">
-                    <dt data-tip="Last time the VM update timer triggered.">Last Run</dt>
-                    <dd id="vm-sched-last">-</dd>
-                  </div>
-                  <div class="kv-row">
-                    <dt data-tip="Outcome of the most recent VM update service run.">Result</dt>
-                    <dd id="vm-sched-result">-</dd>
-                  </div>
-                </dl>
-                <span class="form-label" data-tip="Generated systemd OnCalendar= expression that will be written when you click Save.">Calendar</span>
-                <pre id="sched-oncalendar-preview" class="code-preview">-</pre>
-              </div>
-            </div>
-
-            <div class="btn-row">
-              <button id="btn-sched-save" type="button" class="btn btn-primary" data-tip="Save these daily VM update times and update the systemd timer.">
-                Save
-              </button>
-              <button id="btn-sched-install" type="button" class="btn btn-secondary" data-tip="Install and enable the VM update systemd timer unit.">
-                Install Timer
-              </button>
-              <button id="btn-sched-toggle-enable" type="button" class="btn btn-secondary" data-tip="Pause or resume scheduled Windows VM updates.">
-                Disable
-              </button>
-              <button id="btn-sched-reset" type="button" class="btn btn-ghost" data-tip="Discard unsaved schedule edits.">
-                Reset
-              </button>
-            </div>
-          </div>
-        </article>
-
-        <article class="card card-full">
-          <div class="card-header">
-            <div>
-              <h2>
                 VM Games
-                <span class="info-tip" tabindex="0" role="note" data-tip="Games configured to update inside the Windows VM because their launchers do not support native Linux updates.">?</span>
+                <span class="info-tip" tabindex="0" role="note" data-tip="Windows VM Managed Games&#10;&#10;Games that update inside the Windows VM because their launchers only run on Windows (such as FC Online).&#10;Click Update on any row to boot the VM, run its update script, shut down cleanly, and refresh idle clones.">?</span>
               </h2>
             </div>
             <span id="vm-games-count-badge" class="pill pill-neutral">0 games</span>
@@ -1460,10 +1372,10 @@
             <table class="data-table">
               <thead>
                 <tr>
-                  <th>Game</th>
-                  <th>Launcher</th>
-                  <th>Script</th>
-                  <th>Last Run</th>
+                  <th data-tip="Game Title&#10;&#10;Name and description of the game updated inside the Windows VM.">Game</th>
+                  <th data-tip="Launcher &amp; VM&#10;&#10;Which Windows launcher and Incus VM handles updating this game.">Launcher</th>
+                  <th data-tip="Updater Phase &amp; Script&#10;&#10;The automation phase name and script executed when updating this game.">Script</th>
+                  <th data-tip="Most Recent Run&#10;&#10;Latest archived log file and how long ago this game's VM update last ran.">Last Run</th>
                   <th class="col-actions">Actions</th>
                 </tr>
               </thead>
@@ -1476,17 +1388,114 @@
           </div>
         </article>
 
-        <article class="card card-full">
-          <div class="card-header log-header">
-            <div class="log-controls-left">
+        <details class="card card-full card-collapsible">
+          <summary class="card-collapsible-summary" data-tip="Daily Windows VM Update Schedule&#10;&#10;Expand to configure the daily clock times when the Windows VM automatically boots to run Windows-only game updates (nas-game-updater-vm.timer).&#10;Choose quiet off-peak hours (like 04:00) so the VM doesn't compete with gaming or nightly AI triage.">
+            <span class="card-collapsible-title">
+              <h2>
+                Daily Schedule
+                <span class="info-tip" tabindex="0" role="note" data-tip="Automatic VM Update Times&#10;&#10;Daily clock times in your NAS server's local timezone when nas-game-updater-vm.timer boots the Windows VM, updates Windows-only games, shuts down the VM, and refreshes idle clones.">?</span>
+              </h2>
+            </span>
+            <span class="card-collapsible-meta">
+              <span id="sched-dirty-badge" class="pill pill-warn" hidden>Unsaved</span>
+              <span id="vm-sched-active-badge" class="pill pill-neutral" data-tip="Timer Active State&#10;&#10;Shows whether nas-game-updater-vm.timer is currently active and waiting for the next scheduled hour.">-</span>
+              <span id="vm-sched-enabled-badge" class="pill pill-neutral" data-tip="Boot Auto-Start State&#10;&#10;Shows whether the VM update timer starts automatically when the NAS boots.">-</span>
+            </span>
+          </summary>
+          <div class="card-body">
+            <div class="cards-grid cards-grid-2">
+              <div class="form-row">
+                <span class="form-label">
+                  Times (<span id="sched-tz-note">-</span>)
+                  <span class="info-tip" tabindex="0" role="note" data-tip="Scheduled Daily Hours&#10;&#10;Daily times (in the NAS's local timezone) when the Windows VM update triggers. Click the × on any time chip to remove it.">?</span>
+                </span>
+                <div id="sched-chips" class="chips-editor" aria-live="polite"></div>
+
+                <label for="sched-time-picker" class="form-label">Add Time</label>
+                <div class="inline-input-row">
+                  <input id="sched-time-picker" type="time" class="form-control" value="04:00">
+                  <button id="btn-sched-add-time" type="button" class="btn btn-secondary" data-tip="Add Time Chip&#10;&#10;Adds the selected clock time to the daily VM update schedule list above. Click Save afterward to apply.">
+                    Add
+                  </button>
+                </div>
+
+                <label for="sched-times-input" class="form-label">
+                  Bulk Input
+                  <span class="info-tip" tabindex="0" role="note" data-tip="Type Multiple Times at Once&#10;&#10;Enter comma-separated times in 24-hour (04:00, 06:00) or 12-hour (4AM, 6:30AM) format, then click Apply.">?</span>
+                </label>
+                <div class="inline-input-row">
+                  <input
+                    id="sched-times-input"
+                    type="text"
+                    class="form-control"
+                    placeholder="04:00, 06:00 or 4AM, 6:30AM"
+                  >
+                  <button id="btn-sched-apply-input" type="button" class="btn btn-secondary" data-tip="Apply Bulk Times&#10;&#10;Parses the comma-separated times you typed and replaces the schedule chips above.">
+                    Apply
+                  </button>
+                  <button id="btn-sched-default-times" type="button" class="btn btn-ghost" data-tip="Restore Default Times&#10;&#10;Resets the VM schedule list back to the built-in default off-peak hours (04:00, 06:00, 08:00).">
+                    Defaults
+                  </button>
+                </div>
+                <p id="sched-validation-msg" class="validation-msg"></p>
+              </div>
+
+              <div class="form-row">
+                <dl class="kv-list">
+                  <div class="kv-row">
+                    <dt data-tip="Next Scheduled Run&#10;&#10;The next time the Windows VM update timer will trigger.">Next Run</dt>
+                    <dd id="vm-sched-next">-</dd>
+                  </div>
+                  <div class="kv-row">
+                    <dt data-tip="Last Scheduled Run&#10;&#10;The most recent time the VM update timer ran.">Last Run</dt>
+                    <dd id="vm-sched-last">-</dd>
+                  </div>
+                  <div class="kv-row">
+                    <dt data-tip="Last Run Outcome&#10;&#10;Whether the previous Windows VM update job succeeded or encountered an error.">Result</dt>
+                    <dd id="vm-sched-result">-</dd>
+                  </div>
+                </dl>
+                <span class="form-label" data-tip="Systemd OnCalendar Expression&#10;&#10;Generated systemd calendar rule written to /etc/default/nas-game-updater when you click Save.">Calendar</span>
+                <pre id="sched-oncalendar-preview" class="code-preview">-</pre>
+              </div>
+            </div>
+
+            <div class="btn-row">
+              <button id="btn-sched-save" type="button" class="btn btn-primary" data-tip="Save VM Schedule&#10;&#10;Saves these daily run times to /etc/default/nas-game-updater and reloads the systemd timer.">
+                Save
+              </button>
+              <button id="btn-sched-install" type="button" class="btn btn-secondary" data-tip="Install &amp; Enable Timer&#10;&#10;Installs and enables nas-game-updater-vm.timer so scheduled Windows VM updates run automatically.">
+                Install Timer
+              </button>
+              <button id="btn-sched-toggle-enable" type="button" class="btn btn-secondary" data-tip="Pause or Resume Timer&#10;&#10;Temporarily disables or re-enables scheduled Windows VM updates without losing your saved times.">
+                Disable
+              </button>
+              <button id="btn-sched-reset" type="button" class="btn btn-ghost" data-tip="Discard Unsaved Edits&#10;&#10;Cancels your unsaved schedule edits and reloads the currently active times.">
+                Reset
+              </button>
+            </div>
+          </div>
+        </details>
+
+        <details class="card card-full card-collapsible" open>
+          <summary class="card-collapsible-summary" data-tip="Windows VM Serial Console &amp; Logs&#10;&#10;Inspect live progress lines sent from the Windows updater over COM1 serial (/tmp/fco_vm_status.log), or read archived log files from past VM runs.">
+            <span class="card-collapsible-title">
               <h2>
                 VM Console
-                <span class="info-tip" tabindex="0" role="note" data-tip="View live status lines sent from Windows over COM1 serial (/tmp/fco_vm_status.log) or inspect archived VM update log files.">?</span>
+                <span class="info-tip" tabindex="0" role="note" data-tip="VM Console Output&#10;&#10;Streams live status updates sent by Windows over COM1 serial (/tmp/fco_vm_status.log) or lets you open saved log files from previous runs.">?</span>
               </h2>
+            </span>
+            <span class="card-collapsible-meta">
+              <span class="muted">COM1 &amp; Archived Logs</span>
+            </span>
+          </summary>
+          <div class="card-header log-header">
+            <div class="log-controls-left">
+              <span id="vm-log-meta" class="muted">Select COM1 or an archived log.</span>
             </div>
             <div class="log-controls-right">
               <label class="inline-control">
-                <select id="vm-log-source" class="form-control form-control-sm" aria-label="VM Log Source" data-tip="Switch between the live COM1 serial stream and saved past run log files.">
+                <select id="vm-log-source" class="form-control form-control-sm" aria-label="VM Log Source" data-tip="Log Source&#10;&#10;Switch between the live COM1 serial stream from Windows and saved log files from past VM update runs.">
                   <option value="serial">Live COM1</option>
                   <option value="file">Archived Logs</option>
                 </select>
@@ -1496,14 +1505,11 @@
                   <option value="">(no logs)</option>
                 </select>
               </label>
-              <button id="btn-vm-log-reload" type="button" class="btn btn-sm btn-secondary" data-tip="Reload the selected VM console or archived log output.">Reload</button>
+              <button id="btn-vm-log-reload" type="button" class="btn btn-sm btn-secondary" data-tip="Reload VM Console&#10;&#10;Fetches the latest lines from COM1 serial or the currently selected archived VM log file.">Reload</button>
             </div>
           </div>
-          <div class="log-status-bar">
-            <span id="vm-log-meta" class="muted">Select COM1 or an archived log.</span>
-          </div>
           <pre id="vm-log-output" class="log-console log-console-compact">(loading...)</pre>
-        </article>
+        </details>
       </section>
 
       <!-- TAB 6: Updates & Logs -->
@@ -1838,85 +1844,47 @@
           </article>
         </div>
 
-        <article class="card card-full">
-          <div class="card-header">
-            <h2>
-              System Paths
-              <span class="info-tip" tabindex="0" role="note" data-tip="Read-only reference of the active config files, log directories, and volume paths currently loaded by the NAS updater.">?</span>
-            </h2>
-          </div>
+        <details class="card card-full card-collapsible">
+          <summary class="card-collapsible-summary" data-tip="System Configuration Paths&#10;&#10;Expand to inspect the read-only file paths, systemd config files, log directories, and LVM volume names currently loaded by the NAS updater.">
+            <span class="card-collapsible-title">
+              <h2>
+                System Paths
+                <span class="info-tip" tabindex="0" role="note" data-tip="Read-Only System Reference&#10;&#10;Shows the exact config files, log directories, and volume paths currently used by the NAS updater scripts and systemd services.">?</span>
+              </h2>
+            </span>
+            <span class="card-collapsible-meta">
+              <span class="muted">Read-only reference</span>
+            </span>
+          </summary>
           <div class="card-body">
             <dl id="sys-paths-grid" class="paths-grid"></dl>
           </div>
-        </article>
+        </details>
       </section>
 
       <!-- TAB 8: Storage & Disk Management -->
       <section id="panel-storage" class="tab-panel" role="tabpanel" aria-labelledby="tab-storage" hidden>
-        <!-- Card 0: Guided From-Scratch NAS Setup Readiness -->
+        <!-- Storage Top Toolbar & Active Warnings -->
         <article class="card card-full">
-          <div class="card-header">
-            <div>
-              <h2>
-                Setup Checklist
-                <span class="info-tip" tabindex="0" role="note" data-tip="Step-by-step readiness checklist from blank drives and SSD partitions all the way to cached LVM RAID, ext4 Steam staging, master iSCSI target, and PC clones.">?</span>
-              </h2>
+          <div class="card-body games-toolbar">
+            <div class="games-toolbar-left">
+              <strong>Storage &amp; RAID</strong>
+              <span class="muted">Manage physical disks, software/LVM RAID, SSD cache, and mounts.</span>
             </div>
-            <div class="btn-row">
+            <div class="games-toolbar-right btn-row">
               <button
                 id="btn-storage-setup-mode-enter"
                 type="button"
                 class="btn btn-warning"
-                data-tip="Safely pause all scheduled updates, stop the updater VM, unmount game volumes, and optionally deactivate non-OS arrays so you can partition or rebuild NAS disks without interference."
+                data-tip="Enter NAS Setup Mode&#10;&#10;Safely pauses all scheduled game updates, stops the Windows VM, unmounts game volumes, and optionally releases non-OS RAID arrays and Volume Groups so you can partition or rebuild NAS disks without anything interfering."
               >
                 Setup Mode...
               </button>
               <button
-                id="btn-storage-reload"
-                type="button"
-                class="btn btn-secondary"
-                data-tip="Rescan all disks, partitions, RAID arrays, LVM volumes, caches, and host mounts."
-              >
-                Reload
-              </button>
-            </div>
-          </div>
-          <div class="card-body">
-            <div id="storage-setup-mode-banner" class="alert alert-warning setup-mode-banner" hidden>
-              <div class="setup-mode-banner-body">
-                <strong>Setup Mode Active</strong>
-                <span id="storage-setup-mode-text">Schedules paused and game mounts released for disk setup.</span>
-              </div>
-              <button
-                id="btn-storage-setup-mode-exit"
-                type="button"
-                class="btn btn-primary btn-sm"
-                data-tip="Leave Setup Mode, re-enable your paused update timers and watcher, and optionally reassemble arrays and mounts."
-              >
-                Exit Setup Mode...
-              </button>
-            </div>
-            <div id="storage-tools-warning" class="alert alert-warning" hidden></div>
-            <div id="storage-setup-checklist" class="setup-checklist-grid"></div>
-          </div>
-        </article>
-
-        <!-- Card 1: Mount Points & NAS Code Paths -->
-        <article class="card card-full">
-          <div class="card-header">
-            <div>
-              <h2>
-                Paths (<code>.env</code>)
-                <span class="info-tip" tabindex="0" role="note" data-tip="Core LVM volume names, host mount paths, game subfolders, and VM name saved in .env and shared by every updater script and timer.">?</span>
-              </h2>
-            </div>
-            <div class="btn-row">
-              <span id="storage-paths-dirty-badge" class="pill pill-warn" hidden>Unsaved</span>
-              <button
                 id="btn-storage-mount-open"
                 type="button"
                 class="btn btn-secondary"
-                data-tip="Mount an existing ext4 partition or LV onto a Linux host folder (and optionally persist it in /etc/fstab)."
+                data-tip="Mount an ext4 Filesystem&#10;&#10;Mounts an existing Linux ext4 partition or Logical Volume onto a host folder (and optionally adds a UUID entry to /etc/fstab)."
               >
                 Mount ext4...
               </button>
@@ -1924,40 +1892,97 @@
                 id="btn-storage-setup-staging"
                 type="button"
                 class="btn btn-primary"
-                data-tip="Guided wizard to create or assign a fast Linux ext4 folder for SteamCMD temporary downloads (prevents slow NTFS stalls during large patches)."
+                data-tip="Setup Fast Steam Staging&#10;&#10;Guided wizard to create or assign a fast Linux ext4 folder (STEAM_DOWNLOAD_STAGING) for temporary SteamCMD downloads so large patches never stall on NTFS."
               >
                 Setup Staging...
               </button>
+              <button
+                id="btn-storage-reload"
+                type="button"
+                class="btn btn-ghost"
+                data-tip="Reload Storage Inventory&#10;&#10;Rescans all physical disks, partitions, MD RAID arrays, LVM Volume Groups, Logical Volumes, SSD caches, and host mounts."
+              >
+                Reload
+              </button>
             </div>
           </div>
+          <div id="storage-setup-mode-banner" class="alert alert-warning setup-mode-banner" hidden>
+            <div class="setup-mode-banner-body">
+              <strong>Setup Mode Active</strong>
+              <span id="storage-setup-mode-text">Schedules paused and game mounts released for disk setup.</span>
+            </div>
+            <button
+              id="btn-storage-setup-mode-exit"
+              type="button"
+              class="btn btn-primary btn-sm"
+              data-tip="Exit NAS Setup Mode&#10;&#10;Re-enables the update timers and disconnect watcher that were paused when entering Setup Mode, and optionally reassembles arrays and mounts."
+            >
+              Exit Setup Mode...
+            </button>
+          </div>
+          <div id="storage-tools-warning" class="alert alert-warning" hidden></div>
+        </article>
+
+        <!-- Card 0: Guided From-Scratch NAS Setup Readiness -->
+        <details class="card card-full card-collapsible">
+          <summary class="card-collapsible-summary" data-tip="NAS Setup Readiness Checklist&#10;&#10;Expand for a step-by-step guided checklist covering everything from blank drives and SSD cache to LVM RAID, ext4 Steam staging, master iSCSI target, and PC clones.">
+            <span class="card-collapsible-title">
+              <h2>
+                Setup Checklist
+                <span class="info-tip" tabindex="0" role="note" data-tip="From-Scratch Setup Guide&#10;&#10;Tracks the 6 setup stages needed for a complete NAS gaming server: RAID storage, SSD cache, Steam staging, Master iSCSI target, and PC clones.">?</span>
+              </h2>
+            </span>
+            <span class="card-collapsible-meta">
+              <span class="muted">Guided setup steps</span>
+            </span>
+          </summary>
+          <div class="card-body">
+            <div id="storage-setup-checklist" class="setup-checklist-grid"></div>
+          </div>
+        </details>
+
+        <!-- Card 1: Mount Points & NAS Code Paths -->
+        <details class="card card-full card-collapsible">
+          <summary class="card-collapsible-summary" data-tip="Core NAS Paths (.env)&#10;&#10;Expand to edit the LVM Volume Group, Thin Pool, Master LV, host mount paths, game subfolders, and Windows VM name stored in .env.">
+            <span class="card-collapsible-title">
+              <h2>
+                Paths (<code>.env</code>)
+                <span class="info-tip" tabindex="0" role="note" data-tip="Shared Environment Configuration (.env)&#10;&#10;Core LVM volume names, host mount directories, Steam/HoYo subfolder names, and updater VM name read by all NAS scripts and systemd timers.">?</span>
+              </h2>
+            </span>
+            <span class="card-collapsible-meta">
+              <span id="storage-paths-dirty-badge" class="pill pill-warn" hidden>Unsaved</span>
+              <span class="muted">VG, Thin Pool, Mounts &amp; VM</span>
+            </span>
+          </summary>
           <div class="card-body">
             <div id="storage-path-warnings" class="alert alert-warning" hidden></div>
             <div class="storage-grid-form">
               <div class="form-row">
                 <label for="storage-cfg-vg" class="form-label">
                   Volume Group
-                  <span class="info-tip" tabindex="0" role="note" data-tip="NAS_VG: The LVM Volume Group that holds your thin pool, master game volume, and PC clones (for example: vg_raid0).">?</span>
+                  <span class="info-tip" tabindex="0" role="note" data-tip="NAS_VG&#10;&#10;The LVM Volume Group holding your thin pool, master game volume, and PC clones (for example: vg_raid0).">?</span>
                 </label>
                 <input id="storage-cfg-vg" type="text" class="form-control" list="storage-vgs-datalist" placeholder="vg_raid0">
               </div>
               <div class="form-row">
                 <label for="storage-cfg-thinpool" class="form-label">
                   Thin Pool
-                  <span class="info-tip" tabindex="0" role="note" data-tip="NAS_THINPOOL_LV: The LVM thin pool LV where the master drive and all instant copy-on-write PC clones live.">?</span>
+                  <span class="info-tip" tabindex="0" role="note" data-tip="NAS_THINPOOL_LV&#10;&#10;The LVM thin pool Logical Volume where the master drive and all instant copy-on-write PC clones live.">?</span>
                 </label>
                 <input id="storage-cfg-thinpool" type="text" class="form-control" list="storage-thinpools-datalist" placeholder="thinpool_game">
               </div>
               <div class="form-row">
                 <label for="storage-cfg-master-lv" class="form-label">
                   Master LV
-                  <span class="info-tip" tabindex="0" role="note" data-tip="NAS_MASTER_LV: The thin Logical Volume containing the master NTFS game library (default: lv_game_master).">?</span>
+                  <span class="info-tip" tabindex="0" role="note" data-tip="NAS_MASTER_LV&#10;&#10;The thin Logical Volume containing the master NTFS game library (default: lv_game_master).">?</span>
                 </label>
                 <input id="storage-cfg-master-lv" type="text" class="form-control" list="storage-lvs-datalist" placeholder="lv_game_master">
               </div>
               <div class="form-row">
                 <label for="storage-cfg-mount-dir" class="form-label">
                   Master Mount
-                  <span class="info-tip" tabindex="0" role="note" data-tip="NAS_MOUNT_DIR: Linux directory where the master drive is temporarily mounted during Steam/HoYoPlay updates or host maintenance (default: /mnt/game_master).">?</span>
+                  <span class="info-tip" tabindex="0" role="note" data-tip="NAS_MOUNT_DIR&#10;&#10;Linux directory where the master drive is temporarily mounted during Steam/HoYoPlay updates or host maintenance (default: /mnt/game_master).">?</span>
                 </label>
                 <input id="storage-cfg-mount-dir" type="text" class="form-control" placeholder="/mnt/game_master">
                 <div id="storage-cfg-mount-meta" class="storage-path-meta helper-text"></div>
@@ -1965,7 +1990,7 @@
               <div class="form-row">
                 <label for="storage-cfg-staging" class="form-label">
                   Steam Staging
-                  <span class="info-tip" tabindex="0" role="note" data-tip="STEAM_DOWNLOAD_STAGING: Fast Linux ext4 folder outside NAS_MOUNT_DIR where SteamCMD stores temporary downloading/ and temp/ files to avoid NTFS stalls. Leave blank to disable.">?</span>
+                  <span class="info-tip" tabindex="0" role="note" data-tip="STEAM_DOWNLOAD_STAGING&#10;&#10;Fast Linux ext4 folder outside NAS_MOUNT_DIR where SteamCMD stores temporary downloading/ and temp/ files to avoid NTFS stalls. Leave blank to disable.">?</span>
                 </label>
                 <input id="storage-cfg-staging" type="text" class="form-control" placeholder="/mnt/steam-staging">
                 <div id="storage-cfg-staging-meta" class="storage-path-meta helper-text"></div>
@@ -1973,28 +1998,28 @@
               <div class="form-row">
                 <label for="storage-cfg-maint-root" class="form-label">
                   Clone Mount Root
-                  <span class="info-tip" tabindex="0" role="note" data-tip="NAS_MAINTENANCE_MOUNT_ROOT: Parent directory where PC clones are mounted when you flip on their Host Mount toggle (default: /mnt).">?</span>
+                  <span class="info-tip" tabindex="0" role="note" data-tip="NAS_MAINTENANCE_MOUNT_ROOT&#10;&#10;Parent directory where PC clones are mounted when you flip on their Host Mount toggle (default: /mnt).">?</span>
                 </label>
                 <input id="storage-cfg-maint-root" type="text" class="form-control" placeholder="/mnt">
               </div>
               <div class="form-row">
                 <label for="storage-cfg-steam-subdir" class="form-label">
                   Steam Folder
-                  <span class="info-tip" tabindex="0" role="note" data-tip="NAS_STEAM_SUBDIR: Relative folder name on the master drive holding your Steam library (default: SteamLibrary).">?</span>
+                  <span class="info-tip" tabindex="0" role="note" data-tip="NAS_STEAM_SUBDIR&#10;&#10;Relative folder name inside the master drive holding your Steam library (default: SteamLibrary).">?</span>
                 </label>
                 <input id="storage-cfg-steam-subdir" type="text" class="form-control" placeholder="SteamLibrary">
               </div>
               <div class="form-row">
                 <label for="storage-cfg-hoyo-subdir" class="form-label">
                   HoYo Folder
-                  <span class="info-tip" tabindex="0" role="note" data-tip="NAS_HOYO_SUBDIR: Relative folder name on the master drive holding HoYoPlay games (default: hoyo).">?</span>
+                  <span class="info-tip" tabindex="0" role="note" data-tip="NAS_HOYO_SUBDIR&#10;&#10;Relative folder name inside the master drive holding HoYoPlay games (default: hoyo).">?</span>
                 </label>
                 <input id="storage-cfg-hoyo-subdir" type="text" class="form-control" placeholder="hoyo">
               </div>
               <div class="form-row">
                 <label for="storage-cfg-vm-name" class="form-label">
                   Updater VM
-                  <span class="info-tip" tabindex="0" role="note" data-tip="NAS_VM_NAME: Name of the Incus Windows VM used for Windows-only game updates (default: tiny10).">?</span>
+                  <span class="info-tip" tabindex="0" role="note" data-tip="NAS_VM_NAME&#10;&#10;Name of the Incus Windows VM used for Windows-only game updates (default: tiny10).">?</span>
                 </label>
                 <input id="storage-cfg-vm-name" type="text" class="form-control" placeholder="tiny10">
               </div>
@@ -2004,15 +2029,15 @@
             <datalist id="storage-lvs-datalist"></datalist>
             <p id="storage-paths-msg" class="validation-msg"></p>
             <div class="btn-row">
-              <button id="btn-storage-paths-save" type="button" class="btn btn-primary" data-tip="Write these volume names and paths to the project's .env file.">
+              <button id="btn-storage-paths-save" type="button" class="btn btn-primary" data-tip="Save Paths to .env&#10;&#10;Writes these volume names, mount directories, and VM name into the project's .env file.">
                 Save
               </button>
-              <button id="btn-storage-paths-reset" type="button" class="btn btn-ghost" data-tip="Discard unsaved path edits and reload current .env values.">
+              <button id="btn-storage-paths-reset" type="button" class="btn btn-ghost" data-tip="Reset Path Edits&#10;&#10;Discards your unsaved changes and reloads the currently active .env values.">
                 Reset
               </button>
             </div>
           </div>
-        </article>
+        </details>
 
         <!-- Card 1.5: Real-Time LVM Volume Group Disk Activity -->
         <article class="card card-full">
@@ -2442,37 +2467,25 @@
                 </div>
               </div>
 
-              <div class="cards-grid cards-grid-2">
-                <div class="form-row">
-                  <label for="ai-provider" class="form-label">
-                    Provider
-                    <span class="info-tip" tabindex="0" role="note" data-tip="Choose the local or remote LLM backend: Ollama running locally on this NAS, or any OpenAI-compatible server (like llama-server or an external API).">?</span>
-                  </label>
-                  <select id="ai-provider" class="form-control">
-                    <option value="ollama">Ollama (Local)</option>
-                    <option value="openai_compatible">OpenAI-Compatible</option>
+              <div class="form-row">
+                <label for="ai-model-select" class="form-label">
+                  Pulled Models
+                  <span class="info-tip" tabindex="0" role="note" data-tip="Installed Local Models&#10;&#10;Shows models already downloaded and ready on your Ollama server. Selecting one fills the Model field below.">?</span>
+                </label>
+                <div class="inline-input-row">
+                  <select id="ai-model-select" class="form-control" aria-label="Installed pulled AI models">
+                    <option value="">-- Loading... --</option>
                   </select>
-                </div>
-                <div class="form-row">
-                  <label for="ai-model-select" class="form-label">
-                    Pulled Models
-                    <span class="info-tip" tabindex="0" role="note" data-tip="Models already downloaded and ready on your Ollama server. Picking one fills the Model field below.">?</span>
-                  </label>
-                  <div class="inline-input-row">
-                    <select id="ai-model-select" class="form-control" aria-label="Installed pulled AI models">
-                      <option value="">-- Loading... --</option>
-                    </select>
-                    <button id="btn-ai-refresh-models" type="button" class="btn btn-sm btn-secondary" data-tip="Query Ollama to refresh the list of installed models.">
-                      Refresh
-                    </button>
-                  </div>
+                  <button id="btn-ai-refresh-models" type="button" class="btn btn-sm btn-secondary" data-tip="Refresh Installed Models&#10;&#10;Queries your local Ollama server to update the dropdown of already-downloaded models.">
+                    Refresh
+                  </button>
                 </div>
               </div>
 
               <div class="form-row">
                 <label for="ai-model" class="form-label">
                   Model
-                  <span class="info-tip" tabindex="0" role="note" data-tip="Exact model tag to use (for example qwen3.5:2b). If it isn't downloaded yet on Ollama, click Pull to download it with live progress.">?</span>
+                  <span class="info-tip" tabindex="0" role="note" data-tip="Active LLM Model Tag&#10;&#10;Exact Ollama or OpenAI-compatible model identifier (for example qwen3.5:2b). If it isn't downloaded yet on Ollama, click Pull to download it with live progress.">?</span>
                 </label>
                 <div class="inline-input-row">
                   <input
@@ -2491,122 +2504,141 @@
                     <option value="phi4-mini"></option>
                     <option value="gemma4:e2b"></option>
                   </datalist>
-                  <button id="btn-ai-fetch-models" type="button" class="btn btn-sm btn-secondary" data-tip="Download this model via 'ollama pull' with live progress streaming.">
+                  <button id="btn-ai-fetch-models" type="button" class="btn btn-sm btn-secondary" data-tip="Download Model via Ollama&#10;&#10;Runs 'ollama pull' for the model tag above and streams live download progress right below.">
                     Pull
                   </button>
-                  <button id="btn-ai-cancel-pull" type="button" class="btn btn-sm btn-ghost" hidden data-tip="Cancel the active model download.">
+                  <button id="btn-ai-cancel-pull" type="button" class="btn btn-sm btn-ghost" hidden data-tip="Cancel Model Download&#10;&#10;Safely stops the active 'ollama pull' download.">
                     Cancel
                   </button>
                 </div>
                 <p id="ai-pull-status" class="helper-text ai-pull-status" hidden></p>
               </div>
 
-              <div class="form-row">
-                <label for="ai-llm-url" class="form-label">
-                  Endpoint URL
-                  <span class="info-tip" tabindex="0" role="note" data-tip="Base HTTP URL of your Ollama or OpenAI-compatible server (default for local Ollama: http://127.0.0.1:11434).">?</span>
-                </label>
-                <input
-                  id="ai-llm-url"
-                  type="text"
-                  class="form-control"
-                  value="http://127.0.0.1:11434"
-                  placeholder="http://127.0.0.1:11434"
-                >
-              </div>
+              <details class="sub-details">
+                <summary data-tip="Advanced LLM &amp; CPU Tuning&#10;&#10;Expand to adjust the LLM provider, server URL, confidence threshold, CPU thread count, context/token limits, VM memory guard, and fast-path options.">
+                  <span class="sub-details-label">Advanced engine &amp; CPU settings</span>
+                </summary>
+                <div class="sub-details-body">
+                  <div class="cards-grid cards-grid-2">
+                    <div class="form-row">
+                      <label for="ai-provider" class="form-label">
+                        Provider
+                        <span class="info-tip" tabindex="0" role="note" data-tip="LLM Server Backend&#10;&#10;Choose local Ollama running on this NAS, or any OpenAI-compatible HTTP endpoint (such as llama-server or a remote API).">?</span>
+                      </label>
+                      <select id="ai-provider" class="form-control">
+                        <option value="ollama">Ollama (Local)</option>
+                        <option value="openai_compatible">OpenAI-Compatible</option>
+                      </select>
+                    </div>
+                    <div class="form-row">
+                      <label for="ai-llm-url" class="form-label">
+                        Endpoint URL
+                        <span class="info-tip" tabindex="0" role="note" data-tip="LLM Server HTTP Address&#10;&#10;Base URL of your Ollama or OpenAI-compatible server (default for local Ollama: http://127.0.0.1:11434).">?</span>
+                      </label>
+                      <input
+                        id="ai-llm-url"
+                        type="text"
+                        class="form-control"
+                        value="http://127.0.0.1:11434"
+                        placeholder="http://127.0.0.1:11434"
+                      >
+                    </div>
+                  </div>
 
-              <div class="cards-grid cards-grid-2">
-                <div class="form-row">
-                  <label for="ai-min-confidence" class="form-label">
-                    Min Confidence
-                    <span class="info-tip" tabindex="0" role="note" data-tip="Minimum confidence score (0.50–0.99, default 0.85) required in ON mode before AI applies a decision automatically. Lower-confidence items are held for human review.">?</span>
-                  </label>
-                  <input
-                    id="ai-min-confidence"
-                    type="number"
-                    min="0.50"
-                    max="0.99"
-                    step="0.01"
-                    value="0.85"
-                    class="form-control"
-                  >
-                </div>
-                <div class="form-row">
-                  <label for="ai-keep-alive" class="form-label">
-                    Keep Alive
-                    <span class="info-tip" tabindex="0" role="note" data-tip="How long Ollama keeps the model in RAM after a request before unloading it (e.g. '5m' or '0' to unload immediately). Keeping it warm for a few minutes speeds up back-to-back folder checks.">?</span>
-                  </label>
-                  <input id="ai-keep-alive" type="text" class="form-control" value="5m" placeholder="5m">
-                </div>
-              </div>
+                  <div class="cards-grid cards-grid-2">
+                    <div class="form-row">
+                      <label for="ai-min-confidence" class="form-label">
+                        Min Confidence
+                        <span class="info-tip" tabindex="0" role="note" data-tip="Auto-Apply Confidence Threshold&#10;&#10;Minimum confidence score (0.50–0.99, default 0.85) required in ON mode before AI applies a decision automatically. Anything below this is held for your manual review.">?</span>
+                      </label>
+                      <input
+                        id="ai-min-confidence"
+                        type="number"
+                        min="0.50"
+                        max="0.99"
+                        step="0.01"
+                        value="0.85"
+                        class="form-control"
+                      >
+                    </div>
+                    <div class="form-row">
+                      <label for="ai-keep-alive" class="form-label">
+                        Keep Alive
+                        <span class="info-tip" tabindex="0" role="note" data-tip="Model RAM Keep-Alive&#10;&#10;How long Ollama keeps the model loaded in memory after a request before unloading it (e.g. '5m', or '0' to unload immediately). Keeping it loaded for a few minutes speeds up back-to-back folder checks.">?</span>
+                      </label>
+                      <input id="ai-keep-alive" type="text" class="form-control" value="5m" placeholder="5m">
+                    </div>
+                  </div>
 
-              <div class="cards-grid cards-grid-2">
-                <div class="form-row">
-                  <label for="ai-num-thread" class="form-label">
-                    CPU Threads
-                    <span class="info-tip" tabindex="0" role="note" data-tip="Number of CPU threads for local inference. Match your physical CPU cores minus 1 so iSCSI gaming traffic always has a free core.">?</span>
-                  </label>
-                  <input id="ai-num-thread" type="number" min="1" max="64" step="1" value="3" class="form-control">
-                </div>
-                <div class="form-row">
-                  <label for="ai-num-ctx" class="form-label">
-                    Context Size
-                    <span class="info-tip" tabindex="0" role="note" data-tip="num_ctx: Maximum prompt + response token window (default 2048). Smaller values use much less RAM and run faster on CPU.">?</span>
-                  </label>
-                  <input id="ai-num-ctx" type="number" min="512" max="65536" step="512" value="2048" class="form-control">
-                </div>
-              </div>
+                  <div class="cards-grid cards-grid-2">
+                    <div class="form-row">
+                      <label for="ai-num-thread" class="form-label">
+                        CPU Threads
+                        <span class="info-tip" tabindex="0" role="note" data-tip="Inference CPU Threads&#10;&#10;Number of CPU threads allocated to local LLM inference. Setting this to physical CPU cores minus 1 ensures iSCSI gaming traffic always has a free core.">?</span>
+                      </label>
+                      <input id="ai-num-thread" type="number" min="1" max="64" step="1" value="3" class="form-control">
+                    </div>
+                    <div class="form-row">
+                      <label for="ai-num-ctx" class="form-label">
+                        Context Size
+                        <span class="info-tip" tabindex="0" role="note" data-tip="Context Window (num_ctx)&#10;&#10;Maximum prompt + response token window (default 2048). Smaller windows use substantially less RAM and evaluate faster on CPU.">?</span>
+                      </label>
+                      <input id="ai-num-ctx" type="number" min="512" max="65536" step="512" value="2048" class="form-control">
+                    </div>
+                  </div>
 
-              <div class="cards-grid cards-grid-3">
-                <div class="form-row">
-                  <label for="ai-llm-timeout" class="form-label">
-                    Timeout (s)
-                    <span class="info-tip" tabindex="0" role="note" data-tip="Maximum seconds to wait for a single LLM response before timing out (default 180s for CPU inference).">?</span>
-                  </label>
-                  <input id="ai-llm-timeout" type="number" min="5" max="600" step="5" value="180" class="form-control">
-                </div>
-                <div class="form-row">
-                  <label for="ai-num-batch" class="form-label">
-                    Batch Size
-                    <span class="info-tip" tabindex="0" role="note" data-tip="num_batch: Number of prompt tokens evaluated together per CPU pass (default 128). Lower uses less peak RAM; higher can speed up prompt processing.">?</span>
-                  </label>
-                  <input id="ai-num-batch" type="number" min="16" max="2048" step="16" value="128" class="form-control">
-                </div>
-                <div class="form-row">
-                  <label for="ai-num-predict" class="form-label">
-                    Max Tokens
-                    <span class="info-tip" tabindex="0" role="note" data-tip="num_predict: Maximum output tokens the model may generate per decision (default 256). Keeps JSON answers crisp and prevents runaway generation.">?</span>
-                  </label>
-                  <input id="ai-num-predict" type="number" min="64" max="2048" step="32" value="256" class="form-control">
-                </div>
-              </div>
+                  <div class="cards-grid cards-grid-3">
+                    <div class="form-row">
+                      <label for="ai-llm-timeout" class="form-label">
+                        Timeout (s)
+                        <span class="info-tip" tabindex="0" role="note" data-tip="Per-Request Timeout&#10;&#10;Maximum seconds to wait for one LLM classification before timing out (default 180s for CPU inference).">?</span>
+                      </label>
+                      <input id="ai-llm-timeout" type="number" min="5" max="600" step="5" value="180" class="form-control">
+                    </div>
+                    <div class="form-row">
+                      <label for="ai-num-batch" class="form-label">
+                        Batch Size
+                        <span class="info-tip" tabindex="0" role="note" data-tip="Prompt Batch Size (num_batch)&#10;&#10;How many prompt tokens are processed per CPU pass (default 128). Lower values reduce peak RAM usage.">?</span>
+                      </label>
+                      <input id="ai-num-batch" type="number" min="16" max="2048" step="16" value="128" class="form-control">
+                    </div>
+                    <div class="form-row">
+                      <label for="ai-num-predict" class="form-label">
+                        Max Tokens
+                        <span class="info-tip" tabindex="0" role="note" data-tip="Maximum Response Tokens (num_predict)&#10;&#10;Caps output length per folder decision (default 256) so JSON responses stay crisp and fast.">?</span>
+                      </label>
+                      <input id="ai-num-predict" type="number" min="64" max="2048" step="32" value="256" class="form-control">
+                    </div>
+                  </div>
 
-              <div class="form-row">
-                <label for="ai-vm-schedule-guard-min" class="form-label">
-                  VM Guard (min)
-                  <span class="info-tip" tabindex="0" role="note" data-tip="Blocks starting new AI triage jobs this many minutes before a scheduled Windows VM update (default 30 min, 0 = off), so RAM is free when the VM boots.">?</span>
-                </label>
-                <input id="ai-vm-schedule-guard-min" type="number" min="0" max="180" step="5" value="30" class="form-control">
-              </div>
+                  <div class="form-row">
+                    <label for="ai-vm-schedule-guard-min" class="form-label">
+                      VM Guard (min)
+                      <span class="info-tip" tabindex="0" role="note" data-tip="Windows VM RAM Guard&#10;&#10;Prevents starting new AI inference jobs this many minutes before a scheduled Windows VM update (default 30 min, 0 = disabled) so RAM is free when the VM boots.">?</span>
+                    </label>
+                    <input id="ai-vm-schedule-guard-min" type="number" min="0" max="180" step="5" value="30" class="form-control">
+                  </div>
 
-              <div class="form-row">
-                <label class="check-label" data-tip="Stage 1 fast-path rules &amp; exact Ludusavi manifest matching: instantly classifies obvious shader caches, configs, telemetry, and binaries without waking the LLM.">
-                  <input id="ai-enable-fast-rules" type="checkbox" checked>
-                  <span>Fast-path rules</span>
-                </label>
-                <label class="check-label" data-tip="Instead of running the LLM immediately when a PC disconnects, queue unknown folders to be processed together during the nightly AI batch run.">
-                  <input id="ai-defer-llm-schedule" type="checkbox">
-                  <span>Defer to nightly batch</span>
-                </label>
-                <label class="check-label" data-tip="Passes think: false to reasoning models (like Qwen3/3.5) so they output direct structured JSON without slow chain-of-thought reasoning on CPU.">
-                  <input id="ai-disable-thinking" type="checkbox" checked>
-                  <span>Disable thinking</span>
-                </label>
-                <label class="check-label" data-tip="Skip local Ollama inference whenever the Windows VM (tiny10) is running, preventing RAM exhaustion on 8 GB systems.">
-                  <input id="ai-skip-vm" type="checkbox" checked>
-                  <span>Skip while VM runs</span>
-                </label>
-              </div>
+                  <div class="form-row">
+                    <label class="check-label" data-tip="Fast-Path Rules &amp; Exact Manifest Lookup&#10;&#10;Instantly classifies well-known shader caches, configs, telemetry, and binaries using deterministic rules and the Ludusavi manifest without ever waking the LLM.">
+                      <input id="ai-enable-fast-rules" type="checkbox" checked>
+                      <span>Fast-path rules</span>
+                    </label>
+                    <label class="check-label" data-tip="Defer Unknowns to Nightly Batch&#10;&#10;Instead of running the LLM right after a PC disconnects, queues unknown folders to be classified together during the nightly AI batch window.">
+                      <input id="ai-defer-llm-schedule" type="checkbox">
+                      <span>Defer to nightly batch</span>
+                    </label>
+                    <label class="check-label" data-tip="Disable Chain-of-Thought Thinking&#10;&#10;Passes think: false to reasoning models (like Qwen3/3.5) so they return direct JSON decisions quickly on CPU without slow internal monologue tokens.">
+                      <input id="ai-disable-thinking" type="checkbox" checked>
+                      <span>Disable thinking</span>
+                    </label>
+                    <label class="check-label" data-tip="Pause AI While Windows VM Runs&#10;&#10;Skips local Ollama inference whenever the Windows updater VM (tiny10) is powered on so the host never runs low on RAM.">
+                      <input id="ai-skip-vm" type="checkbox" checked>
+                      <span>Skip while VM runs</span>
+                    </label>
+                  </div>
+                </div>
+              </details>
             </div>
           </article>
 
@@ -2614,90 +2646,97 @@
             <div class="card-header">
               <div>
                 <h2>
-                  Grounding &amp; Scope
-                  <span class="info-tip" tabindex="0" role="note" data-tip="Give the AI factual game-folder references (PCGamingWiki's Ludusavi manifest and optional self-hosted SearXNG web search) before it classifies unknown folders, and choose which tasks AI is allowed to handle.">?</span>
+                  Scope &amp; Grounding
+                  <span class="info-tip" tabindex="0" role="note" data-tip="AI Permissions &amp; Factual Grounding&#10;&#10;Choose which tasks the AI assistant is allowed to perform, and connect factual references (PCGamingWiki's Ludusavi manifest and optional self-hosted SearXNG web search) so decisions are accurate instead of guesses.">?</span>
                 </h2>
               </div>
             </div>
             <div class="card-body">
               <div class="form-row">
-                <label class="check-label" data-tip="Layer 0: Uses an offline copy of the Ludusavi/PCGamingWiki manifest to recognize known save and config paths instantly with zero web searches.">
-                  <input id="ai-ludusavi-enabled" type="checkbox" checked>
-                  <span><strong>Ludusavi Manifest</strong></span>
-                </label>
-                <div class="inline-input-row">
-                  <input
-                    id="ai-ludusavi-url"
-                    type="text"
-                    class="form-control"
-                    placeholder="https://raw.githubusercontent.com/.../manifest.yaml"
-                    data-tip="Download URL for the Ludusavi PCGamingWiki YAML manifest."
-                  >
-                  <button id="btn-ai-sync-ludusavi" type="button" class="btn btn-sm btn-secondary" data-tip="Download the latest Ludusavi manifest YAML and update the local offline cache.">
-                    Sync
-                  </button>
-                </div>
-                <div id="ai-ludusavi-status" class="helper-text">Not synced yet.</div>
-              </div>
-
-              <div class="form-row">
-                <label class="check-label" data-tip="Layer 1: Queries your self-hosted SearXNG JSON API to research unfamiliar game folders, shader caches, or DLC paths before asking the LLM.">
-                  <input id="ai-searxng-enabled" type="checkbox" checked>
-                  <span><strong>SearXNG Search</strong></span>
-                </label>
-                <input
-                  id="ai-searxng-url"
-                  type="text"
-                  class="form-control"
-                  value="http://127.0.0.1:8080"
-                  placeholder="http://127.0.0.1:8080"
-                  data-tip="Base URL of your self-hosted SearXNG instance with JSON output enabled."
-                >
-                <div class="cards-grid cards-grid-2">
-                  <div class="form-row">
-                    <label for="ai-searxng-max" class="form-label">
-                      Max Snippets
-                      <span class="info-tip" tabindex="0" role="note" data-tip="Maximum number of SearXNG search result snippets included in the prompt for each unknown folder (default 5).">?</span>
-                    </label>
-                    <input id="ai-searxng-max" type="number" min="1" max="15" step="1" value="5" class="form-control">
-                  </div>
-                  <div class="form-row">
-                    <label for="ai-search-ttl" class="form-label">
-                      Cache TTL (h)
-                      <span class="info-tip" tabindex="0" role="note" data-tip="How many hours to cache SearXNG search results locally so the same game folder isn't searched repeatedly (default 168h = 7 days).">?</span>
-                    </label>
-                    <input id="ai-search-ttl" type="number" min="1" max="8760" step="1" value="168" class="form-control">
-                  </div>
-                </div>
-              </div>
-
-              <div class="form-row">
                 <span class="form-label">
                   Capabilities
-                  <span class="info-tip" tabindex="0" role="note" data-tip="Choose which kinds of automation the AI assistant is allowed to perform.">?</span>
+                  <span class="info-tip" tabindex="0" role="note" data-tip="Allowed AI Automation Tasks&#10;&#10;Controls which parts of NAS game management the AI assistant is permitted to analyze or automate.">?</span>
                 </span>
-                <label class="check-label" data-tip="Automatically detect newly installed games from Steam .acf manifests and HoYoPlay folders, then run targeted first-play analysis.">
+                <label class="check-label" data-tip="Automatic New Game Detection&#10;&#10;Spots newly installed games from Steam .acf manifests and HoYoPlay folders and runs targeted analysis after their first play session.">
                   <input id="ai-enable-new-games" type="checkbox" checked>
                   <span>New game detection</span>
                 </label>
-                <label class="check-label" data-tip="Identify GPU shader caches and per-PC config folders and add them to win_redirects.json / client_local_paths.txt so each PC keeps its own copy.">
+                <label class="check-label" data-tip="Local SSD Redirect Suggestions&#10;&#10;Identifies GPU shader caches and per-PC config folders and adds them to win_redirects.json / client_local_paths.txt so each PC stores its own copy locally.">
                   <input id="ai-enable-redirects" type="checkbox" checked>
                   <span>Local redirects</span>
                 </label>
-                <label class="check-label" data-tip="Classify in-game hotfixes, voice packs, and extra asset downloads in PC clones so safe game data can merge back into the master drive.">
+                <label class="check-label" data-tip="Clone Merge Triage&#10;&#10;Classifies in-game hotfixes, voice packs, and extra asset downloads in PC clones so safe game updates can merge back into the master drive.">
                   <input id="ai-enable-merge" type="checkbox" checked>
                   <span>Clone merge triage</span>
                 </label>
               </div>
 
+              <details class="sub-details">
+                <summary data-tip="Factual Grounding Sources (Ludusavi &amp; SearXNG)&#10;&#10;Expand to configure offline PCGamingWiki/Ludusavi manifest sync and optional self-hosted SearXNG search so the AI checks real documentation before classifying unknown folders.">
+                  <span class="sub-details-label">Grounding sources (Ludusavi &amp; SearXNG)</span>
+                </summary>
+                <div class="sub-details-body">
+                  <div class="form-row">
+                    <label class="check-label" data-tip="Offline Ludusavi / PCGamingWiki Manifest&#10;&#10;Matches known game save and config paths offline in milliseconds with zero network calls.">
+                      <input id="ai-ludusavi-enabled" type="checkbox" checked>
+                      <span><strong>Ludusavi Manifest</strong></span>
+                    </label>
+                    <div class="inline-input-row">
+                      <input
+                        id="ai-ludusavi-url"
+                        type="text"
+                        class="form-control"
+                        placeholder="https://raw.githubusercontent.com/.../manifest.yaml"
+                        data-tip="Ludusavi Manifest URL&#10;&#10;Download URL for the PCGamingWiki Ludusavi YAML manifest."
+                      >
+                      <button id="btn-ai-sync-ludusavi" type="button" class="btn btn-sm btn-secondary" data-tip="Sync Ludusavi Manifest&#10;&#10;Downloads the latest Ludusavi YAML manifest and refreshes the local offline cache.">
+                        Sync
+                      </button>
+                    </div>
+                    <div id="ai-ludusavi-status" class="helper-text">Not synced yet.</div>
+                  </div>
+
+                  <div class="form-row">
+                    <label class="check-label" data-tip="Self-Hosted SearXNG Web Grounding&#10;&#10;Queries your local SearXNG JSON API to research unfamiliar game folders, shader caches, or DLC directories before asking the LLM.">
+                      <input id="ai-searxng-enabled" type="checkbox" checked>
+                      <span><strong>SearXNG Search</strong></span>
+                    </label>
+                    <input
+                      id="ai-searxng-url"
+                      type="text"
+                      class="form-control"
+                      value="http://127.0.0.1:8080"
+                      placeholder="http://127.0.0.1:8080"
+                      data-tip="SearXNG Server URL&#10;&#10;Base URL of your self-hosted SearXNG instance with JSON format enabled."
+                    >
+                    <div class="cards-grid cards-grid-2">
+                      <div class="form-row">
+                        <label for="ai-searxng-max" class="form-label">
+                          Max Snippets
+                          <span class="info-tip" tabindex="0" role="note" data-tip="Search Snippets per Folder&#10;&#10;Maximum number of SearXNG snippets attached to the prompt when researching an unfamiliar game folder (default 5).">?</span>
+                        </label>
+                        <input id="ai-searxng-max" type="number" min="1" max="15" step="1" value="5" class="form-control">
+                      </div>
+                      <div class="form-row">
+                        <label for="ai-search-ttl" class="form-label">
+                          Cache TTL (h)
+                          <span class="info-tip" tabindex="0" role="note" data-tip="Search Cache Duration&#10;&#10;How many hours to remember SearXNG search results locally so the same game folder isn't searched repeatedly (default 168h = 7 days).">?</span>
+                        </label>
+                        <input id="ai-search-ttl" type="number" min="1" max="8760" step="1" value="168" class="form-control">
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </details>
+
               <div class="btn-row">
-                <button id="btn-ai-save-config" type="button" class="btn btn-primary" data-tip="Save all AI mode, model, performance, grounding, and scope settings.">
+                <button id="btn-ai-save-config" type="button" class="btn btn-primary" data-tip="Save All AI Settings&#10;&#10;Persists your AI mode, selected model, CPU tuning, grounding sources, and allowed capabilities to disk.">
                   Save
                 </button>
-                <button id="btn-ai-test" type="button" class="btn btn-secondary" data-tip="Check connectivity to your LLM server, verify the selected model is available, and test SearXNG search.">
+                <button id="btn-ai-test" type="button" class="btn btn-secondary" data-tip="Test AI Connections&#10;&#10;Checks that your LLM server is reachable, verifies the chosen model is installed, and tests SearXNG connectivity.">
                   Test
                 </button>
-                <button id="btn-ai-warmup" type="button" class="btn btn-secondary" data-tip="Pre-load the selected model into Ollama memory right now so the first classification responds quickly.">
+                <button id="btn-ai-warmup" type="button" class="btn btn-secondary" data-tip="Pre-Load Model into RAM&#10;&#10;Warms up the chosen model in Ollama right now so your next folder classification responds immediately.">
                   Warm Up
                 </button>
               </div>
@@ -2711,159 +2750,18 @@
           <div class="card-header">
             <div>
               <h2>
-                Nightly Batch
-                <span class="info-tip" tabindex="0" role="note" data-tip="Scheduled timer (nas-game-updater-ai.timer) that loads the LLM once per night to classify any unknown folders queued during the day, then immediately unloads Ollama (keep_alive: 0) so RAM stays free for gaming and the Windows VM.&#10;Exits in <0.1s without loading Ollama if 0 folders are pending.">?</span>
-              </h2>
-            </div>
-            <div class="pill-group">
-              <span id="ai-sched-pending-badge" class="pill pill-neutral" data-tip="Number of unknown folders waiting for LLM classification.">0 pending</span>
-              <span id="ai-sched-active-badge" class="pill pill-neutral" data-tip="Current state of the nightly AI systemd timer.">-</span>
-              <span id="ai-sched-enabled-badge" class="pill pill-neutral" data-tip="Whether the nightly AI timer starts automatically at boot.">-</span>
-            </div>
-          </div>
-          <div class="card-body">
-            <div class="cards-grid cards-grid-2">
-              <div class="form-row">
-                <label for="ai-sched-times" class="form-label">
-                  Run Times
-                  <span class="info-tip" tabindex="0" role="note" data-tip="Comma-separated daily times in 24h or AM/PM format (default: 03:15, chosen to avoid the 04:00 VM update and :00/:30 game checks).">?</span>
-                </label>
-                <input
-                  id="ai-sched-times"
-                  type="text"
-                  class="form-control"
-                  value="03:15"
-                  placeholder="03:15"
-                >
-                <span class="form-label" data-tip="Systemd OnCalendar= expression generated from your run times.">Calendar</span>
-                <pre id="ai-sched-oncalendar" class="code-preview">OnCalendar=*-*-* 03:15:00</pre>
-              </div>
-              <dl class="kv-list">
-                <div class="kv-row">
-                  <dt data-tip="Next scheduled nightly AI batch run.">Next Run</dt>
-                  <dd id="ai-sched-next">-</dd>
-                </div>
-                <div class="kv-row">
-                  <dt data-tip="Last time the nightly AI timer triggered.">Last Run</dt>
-                  <dd id="ai-sched-last">-</dd>
-                </div>
-                <div class="kv-row">
-                  <dt data-tip="Outcome of the most recent nightly AI batch run.">Result</dt>
-                  <dd id="ai-sched-result">-</dd>
-                </div>
-              </dl>
-            </div>
-            <div class="btn-row">
-              <button id="btn-ai-sched-save" type="button" class="btn btn-primary" data-tip="Save these nightly AI run times and update the systemd timer.">
-                Save
-              </button>
-              <button id="btn-ai-sched-install" type="button" class="btn btn-secondary" data-tip="Install and enable nas-game-updater-ai.timer.">
-                Install Timer
-              </button>
-              <button id="btn-ai-sched-toggle" type="button" class="btn btn-secondary" data-tip="Pause or resume the nightly AI batch timer.">
-                Disable
-              </button>
-              <button id="btn-ai-process-pending" type="button" class="btn btn-secondary" data-tip="Run the LLM right now on all queued pending_llm items instead of waiting for the nightly schedule.">
-                Process Pending
-              </button>
-            </div>
-            <p id="ai-sched-msg" class="validation-msg"></p>
-          </div>
-        </article>
-
-        <article class="card card-full">
-          <div class="card-header">
-            <div>
-              <h2>
-                Tracked Games
-                <span class="info-tip" tabindex="0" role="note" data-tip="Games discovered on the master drive by inspecting Steam .acf manifests, top-level hoyo/ folders, and standalone root directories (fast — never walks the entire disk).">?</span>
-              </h2>
-            </div>
-            <div class="btn-row">
-              <button id="btn-ai-analyze-new" type="button" class="btn btn-sm btn-secondary" data-tip="Scan for newly installed games and ask the AI to identify their config and shader cache paths.">
-                Detect New
-              </button>
-              <button id="btn-ai-analyze-all" type="button" class="btn btn-sm btn-ghost" data-tip="Re-run AI folder analysis across every tracked game on the master drive.">
-                Re-analyze All
-              </button>
-              <select id="ai-triage-clone-select" class="form-control form-control-sm" aria-label="Select clone report for AI triage" data-tip="Pick a clone with a saved change scan report to run AI triage on."></select>
-              <button id="btn-ai-triage-clone" type="button" class="btn btn-sm btn-primary" data-tip="Run AI classification on the selected clone's saved change scan report to decide which folders should merge, redirect, or be ignored.">
-                Triage Scan
-              </button>
-            </div>
-          </div>
-          <div class="card-body">
-            <div id="ai-known-games-summary" class="helper-text">No games tracked yet.</div>
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>Game</th>
-                    <th>Platform</th>
-                    <th>Path</th>
-                    <th>Status</th>
-                    <th>Seen</th>
-                  </tr>
-                </thead>
-                <tbody id="ai-known-games-tbody">
-                  <tr>
-                    <td colspan="5" class="empty-cell">No tracked games yet.</td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </article>
-
-        <article class="card card-full">
-          <div class="card-header">
-            <div>
-              <h2>
-                Client Local Paths
-                <span class="info-tip" tabindex="0" role="note" data-tip="Plain-text list (client_local_paths.txt, mirrored to /.nas_client_local_paths.txt on the master drive) of per-PC config and shader-cache paths.&#10;Windows and Linux client scripts read this file automatically on login/boot and redirect listed paths to each PC's local SSD without needing script updates.&#10;Format: kind | master_rel_path | windows_target | seed_defaults | id | source&#10;Shorthand: shader_cache | SteamLibrary/steamapps/common/Game/Saved/PSO">?</span>
-              </h2>
-            </div>
-            <div class="btn-row">
-              <span id="ai-client-paths-count" class="pill pill-neutral">0 paths</span>
-              <button id="btn-ai-client-paths-save" type="button" class="btn btn-sm btn-primary" data-tip="Save this list to client_local_paths.txt and sync it to the master drive on next mount.">
-                Save
-              </button>
-            </div>
-          </div>
-          <div class="card-body">
-            <div class="form-row">
-              <label for="ai-client-paths-text" class="form-label">
-                Entries
-                <span class="info-tip" tabindex="0" role="note" data-tip="One entry per line.&#10;Full format: kind | master_rel_path | windows_target | seed_defaults | id | source&#10;Short format: shader_cache | SteamLibrary/steamapps/common/MyGame/Saved/PSO">?</span>
-              </label>
-              <textarea
-                id="ai-client-paths-text"
-                class="form-control code-textarea"
-                rows="8"
-                spellcheck="false"
-                placeholder="shader_cache | SteamLibrary/steamapps/common/MyGame/Saved/PSO"
-              ></textarea>
-            </div>
-            <p id="ai-client-paths-msg" class="validation-msg"></p>
-          </div>
-        </article>
-
-        <article class="card card-full">
-          <div class="card-header">
-            <div>
-              <h2>
                 Decision Log
-                <span class="info-tip" tabindex="0" role="note" data-tip="Full audit trail of every folder classification made in ADVISORY and ON modes.&#10;You can approve advisory recommendations to apply them immediately, revert applied decisions, dismiss noise, or re-evaluate failed items.">?</span>
+                <span class="info-tip" tabindex="0" role="note" data-tip="AI Folder Decision History&#10;&#10;Complete audit trail of every folder classification made in ADVISORY and ON modes.&#10;• Click Approve to apply a suggested rule or merge safe files immediately.&#10;• Click Revert to undo an applied decision and restore any backed-up files.&#10;• Click the ⋯ menu to retry errors or dismiss noise.">?</span>
               </h2>
             </div>
             <div class="btn-row">
-              <button id="btn-ai-reevaluate-errors" type="button" class="btn btn-sm btn-secondary" hidden data-tip="Retry AI classification in-place for all decisions that previously failed with an error or timeout.">
+              <button id="btn-ai-reevaluate-errors" type="button" class="btn btn-sm btn-secondary" hidden data-tip="Retry All Failed Decisions&#10;&#10;Re-runs AI classification in place for every logged decision that previously failed with an error or timeout.">
                 Retry Errors
               </button>
-              <button id="btn-ai-reload" type="button" class="btn btn-sm btn-secondary" data-tip="Reload the AI decision log and statistics.">
+              <button id="btn-ai-reload" type="button" class="btn btn-sm btn-secondary" data-tip="Reload Decision Log&#10;&#10;Fetches the latest AI decision entries, counts, and tracked games from the NAS.">
                 Reload
               </button>
-              <button id="btn-ai-clear-log" type="button" class="btn btn-sm btn-ghost" data-tip="Clear all history entries from the AI decision log (does not undo already-applied whitelist or redirect rules).">
+              <button id="btn-ai-clear-log" type="button" class="btn btn-sm btn-ghost" data-tip="Clear Decision History&#10;&#10;Removes old log rows from this table. Already-applied whitelist entries and local redirects are NOT removed.">
                 Clear
               </button>
             </div>
@@ -2871,7 +2769,7 @@
           <div class="card-body">
             <div id="ai-stats-pills" class="pill-group ai-stats-row"></div>
             <div class="ai-filter-row">
-              <select id="ai-filter-status" class="form-control form-control-sm" aria-label="Filter by status" data-tip="Filter decisions by their current workflow status.">
+              <select id="ai-filter-status" class="form-control form-control-sm" aria-label="Filter by status" data-tip="Filter by Workflow Status&#10;&#10;Show only decisions in a specific state such as Advisory, Pending LLM, Applied, or Error.">
                 <option value="">All Statuses</option>
                 <option value="pending_llm">Pending LLM</option>
                 <option value="advisory_logged">Advisory</option>
@@ -2884,7 +2782,7 @@
                 <option value="dismissed">Dismissed</option>
                 <option value="error">Error</option>
               </select>
-              <select id="ai-filter-category" class="form-control form-control-sm" aria-label="Filter by category" data-tip="Filter decisions by what type of game folder the AI identified.">
+              <select id="ai-filter-category" class="form-control form-control-sm" aria-label="Filter by category" data-tip="Filter by Folder Category&#10;&#10;Show only folders classified as Shared Asset, Shader Cache, User Config, Junk, or Suspicious Review.">
                 <option value="">All Categories</option>
                 <option value="shared_game_asset">Shared Asset</option>
                 <option value="shader_cache">Shader Cache</option>
@@ -2897,7 +2795,7 @@
                 type="search"
                 class="form-control form-control-sm"
                 placeholder="Search game, path, reason..."
-                data-tip="Filter the table by game name, folder path, AI reasoning, or model name."
+                data-tip="Search Decisions&#10;&#10;Filter the table live by game name, folder path, AI reasoning, or model tag."
               >
             </div>
             <div class="table-wrap">
@@ -2921,6 +2819,152 @@
             </div>
           </div>
         </article>
+
+        <details class="card card-full card-collapsible">
+          <summary class="card-collapsible-summary" data-tip="Nightly AI Batch Schedule&#10;&#10;Expand to configure nas-game-updater-ai.timer, which wakes once per night to process queued unknown folders and immediately unloads Ollama afterward so RAM stays free during the day.">
+            <span class="card-collapsible-title">
+              <h2>
+                Nightly Batch
+                <span class="info-tip" tabindex="0" role="note" data-tip="Scheduled Nightly Batch Processing&#10;&#10;Loads the LLM once per night to classify any queued pending_llm folders, then immediately unloads Ollama (keep_alive: 0). Exits in under 0.1s without loading Ollama when 0 items are pending.">?</span>
+              </h2>
+            </span>
+            <span class="card-collapsible-meta">
+              <span id="ai-sched-pending-badge" class="pill pill-neutral" data-tip="Queued Folders Waiting for LLM&#10;&#10;Number of unknown folders currently queued for the next nightly batch run (or click Process Pending inside to run them now).">0 pending</span>
+              <span id="ai-sched-active-badge" class="pill pill-neutral" data-tip="Timer Active State&#10;&#10;Shows whether nas-game-updater-ai.timer is currently running.">-</span>
+              <span id="ai-sched-enabled-badge" class="pill pill-neutral" data-tip="Boot Auto-Start State&#10;&#10;Shows whether the nightly AI timer starts automatically on boot.">-</span>
+            </span>
+          </summary>
+          <div class="card-body">
+            <div class="cards-grid cards-grid-2">
+              <div class="form-row">
+                <label for="ai-sched-times" class="form-label">
+                  Run Times
+                  <span class="info-tip" tabindex="0" role="note" data-tip="Daily Batch Hours&#10;&#10;Comma-separated daily clock times in 24h or AM/PM format (default 03:15—chosen to finish before the 04:00 Windows VM update).">?</span>
+                </label>
+                <input
+                  id="ai-sched-times"
+                  type="text"
+                  class="form-control"
+                  value="03:15"
+                  placeholder="03:15"
+                >
+                <span class="form-label" data-tip="Systemd OnCalendar Expression&#10;&#10;Generated timer expression written when you save.">Calendar</span>
+                <pre id="ai-sched-oncalendar" class="code-preview">OnCalendar=*-*-* 03:15:00</pre>
+              </div>
+              <dl class="kv-list">
+                <div class="kv-row">
+                  <dt data-tip="Next Scheduled Batch&#10;&#10;When the nightly AI timer will next trigger.">Next Run</dt>
+                  <dd id="ai-sched-next">-</dd>
+                </div>
+                <div class="kv-row">
+                  <dt data-tip="Last Batch Run&#10;&#10;When the nightly AI timer last triggered.">Last Run</dt>
+                  <dd id="ai-sched-last">-</dd>
+                </div>
+                <div class="kv-row">
+                  <dt data-tip="Last Run Outcome&#10;&#10;Status of the most recent nightly AI batch service run.">Result</dt>
+                  <dd id="ai-sched-result">-</dd>
+                </div>
+              </dl>
+            </div>
+            <div class="btn-row">
+              <button id="btn-ai-sched-save" type="button" class="btn btn-primary" data-tip="Save Nightly Run Times&#10;&#10;Writes these batch times and updates the systemd timer.">
+                Save
+              </button>
+              <button id="btn-ai-sched-install" type="button" class="btn btn-secondary" data-tip="Install &amp; Enable Timer&#10;&#10;Installs and enables nas-game-updater-ai.timer.">
+                Install Timer
+              </button>
+              <button id="btn-ai-sched-toggle" type="button" class="btn btn-secondary" data-tip="Pause or Resume Timer&#10;&#10;Temporarily disables or re-enables the nightly AI batch timer.">
+                Disable
+              </button>
+              <button id="btn-ai-process-pending" type="button" class="btn btn-secondary" data-tip="Process Queued Folders Now&#10;&#10;Runs the LLM right now on every queued pending_llm folder instead of waiting for tonight's scheduled run.">
+                Process Pending
+              </button>
+            </div>
+            <p id="ai-sched-msg" class="validation-msg"></p>
+          </div>
+        </details>
+
+        <details class="card card-full card-collapsible">
+          <summary class="card-collapsible-summary" data-tip="AI-Tracked Game Library&#10;&#10;Expand to view games discovered on the master drive, run new-game detection, or trigger AI triage on a saved clone change report.">
+            <span class="card-collapsible-title">
+              <h2>
+                Tracked Games
+                <span class="info-tip" tabindex="0" role="note" data-tip="Tracked Games&#10;&#10;Discovered quickly from Steam .acf manifests, top-level hoyo/ folders, and standalone root directories (never performs slow full-disk crawls).">?</span>
+              </h2>
+            </span>
+            <span class="card-collapsible-meta">
+              <span class="muted">Detect &amp; triage scans</span>
+            </span>
+          </summary>
+          <div class="card-body">
+            <div class="btn-row">
+              <button id="btn-ai-analyze-new" type="button" class="btn btn-sm btn-secondary" data-tip="Detect Newly Installed Games&#10;&#10;Scans for games added since the last check and identifies their per-PC config and shader-cache paths.">
+                Detect New
+              </button>
+              <button id="btn-ai-analyze-all" type="button" class="btn btn-sm btn-ghost" data-tip="Re-Analyze Entire Library&#10;&#10;Re-runs AI folder analysis across every tracked game on the master drive.">
+                Re-analyze All
+              </button>
+              <select id="ai-triage-clone-select" class="form-control form-control-sm" aria-label="Select clone report for AI triage" data-tip="Choose Clone Scan Report&#10;&#10;Select a PC clone that has a saved change scan report to run AI triage on."></select>
+              <button id="btn-ai-triage-clone" type="button" class="btn btn-sm btn-primary" data-tip="Run AI Triage on Clone Scan&#10;&#10;Asks the AI to classify changed folders in the selected clone's scan report into shared patches, shader caches, configs, or junk.">
+                Triage Scan
+              </button>
+            </div>
+            <div id="ai-known-games-summary" class="helper-text">No games tracked yet.</div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Game</th>
+                    <th>Platform</th>
+                    <th>Path</th>
+                    <th>Status</th>
+                    <th>Seen</th>
+                  </tr>
+                </thead>
+                <tbody id="ai-known-games-tbody">
+                  <tr>
+                    <td colspan="5" class="empty-cell">No tracked games yet.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </details>
+
+        <details class="card card-full card-collapsible">
+          <summary class="card-collapsible-summary" data-tip="Client Local Paths File&#10;&#10;Expand to edit client_local_paths.txt (mirrored to /.nas_client_local_paths.txt on the master drive). Gaming PC startup scripts read this file automatically to redirect listed shader caches and configs to each PC's local SSD.">
+            <span class="card-collapsible-title">
+              <h2>
+                Client Local Paths
+                <span class="info-tip" tabindex="0" role="note" data-tip="Client Local Paths Registry&#10;&#10;Plain-text list of per-PC config and shader-cache paths read automatically by Windows and Linux gaming PC startup scripts—no client script updates needed when new games are added.&#10;Format: kind | master_rel_path | windows_target | seed_defaults | id | source&#10;Shorthand: shader_cache | SteamLibrary/steamapps/common/Game/Saved/PSO">?</span>
+              </h2>
+            </span>
+            <span class="card-collapsible-meta">
+              <span id="ai-client-paths-count" class="pill pill-neutral">0 paths</span>
+            </span>
+          </summary>
+          <div class="card-body">
+            <div class="form-row">
+              <label for="ai-client-paths-text" class="form-label">
+                Entries
+                <span class="info-tip" tabindex="0" role="note" data-tip="Line Format&#10;&#10;Enter one redirect rule per line.&#10;Full format: kind | master_rel_path | windows_target | seed_defaults | id | source&#10;Short format: shader_cache | SteamLibrary/steamapps/common/MyGame/Saved/PSO">?</span>
+              </label>
+              <textarea
+                id="ai-client-paths-text"
+                class="form-control code-textarea"
+                rows="8"
+                spellcheck="false"
+                placeholder="shader_cache | SteamLibrary/steamapps/common/MyGame/Saved/PSO"
+              ></textarea>
+            </div>
+            <div class="btn-row">
+              <button id="btn-ai-client-paths-save" type="button" class="btn btn-sm btn-primary" data-tip="Save Client Local Paths&#10;&#10;Writes this list to client_local_paths.txt and mirrors it onto the master drive on the next mount.">
+                Save
+              </button>
+            </div>
+            <p id="ai-client-paths-msg" class="validation-msg"></p>
+          </div>
+        </details>
       </section>
     </main>
   </div>
@@ -4706,6 +4750,9 @@
 
   <!-- Toast Notifications -->
   <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="true"></div>
+
+  <!-- Global Floating Row Action Menu (positioned outside scrollable tables) -->
+  <div id="row-action-menu" class="row-action-menu" role="menu" hidden></div>
 
   <!-- Global Floating Tooltip (positioned outside scrollable containers) -->
   <div id="floating-tooltip" class="floating-tooltip" role="tooltip" hidden></div>

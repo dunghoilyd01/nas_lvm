@@ -386,7 +386,7 @@
             "storage-cache-tune-mig", "storage-cache-tune-impact",
             "btn-storage-cache-tune-preview", "storage-cache-tune-preview",
             "storage-cache-tune-msg", "btn-storage-cache-tune-cancel",
-            "btn-storage-cache-tune-ok", "floating-tooltip",
+            "btn-storage-cache-tune-ok", "row-action-menu", "floating-tooltip",
             "storage-mount-modal", "storage-mnt-device", "storage-mnt-point",
             "storage-mnt-fstab", "storage-mnt-set-staging", "storage-mnt-msg",
             "btn-storage-mnt-cancel", "btn-storage-mnt-ok",
@@ -803,6 +803,234 @@
         return box;
     }
 
+    const rowMenuState = {
+        open: false,
+        trigger: null,
+    };
+
+    function closeRowActionMenu() {
+        const menuEl = dom["row-action-menu"];
+        if (rowMenuState.trigger) {
+            rowMenuState.trigger.classList.remove("is-open");
+            rowMenuState.trigger.setAttribute("aria-expanded", "false");
+        }
+        rowMenuState.open = false;
+        rowMenuState.trigger = null;
+        if (menuEl) {
+            menuEl.hidden = true;
+            menuEl.replaceChildren();
+        }
+    }
+
+    function closeRowActionMenuIfDetached() {
+        if (rowMenuState.open && (!rowMenuState.trigger || !document.body.contains(rowMenuState.trigger))) {
+            closeRowActionMenu();
+        }
+    }
+
+    function openRowActionMenu(triggerBtn, items) {
+        const menuEl = dom["row-action-menu"];
+        if (!menuEl || !triggerBtn) {
+            return;
+        }
+        if (rowMenuState.open && rowMenuState.trigger === triggerBtn) {
+            closeRowActionMenu();
+            return;
+        }
+        closeRowActionMenu();
+        if (dom["floating-tooltip"]) {
+            dom["floating-tooltip"].hidden = true;
+        }
+
+        const validItems = (Array.isArray(items) ? items : []).filter(Boolean);
+        if (!validItems.length) {
+            return;
+        }
+
+        const children = [];
+        for (let i = 0; i < validItems.length; i += 1) {
+            const item = validItems[i];
+            if (item.separatorBefore && children.length > 0) {
+                const sep = document.createElement("div");
+                sep.className = "row-action-menu-sep";
+                sep.setAttribute("role", "separator");
+                children.push(sep);
+            }
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.setAttribute("role", "menuitem");
+            const cls = ["row-action-menu-item"];
+            if (item.variant === "danger") {
+                cls.push("is-danger");
+            } else if (item.variant === "primary") {
+                cls.push("is-primary");
+            }
+            if (item.disabled) {
+                cls.push("is-disabled");
+                btn.setAttribute("aria-disabled", "true");
+            }
+            btn.className = cls.join(" ");
+            if (item.tip) {
+                btn.dataset.tip = item.tip;
+            }
+            const lbl = document.createElement("span");
+            lbl.className = "row-action-menu-label";
+            lbl.textContent = item.label || "";
+            btn.appendChild(lbl);
+            if (item.desc) {
+                const desc = document.createElement("span");
+                desc.className = "row-action-menu-desc";
+                desc.textContent = item.desc;
+                btn.appendChild(desc);
+            }
+            btn.addEventListener("click", (ev) => {
+                ev.stopPropagation();
+                if (item.disabled) {
+                    return;
+                }
+                closeRowActionMenu();
+                if (typeof item.onClick === "function") {
+                    item.onClick();
+                }
+            });
+            children.push(btn);
+        }
+
+        menuEl.replaceChildren(...children);
+        menuEl.hidden = false;
+        triggerBtn.classList.add("is-open");
+        triggerBtn.setAttribute("aria-expanded", "true");
+        rowMenuState.open = true;
+        rowMenuState.trigger = triggerBtn;
+
+        const rect = triggerBtn.getBoundingClientRect();
+        const menuRect = menuEl.getBoundingClientRect();
+        const margin = 10;
+        let top = rect.bottom + 6;
+        if (top + menuRect.height > window.innerHeight - margin) {
+            top = rect.top - menuRect.height - 6;
+        }
+        if (top < margin) {
+            top = margin;
+        }
+        let left = rect.right - menuRect.width;
+        if (left < margin) {
+            left = margin;
+        }
+        const maxLeft = window.innerWidth - menuRect.width - margin;
+        if (left > maxLeft) {
+            left = Math.max(margin, maxLeft);
+        }
+        menuEl.style.top = `${Math.round(top)}px`;
+        menuEl.style.left = `${Math.round(left)}px`;
+
+        const firstEnabled = menuEl.querySelector(".row-action-menu-item:not(.is-disabled)");
+        if (firstEnabled) {
+            firstEnabled.focus({ preventScroll: true });
+        }
+    }
+
+    function createRowActions(primaryActions, overflowItems, menuOptions) {
+        const opts = menuOptions || {};
+        const wrap = document.createElement("div");
+        wrap.className = "row-actions";
+
+        for (const act of (Array.isArray(primaryActions) ? primaryActions : [])) {
+            if (!act) {
+                continue;
+            }
+            if (act instanceof HTMLElement) {
+                wrap.appendChild(act);
+                continue;
+            }
+            const btn = document.createElement("button");
+            btn.type = "button";
+            const variant = act.variant || "secondary";
+            btn.className = `btn btn-sm btn-${variant}`;
+            btn.textContent = act.label || "";
+            btn.disabled = Boolean(act.disabled);
+            if (act.tip) {
+                btn.dataset.tip = act.tip;
+            }
+            if (act.ariaLabel) {
+                btn.setAttribute("aria-label", act.ariaLabel);
+            }
+            btn.addEventListener("click", (ev) => {
+                ev.stopPropagation();
+                closeRowActionMenu();
+                if (typeof act.onClick === "function") {
+                    act.onClick();
+                }
+            });
+            wrap.appendChild(btn);
+        }
+
+        const menuList = (Array.isArray(overflowItems) ? overflowItems : []).filter(Boolean);
+        if (menuList.length > 0) {
+            const trig = document.createElement("button");
+            trig.type = "button";
+            trig.className = "btn btn-sm btn-menu-trigger";
+            trig.textContent = "⋯";
+            trig.setAttribute("aria-haspopup", "menu");
+            trig.setAttribute("aria-expanded", "false");
+            trig.setAttribute("aria-label", opts.ariaLabel || "More actions");
+            trig.dataset.tip = opts.tip || "More Actions\n\nOpen additional actions and maintenance options for this row.";
+            trig.addEventListener("click", (ev) => {
+                ev.stopPropagation();
+                openRowActionMenu(trig, menuList);
+            });
+            wrap.appendChild(trig);
+        }
+
+        return wrap;
+    }
+
+    function setupRowActionMenu() {
+        const menuEl = dom["row-action-menu"];
+        if (!menuEl) {
+            return;
+        }
+        document.addEventListener("click", (ev) => {
+            if (!rowMenuState.open) {
+                return;
+            }
+            if (menuEl.contains(ev.target)) {
+                return;
+            }
+            if (rowMenuState.trigger && rowMenuState.trigger.contains(ev.target)) {
+                return;
+            }
+            closeRowActionMenu();
+        });
+        document.addEventListener("keydown", (ev) => {
+            if (!rowMenuState.open) {
+                return;
+            }
+            if (ev.key === "Escape") {
+                const prevTrig = rowMenuState.trigger;
+                closeRowActionMenu();
+                if (prevTrig && document.body.contains(prevTrig)) {
+                    prevTrig.focus();
+                }
+                return;
+            }
+            if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+                const items = Array.from(menuEl.querySelectorAll(".row-action-menu-item:not(.is-disabled)"));
+                if (!items.length) {
+                    return;
+                }
+                ev.preventDefault();
+                const idx = items.indexOf(document.activeElement);
+                const nextIdx = ev.key === "ArrowDown"
+                    ? (idx + 1) % items.length
+                    : (idx <= 0 ? items.length - 1 : idx - 1);
+                items[nextIdx].focus();
+            }
+        });
+        window.addEventListener("scroll", closeRowActionMenu, true);
+        window.addEventListener("resize", closeRowActionMenu);
+    }
+
     function createCancelJobButton(jobModel, canEdit) {
         const btn = document.createElement("button");
         btn.type = "button";
@@ -810,7 +1038,8 @@
         const busyCancel = Boolean(jobModel.cancelling || state.cancelInFlight);
         btn.textContent = busyCancel ? "Cancelling..." : "Cancel";
         btn.disabled = !canEdit || !jobModel.cancellable || busyCancel;
-        btn.title = "Safely cancel the active job and unmount the master drive";
+        btn.dataset.tip =
+            "Cancel Active Task\n\nSafely stops the currently running background task, cleans up mounts on the master game drive, and releases the NAS lock so other operations can run.";
         btn.addEventListener("click", () => {
             confirmCancelActiveJob(jobModel);
         });
@@ -1029,6 +1258,7 @@
                 console.error(`Failed to render ${name} panel:`, err);
             }
         }
+        closeRowActionMenuIfDetached();
     }
 
     function renderHeaderAndBanners(st) {
@@ -1143,7 +1373,9 @@
         btn.type = "button";
         btn.className = "btn btn-sm btn-ghost";
         btn.textContent = labelText || "Dequeue";
-        btn.title = `Remove ${item.target_name || item.target_id || item.id} from install queue`;
+        const targetLabel = item.target_name || item.target_id || item.id;
+        btn.dataset.tip =
+            `Remove From Queue\n\nRemoves "${targetLabel}" from the install queue so it will not run automatically when the current job finishes.`;
         btn.disabled = !canEdit || state.busyAction;
         btn.addEventListener("click", () => {
             removeQueueItem(item);
@@ -1465,7 +1697,7 @@
         if (!clones.length) {
             const tr = document.createElement("tr");
             const td = document.createElement("td");
-            td.colSpan = 8;
+            td.colSpan = 6;
             td.className = "empty-cell";
             td.textContent = "No clones configured.";
             tr.replaceChildren(td);
@@ -1480,44 +1712,45 @@
             const codeName = document.createElement("code");
             codeName.textContent = clone.clone_lv;
             tdName.appendChild(codeName);
+            const metaLine = document.createElement("div");
+            metaLine.className = "game-cell-sub";
+            const backendLabel = clone.backend || "standalone";
+            const lvDesc = clone.lv_exists
+                ? `${clone.lv_attr || "-"}${clone.lv_open ? " · open" : ""}`
+                : "LV missing";
+            metaLine.textContent = `${backendLabel} · ${lvDesc}`;
+            metaLine.dataset.tip = clone.lv_exists
+                ? `Volume Details\n\nBacking iSCSI server: ${backendLabel}.\nLVM volume attributes: ${clone.lv_attr || "-"} (${clone.lv_open ? "currently open by iSCSI or a host mount" : "closed / idle"}).`
+                : `Missing Thin Snapshot\n\nLVM volume ${clone.vg}/${clone.clone_lv} does not exist yet. Click Create to snapshot it from the master game drive and serve it over iSCSI.`;
+            tdName.appendChild(metaLine);
             tr.appendChild(tdName);
 
             const tdState = document.createElement("td");
             if (!clone.lv_exists) {
-                tdState.appendChild(createPill("MISSING", "warn"));
+                const pill = createPill("MISSING", "warn");
+                pill.dataset.tip = "Volume Not Created\n\nThis clone's LVM thin snapshot does not exist yet. Use the Create action to build it from the master game drive.";
+                tdState.appendChild(pill);
             } else if (clone.state === "ACTIVE") {
-                tdState.appendChild(createPill("ACTIVE", "warn"));
+                const pill = createPill("ACTIVE", "warn");
+                pill.dataset.tip = "PC Connected\n\nA gaming PC is currently logged into this clone over iSCSI. Automatic idle refreshes skip active clones so players are never interrupted.";
+                tdState.appendChild(pill);
             } else {
-                tdState.appendChild(createPill("IDLE", "ok"));
+                const pill = createPill("IDLE", "ok");
+                pill.dataset.tip = "Idle & Ready\n\nNo PC is connected to this clone right now. It can be refreshed back to the latest master game drive safely in seconds.";
+                tdState.appendChild(pill);
             }
             tr.appendChild(tdState);
 
-            const tdBackend = document.createElement("td");
-            tdBackend.textContent = clone.backend || "standalone";
-            tr.appendChild(tdBackend);
-
-            const tdLv = document.createElement("td");
-            if (clone.lv_exists) {
-                const attrCode = document.createElement("code");
-                attrCode.textContent = clone.lv_attr || "-";
-                tdLv.appendChild(attrCode);
-                if (clone.lv_open) {
-                    const openSpan = document.createElement("span");
-                    openSpan.className = "muted";
-                    openSpan.textContent = " (open)";
-                    tdLv.appendChild(openSpan);
-                }
-            } else {
-                tdLv.textContent = "not found";
-                tdLv.className = "muted";
-            }
-            tr.appendChild(tdLv);
-
             const tdTargets = document.createElement("td");
             if (Array.isArray(clone.targets) && clone.targets.length > 0) {
-                tdTargets.textContent = clone.targets.join(", ");
+                const fullIqn = clone.targets.join(", ");
+                const iqnDiv = document.createElement("div");
+                iqnDiv.className = "iqn-cell";
+                iqnDiv.textContent = fullIqn;
+                iqnDiv.dataset.tip = `iSCSI Target IQN\n\n${fullIqn}\n\nConfigure Windows iSCSI Initiator on the gaming PC to connect to this target address.`;
+                tdTargets.appendChild(iqnDiv);
             } else {
-                tdTargets.textContent = "-";
+                tdTargets.textContent = "Not served";
                 tdTargets.className = "muted";
             }
             tr.appendChild(tdTargets);
@@ -1526,7 +1759,7 @@
             if (Array.isArray(clone.active_sessions) && clone.active_sessions.length > 0) {
                 tdSessions.textContent = clone.active_sessions.join("; ");
             } else {
-                tdSessions.textContent = "-";
+                tdSessions.textContent = "None";
                 tdSessions.className = "muted";
             }
             tr.appendChild(tdSessions);
@@ -1547,10 +1780,10 @@
             mountSlider.setAttribute("aria-hidden", "true");
             mountToggle.append(mountInput, mountSlider);
             const mountReason = mountInput.checked
-                ? `Unmount ${clone.vg}/${clone.clone_lv} from ${maint.mount_dir || "the host"} and restore its iSCSI export so the PC can connect again.`
-                : maint.reason || `Temporarily mount ${clone.vg}/${clone.clone_lv} directly on this Linux NAS for file inspection or repair (pauses its iSCSI export while mounted).`;
+                ? `Unmount From Linux Host\n\nUnmounts ${clone.vg}/${clone.clone_lv} from ${maint.mount_dir || "the NAS host"} and automatically restores its iSCSI export so the gaming PC can connect again.`
+                : maint.reason || `Mount Clone on Linux Host\n\nTemporarily mounts ${clone.vg}/${clone.clone_lv} directly on the NAS so you can inspect or repair files locally via SSH or Cockpit Files. Automatically pauses its iSCSI export while mounted.`;
             mountToggle.dataset.tip = !canEdit
-                ? "Turn on Administrative Access in Cockpit to toggle the host maintenance mount."
+                ? "Administrative Access Required\n\nTurn on Administrative Access in the top Cockpit bar to mount or unmount clones on the host."
                 : mountReason;
             mountInput.setAttribute(
                 "aria-label",
@@ -1564,81 +1797,82 @@
 
             const tdAct = document.createElement("td");
             tdAct.className = "col-actions";
-            const actWrap = document.createElement("div");
-            actWrap.className = "col-actions-wrap";
-
-            const btn = document.createElement("button");
-            btn.type = "button";
-            btn.className = "btn btn-sm btn-secondary";
-            btn.textContent = "Refresh";
-
             const isActive =
                 clone.state === "ACTIVE" ||
                 (Array.isArray(clone.active_sessions) && clone.active_sessions.length > 0);
-            btn.disabled = !canEdit || busy;
-            if (!canEdit) {
-                btn.dataset.tip = "Turn on Administrative Access in Cockpit to refresh clones.";
-            } else if (busy) {
-                btn.dataset.tip = "Another update or refresh task is currently running.";
-            } else {
-                btn.dataset.tip = isActive
-                    ? `Disconnect the active PC, recreate ${clone.vg}/${clone.clone_lv} from the latest master drive, then re-serve it over iSCSI.`
-                    : `Recreate thin snapshot ${clone.vg}/${clone.clone_lv} from the latest master drive so this PC starts fresh.`;
-            }
-            btn.addEventListener("click", () => {
-                confirmForceRefresh([clone.clone_lv], false);
-            });
-            actWrap.appendChild(btn);
-
             const hasTargets = Array.isArray(clone.targets) && clone.targets.length > 0;
+            const refreshDisabled = !canEdit || busy;
+            const refreshTip = !canEdit
+                ? "Administrative Access Required\n\nTurn on Administrative Access in the top Cockpit bar to refresh PC clones."
+                : busy
+                    ? "NAS Task Running\n\nWait for the current update, scan, or refresh job to finish before refreshing this clone."
+                    : isActive
+                        ? `Force Refresh Active Clone\n\nDisconnects the currently connected PC, wipes temporary clone changes, recreates ${clone.vg}/${clone.clone_lv} from the latest master game drive, and re-serves it over iSCSI.`
+                        : `Refresh Idle Clone\n\nWipes temporary copy-on-write changes and recreates ${clone.vg}/${clone.clone_lv} as a fresh thin snapshot of the latest master game drive.`;
+
+            const primaryActions = [];
+            const overflowItems = [];
+
             if (!clone.lv_exists || !hasTargets) {
-                const provBtn = document.createElement("button");
-                provBtn.type = "button";
-                provBtn.className = "btn btn-sm btn-primary";
-                provBtn.textContent = clone.lv_exists ? "Serve" : "Create";
-                provBtn.disabled = !canEdit || busy;
-                provBtn.dataset.tip = clone.lv_exists
-                    ? `Expose existing volume ${clone.clone_lv} over LIO iSCSI so a gaming PC can connect.`
-                    : `Create thin snapshot ${clone.clone_lv} from master and expose it over LIO iSCSI.`;
-                provBtn.addEventListener("click", () => {
-                    openAddCloneModal(clone.clone_lv);
+                primaryActions.push({
+                    label: clone.lv_exists ? "Serve" : "Create",
+                    variant: "primary",
+                    disabled: !canEdit || busy,
+                    tip: clone.lv_exists
+                        ? `Serve Clone Over iSCSI\n\nExposes existing volume ${clone.clone_lv} as an LIO iSCSI target so a gaming PC can connect to it.`
+                        : `Create & Serve Clone\n\nCreates a fresh thin snapshot ${clone.clone_lv} from the master game drive and exposes it over LIO iSCSI.`,
+                    onClick: () => openAddCloneModal(clone.clone_lv),
                 });
-                actWrap.appendChild(provBtn);
+                overflowItems.push({
+                    label: "Refresh Snapshot",
+                    desc: "Recreate thin snapshot from the latest master drive",
+                    disabled: refreshDisabled,
+                    tip: refreshTip,
+                    onClick: () => confirmForceRefresh([clone.clone_lv], false),
+                });
+            } else {
+                primaryActions.push({
+                    label: "Refresh",
+                    variant: "secondary",
+                    disabled: refreshDisabled,
+                    tip: refreshTip,
+                    onClick: () => confirmForceRefresh([clone.clone_lv], false),
+                });
             }
 
-            const iqnBtn = document.createElement("button");
-            iqnBtn.type = "button";
-            iqnBtn.className = "btn btn-sm btn-ghost";
-            iqnBtn.textContent = "IQN";
-            iqnBtn.disabled = !canEdit || busy || !hasTargets;
-            iqnBtn.dataset.tip = !hasTargets
-                ? "No iSCSI target is currently attached to this clone."
-                : `Rename the iSCSI target IQN address for ${clone.clone_lv}.`;
-            iqnBtn.addEventListener("click", () => {
-                openEditIqnModal(
+            overflowItems.push({
+                label: "Edit Target IQN",
+                desc: "Rename the iSCSI target address for this PC",
+                disabled: !canEdit || busy || !hasTargets,
+                tip: !hasTargets
+                    ? "No iSCSI Target Configured\n\nServe this clone over iSCSI first before renaming its target IQN."
+                    : `Rename iSCSI Target IQN\n\nChanges the iSCSI target address for ${clone.clone_lv} while keeping its backstore and ACL settings intact.`,
+                onClick: () => openEditIqnModal(
                     clone.clone_lv,
                     `${clone.vg}/${clone.clone_lv}`,
                     clone.targets || [],
                     isActive
-                );
+                ),
             });
-            actWrap.appendChild(iqnBtn);
 
-            const rmBtn = document.createElement("button");
-            rmBtn.type = "button";
-            rmBtn.className = "btn btn-sm btn-danger";
-            rmBtn.textContent = "Remove";
-            rmBtn.disabled = !canEdit || busy || clones.length <= 1;
-            rmBtn.dataset.tip =
-                clones.length <= 1
-                    ? "At least one clone must remain configured."
-                    : `Stop serving iSCSI and remove clone ${clone.clone_lv}.`;
-            rmBtn.addEventListener("click", () => {
-                openRemoveCloneModal(clone);
+            overflowItems.push({
+                label: "Remove Clone",
+                desc: "Stop serving iSCSI and delete this PC clone",
+                variant: "danger",
+                separatorBefore: true,
+                disabled: !canEdit || busy || clones.length <= 1,
+                tip: clones.length <= 1
+                    ? "Cannot Remove Last Clone\n\nAt least one PC clone must remain configured on the NAS."
+                    : `Remove PC Clone\n\nStops sharing ${clone.clone_lv} over iSCSI, removes it from the disconnect watcher, and optionally deletes its LVM thin snapshot.`,
+                onClick: () => openRemoveCloneModal(clone),
             });
-            actWrap.appendChild(rmBtn);
 
-            tdAct.appendChild(actWrap);
+            tdAct.appendChild(
+                createRowActions(primaryActions, overflowItems, {
+                    ariaLabel: `More actions for clone ${clone.clone_lv}`,
+                    tip: `More Actions for ${clone.clone_lv}\n\nOpen options to rename this clone's iSCSI IQN or remove the clone.`,
+                })
+            );
             tr.appendChild(tdAct);
 
             return tr;
@@ -1677,11 +1911,12 @@
             row.className = "clone-whitelist-entry";
             const code = document.createElement("code");
             code.textContent = entry;
-            code.title = entry;
+            code.dataset.tip = `Whitelisted Folder\n\n${entry}\n\nSafe non-executable game files added or updated inside this folder can auto-merge back into the master drive.`;
             const remove = document.createElement("button");
             remove.type = "button";
             remove.className = "btn btn-sm btn-ghost";
             remove.textContent = "Remove";
+            remove.dataset.tip = `Remove From Draft Whitelist\n\nRemoves "${entry}" from the draft list. Click Save afterward to apply the change.`;
             remove.disabled = !canEdit;
             remove.addEventListener("click", () => {
                 state.cloneWhitelistDraft = entries.filter((item) => item !== entry);
@@ -1830,9 +2065,9 @@
             chip.className = "pill pill-neutral clone-scope-chip";
             const by = s.last_updated_by ? ` by ${s.last_updated_by}` : "";
             chip.textContent = `${key} · gen ${s.last_gen || 0}${by}`;
-            chip.title = s.last_updated_at_iso
-                ? `Updated ${s.last_updated_at_iso} (${s.files || 0} file(s), ${H.formatBytes(s.bytes || 0)})`
-                : key;
+            chip.dataset.tip = s.last_updated_at_iso
+                ? `Scope Generation History\n\nLast updated ${s.last_updated_at_iso} (${s.files || 0} file(s), ${H.formatBytes(s.bytes || 0)}). Used to prevent older clones from overwriting newer game updates.`
+                : `Game Scope\n\n${key}`;
             return chip;
         });
         list.replaceChildren(...chips);
@@ -1872,7 +2107,7 @@
             idEl.textContent = entry.id || "";
             const pathCode = document.createElement("code");
             pathCode.textContent = `${entry.master_rel_path || ""}  ->  ${entry.windows_target || ""}`;
-            pathCode.title = pathCode.textContent;
+            pathCode.dataset.tip = `Local Redirect Mapping\n\nMaster drive path: ${entry.master_rel_path || ""}\nEach PC's local SSD path: ${entry.windows_target || ""}`;
             info.append(badge, idEl, pathCode);
             if (entry.seed_defaults) {
                 info.appendChild(createPill("seed defaults", "neutral"));
@@ -2183,7 +2418,7 @@
 
         const code = document.createElement("code");
         code.textContent = rel.split("/").pop() || rel;
-        code.title = rel;
+        code.dataset.tip = `Full Relative Path\n\n${rel}`;
         label.appendChild(code);
         row.appendChild(label);
 
@@ -2209,7 +2444,7 @@
             const reason = document.createElement("span");
             reason.className = "muted clone-change-reason";
             reason.textContent = item.reason;
-            reason.title = item.reason;
+            reason.dataset.tip = `Eligibility Note\n\n${item.reason}`;
             meta.appendChild(reason);
         }
         row.appendChild(meta);
@@ -2583,7 +2818,8 @@
         const discardBtn = document.createElement("button");
         discardBtn.type = "button";
         discardBtn.className = "btn btn-sm btn-danger";
-        discardBtn.textContent = "Discard Changes & Refresh";
+        discardBtn.textContent = "Discard";
+        discardBtn.dataset.tip = `Discard Clone Changes & Reset\n\nClears the review hold on ${clone} and recreates it as a clean snapshot of the master drive. Any unmerged files left in this clone will be permanently deleted.`;
         discardBtn.disabled = !canEdit || busy;
         discardBtn.addEventListener("click", () => {
             openConfirmModal(
@@ -2934,8 +3170,6 @@
 
             const tdAct = document.createElement("td");
             tdAct.className = "col-actions";
-            const group = document.createElement("div");
-            group.className = "action-group";
             const phaseName = game.phase || "fco";
             const jobModel = H.buildJobProgressModel(st.active_job, st.job_progress);
             const vmRunningJob = Boolean(jobModel.active && jobModel.phase === phaseName);
@@ -2944,55 +3178,62 @@
                 tdPhase.appendChild(buildInlineJobProgressEl(jobModel));
             }
 
+            const gameTitle = game.name || game.id || "VM Game";
+            const primaryActions = [];
             if (vmRunningJob) {
-                group.appendChild(createCancelJobButton(jobModel, canEdit));
+                primaryActions.push(createCancelJobButton(jobModel, canEdit));
             } else {
-                const btnUpdate = document.createElement("button");
-                btnUpdate.type = "button";
-                btnUpdate.className = "btn btn-sm btn-primary";
-                btnUpdate.textContent = "Update Now";
-                btnUpdate.disabled = mutatingDisabled;
-                btnUpdate.addEventListener("click", () => {
-                    triggerForceUpdate({
-                        phases: [phaseName],
-                        dryRun: false,
-                        noFstrim: false,
-                        cloneMode: state.refreshClonesAfterOp ? "refresh" : "skip",
-                    });
+                primaryActions.push({
+                    label: "Update",
+                    variant: "primary",
+                    disabled: mutatingDisabled,
+                    tip: `Update ${gameTitle} via Windows VM\n\nBoots the Windows updater VM, runs the automated updater for ${gameTitle}, cleanly shuts down Windows, and optionally refreshes idle PC clones.`,
+                    onClick: () => {
+                        triggerForceUpdate({
+                            phases: [phaseName],
+                            dryRun: false,
+                            noFstrim: false,
+                            cloneMode: state.refreshClonesAfterOp ? "refresh" : "skip",
+                        });
+                    },
                 });
-                group.appendChild(btnUpdate);
             }
 
-            const btnDry = document.createElement("button");
-            btnDry.type = "button";
-            btnDry.className = "btn btn-sm btn-secondary";
-            btnDry.textContent = "Dry Run";
-            btnDry.disabled = mutatingDisabled;
-            btnDry.addEventListener("click", () => {
-                triggerForceUpdate({
-                    phases: [phaseName],
-                    dryRun: true,
-                    noFstrim: false,
-                    cloneMode: state.refreshClonesAfterOp ? "refresh" : "skip",
-                });
-            });
-
-            group.appendChild(btnDry);
-
+            const overflowItems = [
+                {
+                    label: "Dry Run",
+                    desc: "Run safety checks without booting the Windows VM",
+                    disabled: mutatingDisabled,
+                    tip: `Dry-Run ${gameTitle} Update\n\nVerifies master drive safety, locks, and scripts without starting the Windows VM or modifying any files.`,
+                    onClick: () => {
+                        triggerForceUpdate({
+                            phases: [phaseName],
+                            dryRun: true,
+                            noFstrim: false,
+                            cloneMode: state.refreshClonesAfterOp ? "refresh" : "skip",
+                        });
+                    },
+                },
+            ];
             if (game.last_log && game.last_log.name) {
-                const btnLog = document.createElement("button");
-                btnLog.type = "button";
-                btnLog.className = "btn btn-sm btn-ghost";
-                btnLog.textContent = "View Last Log";
-                btnLog.addEventListener("click", () => {
-                    dom["vm-log-source"].value = "file";
-                    dom["vm-log-file-select"].value = game.last_log.name;
-                    loadVmLog({ quiet: false });
+                overflowItems.push({
+                    label: "View Last Log",
+                    desc: `Open ${game.last_log.name} in the VM Console below`,
+                    tip: `Inspect Previous Update Log\n\nLoads the archived log file (${game.last_log.name}) into the VM Console viewer below so you can review what happened during the last update.`,
+                    onClick: () => {
+                        dom["vm-log-source"].value = "file";
+                        dom["vm-log-file-select"].value = game.last_log.name;
+                        loadVmLog({ quiet: false });
+                    },
                 });
-                group.appendChild(btnLog);
             }
 
-            tdAct.appendChild(group);
+            tdAct.appendChild(
+                createRowActions(primaryActions, overflowItems, {
+                    ariaLabel: `More actions for ${gameTitle}`,
+                    tip: `More Actions for ${gameTitle}\n\nRun a dry-run safety check or inspect the previous update log.`,
+                })
+            );
             tr.appendChild(tdAct);
             return tr;
         });
@@ -3256,11 +3497,11 @@
         if (!state.gamesScannedOnce && !syntheticPending.length) {
             const tr = document.createElement("tr");
             const td = document.createElement("td");
-            td.colSpan = 6;
+            td.colSpan = 5;
             td.className = "empty-cell";
             td.textContent = state.gamesScanning
                 ? "Scanning SteamLibrary on master volume..."
-                : "Click \"Scan Steam\" to inspect SteamLibrary.";
+                : "Click \"Scan\" to inspect SteamLibrary.";
             tr.replaceChildren(td);
             tbody.replaceChildren(tr);
             syncBatchActionBars(canEdit, busy);
@@ -3270,7 +3511,7 @@
         if (!displayApps.length) {
             const tr = document.createElement("tr");
             const td = document.createElement("td");
-            td.colSpan = 6;
+            td.colSpan = 5;
             td.className = "empty-cell";
             td.textContent = "No Steam games installed in SteamLibrary.";
             tr.replaceChildren(td);
@@ -3298,6 +3539,7 @@
             }
 
             const appIdStr = String(app.appid);
+            const gameName = app.name || `App ${appIdStr}`;
             const canSelect = (
                 !app._syntheticPending &&
                 appIdStr !== "228980" &&
@@ -3314,7 +3556,7 @@
             selCb.type = "checkbox";
             selCb.checked = canSelect && state.steamInstalledSelected.has(appIdStr);
             selCb.disabled = !canSelect || queueDisabled;
-            selCb.setAttribute("aria-label", `Select Steam game ${app.name || appIdStr}`);
+            selCb.setAttribute("aria-label", `Select Steam game ${gameName}`);
             selCb.addEventListener("change", () => {
                 if (selCb.checked) {
                     state.steamInstalledSelected.add(appIdStr);
@@ -3326,147 +3568,211 @@
             tdSel.appendChild(selCb);
             tr.appendChild(tdSel);
 
-            const tdId = document.createElement("td");
-            const codeId = document.createElement("code");
-            codeId.textContent = app.appid;
-            tdId.appendChild(codeId);
-            tr.appendChild(tdId);
-
             const tdName = document.createElement("td");
+            const titleRow = document.createElement("div");
+            titleRow.className = "game-cell-title";
             const nameStrong = document.createElement("strong");
-            nameStrong.textContent = app.name || `App ${app.appid}`;
-            tdName.appendChild(nameStrong);
-            if (app.installdir) {
-                const folderDiv = document.createElement("div");
-                folderDiv.className = "helper-text";
-                folderDiv.textContent = `common/${app.installdir}`;
-                tdName.appendChild(folderDiv);
-            }
+            nameStrong.textContent = gameName;
+            titleRow.appendChild(nameStrong);
+
+            const codeId = document.createElement("code");
+            codeId.className = "game-cell-id";
+            codeId.textContent = appIdStr;
+            codeId.dataset.tip = `Steam AppID ${appIdStr}\n\nUnique numeric Steam Store identifier for ${gameName}.`;
+            titleRow.appendChild(codeId);
+
             if (rowState === "installing" || rowState === "cancelling") {
-                tdName.appendChild(
+                titleRow.appendChild(
                     createPill(
                         rowState === "cancelling" ? "Cancelling..." : `${jobModel.stageLabel}...`,
                         rowState === "cancelling" ? "warn" : "info"
                     )
                 );
-                tdName.appendChild(buildInlineJobProgressEl(jobModel));
             } else if (rowState === "queued") {
-                tdName.appendChild(
+                titleRow.appendChild(
                     createPill(
                         queuedItem && queuedItem.position ? `Queued #${queuedItem.position}` : "Queued",
                         "info"
                     )
                 );
             } else if (rowState === "incomplete") {
-                tdName.appendChild(
-                    createPill(
-                        !app.clean_state && app.state_flags ? `Incomplete (${app.state_flags})` : "Incomplete",
-                        "warn"
-                    )
+                const incPill = createPill(
+                    !app.clean_state && app.state_flags ? `Incomplete (${app.state_flags})` : "Incomplete",
+                    "warn"
                 );
-                if (app.incomplete_reason) {
-                    const reasonDiv = document.createElement("div");
-                    reasonDiv.className = "helper-text";
-                    reasonDiv.textContent = app.incomplete_reason;
-                    tdName.appendChild(reasonDiv);
-                }
+                incPill.dataset.tip = `Incomplete Installation\n\nSteam reports that ${gameName} did not finish downloading or verifying cleanly. Click Repair to resume downloading and verify all files.`;
+                titleRow.appendChild(incPill);
+            }
+            tdName.appendChild(titleRow);
+
+            if (app.installdir) {
+                const folderDiv = document.createElement("div");
+                folderDiv.className = "game-cell-sub";
+                folderDiv.textContent = `common/${app.installdir}`;
+                folderDiv.dataset.tip = `Installation Folder\n\nStored at SteamLibrary/steamapps/common/${app.installdir} on the master game drive.`;
+                tdName.appendChild(folderDiv);
+            }
+            if (rowState === "installing" || rowState === "cancelling") {
+                tdName.appendChild(buildInlineJobProgressEl(jobModel));
+            } else if (rowState === "incomplete" && app.incomplete_reason) {
+                const reasonDiv = document.createElement("div");
+                reasonDiv.className = "game-cell-sub";
+                reasonDiv.textContent = app.incomplete_reason;
+                tdName.appendChild(reasonDiv);
             }
             tr.appendChild(tdName);
 
             const tdBuild = document.createElement("td");
             const branchLine = document.createElement("div");
-            branchLine.textContent = `${app.branch || "public"} · build ${app.local_buildid || "0"}`;
+            branchLine.className = "branch-cell-main";
+            const branchName = app.branch || "public";
+            const buildNum = app.local_buildid || "0";
+            branchLine.textContent = `${branchName} · build ${buildNum}`;
+            branchLine.dataset.tip = `Installed Steam Build\n\nRelease branch: ${branchName}\nBuild ID: ${buildNum}\n\nSteam updates compare this local Build ID against Steam's latest manifest to know when a new patch is available.`;
             tdBuild.appendChild(branchLine);
             if (app.language) {
                 const langDiv = document.createElement("div");
-                langDiv.className = "helper-text";
+                langDiv.className = "game-cell-sub";
                 langDiv.textContent = `Language: ${app.language}`;
                 tdBuild.appendChild(langDiv);
             }
             if (Array.isArray(app.dlcs) && app.dlcs.length > 0) {
                 const dlcDiv = document.createElement("div");
-                dlcDiv.className = "helper-text";
+                dlcDiv.className = "game-cell-sub";
                 dlcDiv.textContent = `DLCs: ${app.dlcs.join(", ")}`;
                 tdBuild.appendChild(dlcDiv);
             }
             tr.appendChild(tdBuild);
 
             const tdSize = document.createElement("td");
-            tdSize.textContent = app.size_on_disk > 0 ? H.formatBytes(app.size_on_disk) : "-";
+            tdSize.className = "size-cell";
+            const sizeLabel = app.size_on_disk > 0 ? H.formatBytes(app.size_on_disk) : "-";
+            tdSize.textContent = sizeLabel;
+            if (app.size_on_disk > 0) {
+                tdSize.dataset.tip = `Disk Space Used\n\n${gameName} currently uses ${sizeLabel} on the shared master game drive (thin PC clones share these blocks without duplicating them).`;
+            }
             tr.appendChild(tdSize);
 
             const tdAct = document.createElement("td");
             tdAct.className = "col-actions";
-            const group = document.createElement("div");
-            group.className = "action-group";
+            const disabledReason = !canEdit
+                ? "Administrative Access Required\n\nTurn on Administrative Access in the top Cockpit bar to modify, validate, or remove games."
+                : state.gamesScanning
+                    ? "Library Scan In Progress\n\nWait for the current master-drive scan to finish before running game changes."
+                    : "Another Action Is Busy\n\nPlease wait a moment for the active operation to complete.";
+
+            const primaryActions = [];
+            const overflowItems = [];
 
             if (rowState === "installing" || rowState === "cancelling") {
-                group.appendChild(createCancelJobButton(jobModel, canEdit));
+                primaryActions.push(createCancelJobButton(jobModel, canEdit));
             } else if (rowState === "queued" && queuedItem) {
-                group.appendChild(createDequeueButton(queuedItem, canEdit, "Dequeue"));
+                primaryActions.push(createDequeueButton(queuedItem, canEdit, "Dequeue"));
             }
 
             if (!app._syntheticPending) {
-                const btnDlcs = document.createElement("button");
-                btnDlcs.type = "button";
-                btnDlcs.className = "btn btn-sm btn-secondary";
-                btnDlcs.textContent = "Free DLCs";
-                btnDlcs.title = `Browse & install free DLCs for ${app.name} (${app.appid})`;
-                btnDlcs.addEventListener("click", () => {
-                    openSteamDlcModal({
-                        appid: app.appid,
-                        name: app.name,
-                        branch: app.branch || "public",
-                        installed: true,
-                        installedDlcs: Array.isArray(app.dlcs) ? app.dlcs : [],
+                const openDlcs = () => openSteamDlcModal({
+                    appid: app.appid,
+                    name: app.name,
+                    branch: branchName,
+                    installed: true,
+                    installedDlcs: Array.isArray(app.dlcs) ? app.dlcs : [],
+                });
+                const openModify = () => openSteamModifyModal(app);
+                const runValidate = () => confirmInstallSteam(
+                    app.appid,
+                    branchName,
+                    true,
+                    app.name,
+                    "",
+                    app.language || ""
+                );
+                const runRemove = () => confirmUninstallSteam(app);
+
+                const modifyTip = queueDisabled
+                    ? disabledReason
+                    : `Modify Installation Settings\n\nSwitch release or beta branches, choose a depot language pack, add extra DLC AppIDs, or re-verify files for ${gameName} (AppID ${appIdStr}).`;
+                const dlcsTip = `Browse & Install Free DLCs\n\nChecks Steam for downloadable add-ons, expansions, language packs, and free texture packs for ${gameName} (AppID ${appIdStr}) so you can install them onto the master drive.`;
+                const validateTip = queueDisabled
+                    ? disabledReason
+                    : `Validate & Repair Game Files\n\nRuns SteamCMD with --validate to verify every file of ${gameName} (AppID ${appIdStr}) against Steam's checksums and re-download any missing or corrupted files.`;
+                const removeTip = queueDisabled
+                    ? disabledReason
+                    : `Uninstall Game From Master Drive\n\nPermanently deletes ${gameName} (AppID ${appIdStr}) and its Steam manifest from the master drive to reclaim storage space. Connected PCs stay unaffected until their clones refresh.`;
+
+                if (rowState === "incomplete") {
+                    primaryActions.push({
+                        label: "Repair",
+                        variant: "primary",
+                        disabled: queueDisabled,
+                        tip: queueDisabled
+                            ? disabledReason
+                            : `Resume & Repair Installation\n\nResumes the incomplete download for ${gameName} (AppID ${appIdStr}) and verifies all game files with SteamCMD --validate.`,
+                        onClick: runValidate,
                     });
-                });
+                    overflowItems.push({
+                        label: "Modify Settings",
+                        desc: "Change branch, beta build, language, or extra DLCs",
+                        disabled: queueDisabled,
+                        tip: modifyTip,
+                        onClick: openModify,
+                    });
+                    overflowItems.push({
+                        label: "Free DLCs",
+                        desc: "Browse and install free add-ons for this game",
+                        tip: dlcsTip,
+                        onClick: openDlcs,
+                    });
+                } else {
+                    if (primaryActions.length === 0) {
+                        primaryActions.push({
+                            label: "Modify",
+                            variant: "secondary",
+                            disabled: queueDisabled,
+                            tip: modifyTip,
+                            onClick: openModify,
+                        });
+                    } else {
+                        overflowItems.push({
+                            label: "Modify Settings",
+                            desc: "Change branch, beta build, language, or extra DLCs",
+                            disabled: queueDisabled,
+                            tip: modifyTip,
+                            onClick: openModify,
+                        });
+                    }
+                    overflowItems.push({
+                        label: "Free DLCs",
+                        desc: "Browse and install free add-ons for this game",
+                        tip: dlcsTip,
+                        onClick: openDlcs,
+                    });
+                    overflowItems.push({
+                        label: "Validate Files",
+                        desc: "Verify hashes and repair missing or damaged files",
+                        disabled: queueDisabled,
+                        tip: validateTip,
+                        onClick: runValidate,
+                    });
+                }
 
-                const btnModify = document.createElement("button");
-                btnModify.type = "button";
-                btnModify.className = "btn btn-sm btn-secondary";
-                btnModify.textContent = "Modify";
-                btnModify.disabled = queueDisabled;
-                btnModify.title = `Modify branch, language, DLCs, or validate ${app.name} (${app.appid})`;
-                btnModify.addEventListener("click", () => {
-                    openSteamModifyModal(app);
+                overflowItems.push({
+                    label: "Remove Game",
+                    desc: "Uninstall from master drive to free disk space",
+                    variant: "danger",
+                    separatorBefore: true,
+                    disabled: queueDisabled,
+                    tip: removeTip,
+                    onClick: runRemove,
                 });
-
-                const btnValidate = document.createElement("button");
-                btnValidate.type = "button";
-                btnValidate.className = rowState === "incomplete"
-                    ? "btn btn-sm btn-primary"
-                    : "btn btn-sm btn-secondary";
-                btnValidate.textContent = rowState === "incomplete" ? "Resume / Repair" : "Validate";
-                btnValidate.disabled = queueDisabled;
-                btnValidate.title = `Verify or repair files for ${app.name} (${app.appid})`;
-                btnValidate.addEventListener("click", () => {
-                    confirmInstallSteam(
-                        app.appid,
-                        app.branch || "public",
-                        true,
-                        app.name,
-                        "",
-                        app.language || ""
-                    );
-                });
-
-                const btnRemove = document.createElement("button");
-                btnRemove.type = "button";
-                btnRemove.className = "btn btn-sm btn-danger";
-                btnRemove.textContent = "Remove";
-                btnRemove.disabled = queueDisabled;
-                btnRemove.title = `Uninstall ${app.name} (${app.appid})`;
-                btnRemove.addEventListener("click", () => {
-                    confirmUninstallSteam(app);
-                });
-
-                group.appendChild(btnDlcs);
-                group.appendChild(btnModify);
-                group.appendChild(btnValidate);
-                group.appendChild(btnRemove);
             }
-            tdAct.appendChild(group);
+
+            tdAct.appendChild(
+                createRowActions(primaryActions, overflowItems, {
+                    ariaLabel: `More actions for ${gameName}`,
+                    tip: `More Actions for ${gameName}\n\nOpen options to browse Free DLCs, validate/repair files, or uninstall this game.`,
+                })
+            );
             tr.appendChild(tdAct);
             return tr;
         });
@@ -3619,28 +3925,20 @@
 
             const tdAct = document.createElement("td");
             tdAct.className = "col-actions";
-            const group = document.createElement("div");
-            group.className = "action-group";
+            const itemName = item.name || `App ${appid}`;
+            const primaryActions = [];
+            const overflowItems = [];
 
             if (rowState === "installing" || rowState === "cancelling") {
-                group.appendChild(createCancelJobButton(jobModel, canEdit));
+                primaryActions.push(createCancelJobButton(jobModel, canEdit));
             } else if (rowState === "queued" && queuedItem) {
-                group.appendChild(createDequeueButton(queuedItem, canEdit, "Dequeue"));
+                primaryActions.push(createDequeueButton(queuedItem, canEdit, "Dequeue"));
             } else {
                 const isIncomplete = rowState === "incomplete";
-                const btnInstall = document.createElement("button");
-                btnInstall.type = "button";
-                btnInstall.className = (installedApp && !isIncomplete)
-                    ? "btn btn-sm btn-secondary"
-                    : "btn btn-sm btn-primary";
-                btnInstall.textContent = isIncomplete
-                    ? "Resume / Repair"
-                    : (installedApp ? "Validate" : "Install");
-                btnInstall.disabled = queueDisabled;
-                btnInstall.addEventListener("click", () => {
-                    if (!installedApp) {
-                        // Route new installs through the detail modal so branch,
-                        // depot language, DLCs, and validate options are visible.
+                const openMod = () => {
+                    if (installedApp) {
+                        openSteamModifyModal(installedApp);
+                    } else {
                         openSteamModifyModal({
                             appid,
                             name: item.name,
@@ -3648,73 +3946,97 @@
                             local_buildid: null,
                             installed: false,
                         });
-                        return;
                     }
-                    confirmInstallSteam(
-                        appid,
-                        installedApp.branch || "public",
-                        true,
-                        item.name,
-                        "",
-                        installedApp.language || ""
-                    );
-                });
-                group.appendChild(btnInstall);
-            }
+                };
+                const runValidate = () => confirmInstallSteam(
+                    appid,
+                    installedApp.branch || "public",
+                    true,
+                    item.name,
+                    "",
+                    installedApp.language || ""
+                );
 
-            const btnBranch = document.createElement("button");
-            btnBranch.type = "button";
-            btnBranch.className = "btn btn-sm btn-secondary";
-            btnBranch.textContent = installedApp ? "Modify" : "Branch / Build";
-            btnBranch.disabled = queueDisabled;
-            btnBranch.title = installedApp
-                ? `Modify branch, DLCs, or validate ${item.name} (${appid})`
-                : `Select branch/build or options to install ${item.name} (${appid})`;
-            btnBranch.addEventListener("click", () => {
-                if (installedApp) {
-                    openSteamModifyModal(installedApp);
+                if (!installedApp) {
+                    primaryActions.push({
+                        label: "Install",
+                        variant: "primary",
+                        disabled: queueDisabled,
+                        tip: `Install ${itemName} (AppID ${appid})\n\nOpens install options (release branch, depot language, extra DLCs, and file verification) to download this game onto your master drive.`,
+                        onClick: openMod,
+                    });
+                } else if (isIncomplete) {
+                    primaryActions.push({
+                        label: "Repair",
+                        variant: "primary",
+                        disabled: queueDisabled,
+                        tip: `Resume & Repair ${itemName}\n\nCompletes the unfinished download for ${itemName} (AppID ${appid}) and verifies all files with SteamCMD --validate.`,
+                        onClick: runValidate,
+                    });
+                    overflowItems.push({
+                        label: "Modify Settings",
+                        desc: "Change branch, language depot, or extra DLCs",
+                        disabled: queueDisabled,
+                        tip: `Modify ${itemName}\n\nChange Steam release branch, language pack, or extra DLCs for ${itemName} (AppID ${appid}).`,
+                        onClick: openMod,
+                    });
                 } else {
-                    openSteamModifyModal({
-                        appid,
-                        name: item.name,
-                        branch: "public",
-                        local_buildid: null,
-                        installed: false,
+                    primaryActions.push({
+                        label: "Modify",
+                        variant: "secondary",
+                        disabled: queueDisabled,
+                        tip: `Modify ${itemName}\n\nSwitch branches, select depot language, or add DLCs for ${itemName} (AppID ${appid}).`,
+                        onClick: openMod,
+                    });
+                    overflowItems.push({
+                        label: "Validate Files",
+                        desc: "Verify checksums and repair missing or damaged files",
+                        disabled: queueDisabled,
+                        tip: `Validate ${itemName}\n\nRuns SteamCMD --validate to verify every file of ${itemName} (AppID ${appid}) and repair anything missing or corrupted.`,
+                        onClick: runValidate,
                     });
                 }
-            });
 
-            const btnDlcs = document.createElement("button");
-            btnDlcs.type = "button";
-            btnDlcs.className = "btn btn-sm btn-secondary";
-            btnDlcs.textContent = "Free DLCs";
-            btnDlcs.addEventListener("click", () => {
-                openSteamDlcModal({
-                    appid,
-                    name: item.name,
-                    branch: installedApp ? (installedApp.branch || "public") : "public",
-                    installed: Boolean(installedApp),
-                    installedDlcs: installedApp && Array.isArray(installedApp.dlcs) ? installedApp.dlcs : [],
+                if (!installedApp) {
+                    overflowItems.push({
+                        label: "Branch / Build",
+                        desc: "Pick a specific beta branch or depot language before installing",
+                        disabled: queueDisabled,
+                        tip: `Choose Branch or Language\n\nQueries available release/beta branches and language depots for ${itemName} (AppID ${appid}) before starting the download.`,
+                        onClick: openMod,
+                    });
+                }
+                overflowItems.push({
+                    label: "Free DLCs",
+                    desc: "Browse and install free add-ons for this title",
+                    tip: `Browse DLCs for ${itemName}\n\nLooks up all free (and optionally paid) DLCs available for ${itemName} (AppID ${appid}) so you can install them together.`,
+                    onClick: () => openSteamDlcModal({
+                        appid,
+                        name: item.name,
+                        branch: installedApp ? (installedApp.branch || "public") : "public",
+                        installed: Boolean(installedApp),
+                        installedDlcs: installedApp && Array.isArray(installedApp.dlcs) ? installedApp.dlcs : [],
+                    }),
                 });
-            });
-
-            const btnUse = document.createElement("button");
-            btnUse.type = "button";
-            btnUse.className = "btn btn-sm btn-ghost";
-            btnUse.textContent = "Use ID";
-            btnUse.addEventListener("click", () => {
-                dom["steam-install-appid"].value = appid;
-                dom["steam-install-branch"].value = installedApp ? (installedApp.branch || "public") : "public";
-                loadDirectInstallBranches({ force: false, quiet: true });
-                dom["steam-install-appid"].focus();
-            });
-
-            if (!(rowState === "installing" || rowState === "cancelling" || rowState === "queued")) {
-                group.appendChild(btnBranch);
-                group.appendChild(btnDlcs);
-                group.appendChild(btnUse);
+                overflowItems.push({
+                    label: "Use in AppID Form",
+                    desc: `Fill AppID ${appid} into the direct install form above`,
+                    tip: `Copy AppID ${appid} to Form\n\nFills ${appid} into the Install by AppID form above and loads its available Steam branches so you can combine it with other AppIDs.`,
+                    onClick: () => {
+                        dom["steam-install-appid"].value = appid;
+                        dom["steam-install-branch"].value = installedApp ? (installedApp.branch || "public") : "public";
+                        loadDirectInstallBranches({ force: false, quiet: true });
+                        dom["steam-install-appid"].focus();
+                    },
+                });
             }
-            tdAct.appendChild(group);
+
+            tdAct.appendChild(
+                createRowActions(primaryActions, overflowItems, {
+                    ariaLabel: `More actions for ${itemName}`,
+                    tip: `More Actions for ${itemName}\n\nBrowse Free DLCs, choose branches, or fill this AppID into the manual install form.`,
+                })
+            );
             tr.appendChild(tdAct);
             return tr;
         });
@@ -3943,85 +4265,82 @@
 
             const tdAct = document.createElement("td");
             tdAct.className = "col-actions";
-            const group = document.createElement("div");
-            group.className = "action-group";
+            const hoyoName = game.name || game.biz;
+            const primaryActions = [];
+            const overflowItems = [];
 
             if (rowState === "installing" || rowState === "cancelling") {
-                group.appendChild(createCancelJobButton(jobModel, canEdit));
+                primaryActions.push(createCancelJobButton(jobModel, canEdit));
             } else if (rowState === "queued" && queuedItem) {
-                group.appendChild(createDequeueButton(queuedItem, canEdit, "Dequeue"));
+                primaryActions.push(createDequeueButton(queuedItem, canEdit, "Dequeue"));
             } else if (rowState === "incomplete") {
-                const btnResume = document.createElement("button");
-                btnResume.type = "button";
-                btnResume.className = "btn btn-sm btn-primary";
-                btnResume.textContent = "Resume Install";
-                btnResume.disabled = queueDisabled;
-                btnResume.addEventListener("click", () => {
-                    openHoyoInstallModal({
+                primaryActions.push({
+                    label: "Resume",
+                    variant: "primary",
+                    disabled: queueDisabled,
+                    tip: `Resume Incomplete Install\n\nContinues downloading and verifying ${hoyoName} onto the master game drive via Sophon.`,
+                    onClick: () => openHoyoInstallModal({
                         biz: game.biz,
                         name: game.name,
                         supportsVoicePacks: Boolean(game.supports_voice_packs),
                         installed: false,
                         existingLangs: game.audio_langs || [],
-                    });
+                    }),
                 });
-                const btnRemove = document.createElement("button");
-                btnRemove.type = "button";
-                btnRemove.className = "btn btn-sm btn-danger";
-                btnRemove.textContent = "Remove";
-                btnRemove.disabled = queueDisabled;
-                btnRemove.addEventListener("click", () => {
-                    confirmUninstallHoyo(game);
+                overflowItems.push({
+                    label: "Remove Game",
+                    desc: "Delete partial files from the master drive",
+                    variant: "danger",
+                    disabled: queueDisabled,
+                    tip: `Remove Incomplete Game\n\nDeletes all partial files for ${hoyoName} from the master game drive to reclaim storage space.`,
+                    onClick: () => confirmUninstallHoyo(game),
                 });
-                group.appendChild(btnResume);
-                group.appendChild(btnRemove);
             } else if (game.installed) {
                 if (game.supports_voice_packs) {
-                    const btnVoice = document.createElement("button");
-                    btnVoice.type = "button";
-                    btnVoice.className = "btn btn-sm btn-secondary";
-                    btnVoice.textContent = "Voice Packs";
-                    btnVoice.disabled = queueDisabled;
-                    btnVoice.addEventListener("click", () => {
-                        openHoyoInstallModal({
+                    primaryActions.push({
+                        label: "Voices",
+                        variant: "secondary",
+                        disabled: queueDisabled,
+                        tip: `Manage Voice-Over Packs\n\nChoose additional voice languages (Japanese, English, Chinese, Korean) to install for ${hoyoName} on the master drive.`,
+                        onClick: () => openHoyoInstallModal({
                             biz: game.biz,
                             name: game.name,
                             supportsVoicePacks: Boolean(game.supports_voice_packs),
                             installed: true,
                             existingLangs: game.audio_langs || [],
-                        });
+                        }),
                     });
-                    group.appendChild(btnVoice);
                 }
-
-                const btnRemove = document.createElement("button");
-                btnRemove.type = "button";
-                btnRemove.className = "btn btn-sm btn-danger";
-                btnRemove.textContent = "Remove";
-                btnRemove.disabled = queueDisabled;
-                btnRemove.addEventListener("click", () => {
-                    confirmUninstallHoyo(game);
+                overflowItems.push({
+                    label: "Remove Game",
+                    desc: "Uninstall from master drive to free disk space",
+                    variant: "danger",
+                    disabled: queueDisabled,
+                    tip: `Uninstall ${hoyoName}\n\nPermanently deletes ${hoyoName} from hoyo/ on the master drive to free disk space. Active PCs stay unaffected until their clones refresh.`,
+                    onClick: () => confirmUninstallHoyo(game),
                 });
-                group.appendChild(btnRemove);
             } else {
-                const btnInst = document.createElement("button");
-                btnInst.type = "button";
-                btnInst.className = "btn btn-sm btn-primary";
-                btnInst.textContent = "Install";
-                btnInst.disabled = queueDisabled;
-                btnInst.addEventListener("click", () => {
-                    openHoyoInstallModal({
+                primaryActions.push({
+                    label: "Install",
+                    variant: "primary",
+                    disabled: queueDisabled,
+                    tip: `Install ${hoyoName}\n\nOpens the voice-pack picker and downloads ${hoyoName} onto the master drive using the fast native Sophon downloader.`,
+                    onClick: () => openHoyoInstallModal({
                         biz: game.biz,
                         name: game.name,
                         supportsVoicePacks: Boolean(game.supports_voice_packs),
                         installed: false,
                         existingLangs: [],
-                    });
+                    }),
                 });
-                group.appendChild(btnInst);
             }
 
-            tdAct.appendChild(group);
+            tdAct.appendChild(
+                createRowActions(primaryActions, overflowItems, {
+                    ariaLabel: `More actions for ${hoyoName}`,
+                    tip: `More Actions for ${hoyoName}\n\nOpen additional actions such as uninstalling this game from the master drive.`,
+                })
+            );
             tr.appendChild(tdAct);
             return tr;
         });
@@ -5874,6 +6193,7 @@
             editBtn.type = "button";
             editBtn.className = "btn btn-sm btn-secondary";
             editBtn.textContent = "Edit";
+            editBtn.dataset.tip = `Edit ${row.label} Schedule\n\nJumps straight to the ${row.label} tab where you can change its automatic update interval or run times.`;
             editBtn.addEventListener("click", () => {
                 switchTab(row.target, true);
             });
@@ -5995,7 +6315,7 @@
             const removeBtn = document.createElement("button");
             removeBtn.type = "button";
             removeBtn.className = "chip-remove";
-            removeBtn.title = `Remove ${timeStr}`;
+            removeBtn.dataset.tip = `Remove Scheduled Time\n\nRemoves ${timeStr} from the daily VM update schedule list. Click Save afterward to apply.`;
             removeBtn.setAttribute("aria-label", `Remove ${timeStr}`);
             removeBtn.textContent = "×";
             removeBtn.addEventListener("click", () => {
@@ -7848,7 +8168,7 @@
             div.style.width = `${Math.max(1.5, Math.min(100, pct)).toFixed(2)}%`;
             const bytesVal = s.rawBytes !== undefined ? s.rawBytes : s.bytes;
             const sizeText = s.sizeText || H.formatStorageSize(bytesVal);
-            div.title = `${s.label || s.role || "segment"}: ${sizeText}`;
+            div.dataset.tip = `Partition / Space Segment\n\n${s.label || s.role || "segment"}: ${sizeText}`;
             if (pct >= 11) {
                 div.textContent = s.shortLabel || s.label || sizeText;
             }
@@ -8065,36 +8385,48 @@
 
                 const tdAct = document.createElement("td");
                 tdAct.className = "col-actions";
-                const wrap = document.createElement("div");
-                wrap.className = "col-actions-wrap";
+                const mntLocked = H.isStorageMountLockedByGameJob(m, inv.paths);
+                const umntDisabled = !canEdit || (mntLocked ? gameJobBusy : actionBusy);
+                const umntTip = (mntLocked && gameJobBusy && !actionBusy)
+                    ? `Unmount Locked During Active Job\n\nCannot unmount ${m.mountpoint} while an active game install or update job is using this path.`
+                    : `Unmount Host Filesystem\n\nUnmounts ${m.mountpoint} (${m.device}) from this Linux NAS${m.in_fstab ? " and removes its /etc/fstab auto-mount entry" : ""}.`;
+
+                const primaryActions = [];
+                const overflowItems = [];
                 if (!m.is_staging && !m.is_master_mount && m.is_fast_case_sensitive) {
-                    const stgBtn = document.createElement("button");
-                    stgBtn.type = "button";
-                    stgBtn.className = "btn btn-sm btn-secondary";
-                    stgBtn.textContent = "Use as Staging";
-                    stgBtn.disabled = !canEdit || gameJobBusy;
-                    stgBtn.addEventListener("click", () => {
-                        openStorageStagingModal({
+                    primaryActions.push({
+                        label: "Use as Staging",
+                        variant: "secondary",
+                        disabled: !canEdit || gameJobBusy,
+                        tip: `Assign as Steam Download Staging\n\nConfigures STEAM_DOWNLOAD_STAGING in .env to use ${m.mountpoint} so SteamCMD downloads large patches on fast Linux ext4 storage instead of NTFS.`,
+                        onClick: () => openStorageStagingModal({
                             sourceKind: "existing_mount",
                             existingPath: m.mountpoint,
-                        });
+                        }),
                     });
-                    wrap.appendChild(stgBtn);
+                    overflowItems.push({
+                        label: "Unmount",
+                        desc: `Unmount ${m.mountpoint} from the host`,
+                        variant: "danger",
+                        disabled: umntDisabled,
+                        tip: umntTip,
+                        onClick: () => confirmUnmountHostFilesystem(m),
+                    });
+                } else {
+                    primaryActions.push({
+                        label: "Unmount",
+                        variant: "ghost",
+                        disabled: umntDisabled,
+                        tip: umntTip,
+                        onClick: () => confirmUnmountHostFilesystem(m),
+                    });
                 }
-                const mntLocked = H.isStorageMountLockedByGameJob(m, inv.paths);
-                const umntBtn = document.createElement("button");
-                umntBtn.type = "button";
-                umntBtn.className = "btn btn-sm btn-ghost";
-                umntBtn.textContent = "Unmount";
-                umntBtn.disabled = !canEdit || (mntLocked ? gameJobBusy : actionBusy);
-                if (mntLocked && gameJobBusy && !actionBusy) {
-                    umntBtn.title = "Locked while an active game install/update job uses this mount path";
-                }
-                umntBtn.addEventListener("click", () => {
-                    confirmUnmountHostFilesystem(m);
-                });
-                wrap.appendChild(umntBtn);
-                tdAct.appendChild(wrap);
+                tdAct.appendChild(
+                    createRowActions(primaryActions, overflowItems, {
+                        ariaLabel: `More actions for mount ${m.mountpoint}`,
+                        tip: `More Actions for ${m.mountpoint}\n\nUnmount this filesystem from the NAS host.`,
+                    })
+                );
 
                 tr.append(tdMp, tdDev, tdFs, tdSpace, tdRole, tdAct);
                 return tr;
@@ -8256,59 +8588,70 @@
 
             const tdAct = document.createElement("td");
             tdAct.className = "col-actions";
-            const dWrap = document.createElement("div");
-            dWrap.className = "col-actions-wrap";
+            const dPrimary = [];
+            const dOverflow = [];
+
             if (disk.can_add_partition) {
-                const addPartBtn = document.createElement("button");
-                addPartBtn.type = "button";
-                addPartBtn.className = "btn btn-sm btn-primary";
-                addPartBtn.textContent = "Add Partition";
-                addPartBtn.disabled = !canEdit || actionBusy;
-                addPartBtn.title = `Create a new partition inside ${H.formatStorageSize(disk.largest_free_bytes)} unallocated space on ${disk.name}`;
-                addPartBtn.addEventListener("click", () => {
-                    openStoragePartAddModal(disk.name);
+                dPrimary.push({
+                    label: "Add Partition",
+                    variant: "primary",
+                    disabled: !canEdit || actionBusy,
+                    tip: `Create Partition in Unallocated Space\n\nSafely creates a new partition inside the ${H.formatStorageSize(disk.largest_free_bytes)} of free unallocated space on ${disk.name} without touching existing OS or data partitions.`,
+                    onClick: () => openStoragePartAddModal(disk.name),
                 });
-                dWrap.appendChild(addPartBtn);
-            }
-            if (disk.can_partition) {
-                const planBtn = document.createElement("button");
-                planBtn.type = "button";
-                planBtn.className = "btn btn-sm btn-secondary";
-                planBtn.textContent = "Partition Plan...";
-                planBtn.disabled = !canEdit || actionBusy;
-                planBtn.addEventListener("click", () => {
-                    openStoragePartPlanModal(disk.name);
+            } else if (disk.can_partition) {
+                dPrimary.push({
+                    label: "Partitioner",
+                    variant: "secondary",
+                    disabled: !canEdit || actionBusy,
+                    tip: `Open Visual Disk Partitioner\n\nVisually divide ${disk.name} into one or more custom partitions (for example splitting an SSD into an LVM Cache PV plus an ext4 Steam staging partition).`,
+                    onClick: () => openStoragePartPlanModal(disk.name),
                 });
-                dWrap.appendChild(planBtn);
             }
-            const fmtBtn = document.createElement("button");
-            fmtBtn.type = "button";
-            fmtBtn.className = "btn btn-sm btn-ghost";
-            fmtBtn.textContent = "Quick Format...";
-            fmtBtn.disabled = !canEdit || actionBusy || !disk.can_partition;
-            fmtBtn.title = disk.can_partition
-                ? `Create single partition table and format ${disk.name}`
-                : (disk.reasons || []).join("; ") || "Whole disk has active/OS partitions";
-            fmtBtn.addEventListener("click", () => {
-                openStorageFormatModal(disk.name, "gpt-ntfs");
+
+            if (disk.can_partition && disk.can_add_partition) {
+                dOverflow.push({
+                    label: "Partitioner...",
+                    desc: "Visually replace layout with multiple partitions",
+                    disabled: !canEdit || actionBusy,
+                    tip: `Open Visual Disk Partitioner\n\nBuild a custom multi-partition layout on ${disk.name} (replaces existing partition table).`,
+                    onClick: () => openStoragePartPlanModal(disk.name),
+                });
+            }
+
+            dOverflow.push({
+                label: "Quick Format...",
+                desc: disk.can_partition
+                    ? "Create a single partition and format as NTFS, ext4, or LVM"
+                    : "Unavailable while active or OS partitions exist",
+                disabled: !canEdit || actionBusy || !disk.can_partition,
+                tip: disk.can_partition
+                    ? `Quick Format ${disk.name}\n\nInitializes a single partition table and formats ${disk.name} as NTFS, ext4, or an LVM Physical Volume.`
+                    : `Format Protected\n\n${(disk.reasons || []).join("; ") || "This whole disk has active or OS partitions and cannot be formatted directly."}`,
+                onClick: () => openStorageFormatModal(disk.name, "gpt-ntfs"),
             });
-            dWrap.appendChild(fmtBtn);
+
             if (disk.can_delete_ptable) {
                 const diskLocked = H.isStorageDiskLockedByGameJob(disk, inv.paths);
-                const delPtBtn = document.createElement("button");
-                delPtBtn.type = "button";
-                delPtBtn.className = "btn btn-sm btn-danger";
-                delPtBtn.textContent = "Delete Partition Table...";
-                delPtBtn.disabled = !canEdit || (diskLocked ? gameJobBusy : actionBusy);
-                delPtBtn.title = (diskLocked && gameJobBusy && !actionBusy)
-                    ? `Locked while an active game install/update job uses ${disk.name}`
-                    : `Wipe partition table and RAID/LVM signatures on ${disk.name}`;
-                delPtBtn.addEventListener("click", () => {
-                    openStorageDelPtableModal(disk);
+                dOverflow.push({
+                    label: "Wipe Disk...",
+                    desc: "Erase partition table and RAID/LVM signatures",
+                    variant: "danger",
+                    separatorBefore: true,
+                    disabled: !canEdit || (diskLocked ? gameJobBusy : actionBusy),
+                    tip: (diskLocked && gameJobBusy && !actionBusy)
+                        ? `Disk Locked During Active Job\n\nCannot wipe ${disk.name} while an active game install or update job is using it.`
+                        : `Wipe Partition Table & Signatures\n\nPermanently wipes all partition headers, filesystems, and RAID/LVM signatures on ${disk.name} so the disk returns to a blank state (requires typed confirmation).`,
+                    onClick: () => openStorageDelPtableModal(disk),
                 });
-                dWrap.appendChild(delPtBtn);
             }
-            tdAct.appendChild(dWrap);
+
+            tdAct.appendChild(
+                createRowActions(dPrimary, dOverflow, {
+                    ariaLabel: `More actions for disk ${disk.name}`,
+                    tip: `Disk Actions for ${disk.name}\n\nOpen options to partition, format, or wipe ${disk.name}.`,
+                })
+            );
             tr.appendChild(tdAct);
             rows.push(tr);
 
@@ -8382,71 +8725,91 @@
 
                 const pAct = document.createElement("td");
                 pAct.className = "col-actions";
-                const pWrap = document.createElement("div");
-                pWrap.className = "col-actions-wrap";
+                const pPrimary = [];
+                const pOverflow = [];
                 const isFastMedia = disk.media === "nvme" || disk.media === "ssd";
-                if (part.can_pvcreate && isFastMedia && !part.vg_name) {
-                    const cachePartBtn = document.createElement("button");
-                    cachePartBtn.type = "button";
-                    cachePartBtn.className = "btn btn-sm btn-secondary";
-                    cachePartBtn.textContent = "Use as Cache";
-                    cachePartBtn.disabled = !canEdit || actionBusy || !(inv.lvs && inv.lvs.some((l) => !l.cached && (l.role === "thin-pool" || l.role === "thick")));
-                    cachePartBtn.addEventListener("click", () => {
-                        openStorageCacheModal("", "", part.name);
+                const hasCacheableLv = Boolean(
+                    inv.lvs && inv.lvs.some((l) => !l.cached && (l.role === "thin-pool" || l.role === "thick"))
+                );
+                const canUseCache = part.can_pvcreate && isFastMedia && !part.vg_name;
+                const canUseStaging = part.can_format || (part.fstype === "ext4" && (!part.mounts || !part.mounts.length));
+                const canMountPart = part.fstype === "ext4" && (!part.mounts || !part.mounts.length);
+
+                if (canUseCache) {
+                    pPrimary.push({
+                        label: "Use as Cache",
+                        variant: "secondary",
+                        disabled: !canEdit || actionBusy || !hasCacheableLv,
+                        tip: hasCacheableLv
+                            ? `Attach Partition as SSD Cache\n\nUses fast flash partition ${part.name} as an LVM dm-cache to accelerate reads on your HDD Thin Pool or RAID volume.`
+                            : "No Uncached Volume Available\n\nAll eligible Thin Pools and Thick LVs already have an SSD cache attached (or none exist yet).",
+                        onClick: () => openStorageCacheModal("", "", part.name),
                     });
-                    pWrap.appendChild(cachePartBtn);
+                } else if (canMountPart) {
+                    pPrimary.push({
+                        label: "Mount",
+                        variant: "secondary",
+                        disabled: !canEdit || actionBusy,
+                        tip: `Mount ext4 Partition\n\nMounts ${part.name} onto a Linux host folder (and optionally saves it in /etc/fstab).`,
+                        onClick: () => openStorageMountModal(part.name),
+                    });
                 }
-                if (part.can_format || (part.fstype === "ext4" && (!part.mounts || !part.mounts.length))) {
-                    const stgPartBtn = document.createElement("button");
-                    stgPartBtn.type = "button";
-                    stgPartBtn.className = "btn btn-sm btn-ghost";
-                    stgPartBtn.textContent = "Use as Staging";
-                    stgPartBtn.disabled = !canEdit || gameJobBusy || part.protected || (part.mounts && part.mounts.length > 0);
-                    stgPartBtn.addEventListener("click", () => {
-                        openStorageStagingModal({
+
+                if (canUseStaging) {
+                    pOverflow.push({
+                        label: "Use as Steam Staging",
+                        desc: part.fstype === "ext4"
+                            ? "Mount and assign as STEAM_DOWNLOAD_STAGING"
+                            : "Format as ext4 and use for fast SteamCMD downloads",
+                        disabled: !canEdit || gameJobBusy || part.protected || (part.mounts && part.mounts.length > 0),
+                        tip: `Setup Fast Steam Staging on ${part.name}\n\nMounts ${part.name} as ext4 and assigns it to STEAM_DOWNLOAD_STAGING so large Steam downloads bypass NTFS bottlenecks.`,
+                        onClick: () => openStorageStagingModal({
                             sourceKind: "partition",
                             device: part.name,
                             formatExt4: part.fstype !== "ext4",
-                        });
+                        }),
                     });
-                    pWrap.appendChild(stgPartBtn);
                 }
-                if (part.fstype === "ext4" && (!part.mounts || !part.mounts.length)) {
-                    const mntBtn = document.createElement("button");
-                    mntBtn.type = "button";
-                    mntBtn.className = "btn btn-sm btn-secondary";
-                    mntBtn.textContent = "Mount";
-                    mntBtn.disabled = !canEdit || actionBusy;
-                    mntBtn.addEventListener("click", () => {
-                        openStorageMountModal(part.name);
+                if (canMountPart && canUseCache) {
+                    pOverflow.push({
+                        label: "Mount ext4",
+                        desc: "Mount this ext4 partition onto a host directory",
+                        disabled: !canEdit || actionBusy,
+                        tip: `Mount ext4 Partition\n\nMounts ${part.name} onto a Linux host directory (and optionally adds an /etc/fstab entry).`,
+                        onClick: () => openStorageMountModal(part.name),
                     });
-                    pWrap.appendChild(mntBtn);
                 }
-                const pFmt = document.createElement("button");
-                pFmt.type = "button";
-                pFmt.className = "btn btn-sm btn-ghost";
-                pFmt.textContent = "Format";
-                pFmt.disabled = !canEdit || actionBusy || !part.can_format;
-                pFmt.title = part.can_format
-                    ? `Format partition ${part.name}`
-                    : (part.reasons || []).join("; ") || "Partition is in use or protected";
-                pFmt.addEventListener("click", () => {
-                    openStorageFormatModal(part.name, "raw-ntfs");
+
+                pOverflow.push({
+                    label: "Format...",
+                    desc: part.can_format
+                        ? "Format partition with NTFS, ext4, or LVM"
+                        : "Unavailable while mounted or protected",
+                    disabled: !canEdit || actionBusy || !part.can_format,
+                    tip: part.can_format
+                        ? `Format Partition ${part.name}\n\nCreates a fresh filesystem (NTFS, ext4, or LVM) on ${part.name}. All existing data on this partition will be erased.`
+                        : `Format Protected\n\n${(part.reasons || []).join("; ") || "Partition is currently in use or protected by the OS."}`,
+                    onClick: () => openStorageFormatModal(part.name, "raw-ntfs"),
                 });
-                pWrap.appendChild(pFmt);
 
                 if (part.can_delete) {
-                    const delPartBtn = document.createElement("button");
-                    delPartBtn.type = "button";
-                    delPartBtn.className = "btn btn-sm btn-danger";
-                    delPartBtn.textContent = "Delete";
-                    delPartBtn.disabled = !canEdit || actionBusy;
-                    delPartBtn.addEventListener("click", () => {
-                        confirmDeleteDiskPartition(part);
+                    pOverflow.push({
+                        label: "Delete Partition",
+                        desc: "Remove this partition and return space to unallocated",
+                        variant: "danger",
+                        separatorBefore: true,
+                        disabled: !canEdit || actionBusy,
+                        tip: `Delete Partition ${part.name}\n\nRemoves partition ${part.name} from ${disk.name} so its space becomes unallocated free space again.`,
+                        onClick: () => confirmDeleteDiskPartition(part),
                     });
-                    pWrap.appendChild(delPartBtn);
                 }
-                pAct.appendChild(pWrap);
+
+                pAct.appendChild(
+                    createRowActions(pPrimary, pOverflow, {
+                        ariaLabel: `More actions for partition ${part.name}`,
+                        tip: `Partition Actions for ${part.name}\n\nConfigure staging, mount, format, or delete ${part.name}.`,
+                    })
+                );
                 ptr.appendChild(pAct);
                 rows.push(ptr);
             }
@@ -8563,52 +8926,51 @@
 
             const tdAct = document.createElement("td");
             tdAct.className = "col-actions";
-            const wrap = document.createElement("div");
-            wrap.className = "col-actions-wrap";
-            const mgBtn = document.createElement("button");
-            mgBtn.type = "button";
-            mgBtn.className = "btn btn-sm btn-secondary";
-            mgBtn.textContent = "Manage...";
-            mgBtn.disabled = !canEdit || mdBusy;
-            if (mdLocked && gameJobBusy && !actionBusy) {
-                mgBtn.title = `Locked while an active game install/update job uses ${md.name}`;
-            }
-            mgBtn.addEventListener("click", () => {
-                openStorageMdManageModal(md);
-            });
-            wrap.appendChild(mgBtn);
-
+            const mdPrimary = [
+                {
+                    label: "Manage",
+                    variant: "secondary",
+                    disabled: !canEdit || mdBusy,
+                    tip: (mdLocked && gameJobBusy && !actionBusy)
+                        ? `Array Locked During Active Job\n\nCannot manage ${md.name} while an active game install or update job is using it.`
+                        : `Manage Software RAID ${md.name}\n\nScrub parity/data, add a spare or replacement drive, mark a member faulty, remove a disk, or grow the array.`,
+                    onClick: () => openStorageMdManageModal(md),
+                },
+            ];
+            const mdOverflow = [];
             if (md.can_use_as_raid_member) {
-                const nestBtn = document.createElement("button");
-                nestBtn.type = "button";
-                nestBtn.className = "btn btn-sm btn-ghost";
-                nestBtn.textContent = "Nested RAID";
-                nestBtn.disabled = !canEdit || actionBusy;
-                nestBtn.title = `Use ${md.name} as a member of a nested RAID array or LVM RAID`;
-                nestBtn.addEventListener("click", () => {
-                    openStorageCreateRaidModal("mdraid", [md.name]);
+                mdOverflow.push({
+                    label: "Use in Nested RAID",
+                    desc: "Stack this idle array inside an outer RAID or LVM array",
+                    disabled: !canEdit || actionBusy,
+                    tip: `Build Nested RAID with ${md.name}\n\nOpens the Create RAID wizard with ${md.name} pre-selected so you can combine multiple MD arrays into a nested RAID layout.`,
+                    onClick: () => openStorageCreateRaidModal("mdraid", [md.name]),
                 });
-                wrap.appendChild(nestBtn);
             }
-
-            const delBtn = document.createElement("button");
-            delBtn.type = "button";
-            delBtn.className = "btn btn-sm btn-danger";
-            delBtn.textContent = "Delete...";
-            delBtn.disabled = !canEdit || mdBusy || !md.can_delete;
-            delBtn.title = (mdLocked && gameJobBusy && !actionBusy)
-                ? `Locked while an active game install/update job uses ${md.name}`
-                : md.can_delete
-                    ? `Stop and delete ${md.name}`
-                    : (md.is_nested_member
-                        ? `Delete outer array ${md.parent_md_array} first`
-                        : "OS/system array cannot be deleted");
-            delBtn.addEventListener("click", () => {
-                openStorageMdDeleteModal(md);
+            mdOverflow.push({
+                label: "Delete RAID...",
+                desc: md.can_delete
+                    ? "Stop array and zero member superblocks"
+                    : (md.is_nested_member ? `Delete outer array ${md.parent_md_array} first` : "OS array is protected"),
+                variant: "danger",
+                separatorBefore: mdOverflow.length > 0,
+                disabled: !canEdit || mdBusy || !md.can_delete,
+                tip: (mdLocked && gameJobBusy && !actionBusy)
+                    ? `Array Locked During Active Job\n\nCannot delete ${md.name} while an active game install or update job is using it.`
+                    : md.can_delete
+                        ? `Delete Software RAID ${md.name}\n\nStops ${md.name}, optionally tears down upper LVM volumes, and zeros member superblocks so drives can be reused (requires typed confirmation).`
+                        : (md.is_nested_member
+                            ? `Nested Array Member\n\nDelete the outer array (${md.parent_md_array}) first before stopping ${md.name}.`
+                            : "OS Array Protected\n\nSystem/boot RAID arrays cannot be deleted from this interface."),
+                onClick: () => openStorageMdDeleteModal(md),
             });
-            wrap.appendChild(delBtn);
 
-            tdAct.appendChild(wrap);
+            tdAct.appendChild(
+                createRowActions(mdPrimary, mdOverflow, {
+                    ariaLabel: `More actions for array ${md.name}`,
+                    tip: `More Actions for ${md.name}\n\nUse in a nested RAID array or delete this MD RAID array.`,
+                })
+            );
             tr.appendChild(tdAct);
             return tr;
         });
@@ -8671,20 +9033,27 @@
                 const tdAct = document.createElement("td");
                 tdAct.className = "col-actions";
                 const vgLocked = Boolean(cfgPaths.vg && vg.vg_name === cfgPaths.vg);
-                const delVgBtn = document.createElement("button");
-                delVgBtn.type = "button";
-                delVgBtn.className = "btn btn-sm btn-danger";
-                delVgBtn.textContent = "Delete VG...";
-                delVgBtn.disabled = !canEdit || (vgLocked ? gameJobBusy : actionBusy) || Boolean(vg.protected);
-                delVgBtn.title = vg.protected
-                    ? `OS/system Volume Group (${(vg.system_mounts || []).join(", ")})`
-                    : (vgLocked && gameJobBusy && !actionBusy)
-                        ? `Locked while an active game install/update job uses VG ${vg.vg_name}`
-                        : `Tear down and delete VG ${vg.vg_name}`;
-                delVgBtn.addEventListener("click", () => {
-                    openStorageVgDeleteModal(vg);
-                });
-                tdAct.appendChild(delVgBtn);
+                tdAct.appendChild(
+                    createRowActions([], [
+                        {
+                            label: "Delete Volume Group...",
+                            desc: vg.protected
+                                ? "Protected OS Volume Group"
+                                : "Remove LVs, unexport iSCSI, and wipe member PVs",
+                            variant: "danger",
+                            disabled: !canEdit || (vgLocked ? gameJobBusy : actionBusy) || Boolean(vg.protected),
+                            tip: vg.protected
+                                ? `OS Volume Group Protected\n\n${vg.vg_name} hosts active system mounts (${(vg.system_mounts || []).join(", ")}) and cannot be deleted.`
+                                : (vgLocked && gameJobBusy && !actionBusy)
+                                    ? `Volume Group Locked\n\nCannot delete ${vg.vg_name} while an active game install or update job is using it.`
+                                    : `Delete Volume Group ${vg.vg_name}\n\nTears down Logical Volumes inside ${vg.vg_name}, removes the Volume Group, and optionally wipes member Physical Volumes (requires typed confirmation).`,
+                            onClick: () => openStorageVgDeleteModal(vg),
+                        },
+                    ], {
+                        ariaLabel: `Actions for volume group ${vg.vg_name}`,
+                        tip: `Actions for VG ${vg.vg_name}\n\nOpen teardown and deletion options for ${vg.vg_name}.`,
+                    })
+                );
 
                 tr.append(tdName, tdSize, tdFree, tdPvs, tdLvs, tdAct);
                 return tr;
@@ -8739,16 +9108,25 @@
 
                 const tdAct = document.createElement("td");
                 tdAct.className = "col-actions";
-                const rmPvBtn = document.createElement("button");
-                rmPvBtn.type = "button";
-                rmPvBtn.className = "btn btn-sm btn-danger";
-                rmPvBtn.textContent = "Remove / Wipe PV";
-                rmPvBtn.disabled = !canEdit || actionBusy || !pv.can_remove;
-                rmPvBtn.title = pv.remove_reason || `Remove PV label and wipe signatures on ${pv.pv_name}`;
-                rmPvBtn.addEventListener("click", () => {
-                    confirmRemovePv(pv);
-                });
-                tdAct.appendChild(rmPvBtn);
+                tdAct.appendChild(
+                    createRowActions([], [
+                        {
+                            label: "Remove / Wipe PV",
+                            desc: pv.can_remove
+                                ? "Clear LVM metadata and signatures from this disk"
+                                : (pv.remove_reason || "Cannot remove while allocated in a VG"),
+                            variant: "danger",
+                            disabled: !canEdit || actionBusy || !pv.can_remove,
+                            tip: pv.remove_reason
+                                ? `Cannot Remove Physical Volume\n\n${pv.remove_reason}`
+                                : `Remove & Wipe Physical Volume\n\nRemoves the LVM Physical Volume header and wipes signatures on ${pv.pv_name} so the device returns to Available state.`,
+                            onClick: () => confirmRemovePv(pv),
+                        },
+                    ], {
+                        ariaLabel: `Actions for physical volume ${pv.pv_name}`,
+                        tip: `Actions for PV ${pv.pv_name}\n\nRemove the LVM label and wipe signatures on ${pv.pv_name}.`,
+                    })
+                );
 
                 tr.append(tdDev, tdMedia, tdVg, tdSize, tdStat, tdAct);
                 return tr;
@@ -8854,81 +9232,88 @@
 
             const tdAct = document.createElement("td");
             tdAct.className = "col-actions";
-            const wrap = document.createElement("div");
-            wrap.className = "col-actions-wrap";
-
-            if (lv.role !== "thin-pool") {
-                const fmtBtn = document.createElement("button");
-                fmtBtn.type = "button";
-                fmtBtn.className = "btn btn-sm btn-ghost";
-                fmtBtn.textContent = "Format";
-                fmtBtn.disabled = !canEdit || lvBusy || lv.is_open;
-                fmtBtn.title = lv.is_open
-                    ? "Close/unmount volume before formatting"
-                    : (lvLocked && gameJobBusy && !actionBusy)
-                        ? `Locked while an active game install/update job uses ${lv.vg_name}/${lv.lv_name}`
-                        : `Partition / format ${lv.dev_path}`;
-                fmtBtn.addEventListener("click", () => {
-                    openStorageFormatModal(
-                        lv.dev_path,
-                        lv.role === "thin" ? "gpt-ntfs" : "raw-ext4"
-                    );
-                });
-                wrap.appendChild(fmtBtn);
-
-                if (lv.role === "thick" || (lv.role === "thin" && !isProtectedConfigured)) {
-                    const mntBtn = document.createElement("button");
-                    mntBtn.type = "button";
-                    mntBtn.className = "btn btn-sm btn-secondary";
-                    mntBtn.textContent = "Mount";
-                    mntBtn.disabled = !canEdit || lvBusy;
-                    mntBtn.addEventListener("click", () => {
-                        openStorageMountModal(lv.dev_path);
-                    });
-                    wrap.appendChild(mntBtn);
-                }
-            }
+            const lvLabel = `${lv.vg_name}/${lv.lv_name}`;
+            const lvPrimary = [];
+            const lvOverflow = [];
+            const canMountLv = lv.role !== "thin-pool" && (lv.role === "thick" || (lv.role === "thin" && !isProtectedConfigured));
 
             if (lv.role === "thin-pool" || lv.role === "thick") {
                 if (lv.cached) {
-                    const uncacheBtn = document.createElement("button");
-                    uncacheBtn.type = "button";
-                    uncacheBtn.className = "btn btn-sm btn-secondary";
-                    uncacheBtn.textContent = "Detach Cache";
-                    uncacheBtn.disabled = !canEdit || lvBusy;
-                    uncacheBtn.addEventListener("click", () => {
-                        confirmDetachCache(lv.vg_name, lv.lv_name);
+                    lvPrimary.push({
+                        label: "Detach Cache",
+                        variant: "secondary",
+                        disabled: !canEdit || lvBusy,
+                        tip: `Flush & Detach SSD Cache\n\nFlushes any buffered blocks back to the backing array and safely detaches the SSD cache from ${lvLabel}.`,
+                        onClick: () => confirmDetachCache(lv.vg_name, lv.lv_name),
                     });
-                    wrap.appendChild(uncacheBtn);
                 } else {
-                    const cacheBtn = document.createElement("button");
-                    cacheBtn.type = "button";
-                    cacheBtn.className = "btn btn-sm btn-secondary";
-                    cacheBtn.textContent = "Add Cache";
-                    cacheBtn.disabled = !canEdit || lvBusy;
-                    cacheBtn.addEventListener("click", () => {
-                        openStorageCacheModal(lv.vg_name, lv.lv_name);
+                    lvPrimary.push({
+                        label: "Add Cache",
+                        variant: "secondary",
+                        disabled: !canEdit || lvBusy,
+                        tip: `Attach SSD / NVMe Cache\n\nAttaches a fast SSD or NVMe volume as an LVM dm-cache to ${lvLabel}${lv.role === "thin-pool" ? " (accelerates the master drive and all PC clones at once)" : ""}.`,
+                        onClick: () => openStorageCacheModal(lv.vg_name, lv.lv_name),
                     });
-                    wrap.appendChild(cacheBtn);
                 }
+            } else if (canMountLv) {
+                lvPrimary.push({
+                    label: "Mount",
+                    variant: "secondary",
+                    disabled: !canEdit || lvBusy,
+                    tip: `Mount Volume on Host\n\nMounts ${lvLabel} (${lv.dev_path}) onto a Linux directory on the NAS (and optionally saves it to /etc/fstab).`,
+                    onClick: () => openStorageMountModal(lv.dev_path),
+                });
             }
 
-            const delBtn = document.createElement("button");
-            delBtn.type = "button";
-            delBtn.className = "btn btn-sm btn-danger";
-            delBtn.textContent = "Delete...";
-            delBtn.disabled = !canEdit || lvBusy;
-            delBtn.title = (lvLocked && gameJobBusy && !actionBusy)
-                ? `Locked while an active game install/update job uses ${lv.vg_name}/${lv.lv_name}`
-                : isProtectedConfigured
-                    ? `Delete configured NAS volume ${lv.vg_name}/${lv.lv_name} (requires typed confirmation)`
-                    : `Delete ${lv.vg_name}/${lv.lv_name}`;
-            delBtn.addEventListener("click", () => {
-                openStorageLvDeleteModal(lv, isProtectedConfigured);
-            });
-            wrap.appendChild(delBtn);
+            if (canMountLv && (lv.role === "thin-pool" || lv.role === "thick")) {
+                lvOverflow.push({
+                    label: "Mount ext4",
+                    desc: "Mount this volume onto a Linux host folder",
+                    disabled: !canEdit || lvBusy,
+                    tip: `Mount Volume on Host\n\nMounts ${lvLabel} (${lv.dev_path}) onto a host folder (and optionally adds it to /etc/fstab).`,
+                    onClick: () => openStorageMountModal(lv.dev_path),
+                });
+            }
 
-            tdAct.appendChild(wrap);
+            if (lv.role !== "thin-pool") {
+                lvOverflow.push({
+                    label: "Format...",
+                    desc: lv.is_open ? "Close or unmount volume before formatting" : "Format as NTFS or ext4",
+                    disabled: !canEdit || lvBusy || lv.is_open,
+                    tip: lv.is_open
+                        ? `Volume Currently Open\n\nClose, unmount, or unexport ${lvLabel} before formatting it.`
+                        : (lvLocked && gameJobBusy && !actionBusy)
+                            ? `Volume Locked During Active Job\n\nCannot format ${lvLabel} while an active game install or update job uses it.`
+                            : `Partition & Format ${lvLabel}\n\nCreates a fresh NTFS or ext4 filesystem on ${lv.dev_path}. Existing data on this volume will be permanently erased.`,
+                    onClick: () => openStorageFormatModal(
+                        lv.dev_path,
+                        lv.role === "thin" ? "gpt-ntfs" : "raw-ext4"
+                    ),
+                });
+            }
+
+            lvOverflow.push({
+                label: "Delete Volume...",
+                desc: isProtectedConfigured
+                    ? "Configured NAS volume (requires typed confirmation)"
+                    : "Permanently delete this Logical Volume",
+                variant: "danger",
+                separatorBefore: lvOverflow.length > 0,
+                disabled: !canEdit || lvBusy,
+                tip: (lvLocked && gameJobBusy && !actionBusy)
+                    ? `Volume Locked During Active Job\n\nCannot delete ${lvLabel} while an active game install or update job uses it.`
+                    : isProtectedConfigured
+                        ? `Delete Configured NAS Volume\n\nPermanently deletes ${lvLabel}, which is currently referenced in your NAS configuration. Requires typed confirmation.`
+                        : `Delete Logical Volume ${lvLabel}\n\nPermanently removes ${lvLabel} and all data stored on it (requires typed confirmation).`,
+                onClick: () => openStorageLvDeleteModal(lv, isProtectedConfigured),
+            });
+
+            tdAct.appendChild(
+                createRowActions(lvPrimary, lvOverflow, {
+                    ariaLabel: `More actions for volume ${lvLabel}`,
+                    tip: `More Actions for ${lvLabel}\n\nMount, format, or delete this Logical Volume.`,
+                })
+            );
             tr.append(tdName, tdRole, tdSize, tdRaid, tdCache, tdState, tdAct);
             return tr;
         });
@@ -9063,34 +9448,46 @@
             const lvLocked = H.isStorageLvLockedByGameJob(lv, inv.paths, inv.host_mounts);
             const tdAct = document.createElement("td");
             tdAct.className = "col-actions";
-            const btnRow = document.createElement("div");
-            btnRow.className = "btn-row";
+            const lvLabel = `${lv.vg_name}/${lv.lv_name}`;
+            const detachDisabled = !canEdit || (lvLocked ? gameJobBusy : actionBusy);
+            const detachTip = (lvLocked && gameJobBusy && !actionBusy)
+                ? `Cache Detach Locked\n\nCannot detach SSD cache on ${lvLabel} while an active game install or update job is using it.`
+                : `Flush & Detach SSD Cache\n\nSafely flushes any dirty blocks back to the HDD array and removes the SSD cache from ${lvLabel} without losing data.`;
+
+            const cachePrimary = [];
+            const cacheOverflow = [];
             if (c.type !== "writecache") {
-                const tuneBtn = document.createElement("button");
-                tuneBtn.type = "button";
-                tuneBtn.className = "btn btn-sm btn-secondary";
-                tuneBtn.textContent = "Tune...";
-                tuneBtn.disabled = !canEdit || actionBusy;
-                tuneBtn.dataset.tip =
-                    "Tune cache mode (writethrough / passthrough / writeback) or migration_threshold live with zero downtime.";
-                tuneBtn.addEventListener("click", () => {
-                    openStorageCacheTuneModal(lv);
+                cachePrimary.push({
+                    label: "Tune",
+                    variant: "secondary",
+                    disabled: !canEdit || actionBusy,
+                    tip: "Tune Live dm-cache Settings\n\nSwitch cache mode (writethrough, passthrough, or writeback) or adjust promotion throttling (migration_threshold) live with zero downtime—no unmount or PC disconnect needed.",
+                    onClick: () => openStorageCacheTuneModal(lv),
                 });
-                btnRow.appendChild(tuneBtn);
+                cacheOverflow.push({
+                    label: "Flush & Detach Cache",
+                    desc: "Flush dirty blocks to HDD and remove SSD cache",
+                    variant: "danger",
+                    disabled: detachDisabled,
+                    tip: detachTip,
+                    onClick: () => confirmDetachCache(lv.vg_name, lv.lv_name),
+                });
+            } else {
+                cachePrimary.push({
+                    label: "Flush & Detach",
+                    variant: "secondary",
+                    disabled: detachDisabled,
+                    tip: detachTip,
+                    onClick: () => confirmDetachCache(lv.vg_name, lv.lv_name),
+                });
             }
-            const btn = document.createElement("button");
-            btn.type = "button";
-            btn.className = "btn btn-sm btn-secondary";
-            btn.textContent = "Flush & Detach";
-            btn.disabled = !canEdit || (lvLocked ? gameJobBusy : actionBusy);
-            if (lvLocked && gameJobBusy && !actionBusy) {
-                btn.title = `Locked while an active game install/update job uses ${lv.vg_name}/${lv.lv_name}`;
-            }
-            btn.addEventListener("click", () => {
-                confirmDetachCache(lv.vg_name, lv.lv_name);
-            });
-            btnRow.appendChild(btn);
-            tdAct.appendChild(btnRow);
+
+            tdAct.appendChild(
+                createRowActions(cachePrimary, cacheOverflow, {
+                    ariaLabel: `More cache actions for ${lvLabel}`,
+                    tip: `Cache Actions for ${lvLabel}\n\nSafely flush and detach this SSD cache.`,
+                })
+            );
 
             tr.append(tdVol, tdEngine, tdCacheLv, tdUsage, tdHits, tdDirty, tdAct);
             return tr;
@@ -10780,9 +11177,11 @@
         dom["storage-mnt-fstab"].checked = true;
         dom["storage-mnt-set-staging"].checked = !jobRunning;
         dom["storage-mnt-set-staging"].disabled = jobRunning;
-        dom["storage-mnt-set-staging"].title = jobRunning
-            ? "Cannot change STEAM_DOWNLOAD_STAGING while a game install/update job is running"
-            : "";
+        if (dom["storage-mnt-set-staging"].parentElement) {
+            dom["storage-mnt-set-staging"].parentElement.dataset.tip = jobRunning
+                ? "Staging Path Locked\n\nCannot change STEAM_DOWNLOAD_STAGING while a game install or update job is currently running."
+                : "Use as Steam Download Staging\n\nAlso saves this mount point as STEAM_DOWNLOAD_STAGING in .env so SteamCMD immediately uses this fast ext4 folder for temporary downloads.";
+        }
         setValidationMessage(dom["storage-mnt-msg"], "");
         dom["storage-mount-modal"].hidden = false;
     }
@@ -12615,54 +13014,89 @@
                 !["dismissed", "approved_by_user", "applied", "reverted"].includes(String(item.status || ""));
 
             if (canReevaluate || canRevert || canApprove || canDismiss) {
-                const rowBtns = document.createElement("div");
-                rowBtns.className = "btn-row";
-                if (canReevaluate) {
-                    const isPending = String(item.status || "") === "pending_llm";
-                    const retryBtn = document.createElement("button");
-                    retryBtn.type = "button";
-                    retryBtn.className = "btn btn-sm btn-secondary";
-                    retryBtn.textContent = isReevalRow
-                        ? "Running..."
-                        : (isPending ? "Run" : "Retry");
-                    retryBtn.disabled = isReevalRow || state.aiBulkReevaluating || state.aiProcessingPending;
-                    retryBtn.dataset.tip = isPending
-                        ? "Run LLM classification on this queued folder right now instead of waiting for the nightly batch."
-                        : "Retry LLM classification for this failed entry in place.";
-                    retryBtn.addEventListener("click", () => handleAiDecisionAction(item.id, "reevaluate"));
-                    rowBtns.appendChild(retryBtn);
-                }
-                if (canRevert) {
-                    const revBtn = document.createElement("button");
-                    revBtn.type = "button";
-                    revBtn.className = "btn btn-sm btn-danger";
-                    revBtn.textContent = isRevertRow ? "Reverting..." : "Revert";
-                    revBtn.disabled = isRevertRow || state.aiBulkReevaluating;
-                    revBtn.dataset.tip = "Undo this applied AI decision, removing its config/redirect rule and restoring any merged or backed-up files.";
-                    revBtn.addEventListener("click", () => confirmRevertAiDecision(item));
-                    rowBtns.appendChild(revBtn);
-                }
+                const primaryActions = [];
+                const overflowItems = [];
+                const isPending = String(item.status || "") === "pending_llm";
+
                 if (canApprove) {
-                    const appBtn = document.createElement("button");
-                    appBtn.type = "button";
-                    appBtn.className = "btn btn-sm btn-primary";
-                    appBtn.textContent = "Approve";
-                    appBtn.dataset.tip = "Approve this AI suggestion and apply it immediately (updates whitelist, local redirects, or merges safe files).";
-                    appBtn.disabled = state.aiBulkReevaluating;
-                    appBtn.addEventListener("click", () => handleAiDecisionAction(item.id, "approve"));
-                    rowBtns.appendChild(appBtn);
+                    primaryActions.push({
+                        label: "Approve",
+                        variant: "primary",
+                        disabled: state.aiBulkReevaluating,
+                        tip: "Approve & Apply AI Decision\n\nApproves this recommendation and applies it right away (updates the auto-merge whitelist, adds a local SSD redirect, or merges safe game assets into the master drive).",
+                        onClick: () => handleAiDecisionAction(item.id, "approve"),
+                    });
+                } else if (canReevaluate) {
+                    primaryActions.push({
+                        label: isReevalRow ? "Running..." : (isPending ? "Run" : "Retry"),
+                        variant: "secondary",
+                        disabled: isReevalRow || state.aiBulkReevaluating || state.aiProcessingPending,
+                        tip: isPending
+                            ? "Classify Queued Folder Now\n\nRuns the local LLM right now on this queued folder instead of waiting for tonight's scheduled batch."
+                            : "Retry Failed Classification\n\nRuns AI classification again in place for this previously failed decision.",
+                        onClick: () => handleAiDecisionAction(item.id, "reevaluate"),
+                    });
+                } else if (canRevert) {
+                    primaryActions.push({
+                        label: isRevertRow ? "Reverting..." : "Revert",
+                        variant: "danger",
+                        disabled: isRevertRow || state.aiBulkReevaluating,
+                        tip: "Undo Applied AI Decision\n\nReverts this applied decision by removing its whitelist or local redirect rule and restoring any merged or backed-up files.",
+                        onClick: () => confirmRevertAiDecision(item),
+                    });
+                }
+
+                if (canReevaluate && canApprove) {
+                    overflowItems.push({
+                        label: isReevalRow ? "Running..." : (isPending ? "Run LLM Now" : "Retry Classification"),
+                        desc: isPending
+                            ? "Classify now instead of waiting for nightly batch"
+                            : "Re-evaluate this folder with the AI model",
+                        disabled: isReevalRow || state.aiBulkReevaluating || state.aiProcessingPending,
+                        tip: isPending
+                            ? "Classify Queued Folder Now\n\nRuns the local LLM right now instead of waiting for tonight's scheduled batch."
+                            : "Retry AI Classification\n\nRe-runs the LLM on this folder to refresh its decision.",
+                        onClick: () => handleAiDecisionAction(item.id, "reevaluate"),
+                    });
+                }
+                if (canRevert && (canApprove || canReevaluate)) {
+                    overflowItems.push({
+                        label: isRevertRow ? "Reverting..." : "Revert Decision",
+                        desc: "Undo applied rule and restore backed-up files",
+                        variant: "danger",
+                        separatorBefore: true,
+                        disabled: isRevertRow || state.aiBulkReevaluating,
+                        tip: "Undo Applied AI Decision\n\nRemoves the applied whitelist/redirect rule and restores any merged or backed-up files.",
+                        onClick: () => confirmRevertAiDecision(item),
+                    });
                 }
                 if (canDismiss) {
-                    const disBtn = document.createElement("button");
-                    disBtn.type = "button";
-                    disBtn.className = "btn btn-sm btn-ghost";
-                    disBtn.textContent = "Dismiss";
-                    disBtn.dataset.tip = "Mark this suggestion as dismissed so it no longer appears as pending review.";
-                    disBtn.disabled = isReevalRow || state.aiBulkReevaluating;
-                    disBtn.addEventListener("click", () => handleAiDecisionAction(item.id, "dismiss"));
-                    rowBtns.appendChild(disBtn);
+                    if (primaryActions.length === 0) {
+                        primaryActions.push({
+                            label: "Dismiss",
+                            variant: "ghost",
+                            disabled: isReevalRow || state.aiBulkReevaluating,
+                            tip: "Dismiss Suggestion\n\nMarks this folder decision as dismissed so it is cleared from your pending review queue without applying any changes.",
+                            onClick: () => handleAiDecisionAction(item.id, "dismiss"),
+                        });
+                    } else {
+                        overflowItems.push({
+                            label: "Dismiss",
+                            desc: "Ignore this suggestion without applying changes",
+                            separatorBefore: overflowItems.length > 0,
+                            disabled: isReevalRow || state.aiBulkReevaluating,
+                            tip: "Dismiss Suggestion\n\nMarks this suggestion as dismissed so it no longer appears as pending review.",
+                            onClick: () => handleAiDecisionAction(item.id, "dismiss"),
+                        });
+                    }
                 }
-                tdAct.appendChild(rowBtns);
+
+                tdAct.appendChild(
+                    createRowActions(primaryActions, overflowItems, {
+                        ariaLabel: "More actions for AI decision",
+                        tip: "More Decision Actions\n\nRetry classification, revert an applied rule, or dismiss this entry.",
+                    })
+                );
             } else {
                 const doneSpan = document.createElement("span");
                 doneSpan.className = "muted";
@@ -15053,7 +15487,28 @@
         function hideTip() {
             activeAnchor = null;
             tipEl.hidden = true;
-            tipEl.textContent = "";
+            tipEl.replaceChildren();
+        }
+
+        function setTipContent(text) {
+            const raw = String(text || "").trim();
+            const splitIdx = raw.indexOf("\n\n");
+            if (splitIdx > 0) {
+                const titleStr = raw.slice(0, splitIdx).trim();
+                const bodyStr = raw.slice(splitIdx + 2).trim();
+                const titleDiv = document.createElement("div");
+                titleDiv.className = "tip-title";
+                titleDiv.textContent = titleStr;
+                const bodyDiv = document.createElement("div");
+                bodyDiv.className = "tip-body";
+                bodyDiv.textContent = bodyStr;
+                tipEl.replaceChildren(titleDiv, bodyDiv);
+            } else {
+                const bodyDiv = document.createElement("div");
+                bodyDiv.className = "tip-body";
+                bodyDiv.textContent = raw;
+                tipEl.replaceChildren(bodyDiv);
+            }
         }
 
         function showTip(anchor) {
@@ -15063,27 +15518,52 @@
                 return;
             }
             activeAnchor = anchor;
-            tipEl.textContent = text;
+            setTipContent(text);
             tipEl.hidden = false;
 
             const rect = anchor.getBoundingClientRect();
             const tipRect = tipEl.getBoundingClientRect();
             const margin = 10;
-            let top = rect.top - tipRect.height - margin;
-            if (top < margin) {
-                top = rect.bottom + margin;
-            }
-            const maxTop = window.innerHeight - tipRect.height - margin;
-            if (top > maxTop) {
-                top = Math.max(margin, maxTop);
-            }
-            let left = rect.left + (rect.width - tipRect.width) / 2;
-            const maxLeft = window.innerWidth - tipRect.width - margin;
-            if (left > maxLeft) {
-                left = maxLeft;
-            }
-            if (left < margin) {
-                left = margin;
+            const parentMenu = anchor.closest ? anchor.closest(".row-action-menu") : null;
+            let top;
+            let left;
+
+            if (parentMenu) {
+                const menuRect = parentMenu.getBoundingClientRect();
+                // Place tooltip cleanly beside the open action menu so it never obscures sibling menu items.
+                left = menuRect.left - tipRect.width - margin;
+                if (left < margin) {
+                    left = menuRect.right + margin;
+                }
+                const maxLeft = window.innerWidth - tipRect.width - margin;
+                if (left > maxLeft) {
+                    left = Math.max(margin, maxLeft);
+                }
+                top = rect.top + (rect.height - tipRect.height) / 2;
+                const maxTop = window.innerHeight - tipRect.height - margin;
+                if (top > maxTop) {
+                    top = maxTop;
+                }
+                if (top < margin) {
+                    top = margin;
+                }
+            } else {
+                top = rect.top - tipRect.height - margin;
+                if (top < margin) {
+                    top = rect.bottom + margin;
+                }
+                const maxTop = window.innerHeight - tipRect.height - margin;
+                if (top > maxTop) {
+                    top = Math.max(margin, maxTop);
+                }
+                left = rect.left + (rect.width - tipRect.width) / 2;
+                const maxLeft = window.innerWidth - tipRect.width - margin;
+                if (left > maxLeft) {
+                    left = maxLeft;
+                }
+                if (left < margin) {
+                    left = margin;
+                }
             }
             tipEl.style.top = `${Math.round(top)}px`;
             tipEl.style.left = `${Math.round(left)}px`;
@@ -15127,6 +15607,7 @@
     function init() {
         cacheDom();
         setupThemeSync();
+        setupRowActionMenu();
         setupFloatingTooltips();
         bindEvents();
 
