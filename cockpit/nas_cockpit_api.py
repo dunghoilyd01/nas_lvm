@@ -1155,6 +1155,8 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
             "has_saved_backup": False,
             "saved_backstores": [],
             "saved_targets": [],
+            "acl_mode": "",
+            "initiator_iqns": [],
             "backup_file": str(paths.master_lio_backup),
             "can_expose": False,
             "can_unexpose": False,
@@ -7799,6 +7801,66 @@ def cmd_provision_master_iscsi(paths: ApiPaths, args: argparse.Namespace) -> dic
     return {"ok": True, **res, "message": res["detail"]}
 
 
+def cmd_set_master_initiator(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    acl_mode = (args.acl_mode or "static").strip().lower()
+    if acl_mode not in {"demo", "static"}:
+        raise ApiError("VALIDATION_ERROR", f"Invalid ACL mode: {args.acl_mode!r}", exit_code=2)
+
+    initiators = [i.strip() for i in (args.initiators or "").split(",") if i.strip()]
+    target_iqn = (args.target_iqn or "").strip()
+    try:
+        if acl_mode == "static":
+            initiators = [cs.validate_iscsi_iqn(i, "Initiator IQN") for i in initiators]
+        else:
+            initiators = []
+        if target_iqn:
+            target_iqn = cs.validate_iscsi_iqn(target_iqn, "Target IQN")
+    except ValueError as exc:
+        raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+
+    if acl_mode == "static" and not initiators:
+        raise ApiError(
+            "VALIDATION_ERROR",
+            "Static ACL mode requires at least one client initiator IQN.",
+            exit_code=2,
+        )
+
+    require_privileged(f"change master iSCSI initiator ACLs for {paths.vg}/{paths.master_lv}")
+    units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+    _check_busy_or_raise(paths, units)
+    if mm.is_managed(mm.MASTER_TARGET, paths.vg, paths.maintenance_state_dir):
+        raise ApiError(
+            "MAINTENANCE_MOUNTED",
+            "Cannot change master initiator ACLs while its host maintenance mount is active.",
+            "Switch the maintenance mount OFF first.",
+        )
+
+    lock = _acquire_exclusive_lock_or_raise(paths)
+    logger = _NullLogger(paths.log_dir)
+    try:
+        res = cs.set_master_initiator_acls(
+            paths.vg,
+            paths.master_lv,
+            acl_mode,
+            logger,
+            initiator_iqns=initiators,
+            target_iqn=target_iqn,
+            disconnect_clients=bool(args.disconnect_clients),
+            backup_file=paths.master_lio_backup,
+        )
+    except nc.SafetyAbortError as exc:
+        raise ApiError("SAFETY_ABORT", str(exc)) from exc
+    except ValueError as exc:
+        raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+    except Exception as exc:
+        raise ApiError("SET_MASTER_INITIATOR_FAILED", str(exc)) from exc
+    finally:
+        logger.close()
+        lock.release()
+
+    return {"ok": True, **res, "message": res["detail"]}
+
+
 # ---------------------------------------------------------------------------
 # OpenZFS Storage Management Endpoints
 # ---------------------------------------------------------------------------
@@ -7920,7 +7982,15 @@ def cmd_storage_zfs_pool_manage(paths: ApiPaths, args: argparse.Namespace) -> di
             raise _wrap_storage_error(exc) from exc
         return {"ok": True, **res}
 
-    online_safe = args.action in {"scrub", "scrub_stop", "trim", "clear", "add_vdev", "set_property"}
+    online_safe = args.action in {
+        "scrub",
+        "scrub_stop",
+        "trim",
+        "clear",
+        "flush_l2arc",
+        "add_vdev",
+        "set_property",
+    }
     req_upd = (not online_safe) and _zfs_pool_touches_game(paths, args.pool)
     with _storage_mutation_locks(paths, require_updater_lock=req_upd):
         try:
@@ -10135,6 +10205,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_prov_master.add_argument("--initiators", default="")
     p_prov_master.add_argument("--expose-now", action="store_true")
 
+    p_master_init = subparsers.add_parser(
+        "set-master-initiator",
+        help="Update allowed iSCSI initiator IQN(s) and ACL mode for the master volume",
+    )
+    p_master_init.add_argument("--acl-mode", default="static", choices=("demo", "static"))
+    p_master_init.add_argument("--initiators", default="", help="Comma-separated allowed client initiator IQNs")
+    p_master_init.add_argument("--target-iqn", default="", help="Optional target IQN if master has multiple targets")
+    p_master_init.add_argument("--disconnect-clients", action="store_true")
+
     p_md_create = subparsers.add_parser(
         "storage-md-create",
         help="Create an mdadm RAID array (from disks, partitions, or existing MD arrays for nested RAID)",
@@ -10270,6 +10349,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "scrub_stop",
             "trim",
             "clear",
+            "flush_l2arc",
             "add_vdev",
             "remove_vdev",
             "replace_device",
@@ -10628,6 +10708,8 @@ def dispatch(args: argparse.Namespace, paths: ApiPaths) -> dict[str, Any]:
         return cmd_set_target_iqn(paths, args)
     if cmd == "provision-master-iscsi":
         return cmd_provision_master_iscsi(paths, args)
+    if cmd == "set-master-initiator":
+        return cmd_set_master_initiator(paths, args)
     if cmd == "storage-md-create":
         return cmd_storage_md_create(paths, args)
     if cmd == "storage-md-manage":

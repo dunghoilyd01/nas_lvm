@@ -1180,6 +1180,193 @@ Target 2: iqn.2026-01.lan.nas-host:game-pc2
         self.assertEqual(len(storage_objects), 1)
         self.assertEqual([t.wwn for t in targets], ["iqn.2026-01.lan.nas:game-master-exp"])
 
+    def test_set_master_initiator_acls_exposed_and_unexposed(self) -> None:
+        """Update master initiator ACLs (static <-> demo) both when exposed and unexposed."""
+        from types import SimpleNamespace
+
+        cfgfs = self.tmp_path / "configfs"
+        cfgfs.mkdir()
+        storage_objects: list[Any] = []
+        targets: list[Any] = []
+
+        class FakeSO:
+            def __init__(self, name: str, dev: str, readonly: bool = False):
+                self.plugin = "block"
+                self.name = name
+                self.udev_path = dev
+                self.wwn = "11111111-2222-3333-4444-555555555555"
+                self.readonly = readonly
+
+            def dump(self) -> dict[str, Any]:
+                return {
+                    "plugin": self.plugin,
+                    "name": self.name,
+                    "dev": self.udev_path,
+                    "wwn": self.wwn,
+                    "readonly": self.readonly,
+                    "attributes": {},
+                }
+
+            def delete(self) -> None:
+                if self in storage_objects:
+                    storage_objects.remove(self)
+
+        class FakeMappedLun:
+            def __init__(self, acl: Any, mapped_lun: int, tpg_lun: int, write_protect: bool = False):
+                self.acl = acl
+                self.mapped_lun = mapped_lun
+                self.tpg_lun = SimpleNamespace(lun=tpg_lun)
+                self.write_protect = write_protect
+                acl.mapped_luns.append(self)
+
+            def delete(self) -> None:
+                if self in self.acl.mapped_luns:
+                    self.acl.mapped_luns.remove(self)
+
+        class FakeACL:
+            def __init__(self, tpg: Any, node_wwn: str):
+                self.tpg = tpg
+                self.node_wwn = node_wwn
+                self.mapped_luns: list[Any] = []
+                tpg.node_acls.append(self)
+
+            def delete(self) -> None:
+                if self in self.tpg.node_acls:
+                    self.tpg.node_acls.remove(self)
+
+        class FakeTPG:
+            def __init__(self, target: Any, tag: int = 1):
+                self.parent_target = target
+                self.tag = tag
+                self.luns: list[Any] = []
+                self.node_acls: list[Any] = []
+                self.attributes: dict[str, str] = {
+                    "generate_node_acls": "1",
+                    "demo_mode_write_protect": "0",
+                }
+                target.tpgs.append(self)
+
+            def set_attribute(self, k: str, v: str) -> None:
+                self.attributes[k] = str(v)
+
+            def get_attribute(self, k: str) -> str:
+                return self.attributes[k]
+
+        class FakeLun:
+            def __init__(self, tpg: Any, storage_object: Any, lun: int = 0):
+                self.tpg = tpg
+                self.storage_object = storage_object
+                self.lun = lun
+                tpg.luns.append(self)
+
+            def delete(self) -> None:
+                if self in self.tpg.luns:
+                    self.tpg.luns.remove(self)
+
+        class FakeTarget:
+            def __init__(self, wwn: str):
+                self.fabric_module = SimpleNamespace(name="iscsi")
+                self.wwn = wwn
+                self.tpgs: list[Any] = []
+                targets.append(self)
+
+        class FakeRoot:
+            def __init__(self) -> None:
+                self.storage_objects = storage_objects
+                self.targets = targets
+
+            def save_to_file(self) -> None:
+                pass
+
+        fake_rtslib = SimpleNamespace(
+            RTSRoot=FakeRoot,
+            NodeACL=FakeACL,
+            MappedLUN=FakeMappedLun,
+        )
+
+        so = FakeSO("game_master", "/dev/vg_raid0/lv_game_master")
+        storage_objects.append(so)
+        tgt = FakeTarget("iqn.2026-01.lan.nas:game-master")
+        tpg = FakeTPG(tgt, tag=1)
+        FakeLun(tpg, so, lun=0)
+        backup_file = self.tmp_path / "master_lio_backup.json"
+
+        # 1. Exposed: switch from demo -> static with new initiator
+        res1 = cs.set_master_initiator_acls(
+            "vg_raid0",
+            "lv_game_master",
+            "static",
+            self.logger,
+            initiator_iqns=["iqn.1991-05.com.microsoft:admin-pc1"],
+            backup_file=backup_file,
+            rtslib_mod=fake_rtslib,
+            configfs_root=cfgfs,
+        )
+        self.assertTrue(res1["exposed"])
+        self.assertEqual(res1["acl_mode"], "static")
+        self.assertEqual(res1["initiator_iqns"], ["iqn.1991-05.com.microsoft:admin-pc1"])
+        self.assertEqual(tpg.attributes["generate_node_acls"], "0")
+        self.assertEqual([a.node_wwn for a in tpg.node_acls], ["iqn.1991-05.com.microsoft:admin-pc1"])
+        self.assertEqual(len(tpg.node_acls[0].mapped_luns), 1)
+
+        st1 = cs.get_master_iscsi_status(
+            "vg_raid0",
+            "lv_game_master",
+            backup_file=backup_file,
+            rtslib_mod=fake_rtslib,
+            configfs_root=cfgfs,
+        )
+        self.assertEqual(st1["acl_mode"], "static")
+        self.assertEqual(st1["initiator_iqns"], ["iqn.1991-05.com.microsoft:admin-pc1"])
+
+        # 2. Unexpose, then change initiator while unexposed (updates shell TPG + backup)
+        with (
+            patch.object(cs.nc, "get_lv_info", return_value=None),
+            patch.object(cs.nc, "udev_settle"),
+        ):
+            cs.unexpose_master_lio(
+                SimpleNamespace(vg="vg_raid0", master_lv="lv_game_master"),
+                self.logger,
+                backup_file=backup_file,
+                rtslib_mod=fake_rtslib,
+                configfs_root=cfgfs,
+            )
+        self.assertEqual(storage_objects, [])
+
+        res2 = cs.set_master_initiator_acls(
+            "vg_raid0",
+            "lv_game_master",
+            "static",
+            self.logger,
+            initiator_iqns=["iqn.1991-05.com.microsoft:admin-pc2"],
+            backup_file=backup_file,
+            rtslib_mod=fake_rtslib,
+            configfs_root=cfgfs,
+        )
+        self.assertFalse(res2["exposed"])
+        self.assertEqual(res2["backend"], "lio-backup")
+        self.assertEqual([a.node_wwn for a in tpg.node_acls], ["iqn.1991-05.com.microsoft:admin-pc2"])
+        saved_specs = cs.load_lio_backup_file(backup_file, "vg_raid0", "lv_game_master")
+        self.assertEqual(
+            [ml.initiator_wwn for ml in saved_specs[0].luns[0].mapped_luns],
+            ["iqn.1991-05.com.microsoft:admin-pc2"],
+        )
+
+        # 3. Switch unexposed master back to demo mode
+        res3 = cs.set_master_initiator_acls(
+            "vg_raid0",
+            "lv_game_master",
+            "demo",
+            self.logger,
+            backup_file=backup_file,
+            rtslib_mod=fake_rtslib,
+            configfs_root=cfgfs,
+        )
+        self.assertEqual(res3["acl_mode"], "demo")
+        self.assertEqual(res3["initiator_iqns"], [])
+        self.assertEqual(tpg.attributes["generate_node_acls"], "1")
+        self.assertEqual(tpg.node_acls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

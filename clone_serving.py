@@ -1978,6 +1978,118 @@ def _collect_target_labels(specs: Sequence[LioStorageBackup]) -> list[str]:
     return labels
 
 
+def _inspect_lio_tpg_acl_config(
+    target_labels: Sequence[str],
+    *,
+    saved_specs: Sequence[LioStorageBackup] = (),
+    rtslib_mod: Any | None = None,
+    configfs_root: Path = DEFAULT_CONFIGFS_ROOT,
+) -> tuple[str, list[str]]:
+    """
+    Inspect the effective ACL mode ('static' | 'demo' | '') and allowed initiator
+    IQNs for the given LIO target label(s) (`<iqn>/tpg<n>`), falling back to
+    saved backup metadata when configfs/rtslib is unavailable.
+    """
+    parsed_targets: list[tuple[str, int]] = []
+    for lbl in target_labels:
+        s = str(lbl or "").strip()
+        if not s:
+            continue
+        if "/tpg" in s:
+            wwn, tag_s = s.rsplit("/tpg", 1)
+            try:
+                tag = int(tag_s)
+            except ValueError:
+                tag = 1
+        else:
+            wwn, tag = s, 1
+        parsed_targets.append((wwn.lower(), tag))
+
+    acl_mode = ""
+    initiators: list[str] = []
+
+    if parsed_targets and rtslib_mod is not None:
+        try:
+            root = rtslib_mod.RTSRoot()
+            for tgt in list(root.targets):
+                if getattr(tgt.fabric_module, "name", "") != "iscsi":
+                    continue
+                t_wwn = str(getattr(tgt, "wwn", "")).lower()
+                for tpg in list(getattr(tgt, "tpgs", [])):
+                    if (t_wwn, int(getattr(tpg, "tag", 1))) not in parsed_targets:
+                        continue
+                    gen_val = None
+                    if hasattr(tpg, "get_attribute"):
+                        try:
+                            gen_val = str(tpg.get_attribute("generate_node_acls")).strip()
+                        except Exception:
+                            gen_val = None
+                    if gen_val is None and hasattr(tpg, "dump"):
+                        try:
+                            dumped = tpg.dump() or {}
+                            attrs = dumped.get("attributes") or {}
+                            if "generate_node_acls" in attrs:
+                                gen_val = str(attrs["generate_node_acls"]).strip()
+                        except Exception:
+                            gen_val = None
+                    if gen_val == "1":
+                        acl_mode = "demo"
+                    elif gen_val == "0":
+                        acl_mode = "static"
+                    for acl in list(getattr(tpg, "node_acls", [])):
+                        wwn = str(getattr(acl, "node_wwn", "")).strip().lower()
+                        if wwn and wwn not in initiators:
+                            initiators.append(wwn)
+            if not acl_mode and parsed_targets:
+                acl_mode = "static" if initiators else "demo"
+            return acl_mode, initiators
+        except Exception:
+            pass
+
+    if parsed_targets:
+        iscsi_dir = configfs_root / "iscsi"
+        found_tpg_dir = False
+        for wwn, tag in parsed_targets:
+            tpg_dir = iscsi_dir / wwn / f"tpgt_{tag}"
+            if not tpg_dir.is_dir():
+                continue
+            found_tpg_dir = True
+            gen_path = tpg_dir / "attrib" / "generate_node_acls"
+            try:
+                if gen_path.is_file():
+                    gen_val = gen_path.read_text(encoding="utf-8", errors="ignore").strip()
+                    if gen_val == "1":
+                        acl_mode = "demo"
+                    elif gen_val == "0":
+                        acl_mode = "static"
+            except OSError:
+                pass
+            acls_dir = tpg_dir / "acls"
+            try:
+                if acls_dir.is_dir():
+                    for entry in sorted(acls_dir.iterdir(), key=lambda p: p.name):
+                        if entry.is_dir():
+                            name = entry.name.strip().lower()
+                            if name and name not in initiators:
+                                initiators.append(name)
+            except OSError:
+                pass
+        if found_tpg_dir:
+            if not acl_mode:
+                acl_mode = "static" if initiators else "demo"
+            return acl_mode, initiators
+
+    if saved_specs:
+        for spec in saved_specs:
+            for ls in spec.luns:
+                for ml in ls.mapped_luns:
+                    wwn = str(ml.initiator_wwn or "").strip().lower()
+                    if wwn and wwn not in initiators:
+                        initiators.append(wwn)
+        acl_mode = "static" if initiators else "demo"
+    return acl_mode, initiators
+
+
 def get_master_iscsi_status(
     vg: str,
     master_lv: str,
@@ -2033,6 +2145,14 @@ def get_master_iscsi_status(
     saved_backstores = [f"{spec.plugin}/{spec.name}" for spec in saved_specs]
     saved_targets = _collect_target_labels(saved_specs)
 
+    effective_targets = targets if exposed else saved_targets
+    acl_mode, initiator_iqns = _inspect_lio_tpg_acl_config(
+        effective_targets,
+        saved_specs=saved_specs,
+        rtslib_mod=rtslib_mod,
+        configfs_root=configfs_root,
+    )
+
     state = "ACTIVE" if active_sessions else ("EXPOSED" if exposed else "UNEXPOSED")
     return {
         "exposed": exposed,
@@ -2043,6 +2163,8 @@ def get_master_iscsi_status(
         "has_saved_backup": bool(saved_specs),
         "saved_backstores": saved_backstores,
         "saved_targets": saved_targets,
+        "acl_mode": acl_mode,
+        "initiator_iqns": initiator_iqns,
         "backup_file": str(backup_file),
         "can_expose": (not exposed) and bool(saved_specs),
         "can_unexpose": exposed and not bool(active_sessions),
@@ -2601,6 +2723,328 @@ def provision_master_lio_target(
             + ("and left exposed." if expose_now else "and saved unexposed backup for safe updates.")
         ),
     }
+
+
+def _apply_tpg_initiator_acls(
+    rtslib_mod: Any,
+    tpg: Any,
+    acl_mode: str,
+    initiator_iqns: Sequence[str],
+    *,
+    lun_indices: Sequence[int] = (),
+) -> None:
+    """
+    Apply ACL mode ('demo' or 'static') and allowed initiator IQNs to an LIO TPG.
+    When `lun_indices` is non-empty (volume currently exposed), ensures each static
+    NodeACL has MappedLUN entries for those LUNs and removes unsolicited mappings.
+    """
+    if hasattr(tpg, "set_attribute"):
+        tpg.set_attribute("authentication", "0")
+        tpg.set_attribute("cache_dynamic_acls", "0")
+        if acl_mode == "demo":
+            tpg.set_attribute("generate_node_acls", "1")
+            tpg.set_attribute("demo_mode_write_protect", "0")
+        else:
+            tpg.set_attribute("generate_node_acls", "0")
+            tpg.set_attribute("demo_mode_write_protect", "1")
+
+    wanted_set = set(initiator_iqns) if acl_mode == "static" else set()
+    lun_set = set(int(i) for i in lun_indices)
+
+    for acl in list(getattr(tpg, "node_acls", [])):
+        wwn = str(getattr(acl, "node_wwn", "")).strip().lower()
+        if wwn in wanted_set:
+            continue
+        other_luns = [
+            ml
+            for ml in list(getattr(acl, "mapped_luns", []))
+            if lun_set and _extract_mapped_tpg_lun_index(ml) not in lun_set
+        ]
+        if other_luns:
+            for ml in list(getattr(acl, "mapped_luns", [])):
+                if _extract_mapped_tpg_lun_index(ml) in lun_set and hasattr(ml, "delete"):
+                    ml.delete()
+        elif hasattr(acl, "delete"):
+            acl.delete()
+
+    if acl_mode == "static":
+        existing_acls = {
+            str(getattr(a, "node_wwn", "")).strip().lower(): a
+            for a in list(getattr(tpg, "node_acls", []))
+        }
+        for init_iqn in initiator_iqns:
+            acl = existing_acls.get(init_iqn)
+            if acl is None:
+                acl = _call_with_supported_kwargs(rtslib_mod.NodeACL, tpg, init_iqn)
+                existing_acls[init_iqn] = acl
+            for lun_idx in lun_indices:
+                has_lun = any(
+                    _extract_mapped_tpg_lun_index(ml) == int(lun_idx)
+                    for ml in list(getattr(acl, "mapped_luns", []))
+                )
+                if not has_lun:
+                    _call_with_supported_kwargs(
+                        rtslib_mod.MappedLUN,
+                        acl,
+                        mapped_lun=int(lun_idx),
+                        tpg_lun=int(lun_idx),
+                        write_protect=False,
+                    )
+
+
+def set_master_initiator_acls(
+    vg: str,
+    master_lv: str,
+    acl_mode: str,
+    logger: nc.RunLogger,
+    *,
+    initiator_iqns: Sequence[str] = (),
+    target_iqn: str = "",
+    disconnect_clients: bool = False,
+    backup_file: Path = DEFAULT_MASTER_LIO_BACKUP_FILE,
+    rtslib_mod: Any | None = None,
+    configfs_root: Path = DEFAULT_CONFIGFS_ROOT,
+) -> dict[str, Any]:
+    """
+    Update the allowed iSCSI client initiator IQN(s) and ACL mode ('static' or 'demo')
+    for the master volume (`<vg>/<master_lv>`), supporting both live exposed LIO targets
+    and unexposed targets stored in `backup_file`.
+    """
+    norm_acl_mode = (acl_mode or "static").strip().lower()
+    if norm_acl_mode not in {"demo", "static"}:
+        raise ValueError(f"Unsupported ACL mode {acl_mode!r} (expected 'demo' or 'static').")
+
+    norm_initiators: list[str] = []
+    if norm_acl_mode == "static":
+        for item in initiator_iqns:
+            s = str(item or "").strip()
+            if not s:
+                continue
+            iqn = validate_iscsi_iqn(s, "Initiator IQN")
+            if iqn not in norm_initiators:
+                norm_initiators.append(iqn)
+        if not norm_initiators:
+            raise ValueError("Static ACL mode requires at least one client initiator IQN.")
+
+    norm_target_iqn = (
+        validate_iscsi_iqn(target_iqn, "Target IQN") if (target_iqn or "").strip() else ""
+    )
+
+    effective_rtslib = rtslib_mod if rtslib_mod is not None else _import_rtslib()
+    if effective_rtslib is None or (rtslib_mod is None and not configfs_root.is_dir()):
+        raise RuntimeError(
+            "LIO iSCSI subsystem (rtslib_fb / configfs) is not available on this host."
+        )
+
+    root = effective_rtslib.RTSRoot()
+    targets_by_wwn = {
+        str(getattr(t, "wwn", "")).lower(): t
+        for t in list(root.targets)
+        if getattr(t.fabric_module, "name", "") == "iscsi"
+    }
+
+    backups, active_reasons = collect_lio_backups_for_lv(
+        vg,
+        master_lv,
+        effective_rtslib,
+        configfs_root=configfs_root,
+    )
+
+    # Case 1: Master is currently exposed in LIO
+    if backups:
+        attached_by_iqn: dict[str, dict[int, list[int]]] = {}
+        for _, _, spec in backups:
+            for ls in spec.luns:
+                if ls.fabric != "iscsi":
+                    continue
+                w = ls.target_wwn.lower()
+                tpg_map = attached_by_iqn.setdefault(w, {})
+                lun_list = tpg_map.setdefault(int(ls.tpg_tag), [])
+                if int(ls.lun_index) not in lun_list:
+                    lun_list.append(int(ls.lun_index))
+
+        attached_iqns = list(attached_by_iqn.keys())
+        if not attached_iqns:
+            raise ValueError(
+                f"Master {vg}/{master_lv} has an LIO backstore but is not attached to any iSCSI target."
+            )
+        if norm_target_iqn:
+            if norm_target_iqn not in attached_iqns:
+                raise ValueError(
+                    f"Target {norm_target_iqn!r} is not attached to {vg}/{master_lv} "
+                    f"(attached: {', '.join(attached_iqns)})."
+                )
+            chosen_iqn = norm_target_iqn
+        elif len(attached_iqns) == 1:
+            chosen_iqn = attached_iqns[0]
+        else:
+            raise ValueError(
+                f"Master {vg}/{master_lv} is attached to multiple targets ({', '.join(attached_iqns)}); "
+                "specify --target-iqn."
+            )
+
+        chosen_active = [
+            r for r in active_reasons if r.lower().startswith(f"{chosen_iqn}/")
+        ]
+        if chosen_active and not disconnect_clients:
+            raise nc.SafetyAbortError(
+                f"Master {vg}/{master_lv} has active iSCSI session(s) on {chosen_iqn}: "
+                f"{'; '.join(chosen_active)}. Disconnect clients first."
+            )
+
+        target_obj = targets_by_wwn.get(chosen_iqn)
+        if target_obj is None:
+            raise RuntimeError(f"LIO target {chosen_iqn!r} not found in RTSRoot.")
+
+        disconnect_cm: Any = (
+            CloneClientDisconnect(
+                vg,
+                master_lv,
+                logger,
+                rtslib_mod=effective_rtslib,
+                configfs_root=configfs_root,
+            )
+            if (chosen_active and disconnect_clients)
+            else None
+        )
+        if disconnect_cm is not None:
+            disconnect_cm.__enter__()
+        try:
+            tpg_luns = attached_by_iqn[chosen_iqn]
+            for tpg in list(getattr(target_obj, "tpgs", [])):
+                tag = int(getattr(tpg, "tag", 1))
+                if tag in tpg_luns:
+                    _apply_tpg_initiator_acls(
+                        effective_rtslib,
+                        tpg,
+                        norm_acl_mode,
+                        norm_initiators,
+                        lun_indices=tpg_luns[tag],
+                    )
+            effective_rtslib.RTSRoot().save_to_file()
+        finally:
+            if disconnect_cm is not None:
+                disconnect_cm.__exit__(None, None, None)
+
+        # Keep saved backup file (if any) synchronized
+        if backup_file is not None and backup_file.is_file():
+            try:
+                saved = load_lio_backup_file(backup_file, expected_vg=vg, expected_lv=master_lv)
+                updated_any = False
+                for s in saved:
+                    for ls in s.luns:
+                        if ls.target_wwn.lower() == chosen_iqn:
+                            ls.mapped_luns = (
+                                [
+                                    LioMappedLunSpec(
+                                        initiator_wwn=iqn,
+                                        mapped_lun=ls.lun_index,
+                                        write_protect=False,
+                                    )
+                                    for iqn in norm_initiators
+                                ]
+                                if norm_acl_mode == "static"
+                                else []
+                            )
+                            updated_any = True
+                if updated_any:
+                    save_lio_backup_file(backup_file, vg, master_lv, saved)
+            except Exception:
+                pass
+
+        acl_desc = (
+            f"static ({', '.join(norm_initiators)})"
+            if norm_acl_mode == "static"
+            else "demo (open to any initiator)"
+        )
+        logger.log(
+            f"[ISCSI] Updated master LIO initiator ACLs for {vg}/{master_lv} ({chosen_iqn}): {acl_desc}."
+        )
+        return {
+            "changed": True,
+            "backend": "lio",
+            "exposed": True,
+            "vg": vg,
+            "lv": master_lv,
+            "target_iqn": chosen_iqn,
+            "acl_mode": norm_acl_mode,
+            "initiator_iqns": norm_initiators,
+            "detail": f"Updated master iSCSI initiator ACLs for {chosen_iqn} to {acl_desc}.",
+        }
+
+    # Case 2: Master is unexposed with a saved LIO backup
+    if backup_file is not None and backup_file.is_file():
+        saved = load_lio_backup_file(backup_file, expected_vg=vg, expected_lv=master_lv)
+        saved_iqns: list[str] = []
+        saved_tags_by_iqn: dict[str, set[int]] = {}
+        for s in saved:
+            for ls in s.luns:
+                w = ls.target_wwn.lower()
+                if w not in saved_iqns:
+                    saved_iqns.append(w)
+                saved_tags_by_iqn.setdefault(w, set()).add(int(ls.tpg_tag))
+        if saved_iqns:
+            chosen_iqn = norm_target_iqn or (saved_iqns[0] if len(saved_iqns) == 1 else "")
+            if not chosen_iqn or chosen_iqn not in saved_iqns:
+                raise ValueError(
+                    f"Saved backup for {vg}/{master_lv} references {', '.join(saved_iqns)}; "
+                    "specify a matching --target-iqn."
+                )
+
+            shell_target = targets_by_wwn.get(chosen_iqn)
+            if shell_target is not None:
+                wanted_tags = saved_tags_by_iqn.get(chosen_iqn, {1})
+                for tpg in list(getattr(shell_target, "tpgs", [])):
+                    if int(getattr(tpg, "tag", 1)) in wanted_tags:
+                        _apply_tpg_initiator_acls(
+                            effective_rtslib,
+                            tpg,
+                            norm_acl_mode,
+                            norm_initiators,
+                            lun_indices=(),
+                        )
+                effective_rtslib.RTSRoot().save_to_file()
+
+            for s in saved:
+                for ls in s.luns:
+                    if ls.target_wwn.lower() == chosen_iqn:
+                        ls.mapped_luns = (
+                            [
+                                LioMappedLunSpec(
+                                    initiator_wwn=iqn,
+                                    mapped_lun=ls.lun_index,
+                                    write_protect=False,
+                                )
+                                for iqn in norm_initiators
+                            ]
+                            if norm_acl_mode == "static"
+                            else []
+                        )
+            save_lio_backup_file(backup_file, vg, master_lv, saved)
+
+            acl_desc = (
+                f"static ({', '.join(norm_initiators)})"
+                if norm_acl_mode == "static"
+                else "demo (open to any initiator)"
+            )
+            logger.log(
+                f"[ISCSI] Updated saved master LIO initiator ACLs for {vg}/{master_lv} ({chosen_iqn}): {acl_desc}."
+            )
+            return {
+                "changed": True,
+                "backend": "lio-backup",
+                "exposed": False,
+                "vg": vg,
+                "lv": master_lv,
+                "target_iqn": chosen_iqn,
+                "acl_mode": norm_acl_mode,
+                "initiator_iqns": norm_initiators,
+                "detail": f"Updated saved master iSCSI initiator ACLs for {chosen_iqn} to {acl_desc}.",
+            }
+
+    raise ValueError(
+        f"Master {vg}/{master_lv} has no live or saved LIO iSCSI target configured. Setup master iSCSI first."
+    )
 
 
 def deprovision_clone_target(

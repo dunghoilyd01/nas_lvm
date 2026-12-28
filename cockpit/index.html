@@ -321,6 +321,14 @@
                     Edit IQN
                   </button>
                   <button
+                    id="btn-master-edit-initiator"
+                    type="button"
+                    class="btn btn-sm btn-ghost"
+                    data-tip="Change the allowed Windows iSCSI Initiator IQN(s) or switch between Static ACL and Open (Demo) mode for the master drive."
+                  >
+                    Edit Initiator
+                  </button>
+                  <button
                     id="btn-master-zfs-snaps"
                     type="button"
                     class="btn btn-sm btn-secondary"
@@ -2574,6 +2582,9 @@
               <button id="btn-zfs-tune-restore-now" type="button" class="btn btn-sm btn-secondary" data-tip="Restore zfs_arc_max back to your daytime RAM cache target immediately.">
                 Restore Daytime ARC
               </button>
+              <button id="btn-zfs-flush-l2arc" type="button" class="btn btn-sm btn-secondary" data-tip="Clear all cached read blocks on the L2ARC SSD by safely detaching, wiping ZFS cache labels, and re-attaching it (online-safe, zero data loss).">
+                Flush L2ARC
+              </button>
             </div>
           </div>
           <div class="card-body">
@@ -3703,6 +3714,44 @@
       <div class="modal-footer">
         <button id="btn-edit-iqn-cancel" type="button" class="btn btn-ghost">Cancel</button>
         <button id="btn-edit-iqn-ok" type="button" class="btn btn-primary" data-tip="Update the iSCSI target IQN now.">Update</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Edit Master iSCSI Initiator (ACL) Modal -->
+  <div id="edit-master-initiator-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="edit-master-init-title" hidden>
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="edit-master-init-title">
+          Edit Master iSCSI Initiator
+          <span class="info-tip" tabindex="0" role="note" data-tip="Controls which Windows PC(s) may connect to lv_game_master over iSCSI.&#10;Static ACL restricts access to the listed client initiator IQN(s); Demo mode allows any initiator. Works whether game_master is currently exposed or unexposed.">?</span>
+        </h3>
+      </div>
+      <div class="modal-body">
+        <p id="edit-master-init-summary" class="helper-text"></p>
+        <div class="form-row">
+          <label for="edit-master-acl-mode" class="form-label">Access Control (ACL Mode)</label>
+          <select id="edit-master-acl-mode" class="form-control">
+            <option value="static">Static ACL (Only Listed Initiator IQNs)</option>
+            <option value="demo">Open / Demo Mode (Any Initiator)</option>
+          </select>
+        </div>
+        <div id="edit-master-initiators-row" class="form-row">
+          <label for="edit-master-initiators" class="form-label">
+            Allowed Initiator IQN(s)
+            <span class="info-tip" tabindex="0" role="note" data-tip="Comma-separated Windows iSCSI Initiator IQN(s) (found in Windows iSCSI Initiator Properties -> Configuration -> Initiator Name).&#10;Example: iqn.1991-05.com.microsoft:admin-pc">?</span>
+          </label>
+          <input id="edit-master-initiators" type="text" class="form-control" placeholder="iqn.1991-05.com.microsoft:admin-pc">
+        </div>
+        <label class="check-label" data-tip="Drop any active iSCSI client session on game_master so the ACL update can be applied immediately.">
+          <input id="edit-master-init-disconnect" type="checkbox">
+          <span>Disconnect active PC</span>
+        </label>
+        <p id="edit-master-init-msg" class="validation-msg"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-edit-master-init-cancel" type="button" class="btn btn-ghost">Cancel</button>
+        <button id="btn-edit-master-init-ok" type="button" class="btn btn-primary" data-tip="Save the updated iSCSI initiator ACL configuration for game_master.">Update</button>
       </div>
     </div>
   </div>
@@ -5490,6 +5539,7 @@
             <option value="scrub_stop">Stop Running Scrub</option>
             <option value="trim">Run Manual TRIM</option>
             <option value="clear">Clear Transient Error Counters</option>
+            <option value="flush_l2arc">Flush L2ARC Cache (Remove, Wipe &amp; Re-attach)</option>
             <option value="add_vdev">Attach Cache (L2ARC) / SLOG / Special / Spare / Data Vdev</option>
             <option value="remove_vdev">Remove Cache (L2ARC) / SLOG / Spare / Vdev</option>
             <option value="replace_device">Replace Member Device</option>

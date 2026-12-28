@@ -1024,6 +1024,69 @@ class TestZfsRuntimeIntegration(unittest.TestCase):
             mock_lookup.assert_called_once_with("huynguyen")
             mock_chown.assert_called_once_with(str(mp), 1000, 1000)
 
+    def test_manage_zpool_flush_l2arc_dry_run_and_live(self) -> None:
+        pool_with_l2 = [
+            {
+                "name": "zpool_games",
+                "cache_devices": ["/dev/nvme0n1p2"],
+                "vdevs": [],
+            }
+        ]
+        pool_without_l2 = [
+            {
+                "name": "zpool_games",
+                "cache_devices": [],
+                "vdevs": [],
+            }
+        ]
+
+        # Error when no L2ARC is attached
+        with (
+            mock.patch.object(zb.shutil, "which", return_value="/usr/sbin/zpool"),
+            mock.patch.object(zb, "query_zpools", return_value=pool_without_l2),
+        ):
+            with self.assertRaises(zb.ZfsError) as ctx:
+                zb.manage_zpool("zpool_games", action="flush_l2arc", dry_run=True)
+            self.assertEqual(ctx.exception.code, "VALIDATION_ERROR")
+            self.assertIn("no L2ARC", ctx.exception.message)
+
+        # Dry-run previews remove -> labelclear -> add cache
+        with (
+            mock.patch.object(zb.shutil, "which", return_value="/usr/sbin/zpool"),
+            mock.patch.object(zb, "query_zpools", return_value=pool_with_l2),
+        ):
+            res_dry = zb.manage_zpool("zpool_games", action="flush_l2arc", dry_run=True)
+        self.assertTrue(res_dry["dry_run"])
+        self.assertEqual(res_dry["flushed_devices"], ["/dev/nvme0n1p2"])
+        self.assertEqual(
+            res_dry["commands"],
+            [
+                "zpool remove zpool_games /dev/nvme0n1p2",
+                "zpool labelclear -f /dev/nvme0n1p2",
+                "zpool add -f zpool_games cache /dev/nvme0n1p2",
+            ],
+        )
+
+        # Live execution runs all commands in order
+        executed: list[list[str]] = []
+        with (
+            mock.patch.object(zb.shutil, "which", return_value="/usr/sbin/zpool"),
+            mock.patch.object(zb, "query_zpools", return_value=pool_with_l2),
+            mock.patch.object(zb, "_run_zfs_cmd", side_effect=lambda cmd, **_kw: executed.append(cmd)),
+            mock.patch.object(nc, "udev_settle"),
+        ):
+            res_live = zb.manage_zpool("zpool_games", action="flush_l2arc", dry_run=False)
+        self.assertFalse(res_live["dry_run"])
+        self.assertEqual(res_live["flushed_devices"], ["/dev/nvme0n1p2"])
+        self.assertEqual(
+            executed,
+            [
+                ["zpool", "remove", "zpool_games", "/dev/nvme0n1p2"],
+                ["zpool", "labelclear", "-f", "/dev/nvme0n1p2"],
+                ["zpool", "add", "-f", "zpool_games", "cache", "/dev/nvme0n1p2"],
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

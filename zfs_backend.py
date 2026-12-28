@@ -2416,7 +2416,7 @@ def manage_zpool(
 ) -> dict[str, Any]:
     """
     Manage an existing ZFS pool:
-      - `scrub`, `scrub_stop`, `trim`, `clear`
+      - `scrub`, `scrub_stop`, `trim`, `clear`, `flush_l2arc`
       - `add_vdev` (`cache` [L2ARC], `log` [SLOG], `special`, `spare`, `data`)
       - `remove_vdev` (remove cache/log/spare/removable vdev)
       - `replace_device` (`old_device` -> `new_device`)
@@ -2441,6 +2441,18 @@ def manage_zpool(
         run_cmds.append(["zpool", "trim", pname])
     elif act == "clear":
         run_cmds.append(["zpool", "clear", pname])
+    elif act == "flush_l2arc":
+        pool_info = pools[pname]
+        cache_devs = [str(d).strip() for d in (pool_info.get("cache_devices") or []) if str(d).strip()]
+        if not cache_devs:
+            raise ZfsError(
+                "VALIDATION_ERROR",
+                f"ZFS pool '{pname}' has no L2ARC cache device attached.",
+            )
+        for d in cache_devs:
+            run_cmds.append(["zpool", "remove", pname, d])
+            run_cmds.append(["zpool", "labelclear", "-f", d])
+        run_cmds.append(["zpool", "add", "-f", pname, "cache", *cache_devs])
     elif act == "set_property":
         pk = (prop_name or "").strip().lower()
         pv = (prop_value or "").strip()
@@ -2535,27 +2547,50 @@ def manage_zpool(
         raise ZfsError("VALIDATION_ERROR", f"Unsupported ZFS pool action: {action!r}.")
 
     commands = [format_cmd(c) for c in run_cmds]
+    flushed_devs = (
+        [str(d).strip() for d in (pools[pname].get("cache_devices") or []) if str(d).strip()]
+        if act == "flush_l2arc"
+        else []
+    )
     if dry_run:
-        return {
+        detail = (
+            f"Dry-run: would flush L2ARC cache ({', '.join(flushed_devs)}) on ZFS pool '{pname}'."
+            if act == "flush_l2arc"
+            else f"Dry-run: would run '{act}' on ZFS pool '{pname}'."
+        )
+        res_dry: dict[str, Any] = {
             "dry_run": True,
             "pool": pname,
             "action": act,
             "commands": commands,
-            "detail": f"Dry-run: would run '{act}' on ZFS pool '{pname}'.",
+            "detail": detail,
         }
+        if act == "flush_l2arc":
+            res_dry["flushed_devices"] = flushed_devs
+        return res_dry
 
     for c in run_cmds:
         _run_zfs_cmd(c, timeout=180, error_code="ZPOOL_MANAGE_FAILED")
-        if len(c) >= 2 and c[0] == "wipefs":
+        if (len(c) >= 2 and c[0] == "wipefs") or (
+            len(c) >= 2 and c[0] == "zpool" and c[1] in {"remove", "labelclear"}
+        ):
             nc.udev_settle()
     nc.udev_settle()
-    return {
+    detail = (
+        f"Flushed L2ARC cache ({', '.join(flushed_devs)}) on ZFS pool '{pname}'."
+        if act == "flush_l2arc"
+        else f"Executed '{act}' on ZFS pool '{pname}'."
+    )
+    res_live: dict[str, Any] = {
         "dry_run": False,
         "pool": pname,
         "action": act,
         "commands": commands,
-        "detail": f"Executed '{act}' on ZFS pool '{pname}'.",
+        "detail": detail,
     }
+    if act == "flush_l2arc":
+        res_live["flushed_devices"] = flushed_devs
+    return res_live
 
 
 def export_zpool(pool_name: str, *, force: bool = False, dry_run: bool = False) -> dict[str, Any]:

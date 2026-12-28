@@ -657,6 +657,15 @@
                             disabled: !canEdit || actionBusy,
                             onClick: () => runQuickPoolAction(p.name, "trim"),
                         },
+                        ...((p.cache_devices || []).length
+                            ? [
+                                  {
+                                      label: "Flush L2ARC Cache",
+                                      disabled: !canEdit || actionBusy,
+                                      onClick: () => confirmFlushL2arc([p]),
+                                  },
+                              ]
+                            : []),
                         {
                             label: "Destroy Pool...",
                             danger: true,
@@ -937,6 +946,13 @@
         if (el("btn-zfs-tune-apply")) el("btn-zfs-tune-apply").disabled = !canEdit || actionBusy;
         if (el("btn-zfs-tune-shrink-now")) el("btn-zfs-tune-shrink-now").disabled = !canEdit || actionBusy || !available;
         if (el("btn-zfs-tune-restore-now")) el("btn-zfs-tune-restore-now").disabled = !canEdit || actionBusy || !available;
+        if (el("btn-zfs-flush-l2arc")) {
+            const hasL2 = Boolean(zfs && zfs.has_l2arc);
+            el("btn-zfs-flush-l2arc").disabled = !canEdit || actionBusy || !hasL2;
+            el("btn-zfs-flush-l2arc").dataset.tip = hasL2
+                ? "Clear all cached read blocks on the L2ARC SSD by safely detaching, wiping ZFS cache labels, and re-attaching it (online-safe, zero data loss)."
+                : "No L2ARC cache SSD is attached to any ZFS pool.";
+        }
     }
 
     function syncTuningWarnings() {
@@ -1328,6 +1344,47 @@
         } finally {
             ctx.state.busyAction = false;
         }
+    }
+
+    function confirmFlushL2arc(poolsWithL2) {
+        if (!ctx.hasAdminAccess()) {
+            ctx.showToast("Enable Administrative Access in Cockpit first.", "warn");
+            return;
+        }
+        const targets = (poolsWithL2 || []).filter((p) => p && (p.cache_devices || []).length > 0);
+        if (!targets.length) {
+            ctx.showToast("No ZFS pool has an L2ARC cache SSD attached.", "warn");
+            return;
+        }
+        const summaryLines = targets.map(
+            (p) => `• ${p.name}: ${(p.cache_devices || []).join(", ")}`
+        );
+        ctx.openConfirmModal(
+            "Flush L2ARC Cache",
+            `Clear all cached read data from L2ARC by safely detaching, wiping ZFS cache labels, and re-attaching:\n\n${summaryLines.join("\n")}\n\nL2ARC is a read-only cache, so this is online-safe with zero data loss. Cache hit rate will temporarily reset until warm.`,
+            "Flush L2ARC",
+            async () => {
+                ctx.state.busyAction = true;
+                try {
+                    const messages = [];
+                    for (const p of targets) {
+                        const res = await ctx.runApi(
+                            ["storage-zfs-pool-manage", "--pool", p.name, "--action", "flush_l2arc"],
+                            { requireAdmin: true }
+                        );
+                        messages.push(res.message || `Flushed L2ARC on '${p.name}'.`);
+                    }
+                    ctx.showToast(messages.join(" "), "ok");
+                    await ctx.loadStorageStatus({ quiet: true, includeHealth: true });
+                    await ctx.refreshStatus({ quiet: true });
+                } catch (err) {
+                    ctx.showToast(H.formatCockpitError(err), "error");
+                } finally {
+                    ctx.state.busyAction = false;
+                }
+            },
+            false
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -1892,6 +1949,11 @@
         on("btn-zfs-tune-apply", "click", () => runZfsTuning(false));
         on("btn-zfs-tune-shrink-now", "click", () => runZfsDynamicArcNow("shrink-now"));
         on("btn-zfs-tune-restore-now", "click", () => runZfsDynamicArcNow("restore-now"));
+        on("btn-zfs-flush-l2arc", "click", () => {
+            const zfs = getZfs();
+            const pools = (zfs && zfs.pools) || [];
+            confirmFlushL2arc(pools.filter((p) => (p.cache_devices || []).length > 0));
+        });
 
         // Wizard modal
         on("zfs-wiz-pool-mode", "change", syncWizardState);

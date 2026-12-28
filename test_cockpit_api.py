@@ -3724,6 +3724,71 @@ class TestCockpitApi(unittest.TestCase):
             self.assertEqual(dl["recordings"], [])
             self.assertFalse(rec_file.exists())
 
+    def test_set_master_initiator_and_flush_l2arc_endpoints(self) -> None:
+        from unittest.mock import MagicMock
+
+        # 1. set-master-initiator validation (static without initiators)
+        rc_bad, err_bad = self._run_cli(["--cockpit", "set-master-initiator", "--acl-mode", "static"])
+        self.assertEqual(rc_bad, 0)
+        self.assertFalse(err_bad["ok"])
+        self.assertEqual(err_bad["code"], "VALIDATION_ERROR")
+
+        # 2. set-master-initiator happy path
+        fake_res = {
+            "changed": True,
+            "backend": "lio-backup",
+            "exposed": False,
+            "vg": self.paths.vg,
+            "lv": self.paths.master_lv,
+            "target_iqn": "iqn.2026-01.lan.nas:game-master",
+            "acl_mode": "static",
+            "initiator_iqns": ["iqn.1991-05.com.microsoft:admin-pc2"],
+            "detail": "Updated saved master iSCSI initiator ACLs.",
+        }
+        with (
+            patch.object(api, "require_privileged"),
+            patch.object(api, "query_systemd_units", return_value={}),
+            patch.object(api, "_check_busy_or_raise"),
+            patch.object(api.mm, "is_managed", return_value=False),
+            patch.object(api, "_acquire_exclusive_lock_or_raise", return_value=MagicMock()),
+            patch.object(cs, "set_master_initiator_acls", return_value=fake_res) as mock_set_init,
+        ):
+            rc_ok, out_ok = self._run_cli(
+                [
+                    "set-master-initiator",
+                    "--acl-mode",
+                    "static",
+                    "--initiators",
+                    "iqn.1991-05.com.microsoft:admin-pc2",
+                ]
+            )
+        self.assertEqual(rc_ok, 0)
+        self.assertTrue(out_ok["ok"])
+        self.assertEqual(out_ok["initiator_iqns"], ["iqn.1991-05.com.microsoft:admin-pc2"])
+        mock_set_init.assert_called_once()
+
+        # 3. storage-zfs-pool-manage --action flush_l2arc
+        fake_flush = {
+            "dry_run": True,
+            "pool": "zpool_games",
+            "action": "flush_l2arc",
+            "flushed_devices": ["/dev/nvme0n1p2"],
+            "commands": [
+                "zpool remove zpool_games /dev/nvme0n1p2",
+                "zpool labelclear -f /dev/nvme0n1p2",
+                "zpool add -f zpool_games cache /dev/nvme0n1p2",
+            ],
+            "detail": "Dry-run: would flush L2ARC cache (/dev/nvme0n1p2) on ZFS pool 'zpool_games'.",
+        }
+        with patch.object(api.zb, "manage_zpool", return_value=fake_flush) as mock_zm:
+            rc_fl, out_fl = self._run_cli(
+                ["storage-zfs-pool-manage", "--pool", "zpool_games", "--action", "flush_l2arc", "--dry-run"]
+            )
+        self.assertEqual(rc_fl, 0)
+        self.assertTrue(out_fl["ok"])
+        self.assertEqual(out_fl["flushed_devices"], ["/dev/nvme0n1p2"])
+        mock_zm.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -363,7 +363,7 @@
             "sys-paths-grid",
             "confirm-modal", "confirm-title", "confirm-body",
             "btn-confirm-cancel", "btn-confirm-ok", "toast-container",
-            "tab-storage", "panel-storage", "btn-master-edit-iqn", "btn-clones-add",
+            "tab-storage", "panel-storage", "btn-master-edit-iqn", "btn-master-edit-initiator", "btn-clones-add",
             "storage-paths-dirty-badge", "btn-storage-mount-open", "btn-storage-reload",
             "storage-path-warnings",
             "storage-cfg-vg", "storage-cfg-thinpool", "storage-cfg-master-lv",
@@ -387,6 +387,11 @@
             "edit-iqn-modal", "edit-iqn-summary", "edit-iqn-old", "edit-iqn-new",
             "edit-iqn-disconnect", "edit-iqn-msg",
             "btn-edit-iqn-cancel", "btn-edit-iqn-ok",
+            "edit-master-initiator-modal", "edit-master-init-summary",
+            "edit-master-acl-mode", "edit-master-initiators-row",
+            "edit-master-initiators", "edit-master-init-disconnect",
+            "edit-master-init-msg", "btn-edit-master-init-cancel",
+            "btn-edit-master-init-ok",
             "storage-format-modal", "storage-fmt-device", "storage-fmt-scheme",
             "storage-fmt-label-row", "storage-fmt-label", "storage-fmt-init-dirs-row", "storage-fmt-init-dirs",
             "btn-storage-fmt-preview", "storage-fmt-preview",
@@ -3987,19 +3992,30 @@
         setPill(dom["hoyo-iscsi-badge"], `iSCSI: ${badgeText}`, badgeVariant);
         setPill(dom["vm-iscsi-badge"], badgeText, badgeVariant);
 
+        const aclMode = String(iscsi.acl_mode || "").toLowerCase();
+        const initiatorIqns = Array.isArray(iscsi.initiator_iqns) ? iscsi.initiator_iqns : [];
+        let aclSuffix = "";
+        if (aclMode === "static") {
+            aclSuffix = initiatorIqns.length
+                ? ` · Initiator: ${initiatorIqns.join(", ")}`
+                : " · ACL: Static (none)";
+        } else if (aclMode === "demo") {
+            aclSuffix = " · ACL: Open (demo)";
+        }
+
         let targetLine = "No saved LIO target backup";
         if (exposed) {
             const targetDesc = liveTargets.length
                 ? liveTargets.join(", ")
                 : (liveBackstores.join(", ") || "LIO backstore active");
             targetLine = activeSessions.length
-                ? `Target: ${targetDesc} · Session: ${activeSessions.join("; ")}`
-                : `Target: ${targetDesc}`;
+                ? `Target: ${targetDesc}${aclSuffix} · Session: ${activeSessions.join("; ")}`
+                : `Target: ${targetDesc}${aclSuffix}`;
         } else if (iscsi.has_saved_backup) {
             const savedDesc = savedTargets.length
                 ? savedTargets.join(", ")
                 : (savedBackstores.join(", ") || "Saved backup ready");
-            targetLine = `Saved target: ${savedDesc}`;
+            targetLine = `Saved target: ${savedDesc}${aclSuffix}`;
         }
         dom["master-iscsi-target"].textContent = targetLine;
         dom["vm-iscsi-target"].textContent = targetLine;
@@ -4009,6 +4025,16 @@
                 !canEdit || busy || (!exposed && !iscsi.has_saved_backup) || masterTargets.length === 0;
             dom["btn-master-edit-iqn"].dataset.tip = masterTargets.length
                 ? `Rename the iSCSI target IQN address used to connect to ${m.vg}/${m.lv}.`
+                : "No live or saved LIO iSCSI target is configured for the master drive yet.";
+        }
+        if (dom["btn-master-edit-initiator"]) {
+            const masterTargets = exposed ? liveTargets : savedTargets;
+            dom["btn-master-edit-initiator"].disabled =
+                !canEdit || busy || (!exposed && !iscsi.has_saved_backup) || masterTargets.length === 0;
+            dom["btn-master-edit-initiator"].dataset.tip = masterTargets.length
+                ? (aclMode === "static" && initiatorIqns.length
+                    ? `Change allowed iSCSI initiator IQN(s) for ${m.vg}/${m.lv}.\nCurrent: ${initiatorIqns.join(", ")}`
+                    : `Change allowed iSCSI initiator IQN(s) or ACL mode for ${m.vg}/${m.lv}.\nCurrent: ${aclMode === "demo" ? "Open (demo)" : "Unconfigured"}`)
                 : "No live or saved LIO iSCSI target is configured for the master drive yet.";
         }
         if (dom["btn-master-setup-iscsi"]) {
@@ -8077,6 +8103,88 @@
         } finally {
             state.busyAction = false;
             dom["btn-edit-iqn-ok"].disabled = false;
+            if (state.status) {
+                renderAll();
+            }
+        }
+    }
+
+    function openEditMasterInitiatorModal() {
+        if (!hasAdminAccess()) {
+            showToast("Enable Administrative Access in Cockpit to change master iSCSI initiators.", "warn");
+            return;
+        }
+        const st = state.status;
+        if (!st || !st.master) {
+            return;
+        }
+        const m = st.master;
+        const iscsi = m.iscsi || {};
+        const targets = iscsi.exposed ? (iscsi.targets || []) : (iscsi.saved_targets || []);
+        const iqns = H.extractUniqueTargetIqns(targets);
+        if (!iqns.length) {
+            showToast("No live or saved LIO iSCSI target is configured for the master drive yet.", "warn");
+            return;
+        }
+        const active = Array.isArray(iscsi.active_sessions) && iscsi.active_sessions.length > 0;
+        const curMode = iscsi.acl_mode === "demo" ? "demo" : "static";
+        const curInits = Array.isArray(iscsi.initiator_iqns) ? iscsi.initiator_iqns : [];
+
+        dom["edit-master-init-summary"].textContent =
+            `Volume: ${m.vg}/${m.lv} · Target: ${iqns.join(", ")}` +
+            (active ? " · Client session is currently ACTIVE." : (iscsi.exposed ? " · Exposed" : " · Unexposed (saved backup)"));
+        dom["edit-master-acl-mode"].value = curMode;
+        dom["edit-master-initiators-row"].hidden = curMode !== "static";
+        dom["edit-master-initiators"].value = curInits.join(", ");
+        dom["edit-master-init-disconnect"].checked = false;
+        setValidationMessage(dom["edit-master-init-msg"], "");
+        dom["edit-master-initiator-modal"].hidden = false;
+        if (curMode === "static") {
+            dom["edit-master-initiators"].focus();
+        }
+    }
+
+    function closeEditMasterInitiatorModal() {
+        dom["edit-master-initiator-modal"].hidden = true;
+    }
+
+    async function submitEditMasterInitiator() {
+        const aclMode = dom["edit-master-acl-mode"].value || "static";
+        const args = ["set-master-initiator", "--acl-mode", aclMode];
+        if (aclMode === "static") {
+            const rawInits = String(dom["edit-master-initiators"].value || "")
+                .split(",")
+                .map((s) => s.trim())
+                .filter(Boolean);
+            if (!rawInits.length) {
+                setValidationMessage(dom["edit-master-init-msg"], "Enter at least one allowed initiator IQN.", "error");
+                return;
+            }
+            let normInits;
+            try {
+                normInits = rawInits.map((i) => H.validateIscsiIqn(i, "Initiator IQN"));
+            } catch (err) {
+                setValidationMessage(dom["edit-master-init-msg"], err.message, "error");
+                return;
+            }
+            args.push("--initiators", normInits.join(","));
+        }
+        if (dom["edit-master-init-disconnect"].checked) {
+            args.push("--disconnect-clients");
+        }
+
+        state.busyAction = true;
+        dom["btn-edit-master-init-ok"].disabled = true;
+        try {
+            const res = await runApi(args, { requireAdmin: true });
+            closeEditMasterInitiatorModal();
+            showToast(res.message || "Updated master iSCSI initiator ACLs.", "ok");
+            await refreshStatus({ quiet: true });
+        } catch (err) {
+            setValidationMessage(dom["edit-master-init-msg"], H.formatCockpitError(err), "error");
+        } finally {
+            state.busyAction = false;
+            dom["btn-edit-master-init-ok"].disabled = false;
             if (state.status) {
                 renderAll();
             }
@@ -16054,6 +16162,20 @@
             const active = Array.isArray(iscsi.active_sessions) && iscsi.active_sessions.length > 0;
             openEditIqnModal("master", `${st.master.vg}/${st.master.lv}`, targets, active);
         });
+        if (dom["btn-master-edit-initiator"]) {
+            dom["btn-master-edit-initiator"].addEventListener("click", openEditMasterInitiatorModal);
+        }
+        if (dom["edit-master-acl-mode"]) {
+            dom["edit-master-acl-mode"].addEventListener("change", () => {
+                dom["edit-master-initiators-row"].hidden = dom["edit-master-acl-mode"].value !== "static";
+            });
+        }
+        if (dom["btn-edit-master-init-cancel"]) {
+            dom["btn-edit-master-init-cancel"].addEventListener("click", closeEditMasterInitiatorModal);
+        }
+        if (dom["btn-edit-master-init-ok"]) {
+            dom["btn-edit-master-init-ok"].addEventListener("click", submitEditMasterInitiator);
+        }
         if (dom["btn-master-setup-iscsi"]) {
             dom["btn-master-setup-iscsi"].addEventListener("click", openProvisionMasterModal);
         }
@@ -16356,6 +16478,7 @@
             ["add-clone-modal", closeAddCloneModal],
             ["remove-clone-modal", closeRemoveCloneModal],
             ["edit-iqn-modal", closeEditIqnModal],
+            ["edit-master-initiator-modal", closeEditMasterInitiatorModal],
             ["provision-master-modal", closeProvisionMasterModal],
             ["storage-format-modal", closeStorageFormatModal],
             ["storage-vg-modal", closeStorageVgModal],
@@ -16397,6 +16520,8 @@
                     closeRemoveCloneModal();
                 } else if (!dom["edit-iqn-modal"].hidden) {
                     closeEditIqnModal();
+                } else if (!dom["edit-master-initiator-modal"].hidden) {
+                    closeEditMasterInitiatorModal();
                 } else if (!dom["provision-master-modal"].hidden) {
                     closeProvisionMasterModal();
                 } else if (!dom["storage-format-modal"].hidden) {
