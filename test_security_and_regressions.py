@@ -87,6 +87,7 @@ class StaticSecurityGuardrailsTests(unittest.TestCase):
             *(REPO_ROOT / "cockpit").glob("*.sh"),
             *(REPO_ROOT / "cockpit-incus").glob("*.sh"),
             *(REPO_ROOT / "fco").glob("*.sh"),
+            *(REPO_ROOT / "wine").glob("*.sh"),
             *(REPO_ROOT / "hoyo_sophon").glob("*.sh"),
             REPO_ROOT / "client" / "nas-games-mount",
             REPO_ROOT / "dev" / "nas",

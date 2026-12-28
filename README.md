@@ -64,7 +64,7 @@ sudo ./manage_games.py
 ### 6. Connect Your Gaming PCs (and Optional Windows VM)
 - **Windows PC:** Run `powercfg /h off` in Admin CMD *(mandatory so shutdown logs out iSCSI)* → connect PC's target in **iSCSI Initiator** (`iscsicpl`, Favorite Targets) → assign `E:` → run `.\client\setup-windows-client.ps1 -InstallTask` to keep configs & shader caches on local `C:\GameData`.
 - **Linux / Dual-Boot PC:** Configure and install [`client/nas-games-mount`](docs/guide/06-client-pc-setup-windows-and-linux.md#3-linux--dual-boot-gaming-pc-setup-clientnas-games-mount).
-- **Windows-only games (e.g. FC Online):** Set up the `tiny10` Incus VM ([Page 4](docs/guide/04-windows-vm-setup-incus.md)) and write/customize your VM update script ([Page 5](docs/guide/05-writing-vm-game-update-scripts.md)).
+- **Windows-only games (e.g. FC Online):** Choose between **headless Wine/Proton** (`sudo ./wine/install_wine_deps.sh` then `./wine/setup_wine.sh` — see [`wine/README.md`](wine/README.md), zero Windows VM needed, with VNC/noVNC setup, live Cockpit screen preview, and MP4 recording) or the `tiny10` Incus VM ([Page 4](docs/guide/04-windows-vm-setup-incus.md) and [Page 5](docs/guide/05-writing-vm-game-update-scripts.md)).
 
 ---
 
@@ -91,7 +91,7 @@ Want full step-by-step explanations, diagrams, VM scripting templates, and recov
 ## How It Works
 
 1. **Linux Host Updates (`update_all_games.py`)**: Acquires `/run/lock/nas-game-updater.lock`, verifies `tiny10` is `STOPPED`, maintenance mounts are OFF, and `thinpool_game` is `< 95%`, rename-stashes Windows NTFS junctions safely (`win_redirects.py`), mounts `lv_game_master` (`ntfs3`), updates `hoyo/` and `SteamLibrary/` as `NAS_RUN_AS_USER` (using optional `ext4` `STEAM_DOWNLOAD_STAGING`), runs `fstrim` + `sync`, restores junctions, and unmounts.
-2. **Windows VM Updates (`fco/update-fco.sh` + `fco/fco_update.py`)**: Confirms `lv_game_master` is closed, unloads any running Ollama model to free RAM, boots Incus VM `tiny10`, streams COM1 logs (`/tmp/fco_vm_status.log`), and waits for clean shutdown (`STATUS=UPDATED` / `STATUS=NO_UPDATE`).
+2. **FC Online / Windows VM Updates (`wine/fco_update_wine.py` or `fco/update-fco.sh` + `fco/fco_update.py`)**: Either runs Garena (`gxxupdate.exe`) inside headless Wine/Proton during Phase 1 (`FCO_BACKEND=wine`, with OCR detection, VNC/noVNC setup, live Cockpit preview, and MP4 video recording) or unloads Ollama, boots Incus VM `tiny10`, streams COM1 logs (`/tmp/fco_vm_status.log`), and waits for clean shutdown (`STATUS=UPDATED` / `STATUS=NO_UPDATE`).
 3. **Clone Serving & Refresh (`clone_serving.py`, `refresh_clones.py`)**: Auto-discovers LIO (`targetcli-fb`) and `tgt` exports, recreates **idle** thin snapshots while preserving exact WWNs/ACLs/MappedLUNs, and safely skips connected (`ACTIVE`) or held clones.
 4. **Disconnect Watcher (`watch_clones.py`)**: Systemd daemon (`nas-clone-watcher.service`) that runs Smart Auto-Merge, AI disconnect triage, review holds (`CLONE_CHANGE_HOLD_MIN`, default **30m**), and single-clone refresh **5s** after a client logs out of iSCSI — plus auto-refreshes clean idle siblings when master advances.
 5. **Clone Changes & Smart Auto-Merge (`merge_clone_changes.py`)**: Whole-clone stoppable read-only scan + cherry-pick merge, OR per-clone whitelist auto-merge with multi-clone `master_gen` conflict resolution (first clean winner merges core updates while disjoint voice/option packs from multiple PCs are both kept). Executables, scripts, magic-byte binaries, symlinks, and unsafe paths are always blocked.

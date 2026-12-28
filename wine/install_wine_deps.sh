@@ -1,18 +1,19 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# One-Time Dependency & Wine Prefix Setup for FC Online (`setup_fco_wine.sh`)
+# System Dependencies Installer for Wine / Proton (`install_wine_deps.sh`)
 #
-# Installs headless X11, OCR, VNC, and video recording dependencies along with
-# `umu-run` (default, bundles Steam Linux Runtime FreeType/GnuTLS for Proton)
-# or system `wine`, creates the persistent prefix directory, and optionally
-# switches `.env` to `FCO_BACKEND=wine`.
+# Installs OS packages (Xvfb, openbox, xdotool, x11vnc, ffmpeg, tesseract-ocr,
+# rsync, Pillow, optional noVNC/websockify) and either `umu-run` (default) or
+# system `wine` packages. Requires root (`sudo`).
+#
+# Afterward, run `./wine/setup_wine.sh` as your normal non-root user to create
+# the Wine prefix and enable `FCO_BACKEND=wine` in `.env`.
 #
 # Usage:
-#   sudo ./fco/setup_fco_wine.sh                  # Install deps + umu-run + enable FCO_BACKEND=wine
-#   sudo ./fco/setup_fco_wine.sh --runtime wine   # Use system Wine packages instead of umu-run
-#   sudo ./fco/setup_fco_wine.sh --no-enable      # Install deps without switching FCO_BACKEND=wine
-#   ./fco/setup_fco_wine.sh --check               # Check installed dependencies & Wine readiness
-#   ./fco/setup_fco_wine.sh --print               # Preview actions without modifying the system
+#   sudo ./wine/install_wine_deps.sh                  # Install deps + umu-run
+#   sudo ./wine/install_wine_deps.sh --runtime wine   # Install deps + system Wine (i386)
+#   ./wine/install_wine_deps.sh --check               # Check installed system dependencies
+#   ./wine/install_wine_deps.sh --print               # Preview apt / install commands
 # ==============================================================================
 
 set -euo pipefail
@@ -23,9 +24,6 @@ COMMON="${REPO_DIR}/nas_common.py"
 PYTHON_BIN="${PYTHON_BIN:-$(command -v python3 || echo /usr/bin/python3)}"
 
 RUNTIME="${FCO_WINE_RUNTIME:-umu}"
-PREFIX_DIR="${FCO_WINE_PREFIX:-}"
-PROTON_DIR="${FCO_PROTON_DIR:-}"
-ENABLE_BACKEND="true"
 MODE="install"
 
 while [[ $# -gt 0 ]]; do
@@ -36,26 +34,6 @@ while [[ $# -gt 0 ]]; do
       ;;
     --runtime=*)
       RUNTIME="${1#*=}"
-      shift
-      ;;
-    --prefix)
-      PREFIX_DIR="${2:?--prefix requires a directory path}"
-      shift 2
-      ;;
-    --prefix=*)
-      PREFIX_DIR="${1#*=}"
-      shift
-      ;;
-    --proton-dir)
-      PROTON_DIR="${2:?--proton-dir requires a path or Proton name}"
-      shift 2
-      ;;
-    --proton-dir=*)
-      PROTON_DIR="${1#*=}"
-      shift
-      ;;
-    --no-enable)
-      ENABLE_BACKEND="false"
       shift
       ;;
     --check)
@@ -85,19 +63,6 @@ case "$RUNTIME" in
     ;;
 esac
 
-RUN_AS_USER="$("$PYTHON_BIN" "$COMMON" --default-run-as)"
-RUN_AS_HOME="$(getent passwd "$RUN_AS_USER" | cut -d: -f6 || true)"
-if [[ -z "$RUN_AS_HOME" ]]; then
-  RUN_AS_HOME="$HOME"
-fi
-
-if [[ -z "$PREFIX_DIR" ]]; then
-  PREFIX_DIR="$("$PYTHON_BIN" "$COMMON" --get-env FCO_WINE_PREFIX || true)"
-fi
-if [[ -z "$PREFIX_DIR" ]]; then
-  PREFIX_DIR="${RUN_AS_HOME}/.local/share/nas-game-updater/fco-wine"
-fi
-
 APT_BASE_PACKAGES=(
   xvfb
   openbox
@@ -117,11 +82,8 @@ APT_OPTIONAL_PACKAGES=(
   websockify
 )
 
-check_status() {
-  echo "FC Online Wine Setup Check:"
-  echo "  User:          ${RUN_AS_USER} (home: ${RUN_AS_HOME})"
-  echo "  Runtime pref:  ${RUNTIME}"
-  echo "  Prefix dir:    ${PREFIX_DIR}"
+check_deps() {
+  echo "FC Online Wine System Dependencies Check (runtime=${RUNTIME}):"
   local cmd
   for cmd in Xvfb openbox xdotool x11vnc ffmpeg tesseract rsync websockify umu-run wine; do
     if command -v "$cmd" >/dev/null 2>&1; then
@@ -140,23 +102,16 @@ check_status() {
   else
     echo "  [MISS] novnc web assets (optional)"
   fi
-  if [[ -f "${PREFIX_DIR}/drive_c/Program Files (x86)/Garena/Garena/Garena.exe" || -f "${PREFIX_DIR}/pfx/drive_c/Program Files (x86)/Garena/Garena/Garena.exe" ]]; then
-    echo "  [OK]   Garena.exe found in prefix"
-  else
-    echo "  [INFO] Garena.exe not installed in prefix yet (run --setup or --import)"
-  fi
 }
 
 if [[ "$MODE" == "check" ]]; then
-  check_status
+  check_deps
   exit 0
 fi
 
 if [[ "$MODE" == "print" ]]; then
-  echo "# Mode: install (${RUNTIME})"
-  echo "# User: ${RUN_AS_USER}"
-  echo "# Prefix: ${PREFIX_DIR}"
-  echo "# Enable FCO_BACKEND=wine: ${ENABLE_BACKEND}"
+  echo "# Mode: install system dependencies (${RUNTIME})"
+  echo "apt-get update"
   echo "apt-get install -y ${APT_BASE_PACKAGES[*]}"
   echo "apt-get install -y ${APT_OPTIONAL_PACKAGES[*]}  # optional noVNC browser support"
   if [[ "$RUNTIME" == "umu" ]]; then
@@ -168,13 +123,19 @@ if [[ "$MODE" == "print" ]]; then
 fi
 
 if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
-  echo "Error: Please run with sudo / as root to install packages and configure environment." >&2
+  echo "Error: Please run with sudo / as root to install system packages." >&2
   exit 1
 fi
 
 if ! command -v apt-get >/dev/null 2>&1; then
   echo "Error: apt-get not found. Install these manually: ${APT_BASE_PACKAGES[*]} (and umu-run or wine)." >&2
   exit 1
+fi
+
+RUN_AS_USER="$("$PYTHON_BIN" "$COMMON" --default-run-as 2>/dev/null || true)"
+RUN_AS_HOME=""
+if [[ -n "$RUN_AS_USER" ]]; then
+  RUN_AS_HOME="$(getent passwd "$RUN_AS_USER" | cut -d: -f6 || true)"
 fi
 
 echo "[*] Installing headless X11, OCR, VNC, and video recording packages..."
@@ -191,7 +152,7 @@ install_umu_run() {
   existing="$(command -v umu-run 2>/dev/null || true)"
   if [[ -z "$existing" && -x "/usr/local/bin/umu-run" ]]; then
     existing="/usr/local/bin/umu-run"
-  elif [[ -z "$existing" && -x "${RUN_AS_HOME}/.local/bin/umu-run" ]]; then
+  elif [[ -z "$existing" && -n "$RUN_AS_HOME" && -x "${RUN_AS_HOME}/.local/bin/umu-run" ]]; then
     existing="${RUN_AS_HOME}/.local/bin/umu-run"
   fi
   if [[ -n "$existing" ]]; then
@@ -244,53 +205,7 @@ else
   apt-get install -y wine32 wine64 2>/dev/null || true
 fi
 
-echo "[*] Preparing Wine prefix and recording directories for '${RUN_AS_USER}'..."
-mkdir -p "$PREFIX_DIR" "${SCRIPT_DIR}/recordings"
-if [[ "$RUN_AS_USER" != "root" ]]; then
-  chown -R "${RUN_AS_USER}:${RUN_AS_USER}" "$PREFIX_DIR" "${SCRIPT_DIR}/recordings"
-fi
-chmod +x "${SCRIPT_DIR}/fco_update_wine.py" "${SCRIPT_DIR}/fco_host_session.py" "${SCRIPT_DIR}/update-fco-wine.sh"
-
-ENV_PATH="${REPO_DIR}/.env"
-if [[ "$ENABLE_BACKEND" == "true" ]]; then
-  "$PYTHON_BIN" - "$ENV_PATH" "$RUN_AS_USER" "$RUNTIME" "$PREFIX_DIR" "$PROTON_DIR" "$REPO_DIR" <<'PY'
-import sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[6])
-import nas_common as nc
-
-env_path = Path(sys.argv[1])
-run_as = sys.argv[2]
-runtime = sys.argv[3]
-prefix_dir = sys.argv[4]
-proton_dir = sys.argv[5]
-
-updates = {
-    "FCO_BACKEND": "wine",
-    "FCO_WINE_RUNTIME": runtime,
-    "FCO_WINE_PREFIX": prefix_dir,
-}
-if proton_dir:
-    updates["FCO_PROTON_DIR"] = proton_dir
-
-nc.upsert_env_file(env_path, updates, owner_user=run_as)
-print(f"[+] Updated {env_path}: FCO_BACKEND=wine, FCO_WINE_RUNTIME={runtime}")
-PY
-
-  if [[ -f "/etc/systemd/system/nas-game-updater-vm.service" && -x "${REPO_DIR}/install_schedule.sh" ]]; then
-    echo "[*] Updating nas-game-updater-vm.service resource limits for Wine..."
-    bash "${REPO_DIR}/install_schedule.sh" --targets vm >/dev/null
-  fi
-fi
-
 echo ""
-echo "[+] FC Online Wine setup complete!"
-echo "Next steps:"
-echo "  Option A (From-scratch interactive login & game setup over VNC / browser noVNC):"
-echo "    sudo ${SCRIPT_DIR}/update-fco-wine.sh --setup"
-echo "    (or pass --installer /path/to/GarenaInstaller.exe)"
-echo "  Option B (Import from an existing Windows PC where master is mounted on E:):"
-echo "    1. On Windows PC: .\\client\\setup-windows-client.ps1 -ExportGarena"
-echo "    2. On NAS:        sudo ${SCRIPT_DIR}/update-fco-wine.sh --import"
-echo "  Verify automated check:"
-echo "    sudo ${REPO_DIR}/update_all_games.py --only fco"
+echo "[+] System dependencies installed!"
+echo "Next step (run as your normal non-root user, WITHOUT sudo):"
+echo "  ${SCRIPT_DIR}/setup_wine.sh --runtime ${RUNTIME}"

@@ -496,7 +496,7 @@ def resolve_wine_runtime(
             return WineRuntime(kind="umu", executable=umu, proton_path=pdir, wineserver_bin=ws)
         if pref == "umu":
             raise FileNotFoundError(
-                "umu-run was not found. Run 'sudo ./fco/setup_fco_wine.sh' or pass --runtime wine."
+                "umu-run was not found. Run 'sudo ./wine/install_wine_deps.sh' or pass --runtime wine."
             )
 
     wbin = ""
@@ -506,7 +506,7 @@ def resolve_wine_runtime(
             break
     if not wbin:
         raise FileNotFoundError(
-            "Neither 'umu-run' nor 'wine' was found. Run 'sudo ./fco/setup_fco_wine.sh' first."
+            "Neither 'umu-run' nor 'wine' was found. Run 'sudo ./wine/install_wine_deps.sh' first."
         )
     ws = _env("FCO_WINESERVER_BIN", "") or (shutil.which("wineserver") or "")
     return WineRuntime(kind="wine", executable=wbin, wineserver_bin=ws)
@@ -621,9 +621,9 @@ def _dir_has_entries(path: Path) -> bool:
     if not path.is_dir():
         return False
     try:
-        next(os.scandir(path))
-        return True
-    except (OSError, StopIteration):
+        with os.scandir(path) as it:
+            return any(True for _ in it)
+    except OSError:
         return False
 
 
@@ -870,6 +870,37 @@ def prune_old_recordings(video_dir: Path, keep: int) -> None:
         pass
 
 
+def _stop_subprocess(proc: subprocess.Popen | None, *, sigint_first: bool = False) -> None:
+    if proc is None:
+        return
+    if proc.poll() is not None:
+        return
+    try:
+        if sigint_first:
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.write(b"q\n")
+                    proc.stdin.flush()
+                except OSError:
+                    pass
+            proc.send_signal(signal.SIGINT)
+            try:
+                proc.wait(timeout=6)
+                return
+            except subprocess.TimeoutExpired:
+                pass
+        proc.terminate()
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            pass
+    except OSError:
+        pass
+
+
 class VirtualDisplaySession:
     """Manages Xvfb, openbox, optional x11vnc/websockify, and ffmpeg x11grab recording."""
 
@@ -931,7 +962,7 @@ class VirtualDisplaySession:
         xvfb_bin = shutil.which("Xvfb")
         if not xvfb_bin:
             raise RuntimeError(
-                "'Xvfb' is not installed. Run 'sudo ./fco/setup_fco_wine.sh' first."
+                "'Xvfb' is not installed. Run 'sudo ./wine/install_wine_deps.sh' first."
             )
 
         self.display = find_free_x_display(self.preferred_display)
@@ -1184,34 +1215,7 @@ class VirtualDisplaySession:
 
     @staticmethod
     def _stop_proc(proc: subprocess.Popen | None, *, sigint_first: bool = False) -> None:
-        if proc is None:
-            return
-        if proc.poll() is not None:
-            return
-        try:
-            if sigint_first:
-                if proc.stdin is not None:
-                    try:
-                        proc.stdin.write(b"q\n")
-                        proc.stdin.flush()
-                    except OSError:
-                        pass
-                proc.send_signal(signal.SIGINT)
-                try:
-                    proc.wait(timeout=6)
-                    return
-                except subprocess.TimeoutExpired:
-                    pass
-            proc.terminate()
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                pass
-        except OSError:
-            pass
+        _stop_subprocess(proc, sigint_first=sigint_first)
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         self._write_session_state(active=False)
@@ -2025,7 +2029,7 @@ def run_update_workflow(args: argparse.Namespace, logger: _StatusLogger) -> int:
             logger.log("STATUS=ERROR_UI_NOT_FOUND")
             return 1
         finally:
-            VirtualDisplaySession._stop_proc(proc)
+            _stop_subprocess(proc)
             stop_wineserver(runtime, prefix_root, logger=logger)
 
 
@@ -2164,7 +2168,7 @@ def run_setup_workflow(args: argparse.Namespace, logger: _StatusLogger) -> int:
         finally:
             stop_event.set()
             pump_thread.join(timeout=3.0)
-            VirtualDisplaySession._stop_proc(proc)
+            _stop_subprocess(proc)
             stop_wineserver(runtime, prefix_root, logger=logger)
             if _dir_has_entries(prefix_root / GARENA_PDATA_REL):
                 sync_pdata_to_master(prefix_root, game_mount, logger=logger)

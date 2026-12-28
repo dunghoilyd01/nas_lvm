@@ -842,7 +842,7 @@ def _prepare_fco_wine_runtime_dir(run_as_user: str, logger: nc.RunLogger) -> Pat
 def run_fco_wine_update(
     cfg: OrchestratorConfig, mount_dir: Path, logger: nc.RunLogger
 ) -> nc.StepResult:
-    updater = cfg.repo_dir / "fco" / "fco_update_wine.py"
+    updater = cfg.repo_dir / "wine" / "fco_update_wine.py"
     if not updater.is_file():
         return nc.StepResult("FCO", "FAILED", f"Missing Wine updater script: {updater}")
 
@@ -857,7 +857,7 @@ def run_fco_wine_update(
         "--changed-exit-code",
         str(CHANGED_EXIT_CODE),
         "--archive-log-dir",
-        str(cfg.repo_dir / "fco"),
+        str(cfg.repo_dir / "wine"),
     ]
     rt_dir = _prepare_fco_wine_runtime_dir(cfg.run_as_user, logger)
     if rt_dir is not None:
@@ -1287,7 +1287,7 @@ def _orchestrate_inner(cfg: OrchestratorConfig, logger: nc.RunLogger, start_ts: 
                             update_results.append(nc.StepResult("Steam", "DRY_RUN", cfg.steam_subdir))
                         if run_fco_in_mount:
                             logger.log(
-                                f"[DRY-RUN] Would update FC Online via Wine ({cfg.repo_dir / 'fco' / 'fco_update_wine.py'}) in {cfg.mount_dir}"
+                                f"[DRY-RUN] Would update FC Online via Wine ({cfg.repo_dir / 'wine' / 'fco_update_wine.py'}) in {cfg.mount_dir}"
                             )
                             update_results.append(nc.StepResult("FCO", "DRY_RUN", "Wine"))
                     else:

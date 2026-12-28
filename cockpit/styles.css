@@ -2766,8 +2766,120 @@ details.sub-details[open] > summary .sub-details-label::before {
 
 @media (max-width: 640px) {
   .zfs-arc-stats-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
+}
+
+/* FC Online Wine Backend, Setup, Live Preview & Recordings */
+.fco-backend-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.fco-region-input {
+  width: 72px;
+}
+
+.fco-setup-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 12px 0;
+}
+
+.fco-installer-field {
+  flex: 1 1 320px;
+}
+
+.fco-installer-field input {
+  width: 100%;
+}
+
+.fco-monitor-grid {
+  margin-top: 8px;
+}
+
+.fco-monitor-col {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.fco-subbox {
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  background: var(--bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.fco-subbox-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.fco-live-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.fco-live-canvas {
+  width: 100%;
+  height: auto;
+  aspect-ratio: 16 / 9;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-color);
+  background: #0d1117;
+  display: block;
+}
+
+.fco-recordings-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.fco-recording-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-color);
+  background: var(--bg-surface);
+  font-size: 12.5px;
+}
+
+.fco-recording-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.fco-recording-meta strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.btn-xs {
+  padding: 3px 8px;
+  font-size: 11.5px;
 }
 
 @media (max-width: 1024px) {

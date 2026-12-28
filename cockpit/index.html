@@ -217,9 +217,9 @@
         aria-selected="false"
         aria-controls="panel-vm"
         data-tab="vm"
-        data-tip="Windows Updater VM&#10;&#10;Power-control the Windows updater VM (tiny10), run Windows-only game updates such as FC Online, schedule daily update hours, and read live COM1 serial logs."
+        data-tip="FC Online (Wine / Windows VM)&#10;&#10;Choose between headless Wine/Proton or the Windows updater VM (tiny10), run interactive Garena setup over VNC/noVNC, watch live screen previews, download recorded update videos, and schedule daily updates."
       >
-        Windows VM
+        FC Online / VM
       </button>
       <button
         id="tab-updates"
@@ -1294,10 +1294,125 @@
         </details>
       </section>
 
-      <!-- TAB 5: Windows VM -->
+      <!-- TAB 5: FC Online / Windows VM -->
       <section id="panel-vm" class="tab-panel" role="tabpanel" aria-labelledby="tab-vm" hidden>
+        <article id="fco-wine-card" class="card card-full">
+          <div class="card-header">
+            <div>
+              <h2>
+                FC Online Updater Backend
+                <span class="info-tip" tabindex="0" role="note" data-tip="Choose how FC Online (Garena) updates run:&#10;• Headless Wine / Proton: runs gxxupdate.exe directly on the mounted NAS drive inside Xvfb, with VNC/noVNC login &amp; setup, live screen preview, and automatic MP4 video recording.&#10;• Windows VM (tiny10): boots the Incus Windows VM and streams COM1 logs.">?</span>
+              </h2>
+            </div>
+            <span id="fco-backend-badge" class="pill pill-neutral">-</span>
+          </div>
+          <div class="card-body">
+            <div class="fco-backend-row">
+              <label class="inline-control" for="fco-backend-select">
+                <span class="form-label">Backend</span>
+                <select id="fco-backend-select" class="form-control form-control-sm">
+                  <option value="vm">Windows VM (tiny10)</option>
+                  <option value="wine">Linux Wine / Proton (Headless X11)</option>
+                </select>
+              </label>
+              <label class="inline-control" for="fco-wine-runtime">
+                <span class="form-label">Wine Runtime</span>
+                <select id="fco-wine-runtime" class="form-control form-control-sm">
+                  <option value="auto">Auto (umu-run / Wine)</option>
+                  <option value="umu">umu-run + Proton</option>
+                  <option value="wine">System Wine</option>
+                </select>
+              </label>
+              <label class="inline-control" for="fco-wine-region">
+                <span class="form-label">Region</span>
+                <input id="fco-wine-region" type="text" class="form-control form-control-sm fco-region-input" value="VN" placeholder="VN">
+              </label>
+              <label class="check-label" data-tip="Record each unattended Wine update to an MP4 video under wine/recordings/ so you can review what happened from your PC.">
+                <input id="fco-wine-record-video" type="checkbox" checked>
+                <span>Record video (.mp4)</span>
+              </label>
+              <button id="btn-fco-backend-save" type="button" class="btn btn-sm btn-primary" data-tip="Save FC Online backend and Wine runtime settings into .env (and refresh systemd VM service limits if installed).">
+                Save Backend
+              </button>
+            </div>
+
+            <div id="fco-wine-details">
+              <div class="pill-group">
+                <span id="fco-wine-deps-badge" class="pill pill-neutral">Tools: -</span>
+                <span id="fco-wine-garena-badge" class="pill pill-neutral">Garena: -</span>
+                <span id="fco-wine-gxx-badge" class="pill pill-neutral">gxxupdate: -</span>
+                <span id="fco-wine-pdata-badge" class="pill pill-neutral">Metadata: -</span>
+                <span id="fco-wine-session-badge" class="pill pill-neutral">Session: Idle</span>
+              </div>
+              <p id="fco-wine-prefix-text" class="helper-text">Prefix: -</p>
+              <p id="fco-wine-tools-text" class="helper-text">-</p>
+
+              <div class="fco-setup-row">
+                <label class="inline-control fco-installer-field" for="fco-wine-installer-input">
+                  <span class="form-label">Installer (optional)</span>
+                  <input id="fco-wine-installer-input" type="text" class="form-control form-control-sm" placeholder="/path/to/GarenaInstaller.exe (auto-scans _garena_installer)">
+                </label>
+                <div class="btn-row">
+                  <button id="btn-fco-wine-setup" type="button" class="btn btn-primary" data-tip="Mount lv_game_master safely and launch an interactive Garena Wine desktop with VNC &amp; noVNC so you can log in and select/install FC Online on E:\.">
+                    Setup / Login (VNC)
+                  </button>
+                  <button id="btn-fco-wine-import" type="button" class="btn btn-secondary" data-tip="Import E:\_garena_pdata and exported registry keys into the NAS Wine prefix (use after running wine\export-garena-windows.ps1 on a Windows PC).">
+                    Import _garena_pdata
+                  </button>
+                  <button id="btn-fco-wine-stop-setup" type="button" class="btn btn-danger" hidden data-tip="Stop the active interactive setup desktop, flush Garena metadata back to E:\_garena_pdata, and cleanly unmount lv_game_master.">
+                    Finish &amp; Save Setup
+                  </button>
+                </div>
+              </div>
+
+              <div class="cards-grid cards-grid-2 fco-monitor-grid">
+                <div class="fco-monitor-col">
+                  <div class="fco-subbox">
+                    <div class="fco-subbox-head">
+                      <strong>Remote Connect (VNC / Browser noVNC)</strong>
+                      <button id="btn-fco-copy-vnc" type="button" class="btn btn-xs btn-secondary" data-tip="Copy the SSH local port-forward command to your clipboard.">
+                        Copy SSH Tunnel
+                      </button>
+                    </div>
+                    <pre id="fco-wine-connect-info" class="code-preview">Start Setup / Login (VNC) or Run Updates to inspect connection details.</pre>
+                  </div>
+
+                  <div class="fco-subbox">
+                    <div class="fco-subbox-head">
+                      <strong>Recorded Update Videos</strong>
+                      <span id="fco-recordings-count" class="muted">0 videos</span>
+                    </div>
+                    <div id="fco-recordings-list" class="fco-recordings-list">
+                      <span class="muted">No recordings yet.</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="fco-monitor-col">
+                  <div class="fco-subbox">
+                    <div class="fco-subbox-head">
+                      <strong>Live Screen Preview</strong>
+                      <div class="fco-live-controls">
+                        <label class="check-label">
+                          <input id="fco-live-auto-toggle" type="checkbox" checked>
+                          <span>Auto</span>
+                        </label>
+                        <button id="btn-fco-live-refresh" type="button" class="btn btn-xs btn-secondary">
+                          Refresh
+                        </button>
+                      </div>
+                    </div>
+                    <canvas id="fco-live-canvas" width="1280" height="720" class="fco-live-canvas"></canvas>
+                    <p id="fco-live-frame-meta" class="helper-text">No live frame captured yet.</p>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </article>
+
         <div class="cards-grid cards-grid-2">
-          <article class="card">
+          <article id="vm-power-card" class="card">
             <div class="card-header">
               <h2>
                 Updater VM
@@ -1509,7 +1624,8 @@
             </div>
             <div class="log-controls-right">
               <label class="inline-control">
-                <select id="vm-log-source" class="form-control form-control-sm" aria-label="VM Log Source" data-tip="Log Source&#10;&#10;Switch between the live COM1 serial stream from Windows and saved log files from past VM update runs.">
+                <select id="vm-log-source" class="form-control form-control-sm" aria-label="VM Log Source" data-tip="Log Source&#10;&#10;Switch between the live Wine log, live COM1 serial stream from Windows, and saved log files from past runs.">
+                  <option value="wine">Live Wine Log</option>
                   <option value="serial">Live COM1</option>
                   <option value="file">Archived Logs</option>
                 </select>
@@ -1549,9 +1665,9 @@
                     <input id="phase-steam" type="checkbox" checked>
                     <span>Steam</span>
                   </label>
-                  <label class="check-label" data-tip="Boot the Windows VM (tiny10) and update Windows-only games like FC Online.">
+                  <label class="check-label" data-tip="Update FC Online via Wine or the Windows VM (tiny10) depending on FCO_BACKEND.">
                     <input id="phase-fco" type="checkbox" checked>
-                    <span>Windows VM</span>
+                    <span>FC Online (VM / Wine)</span>
                   </label>
                 </div>
               </fieldset>

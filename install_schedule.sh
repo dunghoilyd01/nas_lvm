@@ -692,13 +692,23 @@ render_service() {
   local mem_max="1024M"
   local mem_swap="256M"
   local tasks_max="128"
+  local fco_backend=""
   case "$target" in
     vm)
-      desc="NAS Game Auto-Updater (FC Online VM / tiny10)"
-      mem_high="256M"
-      mem_max="512M"
-      mem_swap="128M"
-      tasks_max="64"
+      fco_backend="$("$PYTHON_BIN" "$COMMON" --get-env FCO_BACKEND 2>/dev/null || true)"
+      if [[ "${fco_backend,,}" == "wine" ]]; then
+        desc="NAS Game Auto-Updater (FC Online / Wine)"
+        mem_high="1536M"
+        mem_max="2560M"
+        mem_swap="512M"
+        tasks_max="256"
+      else
+        desc="NAS Game Auto-Updater (FC Online VM / tiny10)"
+        mem_high="256M"
+        mem_max="512M"
+        mem_swap="128M"
+        tasks_max="64"
+      fi
       ;;
     steam)
       desc="NAS Game Auto-Updater (SteamLibrary)"
@@ -764,6 +774,8 @@ precompile_python_bytecode() {
     "${SCRIPT_DIR}/steamcmd/update_steam_library.py"
     "${SCRIPT_DIR}/steamcmd/steam_store.py"
     "${SCRIPT_DIR}/hoyo_sophon/hoyo_nas_updater.py"
+    "${SCRIPT_DIR}/wine/fco_update_wine.py"
+    "${SCRIPT_DIR}/wine/wine_host_session.py"
   )
   local existing=()
   local f

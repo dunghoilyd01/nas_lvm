@@ -2,7 +2,7 @@
 """
 Host Orchestrator for Headless Wine FC Online Setup, Import & Updates
 =====================================================================
-Wraps `fco/fco_update_wine.py` with the full `nas_updater` safety pipeline:
+Wraps `wine/fco_update_wine.py` with the full `nas_updater` safety pipeline:
   1. Acquires the exclusive updater lock (`/run/lock/nas-game-updater.lock`).
   2. Verifies maintenance mounts are inactive and `tiny10` VM is quiescent.
   3. Quiesces LIO iSCSI exposure on `lv_game_master` and safely mounts it

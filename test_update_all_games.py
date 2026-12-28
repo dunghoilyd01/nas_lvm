@@ -1424,6 +1424,100 @@ class TestUpdateAllGames(unittest.TestCase):
         mock_mount.assert_not_called()
         self.assertTrue(any("maintenance-mounted" in line for line in self.logger.lines))
 
+    def test_orchestrate_fco_wine_runs_in_phase1_and_install_schedule_scales_limits(self) -> None:
+        repo = self.tmp_path / "repo_wine"
+        (repo / "hoyo_sophon").mkdir(parents=True)
+        (repo / "steamcmd").mkdir(parents=True)
+        (repo / "wine").mkdir(parents=True)
+        (repo / "fco").mkdir(parents=True)
+        (repo / "hoyo_sophon" / "hoyo_nas_updater.py").write_text("", encoding="utf-8")
+        (repo / "steamcmd" / "update_steam_library.py").write_text("", encoding="utf-8")
+        (repo / "wine" / "fco_update_wine.py").write_text("", encoding="utf-8")
+        (repo / "fco" / "update-fco.sh").write_text("", encoding="utf-8")
+
+        mnt = self.tmp_path / "mnt_wine"
+        (mnt / "hoyo").mkdir(parents=True)
+        (mnt / "SteamLibrary").mkdir(parents=True)
+
+        cfg = uag.OrchestratorConfig(
+            repo_dir=repo,
+            mount_dir=mnt,
+            log_dir=self.tmp_path / "logs",
+            run_as_user="nasuser",
+            run_hoyo=False,
+            run_steam=True,
+            run_fco=True,
+            run_clones=True,
+            clones_only_if_changed=True,
+            fco_backend="wine",
+        )
+
+        events: list[str] = []
+
+        class FakeMount:
+            def __init__(self, _cfg, _logger) -> None:
+                self.skip_fstrim_reason = None
+
+            def __enter__(self) -> Path:
+                events.append("mount")
+                return mnt
+
+            def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+                events.append(f"unmount:skip={self.skip_fstrim_reason}")
+
+        def fake_stream(cmd: list[str], _logger, prefix: str = "", env=None, **_kw) -> int:
+            events.append(f"run:{prefix}:{Path(cmd[1]).name}")
+            if prefix == "[FCO]":
+                return uag.CHANGED_EXIT_CODE
+            return 0
+
+        healthy_pool = nc.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 48.0, 38.0)
+        closed_master = nc.LvInfo("vg_raid0", "lv_game_master", "Vwi-a-tz--", "", "thinpool_game", 50.6, None)
+
+        def fake_lv_info(_vg: str, lv: str):
+            return healthy_pool if lv == "thinpool_game" else closed_master
+
+        with (
+            patch.object(uag.os, "geteuid", return_value=0),
+            patch.object(nc, "get_lv_info", side_effect=fake_lv_info),
+            patch.object(nc, "get_incus_vm_state", return_value="NOT_INSTALLED"),
+            patch.object(nc, "is_mountpoint", return_value=False),
+            patch.object(nc, "find_mounted_children", return_value=[]),
+            patch.object(uag, "MasterVolumeMount", FakeMount),
+            patch.object(nc, "build_user_command", side_effect=lambda cmd, run_as_user, extra_env=None: (cmd, {})),
+            patch.object(nc, "run_streaming", side_effect=fake_stream),
+            patch.object(uag.mcc, "bump_master_generation") as mock_bump,
+            patch.object(rc_mod, "refresh_all_clones", return_value=[nc.StepResult("lv_game_pc1", "OK", "ok")]) as mock_refresh,
+        ):
+            rc = uag.orchestrate(cfg, self.logger)
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            events,
+            [
+                "mount",
+                "run:[Steam]:update_steam_library.py",
+                "run:[FCO]:fco_update_wine.py",
+                "unmount:skip=None",
+            ],
+        )
+        mock_bump.assert_called_once()
+        mock_refresh.assert_called_once()
+
+        # install_schedule.sh uses Wine-appropriate memory/tasks limits when FCO_BACKEND=wine
+        installer = Path(__file__).resolve().parent / "install_schedule.sh"
+        wine_env = {**os.environ, "RUN_AS_USER": "nasuser", "FCO_BACKEND": "wine"}
+        res_wine = subprocess.run(
+            ["bash", str(installer), "--print", "--targets", "vm"],
+            env=wine_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("FC Online / Wine", res_wine.stdout)
+        self.assertIn("MemoryMax=2560M", res_wine.stdout)
+        self.assertIn("TasksMax=256", res_wine.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

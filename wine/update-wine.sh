@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# FC Online (Wine / Headless X11) Wrapper (`update-fco-wine.sh`)
+# Wine / Headless X11 Host Wrapper (`update-wine.sh`)
 #
 # Usage:
-#   sudo ./fco/update-fco-wine.sh --setup                   # Interactive VNC/noVNC login & game setup
-#   sudo ./fco/update-fco-wine.sh --setup --installer ~/Downloads/Garena.exe
-#   sudo ./fco/update-fco-wine.sh --import                  # Import E:\_garena_pdata into Wine prefix
-#   sudo ./fco/update-fco-wine.sh --export                  # Export Wine prefix metadata to E:\_garena_pdata
-#   sudo ./fco/update-fco-wine.sh                           # Run an immediate Wine update (mounts & unmounts safely)
-#   sudo ./fco/update-fco-wine.sh --dry-run                 # Safety preflight only
+#   sudo ./wine/update-wine.sh --setup                   # Interactive VNC/noVNC login & game setup
+#   sudo ./wine/update-wine.sh --setup --installer ~/Downloads/Garena.exe
+#   sudo ./wine/update-wine.sh --import                  # Import E:\_garena_pdata into Wine prefix
+#   sudo ./wine/update-wine.sh --export                  # Export Wine prefix metadata to E:\_garena_pdata
+#   sudo ./wine/update-wine.sh                           # Run an immediate Wine update (mounts & unmounts safely)
+#   sudo ./wine/update-wine.sh --dry-run                 # Safety preflight only
 # ==============================================================================
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-HOST_SESSION="${SCRIPT_DIR}/fco_host_session.py"
+HOST_SESSION="${SCRIPT_DIR}/wine_host_session.py"
 PYTHON_BIN="${PYTHON_BIN:-$(command -v python3 || echo /usr/bin/python3)}"
 
 MODE="update"

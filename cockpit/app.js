@@ -117,6 +117,14 @@
         vmLogLoading: false,
         vmLogLoaded: false,
         vmLogReqId: 0,
+        fcoBackendDirty: false,
+        fcoBackendSignature: "",
+        fcoLiveTimer: null,
+        fcoLiveLoading: false,
+        fcoLiveLastMtimeMs: null,
+        fcoLogSourceInitialized: false,
+        fcoSshTunnelText: "",
+        fcoDownloadingRec: "",
         prevManagerRunning: false,
         prevUpdaterRunning: false,
         cancelInFlight: false,
@@ -287,6 +295,17 @@
             "batch-hoyo-voice-zh-cn", "batch-hoyo-voice-ko-kr", "batch-games-msg",
             "btn-batch-games-cancel", "btn-batch-games-ok",
             "vm-state-badge", "vm-name-text", "vm-host-mount-text",
+            "vm-power-card",
+            "fco-wine-card", "fco-backend-badge", "fco-backend-select",
+            "fco-wine-runtime", "fco-wine-region", "fco-wine-record-video",
+            "btn-fco-backend-save", "fco-wine-details",
+            "fco-wine-deps-badge", "fco-wine-garena-badge", "fco-wine-gxx-badge",
+            "fco-wine-pdata-badge", "fco-wine-session-badge",
+            "fco-wine-prefix-text", "fco-wine-tools-text", "fco-wine-installer-input",
+            "btn-fco-wine-setup", "btn-fco-wine-import", "btn-fco-wine-stop-setup",
+            "btn-fco-copy-vnc", "fco-wine-connect-info",
+            "fco-recordings-count", "fco-recordings-list",
+            "fco-live-auto-toggle", "btn-fco-live-refresh", "fco-live-canvas", "fco-live-frame-meta",
             "vm-iscsi-badge", "vm-toggle-master-expose", "vm-iscsi-target",
             "vm-safety-detail", "btn-vm-start", "btn-vm-stop", "btn-vm-force-stop",
             "vm-refresh-clones", "btn-vm-update-all", "btn-vm-dry-run", "btn-vm-open-logs",
@@ -728,6 +747,9 @@
         }
         if (resolved !== "updates") {
             stopJournalStream();
+        }
+        if (resolved !== "vm") {
+            stopFcoLivePreviewTimer();
         }
         if (resolved !== "clone-changes") {
             // Release large per-clone file arrays when leaving the Clone Changes tab;
@@ -3390,6 +3412,356 @@
         tbody.replaceChildren(...rows);
     }
 
+    function stopFcoLivePreviewTimer() {
+        if (state.fcoLiveTimer !== null) {
+            window.clearTimeout(state.fcoLiveTimer);
+            state.fcoLiveTimer = null;
+        }
+    }
+
+    function scheduleFcoLivePreview(delayMs) {
+        stopFcoLivePreviewTimer();
+        if (
+            document.hidden ||
+            state.activeTab !== "vm" ||
+            !dom["fco-live-auto-toggle"] ||
+            !dom["fco-live-auto-toggle"].checked
+        ) {
+            return;
+        }
+        state.fcoLiveTimer = window.setTimeout(() => {
+            loadFcoLiveFrame({ quiet: true });
+        }, delayMs);
+    }
+
+    function base64ToUint8Array(b64) {
+        const bin = window.atob(b64);
+        const len = bin.length;
+        const out = new Uint8Array(len);
+        for (let i = 0; i < len; i += 1) {
+            out[i] = bin.charCodeAt(i);
+        }
+        return out;
+    }
+
+    async function loadFcoLiveFrame(options) {
+        const opts = options || {};
+        if (state.fcoLiveLoading) {
+            return;
+        }
+        state.fcoLiveLoading = true;
+        try {
+            const res = await runApi(["fco-wine-live-frame"], { requireAdmin: false });
+            const canvas = dom["fco-live-canvas"];
+            const meta = dom["fco-live-frame-meta"];
+            if (!res.exists || !res.data_base64) {
+                if (meta) {
+                    meta.textContent = "No live frame captured yet.";
+                }
+                if (canvas) {
+                    const ctx = canvas.getContext("2d");
+                    if (ctx) {
+                        ctx.clearRect(0, 0, canvas.width, canvas.height);
+                    }
+                }
+                return;
+            }
+            const bytes = base64ToUint8Array(res.data_base64);
+            const blob = new Blob([bytes], { type: res.mime || "image/jpeg" });
+            if (canvas && typeof createImageBitmap === "function") {
+                const bitmap = await createImageBitmap(blob);
+                try {
+                    const ctx = canvas.getContext("2d");
+                    if (ctx) {
+                        ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+                    }
+                } finally {
+                    bitmap.close();
+                }
+            }
+            state.fcoLiveLastMtimeMs = res.mtime_epoch_ms || null;
+            if (meta) {
+                const age = H.formatRelativeTime(res.mtime_epoch_ms, Date.now());
+                meta.textContent = `Updated ${age} (${H.formatBytes(res.size_bytes)})`;
+            }
+        } catch (err) {
+            if (!opts.quiet && dom["fco-live-frame-meta"]) {
+                dom["fco-live-frame-meta"].textContent = `Preview unavailable: ${H.formatCockpitError(err)}`;
+            }
+        } finally {
+            state.fcoLiveLoading = false;
+            const fco = (state.status && state.status.fco) || {};
+            const sess = (fco.wine && fco.wine.session) || null;
+            const jobModel = state.status ? H.buildJobProgressModel(state.status.active_job, state.status.job_progress) : null;
+            const activeFco = Boolean((sess && sess.active) || (jobModel && jobModel.active && jobModel.phase === "fco"));
+            if (activeFco) {
+                scheduleFcoLivePreview(2000);
+            }
+        }
+    }
+
+    async function downloadFcoRecording(name) {
+        if (!name || state.fcoDownloadingRec) {
+            return;
+        }
+        state.fcoDownloadingRec = name;
+        renderFcoRecordings(
+            ((state.status && state.status.fco && state.status.fco.wine && state.status.fco.wine.recordings) || []),
+            hasAdminAccess(),
+            state.busyAction || isJobRunning()
+        );
+        try {
+            const chunks = [];
+            let offset = 0;
+            const chunkSize = 2 * 1024 * 1024;
+            while (true) {
+                const res = await runApi(
+                    [
+                        "fco-wine-read-recording",
+                        "--name",
+                        name,
+                        "--offset",
+                        String(offset),
+                        "--length",
+                        String(chunkSize),
+                    ],
+                    { requireAdmin: false }
+                );
+                if (res.data_base64) {
+                    chunks.push(base64ToUint8Array(res.data_base64));
+                }
+                offset += Number(res.bytes_read || 0);
+                if (res.eof || !res.bytes_read) {
+                    break;
+                }
+            }
+            const blob = new Blob(chunks, { type: "video/mp4" });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = name;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+            showToast(`Downloaded ${name}`, "ok");
+        } catch (err) {
+            showToast(`Failed to download ${name}: ${H.formatCockpitError(err)}`, "error");
+        } finally {
+            state.fcoDownloadingRec = "";
+            if (state.status) {
+                renderTabVm(state.status);
+            }
+        }
+    }
+
+    function confirmDeleteFcoRecording(name) {
+        openConfirmModal(
+            "Delete Recording",
+            `Delete video recording "${name}" from wine/recordings/?`,
+            "Delete",
+            () => {
+                runMutatingAction("Delete Recording", ["fco-wine-delete-recording", "--name", name], (payload) => {
+                    showToast(payload.message || `Deleted ${name}.`, "ok");
+                });
+            },
+            true
+        );
+    }
+
+    function renderFcoRecordings(recordings, canEdit, busy) {
+        const listEl = dom["fco-recordings-list"];
+        const countEl = dom["fco-recordings-count"];
+        if (!listEl) {
+            return;
+        }
+        const items = Array.isArray(recordings) ? recordings : [];
+        if (countEl) {
+            countEl.textContent = `${items.length} video${items.length === 1 ? "" : "s"}`;
+        }
+        if (!items.length) {
+            const empty = document.createElement("span");
+            empty.className = "muted";
+            empty.textContent = "No recordings yet.";
+            listEl.replaceChildren(empty);
+            return;
+        }
+        const nowMs = (state.status && state.status.generated_at_epoch_ms) || Date.now();
+        const rows = items.map((rec) => {
+            const row = document.createElement("div");
+            row.className = "fco-recording-row";
+
+            const meta = document.createElement("div");
+            meta.className = "fco-recording-meta";
+            const title = document.createElement("strong");
+            title.textContent = rec.name;
+            meta.appendChild(title);
+            const sub = document.createElement("span");
+            sub.className = "helper-text";
+            sub.textContent = `${H.formatBytes(rec.size_bytes)} · ${H.formatRelativeTime(rec.mtime_epoch_ms, nowMs)}`;
+            meta.appendChild(sub);
+            row.appendChild(meta);
+
+            const btns = document.createElement("div");
+            btns.className = "btn-row";
+            const dlBtn = document.createElement("button");
+            dlBtn.type = "button";
+            dlBtn.className = "btn btn-xs btn-secondary";
+            dlBtn.textContent = state.fcoDownloadingRec === rec.name ? "Downloading..." : "Download MP4";
+            dlBtn.disabled = Boolean(state.fcoDownloadingRec);
+            dlBtn.addEventListener("click", () => {
+                downloadFcoRecording(rec.name);
+            });
+            btns.appendChild(dlBtn);
+
+            const delBtn = document.createElement("button");
+            delBtn.type = "button";
+            delBtn.className = "btn btn-xs btn-ghost";
+            delBtn.textContent = "Delete";
+            delBtn.disabled = !canEdit || busy;
+            delBtn.addEventListener("click", () => {
+                confirmDeleteFcoRecording(rec.name);
+            });
+            btns.appendChild(delBtn);
+
+            row.appendChild(btns);
+            return row;
+        });
+        listEl.replaceChildren(...rows);
+    }
+
+    function renderFcoWineCard(st, canEdit, busy) {
+        if (!dom["fco-wine-card"]) {
+            return;
+        }
+        const fco = st.fco || {};
+        const backend = fco.backend || "vm";
+        const wine = fco.wine || {};
+        const tools = wine.tools || {};
+        const sysInfo = st.system || {};
+
+        setPill(
+            dom["fco-backend-badge"],
+            backend === "wine" ? "Backend: Wine (Headless)" : "Backend: Windows VM",
+            backend === "wine" ? "ok" : "info"
+        );
+
+        const sig = `${backend}|${wine.runtime || "auto"}|${wine.region || "VN"}|${Boolean(wine.record_video)}`;
+        if (!state.fcoBackendDirty && state.fcoBackendSignature !== sig) {
+            state.fcoBackendSignature = sig;
+            dom["fco-backend-select"].value = backend;
+            dom["fco-wine-runtime"].value = wine.runtime || "auto";
+            dom["fco-wine-region"].value = wine.region || "VN";
+            dom["fco-wine-record-video"].checked = Boolean(wine.record_video);
+        }
+        const selectedBackend = dom["fco-backend-select"].value || backend;
+        dom["fco-wine-details"].hidden = selectedBackend !== "wine" && backend !== "wine";
+
+        dom["fco-backend-select"].disabled = !canEdit || busy;
+        dom["fco-wine-runtime"].disabled = !canEdit || busy;
+        dom["fco-wine-region"].disabled = !canEdit || busy;
+        dom["fco-wine-record-video"].disabled = !canEdit || busy;
+        dom["btn-fco-backend-save"].disabled = !canEdit || busy;
+
+        setPill(
+            dom["fco-wine-deps-badge"],
+            wine.deps_ready ? "Tools: Ready" : "Tools: Missing",
+            wine.deps_ready ? "ok" : "warn"
+        );
+        setPill(
+            dom["fco-wine-garena-badge"],
+            wine.garena_installed ? "Garena: Installed" : "Garena: Not Setup",
+            wine.garena_installed ? "ok" : "warn"
+        );
+        setPill(
+            dom["fco-wine-gxx-badge"],
+            wine.gxxupdate_found ? "gxxupdate: Found" : "gxxupdate: Missing",
+            wine.gxxupdate_found ? "ok" : "neutral"
+        );
+        setPill(
+            dom["fco-wine-pdata-badge"],
+            wine.pdata_exists ? "Metadata: Ready" : "Metadata: Empty",
+            wine.pdata_exists ? "ok" : "neutral"
+        );
+
+        const sess = wine.session || null;
+        const sessActive = Boolean(sess && sess.active);
+        const jobModel = H.buildJobProgressModel(st.active_job, st.job_progress);
+        const setupJobActive = Boolean(jobModel.active && jobModel.action === "fco-wine-setup");
+        const fcoJobActive = Boolean(jobModel.active && jobModel.phase === "fco");
+
+        if (sessActive) {
+            setPill(
+                dom["fco-wine-session-badge"],
+                `Session: ${sess.mode === "setup" ? "Setup Desktop" : "Updating"} (${sess.display || ":99"})`,
+                "info"
+            );
+        } else {
+            setPill(dom["fco-wine-session-badge"], "Session: Idle", "neutral");
+        }
+
+        dom["fco-wine-prefix-text"].textContent =
+            `Prefix: ${wine.prefix || "-"} (${wine.prefix_exists ? "exists" : "not initialized yet"})`;
+
+        const toolMarks = [
+            `Xvfb:${tools.xvfb ? "ok" : "miss"}`,
+            `xdotool:${tools.xdotool ? "ok" : "miss"}`,
+            `tesseract:${tools.tesseract ? "ok" : "miss"}`,
+            `x11vnc:${tools.x11vnc ? "ok" : "miss"}`,
+            `noVNC:${tools.novnc ? "ok" : "opt"}`,
+            `ffmpeg:${tools.ffmpeg ? "ok" : "miss"}`,
+            `umu:${tools.umu ? "ok" : "no"}`,
+            `wine:${tools.wine ? "ok" : "no"}`,
+        ];
+        dom["fco-wine-tools-text"].textContent = wine.deps_ready
+            ? `Dependencies: ${toolMarks.join(" · ")}`
+            : `Run 'sudo ./wine/install_wine_deps.sh' then './wine/setup_wine.sh' on NAS — ${toolMarks.join(" · ")}`;
+
+        dom["btn-fco-wine-setup"].disabled = !canEdit || busy || !wine.deps_ready;
+        dom["btn-fco-wine-import"].disabled = !canEdit || busy || !wine.runtime_ready;
+        dom["btn-fco-wine-stop-setup"].hidden = !setupJobActive;
+        dom["btn-fco-wine-stop-setup"].disabled = !canEdit || !setupJobActive || Boolean(jobModel.cancelling);
+
+        const sshUser = sysInfo.run_as_user || "nasuser";
+        const hostName = window.location.hostname || "nas-host";
+        const vncPort = (sessActive && sess.vnc_port) ? sess.vnc_port : (wine.vnc_port || 5999);
+        const novncPort = (sessActive && sess.novnc_port) ? sess.novnc_port : (wine.novnc_port || 6080);
+        const sshVncCmd = `ssh -N -L ${vncPort}:127.0.0.1:${vncPort} ${sshUser}@${hostName}`;
+        state.fcoSshTunnelText = sshVncCmd;
+
+        if (sessActive) {
+            const modeDesc = sess.vnc_viewonly ? "view-only" : "interactive";
+            const lines = [
+                `Active display: ${sess.display || ":99"} (${modeDesc})`,
+                `1) VNC tunnel:    ${sshVncCmd}`,
+                `   Then connect your VNC client (TigerVNC / Remmina) to: 127.0.0.1:${vncPort}`,
+            ];
+            if (sess.novnc_port) {
+                lines.push(`2) Browser noVNC: ssh -N -L ${novncPort}:127.0.0.1:${novncPort} ${sshUser}@${hostName}`);
+                lines.push(`   Then open: http://127.0.0.1:${novncPort}/vnc.html?autoconnect=1&resize=scale`);
+            }
+            dom["fco-wine-connect-info"].textContent = lines.join("\n");
+        } else {
+            dom["fco-wine-connect-info"].textContent =
+                `Idle. When Setup / Login or Wine Update is running:\n` +
+                `VNC SSH tunnel: ${sshVncCmd}\n` +
+                `Then connect a VNC viewer to 127.0.0.1:${vncPort}` +
+                (tools.novnc ? ` (or noVNC tunnel port ${novncPort})` : "") +
+                ".";
+        }
+
+        renderFcoRecordings(wine.recordings, canEdit, busy);
+
+        if (
+            state.activeTab === "vm" &&
+            (sessActive || fcoJobActive || (wine.live_frame_exists && wine.live_frame_mtime_ms !== state.fcoLiveLastMtimeMs))
+        ) {
+            if (!state.fcoLiveLoading) {
+                loadFcoLiveFrame({ quiet: true });
+            }
+        }
+    }
+
     function renderTabVm(st) {
         if (!st) {
             return;
@@ -3421,6 +3793,12 @@
         dom["btn-vm-update-all"].disabled = !canEdit || busy;
         dom["btn-vm-dry-run"].disabled = !canEdit || busy;
 
+        renderFcoWineCard(st, canEdit, busy);
+        if (!state.fcoLogSourceInitialized) {
+            state.fcoLogSourceInitialized = true;
+            const fcoBackend = (st.fco && st.fco.backend) || "vm";
+            dom["vm-log-source"].value = fcoBackend === "wine" ? "wine" : "serial";
+        }
         renderVmScheduleCard(st);
         renderVmGamesTable(st, canEdit, busy);
 
@@ -5419,12 +5797,13 @@
         const opts = options || {};
         const src = dom["vm-log-source"].value || "serial";
         const isFile = src === "file";
+        const isWine = src === "wine";
         dom["vm-log-file-wrap"].hidden = !isFile;
 
         const fileName = isFile ? dom["vm-log-file-select"].value : "";
         if (isFile && !fileName) {
-            dom["vm-log-output"].textContent = "(No archived log files found in fco/ directory)";
-            dom["vm-log-meta"].textContent = "Archived fco/*.log";
+            dom["vm-log-output"].textContent = "(No archived log files found in fco/ or wine/ directory)";
+            dom["vm-log-meta"].textContent = "Archived fco/*.log / wine/*.log";
             state.vmLogLoaded = true;
             return;
         }
@@ -5434,7 +5813,9 @@
         if (!opts.quiet) {
             dom["vm-log-meta"].textContent = isFile
                 ? `Loading ${fileName}...`
-                : "Loading live COM1 serial log...";
+                : isWine
+                  ? "Loading live Wine updater log..."
+                  : "Loading live COM1 serial log...";
         }
 
         const args = ["read-vm-log", "--source", src, "--tail", "300"];
@@ -5451,8 +5832,10 @@
             if (!data.exists) {
                 dom["vm-log-output"].textContent = isFile
                     ? `(Log file not found: ${fileName})`
-                    : "(No COM1 serial output yet — /tmp/fco_vm_status.log has not been created)";
-                dom["vm-log-meta"].textContent = data.name || (isFile ? fileName : "COM1 serial log");
+                    : isWine
+                      ? "(No live Wine log yet — run FC Online Setup or Wine Update)"
+                      : "(No COM1 serial output yet — /tmp/fco_vm_status.log has not been created)";
+                dom["vm-log-meta"].textContent = data.name || (isFile ? fileName : (isWine ? "Wine log" : "COM1 serial log"));
                 return;
             }
             dom["vm-log-output"].textContent = data.content || "(empty log)";
@@ -5464,7 +5847,7 @@
             }
             const msg = H.formatCockpitError(err);
             dom["vm-log-output"].textContent = `Could not load VM log: ${msg}`;
-            dom["vm-log-meta"].textContent = isFile ? fileName : "COM1 serial log";
+            dom["vm-log-meta"].textContent = isFile ? fileName : (isWine ? "Wine log" : "COM1 serial log");
             if (!opts.quiet) {
                 showToast(`Failed to load VM log: ${msg}`, "error");
             }
@@ -14539,6 +14922,98 @@
                 noFstrim: false,
                 cloneMode: state.refreshClonesAfterOp ? "refresh" : "skip",
             });
+        });
+
+        // FC Online Wine / Backend Controls
+        dom["fco-backend-select"].addEventListener("change", () => {
+            state.fcoBackendDirty = true;
+            const val = dom["fco-backend-select"].value || "vm";
+            dom["fco-wine-details"].hidden = val !== "wine" && ((state.status && state.status.fco && state.status.fco.backend) !== "wine");
+        });
+        for (const el of [dom["fco-wine-runtime"], dom["fco-wine-region"], dom["fco-wine-record-video"]]) {
+            el.addEventListener("change", () => {
+                state.fcoBackendDirty = true;
+            });
+        }
+        dom["btn-fco-backend-save"].addEventListener("click", () => {
+            const backend = dom["fco-backend-select"].value || "vm";
+            const runtime = dom["fco-wine-runtime"].value || "auto";
+            const region = (dom["fco-wine-region"].value || "VN").trim() || "VN";
+            const recVideo = dom["fco-wine-record-video"].checked ? "true" : "false";
+            runMutatingAction(
+                "Save FC Online Backend",
+                [
+                    "fco-set-backend",
+                    "--backend",
+                    backend,
+                    "--runtime",
+                    runtime,
+                    "--region",
+                    region,
+                    "--record-video",
+                    recVideo,
+                ],
+                (payload) => {
+                    state.fcoBackendDirty = false;
+                    state.fcoBackendSignature = "";
+                    dom["vm-log-source"].value = backend === "wine" ? "wine" : "serial";
+                    showToast(payload.message || `Saved backend: ${backend}`, "ok");
+                }
+            );
+        });
+        dom["btn-fco-wine-setup"].addEventListener("click", () => {
+            const installer = (dom["fco-wine-installer-input"].value || "").trim();
+            const args = ["fco-wine-setup"];
+            if (installer) {
+                args.push("--installer", installer);
+            }
+            runMutatingAction("Launch Garena Wine Setup", args, (payload) => {
+                showToast(payload.message || "Started interactive Wine setup desktop.", "ok");
+                dom["vm-log-source"].value = "wine";
+                loadVmLog({ quiet: true });
+                loadFcoLiveFrame({ quiet: true });
+            });
+        });
+        dom["btn-fco-wine-import"].addEventListener("click", () => {
+            openConfirmModal(
+                "Import Garena Metadata",
+                "Mount lv_game_master safely and import E:\\_garena_pdata (and exported registry keys) into the NAS Wine prefix?",
+                "Import Metadata",
+                () => {
+                    runMutatingAction("Import Garena Metadata", ["fco-wine-import"], (payload) => {
+                        showToast(payload.message || "Started metadata import.", "ok");
+                    });
+                },
+                false
+            );
+        });
+        dom["btn-fco-wine-stop-setup"].addEventListener("click", () => {
+            const jobModel = state.status ? H.buildJobProgressModel(state.status.active_job, state.status.job_progress) : null;
+            if (jobModel && jobModel.active) {
+                executeCancelActiveJob(jobModel);
+            }
+        });
+        dom["btn-fco-copy-vnc"].addEventListener("click", async () => {
+            const txt = state.fcoSshTunnelText || "";
+            if (!txt) {
+                return;
+            }
+            try {
+                await navigator.clipboard.writeText(txt);
+                showToast("Copied SSH VNC tunnel command to clipboard.", "ok");
+            } catch (_err) {
+                showToast(txt, "info");
+            }
+        });
+        dom["btn-fco-live-refresh"].addEventListener("click", () => {
+            loadFcoLiveFrame({ quiet: false });
+        });
+        dom["fco-live-auto-toggle"].addEventListener("change", () => {
+            if (dom["fco-live-auto-toggle"].checked) {
+                loadFcoLiveFrame({ quiet: true });
+            } else {
+                stopFcoLivePreviewTimer();
+            }
         });
 
         // Windows VM Tab actions & logs

@@ -10,6 +10,7 @@ game updates, and log inspection to the existing `nas_updater` scripts.
 from __future__ import annotations
 
 import argparse
+import base64
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -188,6 +189,9 @@ class ApiPaths:
     storage_backend: str = nc.DEFAULT_STORAGE_BACKEND
     zfs_pool: str = ""
     zfs_parent_dataset: str = ""
+    fco_wine_status_log: Path | None = None
+    fco_wine_session_file: Path | None = None
+    fco_wine_live_frame: Path | None = None
 
     def resolved_progress_file(self) -> Path:
         return self.progress_file or nc.progress_file_for_lock(self.lock_file)
@@ -264,6 +268,21 @@ class ApiPaths:
             storage_backend=backend,
             zfs_pool=zfs_pool,
             zfs_parent_dataset=zfs_parent,
+            fco_wine_status_log=(
+                Path(nc.resolve_env_value("FCO_WINE_STATUS_LOG", ""))
+                if nc.resolve_env_value("FCO_WINE_STATUS_LOG", "")
+                else None
+            ),
+            fco_wine_session_file=(
+                Path(nc.resolve_env_value("FCO_WINE_SESSION_FILE", ""))
+                if nc.resolve_env_value("FCO_WINE_SESSION_FILE", "")
+                else None
+            ),
+            fco_wine_live_frame=(
+                Path(nc.resolve_env_value("FCO_WINE_LIVE_FRAME", ""))
+                if nc.resolve_env_value("FCO_WINE_LIVE_FRAME", "")
+                else None
+            ),
         )
 
 
@@ -1290,7 +1309,7 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
         )
 
     watcher_unit = units[WATCHER_SERVICE_UNIT]
-    fco_logs = _list_fco_logs(paths.repo_dir / "fco")
+    fco_logs = _list_fco_logs(paths.repo_dir / "wine", paths.repo_dir / "fco")
 
     vm_timer_unit = units[TARGET_TIMER_UNITS["vm"]]
     vm_svc_unit = units[TARGET_SERVICE_UNITS["vm"]]
@@ -1393,6 +1412,7 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
             "logs": fco_logs,
             "games": discover_vm_games(paths, fco_logs),
         },
+        "fco": _collect_fco_status(paths),
         "lock": {
             "path": str(paths.lock_file),
             "busy": lock_busy,
@@ -4050,6 +4070,9 @@ _CANCELABLE_PROCESS_MARKERS = (
     "merge_clone_changes.py",
     "maintenance_mount.py",
     "update-fco.sh",
+    "update-wine.sh",
+    "wine_host_session.py",
+    "fco_update_wine.py",
     "update_steam_library.py",
     "hoyo_nas_updater.py",
 )
@@ -5037,13 +5060,288 @@ def _list_log_dir_entries(
     return [item[2] for item in rows[:DEFAULT_LOG_LIST_LIMIT]]
 
 
-def _list_fco_logs(fco_dir: Path) -> list[dict[str, Any]]:
-    return _list_log_dir_entries(fco_dir, include_kind=False, ignore_errors=True)
+def _list_fco_logs(*fco_dirs: Path) -> list[dict[str, Any]]:
+    if len(fco_dirs) == 1:
+        return _list_log_dir_entries(fco_dirs[0], include_kind=False, ignore_errors=True)
+    merged: dict[str, dict[str, Any]] = {}
+    for log_dir in fco_dirs:
+        for item in _list_log_dir_entries(log_dir, include_kind=False, ignore_errors=True):
+            name = str(item.get("name", ""))
+            if not name:
+                continue
+            prev = merged.get(name)
+            if prev is None or int(item.get("mtime_epoch_ms", 0)) > int(
+                prev.get("mtime_epoch_ms", 0)
+            ):
+                merged[name] = item
+    rows = list(merged.values())
+    rows.sort(
+        key=lambda item: (int(item.get("mtime_epoch_ms", 0)), str(item.get("name", ""))),
+        reverse=True,
+    )
+    return rows[:DEFAULT_LOG_LIST_LIMIT]
+
+
+def _resolve_fco_wine_runtime_paths(paths: ApiPaths) -> tuple[Path, Path, Path]:
+    """Resolve live Wine status log, session JSON, and live frame JPEG paths."""
+    run_dir = Path("/run/nas-game-updater")
+
+    def _pick(explicit: Path | None, env_key: str, run_name: str, tmp_name: str) -> Path:
+        if explicit is not None:
+            return explicit
+        env_val = nc.resolve_env_value(env_key, "", env_file=paths.env_file)
+        if env_val:
+            return Path(env_val).expanduser()
+        run_cand = run_dir / run_name
+        tmp_cand = Path("/tmp") / tmp_name
+        if not run_cand.exists() and tmp_cand.exists():
+            return tmp_cand
+        return run_cand
+
+    status_log = _pick(
+        paths.fco_wine_status_log,
+        "FCO_WINE_STATUS_LOG",
+        "fco_wine_status.log",
+        "fco_wine_status.log",
+    )
+    session_file = _pick(
+        paths.fco_wine_session_file,
+        "FCO_WINE_SESSION_FILE",
+        "fco_wine_session.json",
+        "fco_wine_session.json",
+    )
+    live_frame = _pick(
+        paths.fco_wine_live_frame,
+        "FCO_WINE_LIVE_FRAME",
+        "fco_live.jpg",
+        "fco_wine_live.jpg",
+    )
+    return status_log, session_file, live_frame
+
+
+def _resolve_fco_wine_prefix(paths: ApiPaths) -> Path:
+    explicit = nc.resolve_env_value("FCO_WINE_PREFIX", "", env_file=paths.env_file)
+    if explicit:
+        return Path(explicit).expanduser()
+    home_dir = ""
+    if paths.run_as_user:
+        try:
+            _uid, _gid, home_dir = nc.lookup_user_info(paths.run_as_user)
+        except KeyError:
+            home_dir = ""
+    base = Path(home_dir) if home_dir else Path.home()
+    return base / ".local" / "share" / "nas-game-updater" / "fco-wine"
+
+
+def _list_fco_recordings(recordings_dir: Path) -> list[dict[str, Any]]:
+    if not recordings_dir.is_dir() or recordings_dir.is_symlink():
+        return []
+    resolved_dir = recordings_dir.resolve()
+    rows: list[tuple[float, str, dict[str, Any]]] = []
+    try:
+        entries = list(recordings_dir.iterdir())
+    except OSError:
+        return []
+    for entry in entries:
+        if entry.suffix.lower() != ".mp4":
+            continue
+        try:
+            if entry.is_symlink():
+                continue
+            resolved = entry.resolve(strict=True)
+            if resolved.parent != resolved_dir or not resolved.is_file():
+                continue
+            st = resolved.stat()
+        except OSError:
+            continue
+        mtime_iso = (
+            datetime.fromtimestamp(st.st_mtime, tz=timezone.utc)
+            .astimezone()
+            .isoformat(timespec="seconds")
+        )
+        rows.append(
+            (
+                st.st_mtime,
+                entry.name,
+                {
+                    "name": entry.name,
+                    "size_bytes": st.st_size,
+                    "mtime_iso": mtime_iso,
+                    "mtime_epoch_ms": int(round(st.st_mtime * 1000.0)),
+                },
+            )
+        )
+    rows.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [item[2] for item in rows[:30]]
+
+
+def _is_pid_alive(pid: Any) -> bool:
+    if not isinstance(pid, int) or pid <= 1:
+        return False
+    if Path(f"/proc/{pid}").is_dir():
+        return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _collect_fco_status(paths: ApiPaths) -> dict[str, Any]:
+    fco_backend = nc.resolve_default_fco_backend(env_file=paths.env_file)
+    wine_runtime = nc.resolve_env_value("FCO_WINE_RUNTIME", "auto", env_file=paths.env_file)
+    proton_dir = nc.resolve_env_value("FCO_PROTON_DIR", "", env_file=paths.env_file)
+    region = nc.resolve_env_value("FCO_GARENA_REGION", "VN", env_file=paths.env_file)
+    vnc_port_raw = nc.resolve_env_value("FCO_WINE_VNC_PORT", "5999", env_file=paths.env_file)
+    novnc_port_raw = nc.resolve_env_value("FCO_WINE_NOVNC_PORT", "6080", env_file=paths.env_file)
+    record_video_raw = nc.resolve_env_value("FCO_WINE_RECORD_VIDEO", "true", env_file=paths.env_file)
+    try:
+        record_video = nc.parse_bool_flag(record_video_raw, default=True, name="FCO_WINE_RECORD_VIDEO")
+    except ValueError:
+        record_video = True
+
+    prefix_base = _resolve_fco_wine_prefix(paths)
+    prefix_root = (
+        prefix_base / "pfx"
+        if (prefix_base / "pfx" / "drive_c").is_dir() and not (prefix_base / "drive_c").is_dir()
+        else prefix_base
+    )
+    prefix_exists = (prefix_root / "drive_c").is_dir()
+    garena_dir = prefix_root / "drive_c" / "Program Files (x86)" / "Garena" / "Garena"
+    garena_exe = garena_dir / "Garena.exe"
+    garena_installed = garena_exe.is_file() or any(
+        p.is_file() and p.name.lower() == "garena.exe"
+        for p in (list(garena_dir.glob("*")) if garena_dir.is_dir() else [])
+    )
+    gxx_matches = (
+        sorted(garena_dir.glob("*/gxxupdate.exe"))
+        if garena_dir.is_dir()
+        else []
+    )
+    gxxupdate_exe = str(gxx_matches[-1]) if gxx_matches else ""
+    pdata_dir = prefix_root / "drive_c" / "ProgramData" / "Garena"
+    pdata_exists = False
+    if pdata_dir.is_dir():
+        try:
+            with os.scandir(pdata_dir) as it:
+                pdata_exists = any(True for _ in it)
+        except OSError:
+            pdata_exists = False
+
+    search_path = nc.build_base_env().get("PATH", nc.ENRICHED_PATH)
+    has_xvfb = bool(shutil.which("Xvfb", path=search_path))
+    has_xdotool = bool(shutil.which("xdotool", path=search_path))
+    has_tesseract = bool(shutil.which("tesseract", path=search_path))
+    has_x11vnc = bool(shutil.which("x11vnc", path=search_path))
+    has_ffmpeg = bool(shutil.which("ffmpeg", path=search_path))
+    has_novnc = bool(
+        shutil.which("websockify", path=search_path)
+        and any(Path(d, "vnc.html").is_file() for d in ("/usr/share/novnc", "/usr/share/webapps/novnc"))
+    )
+    home_bin = Path(prefix_base.parent.parent.parent / ".local" / "bin" / "umu-run")
+    has_umu = bool(
+        shutil.which("umu-run", path=search_path)
+        or Path("/usr/local/bin/umu-run").is_file()
+        or home_bin.is_file()
+    )
+    has_wine = bool(
+        shutil.which("wine", path=search_path) or shutil.which("wine64", path=search_path)
+    )
+    runtime_ready = (
+        (wine_runtime == "umu" and has_umu)
+        or (wine_runtime == "wine" and has_wine)
+        or (wine_runtime == "auto" and (has_umu or has_wine))
+    )
+    deps_ready = bool(has_xvfb and has_xdotool and has_tesseract and runtime_ready)
+
+    status_log, session_file, live_frame = _resolve_fco_wine_runtime_paths(paths)
+    session: dict[str, Any] | None = None
+    if not session_file.is_symlink() and session_file.is_file():
+        try:
+            raw_sess = json.loads(session_file.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(raw_sess, dict):
+                sess = dict(raw_sess)
+                if sess.get("active") and not _is_pid_alive(sess.get("pid")):
+                    sess["active"] = False
+                session = sess
+        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+            session = None
+
+    live_frame_exists = False
+    live_frame_mtime_ms: int | None = None
+    if not live_frame.is_symlink() and live_frame.is_file():
+        try:
+            st = live_frame.stat()
+            live_frame_exists = st.st_size > 0
+            live_frame_mtime_ms = int(round(st.st_mtime * 1000.0))
+        except OSError:
+            pass
+
+    recordings = _list_fco_recordings(paths.repo_dir / "wine" / "recordings")
+
+    return {
+        "backend": fco_backend,
+        "wine": {
+            "runtime": wine_runtime,
+            "runtime_ready": runtime_ready,
+            "deps_ready": deps_ready,
+            "tools": {
+                "xvfb": has_xvfb,
+                "xdotool": has_xdotool,
+                "tesseract": has_tesseract,
+                "x11vnc": has_x11vnc,
+                "novnc": has_novnc,
+                "ffmpeg": has_ffmpeg,
+                "umu": has_umu,
+                "wine": has_wine,
+            },
+            "prefix": str(prefix_base),
+            "prefix_exists": prefix_exists,
+            "proton_dir": proton_dir,
+            "region": region,
+            "vnc_port": int(vnc_port_raw) if vnc_port_raw.isdigit() else 5999,
+            "novnc_port": int(novnc_port_raw) if novnc_port_raw.isdigit() else 6080,
+            "record_video": record_video,
+            "garena_installed": garena_installed,
+            "gxxupdate_exe": gxxupdate_exe,
+            "gxxupdate_found": bool(gxxupdate_exe),
+            "pdata_exists": pdata_exists,
+            "session": session,
+            "status_log": str(status_log),
+            "status_log_exists": not status_log.is_symlink() and status_log.is_file(),
+            "live_frame_path": str(live_frame),
+            "live_frame_exists": live_frame_exists,
+            "live_frame_mtime_ms": live_frame_mtime_ms,
+            "recordings": recordings,
+        },
+    }
 
 
 def discover_vm_games(
     paths: ApiPaths, fco_logs: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
+    fco_backend = nc.resolve_default_fco_backend(env_file=paths.env_file)
+    if fco_backend == "wine":
+        wine_script = paths.repo_dir / "wine" / "fco_update_wine.py"
+        return [
+            {
+                "id": "fco",
+                "name": "FC Online",
+                "launcher": "Garena (Wine / gxxupdate.exe)",
+                "phase": "fco",
+                "backend": "wine",
+                "vm_name": "Wine (headless X11)",
+                "script": str(wine_script),
+                "script_exists": wine_script.is_file(),
+                "description": (
+                    "Runs Garena updater in Wine/Proton on Xvfb while master drive is mounted, "
+                    "records video, and syncs ProgramData metadata."
+                ),
+                "last_log": fco_logs[0] if fco_logs else None,
+            }
+        ]
     fco_script = paths.repo_dir / "fco" / "update-fco.sh"
     return [
         {
@@ -5051,6 +5349,7 @@ def discover_vm_games(
             "name": "FC Online",
             "launcher": "Garena (gxxupdate.exe)",
             "phase": "fco",
+            "backend": "vm",
             "vm_name": paths.vm_name,
             "script": str(fco_script),
             "script_exists": fco_script.is_file(),
@@ -5273,37 +5572,41 @@ def cmd_vm_power(paths: ApiPaths, action: str) -> dict[str, Any]:
 def cmd_read_vm_log(
     paths: ApiPaths, source: str, name: str | None, tail: int
 ) -> dict[str, Any]:
-    if source not in ("serial", "file"):
+    if source not in ("serial", "wine", "file"):
         raise ApiError(
             "VALIDATION_ERROR",
-            f"Unsupported VM log source {source!r}. Expected serial or file.",
+            f"Unsupported VM log source {source!r}. Expected serial, wine, or file.",
             exit_code=2,
         )
 
-    if source == "serial":
-        if paths.vm_status_log.is_symlink():
+    if source in ("serial", "wine"):
+        if source == "wine":
+            log_target, _sess, _frame = _resolve_fco_wine_runtime_paths(paths)
+        else:
+            log_target = paths.vm_status_log
+        if log_target.is_symlink():
             raise ApiError(
                 "VALIDATION_ERROR",
-                f"Refusing symlinked serial log path {paths.vm_status_log}.",
+                f"Refusing symlinked status log path {log_target}.",
                 exit_code=2,
             )
-        if not paths.vm_status_log.is_file():
+        if not log_target.is_file():
             return {
                 "ok": True,
-                "source": "serial",
-                "name": str(paths.vm_status_log),
+                "source": source,
+                "name": str(log_target),
                 "exists": False,
                 "lines": 0,
                 "truncated": False,
                 "content": "",
             }
         all_lines, truncated = _read_tail_lines(
-            paths.vm_status_log, tail, strip_null_cr=True
+            log_target, tail, strip_null_cr=(source == "serial")
         )
         return {
             "ok": True,
-            "source": "serial",
-            "name": str(paths.vm_status_log),
+            "source": source,
+            "name": str(log_target),
             "exists": True,
             "lines": len(all_lines),
             "truncated": truncated,
@@ -5317,7 +5620,21 @@ def cmd_read_vm_log(
             "Parameter '--name' is required when reading a VM run log file.",
             exit_code=2,
         )
-    log_path = _resolve_safe_log_file(paths.repo_dir / "fco", cleaned_name)
+    log_path: Path | None = None
+    last_not_found: ApiError | None = None
+    for log_dir in (paths.repo_dir / "wine", paths.repo_dir / "fco"):
+        try:
+            log_path = _resolve_safe_log_file(log_dir, cleaned_name)
+            break
+        except ApiError as exc:
+            if exc.code == "NOT_FOUND":
+                last_not_found = exc
+                continue
+            raise
+    if log_path is None:
+        if last_not_found is not None:
+            raise last_not_found
+        raise ApiError("NOT_FOUND", f"Log file not found: {cleaned_name}")
     all_lines, truncated = _read_tail_lines(log_path, tail)
     return {
         "ok": True,
@@ -5327,6 +5644,299 @@ def cmd_read_vm_log(
         "lines": len(all_lines),
         "truncated": truncated,
         "content": "\n".join(all_lines),
+    }
+
+
+def _resolve_safe_recording_file(recordings_dir: Path, name: str) -> Path:
+    if not name or "/" in name or "\\" in name or ".." in name or not name.lower().endswith(".mp4"):
+        raise ApiError("VALIDATION_ERROR", f"Invalid recording filename: {name!r}.", exit_code=2)
+    if not recordings_dir.is_dir() or recordings_dir.is_symlink():
+        raise ApiError("NOT_FOUND", f"Recordings directory does not exist: {recordings_dir}")
+    resolved_dir = recordings_dir.resolve()
+    candidate = recordings_dir / name
+    if candidate.is_symlink():
+        raise ApiError("VALIDATION_ERROR", f"Refusing symlinked recording: {name!r}.", exit_code=2)
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError as exc:
+        raise ApiError("NOT_FOUND", f"Recording not found: {name}") from exc
+    if resolved.parent != resolved_dir or not resolved.is_file():
+        raise ApiError("VALIDATION_ERROR", f"Recording path outside directory: {name!r}.", exit_code=2)
+    return resolved
+
+
+def cmd_fco_set_backend(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    require_privileged("configure FC Online updater backend")
+    if paths.env_file is None:
+        raise ApiError("ENV_FILE_DISABLED", "Cannot save .env settings when NAS_ENV_FILE is disabled.")
+
+    backend = str(args.backend or "").strip().lower()
+    if backend not in nc.SUPPORTED_FCO_BACKENDS:
+        raise ApiError(
+            "VALIDATION_ERROR",
+            f"Unsupported FCO backend {backend!r}. Expected 'vm' or 'wine'.",
+            exit_code=2,
+        )
+
+    updates: dict[str, str | None] = {"FCO_BACKEND": backend}
+    if getattr(args, "runtime", None) is not None:
+        rt = str(args.runtime).strip().lower()
+        if rt not in ("auto", "umu", "wine"):
+            raise ApiError("VALIDATION_ERROR", f"Unsupported Wine runtime {rt!r}.", exit_code=2)
+        updates["FCO_WINE_RUNTIME"] = rt
+    if getattr(args, "prefix", None) is not None:
+        pfx = str(args.prefix).strip()
+        if pfx and any(c in pfx for c in ("\n", "\r", "\x00", '"')):
+            raise ApiError("VALIDATION_ERROR", "Invalid FCO_WINE_PREFIX value.", exit_code=2)
+        updates["FCO_WINE_PREFIX"] = pfx or None
+    if getattr(args, "proton_dir", None) is not None:
+        pdir = str(args.proton_dir).strip()
+        if pdir and any(c in pdir for c in ("\n", "\r", "\x00", '"')):
+            raise ApiError("VALIDATION_ERROR", "Invalid FCO_PROTON_DIR value.", exit_code=2)
+        updates["FCO_PROTON_DIR"] = pdir or None
+    if getattr(args, "region", None) is not None:
+        reg = str(args.region).strip().upper()
+        if reg and not re.fullmatch(r"[A-Z0-9_-]{2,12}", reg):
+            raise ApiError("VALIDATION_ERROR", f"Invalid Garena region {reg!r}.", exit_code=2)
+        updates["FCO_GARENA_REGION"] = reg or "VN"
+    if getattr(args, "record_video", None) is not None:
+        try:
+            rec = nc.parse_bool_flag(args.record_video, name="record-video")
+        except ValueError as exc:
+            raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+        updates["FCO_WINE_RECORD_VIDEO"] = "true" if rec else "false"
+    if getattr(args, "vnc_port", None) is not None:
+        vp = int(args.vnc_port)
+        if vp != 0 and not (1024 <= vp <= 65535):
+            raise ApiError("VALIDATION_ERROR", "VNC port must be 0 or 1024..65535.", exit_code=2)
+        updates["FCO_WINE_VNC_PORT"] = str(vp)
+    if getattr(args, "novnc_port", None) is not None:
+        np = int(args.novnc_port)
+        if np != 0 and not (1024 <= np <= 65535):
+            raise ApiError("VALIDATION_ERROR", "noVNC port must be 0 or 1024..65535.", exit_code=2)
+        updates["FCO_WINE_NOVNC_PORT"] = str(np)
+
+    units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+    _check_busy_or_raise(paths, units)
+
+    try:
+        nc.upsert_env_file(paths.env_file, updates, owner_user=paths.run_as_user)
+    except (OSError, ValueError) as exc:
+        raise ApiError("IO_ERROR", f"Failed to update {paths.env_file}: {exc}") from exc
+
+    service_updated = False
+    vm_svc = paths.systemd_dir / TARGET_SERVICE_UNITS["vm"]
+    sched_script = paths.repo_dir / "install_schedule.sh"
+    if vm_svc.is_file() and sched_script.is_file():
+        env = nc.build_base_env(
+            {
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PYTHON_BIN": paths.python_bin,
+                "CONFIG_PATH": str(paths.schedule_config),
+                "SYSTEMD_DIR": str(paths.systemd_dir),
+                "RUN_AS_USER": paths.run_as_user,
+                "FCO_BACKEND": backend,
+            }
+        )
+        _run_helper_command(["bash", str(sched_script), "--targets", "vm"], env=env)
+        service_updated = True
+
+    return {
+        "ok": True,
+        "backend": backend,
+        "service_updated": service_updated,
+        "fco": _collect_fco_status(paths),
+        "message": f"FC Online backend set to '{backend}'.",
+    }
+
+
+def _launch_fco_wine_host_session(
+    paths: ApiPaths,
+    *,
+    mode: str,
+    installer: str = "",
+    vnc_port: int | None = None,
+    novnc_port: int | None = None,
+    record_setup: bool = False,
+) -> dict[str, Any]:
+    require_privileged(f"launch FC Online Wine {mode}")
+    units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+    _check_busy_or_raise(paths, units)
+    _maintenance_guard(paths, f"launch FC Online Wine {mode}")
+
+    if not shutil.which("systemd-run"):
+        raise ApiError("SYSTEMD_RUN_MISSING", "'systemd-run' command is not available on this host.")
+
+    host_script = paths.repo_dir / "wine" / "wine_host_session.py"
+    if not host_script.is_file():
+        raise ApiError("SCRIPT_MISSING", f"Required script not found: {host_script}")
+
+    if installer:
+        if any(c in installer for c in ("\n", "\r", "\x00")):
+            raise ApiError("VALIDATION_ERROR", "Invalid installer path.", exit_code=2)
+        inst_path = Path(installer).expanduser()
+        if not inst_path.is_file():
+            raise ApiError("NOT_FOUND", f"Installer executable not found: {installer}")
+
+    nc.run_capture(["systemctl", "reset-failed", UPDATER_MANUAL_UNIT], timeout=10)
+    unit_base = UPDATER_MANUAL_UNIT[:-8]
+    cmd = [
+        "systemd-run",
+        f"--unit={unit_base}",
+        f"--description=NAS FC Online Wine {mode.capitalize()} (Cockpit)",
+        "--service-type=oneshot",
+        "--no-block",
+        f"--working-directory={paths.repo_dir}",
+        "--setenv=PYTHONDONTWRITEBYTECODE=1",
+        f"--setenv=PATH={nc.ENRICHED_PATH}",
+        "--property=TimeoutStartSec=infinity",
+        "--property=TimeoutStopSec=45",
+        "--property=KillMode=mixed",
+        "--property=StandardOutput=journal",
+        "--property=StandardError=journal",
+        paths.python_bin,
+        str(host_script),
+        "--mode",
+        mode,
+        "--run-as",
+        paths.run_as_user,
+        "--lock-file",
+        str(paths.lock_file),
+        "--vg",
+        paths.vg,
+        "--master-lv",
+        paths.master_lv,
+        "--thinpool",
+        paths.thinpool_lv,
+        "--clones",
+        ",".join(_configured_clones(paths)),
+        "--vm-name",
+        paths.vm_name,
+        "--mount-dir",
+        str(paths.mount_dir),
+        "--storage-backend",
+        paths.storage_backend,
+    ]
+    if installer:
+        cmd.extend(["--installer", installer])
+    if vnc_port is not None:
+        cmd.extend(["--vnc-port", str(int(vnc_port))])
+    if novnc_port is not None:
+        cmd.extend(["--novnc-port", str(int(novnc_port))])
+    if record_setup:
+        cmd.append("--record-setup")
+
+    action_name = f"fco-wine-{mode}"
+    title = "FC Online Wine Setup" if mode == "setup" else "FC Online Metadata Import"
+    msg = (
+        "Starting interactive Garena Wine desktop..."
+        if mode == "setup"
+        else "Importing Garena metadata from E:\\_garena_pdata..."
+    )
+    _seed_initial_progress(
+        paths,
+        unit=UPDATER_MANUAL_UNIT,
+        action=action_name,
+        target_type="fco",
+        target_id="fco",
+        target_name=title,
+        message=msg,
+    )
+    _run_helper_command(cmd, env=nc.build_base_env({"PYTHONDONTWRITEBYTECODE": "1"}))
+    return {
+        "ok": True,
+        "unit": UPDATER_MANUAL_UNIT,
+        "mode": mode,
+        "message": f"Started {title} in {UPDATER_MANUAL_UNIT}.",
+    }
+
+
+def cmd_fco_wine_live_frame(paths: ApiPaths) -> dict[str, Any]:
+    _log_p, _sess_p, frame_path = _resolve_fco_wine_runtime_paths(paths)
+    if frame_path.is_symlink():
+        raise ApiError("VALIDATION_ERROR", f"Refusing symlinked live frame path {frame_path}.", exit_code=2)
+    if not frame_path.is_file():
+        return {"ok": True, "exists": False, "mtime_epoch_ms": None, "mime": "image/jpeg", "data_base64": ""}
+    max_bytes = 2 * 1024 * 1024
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(frame_path, flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return {"ok": True, "exists": False, "mtime_epoch_ms": None, "mime": "image/jpeg", "data_base64": ""}
+            with os.fdopen(fd, "rb") as fp:
+                fd = -1
+                raw = fp.read(max_bytes + 1)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+    except OSError as exc:
+        raise ApiError("IO_ERROR", f"Failed to read live frame: {exc}") from exc
+
+    if len(raw) > max_bytes or not raw:
+        return {"ok": True, "exists": False, "mtime_epoch_ms": None, "mime": "image/jpeg", "data_base64": ""}
+    return {
+        "ok": True,
+        "exists": True,
+        "mtime_epoch_ms": int(round(st.st_mtime * 1000.0)),
+        "size_bytes": len(raw),
+        "mime": "image/jpeg",
+        "data_base64": base64.b64encode(raw).decode("ascii"),
+    }
+
+
+def cmd_fco_wine_read_recording(
+    paths: ApiPaths, name: str, offset: int, length: int
+) -> dict[str, Any]:
+    rec_path = _resolve_safe_recording_file(paths.repo_dir / "wine" / "recordings", name)
+    off = max(0, int(offset))
+    chunk_len = max(1, min(4 * 1024 * 1024, int(length)))
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(rec_path, flags)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ApiError("NOT_FOUND", f"Not a regular recording file: {name}")
+            size_bytes = st.st_size
+            with os.fdopen(fd, "rb") as fp:
+                fd = -1
+                if off < size_bytes:
+                    fp.seek(off)
+                    data = fp.read(chunk_len)
+                else:
+                    data = b""
+        finally:
+            if fd >= 0:
+                os.close(fd)
+    except OSError as exc:
+        raise ApiError("IO_ERROR", f"Failed to read recording {name}: {exc}") from exc
+
+    eof = (off + len(data)) >= size_bytes
+    return {
+        "ok": True,
+        "name": name,
+        "offset": off,
+        "bytes_read": len(data),
+        "size_bytes": size_bytes,
+        "eof": eof,
+        "data_base64": base64.b64encode(data).decode("ascii"),
+    }
+
+
+def cmd_fco_wine_delete_recording(paths: ApiPaths, name: str) -> dict[str, Any]:
+    require_privileged("delete FC Online Wine recording")
+    rec_path = _resolve_safe_recording_file(paths.repo_dir / "wine" / "recordings", name)
+    try:
+        rec_path.unlink()
+    except OSError as exc:
+        raise ApiError("IO_ERROR", f"Failed to delete recording {name}: {exc}") from exc
+    return {
+        "ok": True,
+        "name": name,
+        "recordings": _list_fco_recordings(paths.repo_dir / "wine" / "recordings"),
+        "message": f"Deleted recording {name}.",
     }
 
 
@@ -9138,18 +9748,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     p_vm_log = subparsers.add_parser(
         "read-vm-log",
-        help="Read Windows VM COM1 serial log or archived fco/*.log file",
+        help="Read Windows VM COM1 serial log, Wine live log, or archived fco/*.log / wine/*.log file",
     )
     p_vm_log.add_argument(
         "--source",
         default="serial",
-        choices=("serial", "file"),
-        help="Log source: serial (/tmp/fco_vm_status.log) or file (fco/*.log)",
+        choices=("serial", "wine", "file"),
+        help="Log source: serial (/tmp/fco_vm_status.log), wine (fco_wine_status.log), or file (fco/*.log / wine/*.log)",
     )
     p_vm_log.add_argument(
         "--name",
         default=None,
-        help="Filename inside fco/ directory when --source file is selected",
+        help="Filename inside wine/ or fco/ directory when --source file is selected",
     )
     p_vm_log.add_argument(
         "--tail",
@@ -9157,6 +9767,52 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=300,
         help="Number of trailing lines (default: 300)",
     )
+
+    p_fco_be = subparsers.add_parser(
+        "fco-set-backend",
+        help="Switch FC Online backend between 'vm' (tiny10) and 'wine' (headless Wine/Proton)",
+    )
+    p_fco_be.add_argument("--backend", required=True, choices=list(nc.SUPPORTED_FCO_BACKENDS))
+    p_fco_be.add_argument("--runtime", choices=("auto", "umu", "wine"), default=None)
+    p_fco_be.add_argument("--prefix", default=None)
+    p_fco_be.add_argument("--proton-dir", default=None)
+    p_fco_be.add_argument("--region", default=None)
+    p_fco_be.add_argument("--record-video", default=None)
+    p_fco_be.add_argument("--vnc-port", type=int, default=None)
+    p_fco_be.add_argument("--novnc-port", type=int, default=None)
+
+    p_fco_setup = subparsers.add_parser(
+        "fco-wine-setup",
+        help="Launch interactive Garena Wine setup desktop (VNC + noVNC) on mounted lv_game_master",
+    )
+    p_fco_setup.add_argument("--installer", default="")
+    p_fco_setup.add_argument("--vnc-port", type=int, default=None)
+    p_fco_setup.add_argument("--novnc-port", type=int, default=None)
+    p_fco_setup.add_argument("--record-setup", action="store_true")
+
+    subparsers.add_parser(
+        "fco-wine-import",
+        help="Import E:\\_garena_pdata metadata & registry into the Wine prefix",
+    )
+
+    subparsers.add_parser(
+        "fco-wine-live-frame",
+        help="Read the latest live JPEG screenshot frame from an active FCO Wine session",
+    )
+
+    p_fco_rec = subparsers.add_parser(
+        "fco-wine-read-recording",
+        help="Read a chunk of a recorded FC Online Wine .mp4 video",
+    )
+    p_fco_rec.add_argument("--name", required=True)
+    p_fco_rec.add_argument("--offset", type=int, default=0)
+    p_fco_rec.add_argument("--length", type=int, default=2 * 1024 * 1024)
+
+    p_fco_rec_del = subparsers.add_parser(
+        "fco-wine-delete-recording",
+        help="Delete a recorded FC Online Wine .mp4 video",
+    )
+    p_fco_rec_del.add_argument("--name", required=True)
 
     # Storage, LVM RAID, LVM Cache, Mount Points, Clone Lifecycle & IQN subcommands
     p_storage_status = subparsers.add_parser(
@@ -9904,6 +10560,25 @@ def dispatch(args: argparse.Namespace, paths: ApiPaths) -> dict[str, Any]:
         return cmd_vm_power(paths, args.action)
     if cmd == "read-vm-log":
         return cmd_read_vm_log(paths, args.source, args.name, args.tail)
+    if cmd == "fco-set-backend":
+        return cmd_fco_set_backend(paths, args)
+    if cmd == "fco-wine-setup":
+        return _launch_fco_wine_host_session(
+            paths,
+            mode="setup",
+            installer=args.installer,
+            vnc_port=args.vnc_port,
+            novnc_port=args.novnc_port,
+            record_setup=bool(args.record_setup),
+        )
+    if cmd == "fco-wine-import":
+        return _launch_fco_wine_host_session(paths, mode="import")
+    if cmd == "fco-wine-live-frame":
+        return cmd_fco_wine_live_frame(paths)
+    if cmd == "fco-wine-read-recording":
+        return cmd_fco_wine_read_recording(paths, args.name, args.offset, args.length)
+    if cmd == "fco-wine-delete-recording":
+        return cmd_fco_wine_delete_recording(paths, args.name)
     if cmd == "storage-status":
         return cmd_storage_status(
             paths,

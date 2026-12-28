@@ -3601,6 +3601,129 @@ class TestCockpitApi(unittest.TestCase):
             self.assertGreater(sda["read_bytes_per_sec"], 0)
             self.assertGreater(p3["totals"]["total_iops"], 0)
 
+    def test_fco_wine_backend_status_setup_live_frame_and_recordings(self) -> None:
+        fake_repo = self.tmp_path / "repo_wine"
+        wine_dir = fake_repo / "wine"
+        rec_dir = wine_dir / "recordings"
+        rec_dir.mkdir(parents=True)
+        (wine_dir / "fco_update_wine.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        (wine_dir / "wine_host_session.py").write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+        (wine_dir / "fco-wine-20261229-040000.log").write_text("[*] Archived wine log\n", encoding="utf-8")
+        (fake_repo / "install_schedule.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+
+        rec_file = rec_dir / "fco-20261229-040000-update.mp4"
+        rec_file.write_bytes(b"FAKE_MP4_PAYLOAD_123456")
+        outside_mp4 = self.tmp_path / "outside.mp4"
+        outside_mp4.write_bytes(b"SECRET_MP4")
+        (rec_dir / "escape.mp4").symlink_to(outside_mp4)
+
+        wine_log = self.tmp_path / "fco_wine_status.log"
+        wine_log.write_text("[*] UI detector ready: tesseract OCR\nSTATUS=NO_UPDATE\n", encoding="utf-8")
+        live_jpg = self.tmp_path / "fco_live.jpg"
+        live_jpg.write_bytes(b"\xff\xd8\xff\xe0FAKEJPEG")
+        sess_json = self.tmp_path / "fco_wine_session.json"
+        sess_json.write_text(
+            json.dumps({"active": True, "mode": "setup", "pid": os.getpid(), "display": ":99", "vnc_port": 5999}),
+            encoding="utf-8",
+        )
+        dotenv_path = self.tmp_path / ".env"
+        dotenv_path.write_text("NAS_RUN_AS_USER=nasuser\nFCO_BACKEND=wine\n", encoding="utf-8")
+        prefix_dir = self.tmp_path / "fco_pfx"
+        (prefix_dir / "drive_c" / "Program Files (x86)" / "Garena" / "Garena" / "2.0.1909.2618").mkdir(parents=True)
+        (prefix_dir / "drive_c" / "Program Files (x86)" / "Garena" / "Garena" / "Garena.exe").write_bytes(b"MZ")
+        (prefix_dir / "drive_c" / "Program Files (x86)" / "Garena" / "Garena" / "2.0.1909.2618" / "gxxupdate.exe").write_bytes(b"MZ")
+
+        custom_paths = api.ApiPaths(
+            repo_dir=fake_repo,
+            schedule_config=self.sched_cfg,
+            watcher_config=self.watch_cfg,
+            systemd_dir=self.systemd_dir,
+            lock_file=self.lock_file,
+            log_dir=self.log_dir,
+            vg="vg_raid0",
+            master_lv="lv_game_master",
+            thinpool_lv="thinpool_game",
+            vm_name="tiny10",
+            mount_dir=self.tmp_path / "mnt",
+            run_as_user="nasuser",
+            python_bin=sys.executable,
+            clone_state_dir=self.tmp_path / "clone-state",
+            maintenance_state_dir=self.tmp_path / "maintenance-state",
+            env_file=dotenv_path,
+            fco_wine_status_log=wine_log,
+            fco_wine_session_file=sess_json,
+            fco_wine_live_frame=live_jpg,
+        )
+
+        with (
+            patch.object(api.ApiPaths, "from_env", return_value=custom_paths),
+            patch.dict(os.environ, {"NAS_ENV_FILE": str(dotenv_path), "FCO_WINE_PREFIX": str(prefix_dir)}, clear=False),
+            patch.object(api.shutil, "which", side_effect=lambda cmd, path=None: f"/usr/bin/{cmd}" if cmd in {"Xvfb", "xdotool", "tesseract", "x11vnc", "ffmpeg", "umu-run", "systemd-run"} else None),
+            patch.object(nc, "get_lv_info", return_value=None),
+            patch.object(nc, "get_incus_vm_state", return_value="NOT_INSTALLED"),
+            patch.object(nc, "is_mountpoint", return_value=False),
+            patch.object(nc, "find_mounted_children", return_value=[]),
+            patch.object(cs, "verify_master_quiescent"),
+            patch.object(cs, "get_clone_serving_statuses", return_value={}),
+            patch.object(cs, "get_master_iscsi_status", return_value={"exposed": False, "state": "UNEXPOSED", "backstores": [], "targets": [], "active_sessions": [], "has_saved_backup": False, "saved_backstores": [], "saved_targets": [], "backup_file": "", "can_expose": False, "can_unexpose": False}),
+        ):
+            rc_st, st = self._run_cli(["status"])
+            self.assertEqual(rc_st, 0)
+            self.assertEqual(st["fco"]["backend"], "wine")
+            self.assertTrue(st["fco"]["wine"]["deps_ready"])
+            self.assertTrue(st["fco"]["wine"]["garena_installed"])
+            self.assertTrue(st["fco"]["wine"]["gxxupdate_found"])
+            self.assertTrue(st["fco"]["wine"]["session"]["active"])
+            self.assertEqual([r["name"] for r in st["fco"]["wine"]["recordings"]], [rec_file.name])
+            self.assertEqual([f["name"] for f in st["vm"]["logs"]], ["fco-wine-20261229-040000.log"])
+            self.assertEqual(st["vm"]["games"][0]["backend"], "wine")
+
+            # Live frame, wine log, archived wine log, chunked MP4 read & symlink guards
+            rc_lf, lf = self._run_cli(["fco-wine-live-frame"])
+            self.assertEqual(rc_lf, 0)
+            self.assertTrue(lf["exists"])
+            self.assertTrue(lf["data_base64"])
+
+            rc_wl, wl = self._run_cli(["read-vm-log", "--source", "wine"])
+            self.assertEqual(rc_wl, 0)
+            self.assertIn("STATUS=NO_UPDATE", wl["content"])
+
+            rc_af, af = self._run_cli(["read-vm-log", "--source", "file", "--name", "fco-wine-20261229-040000.log"])
+            self.assertEqual(rc_af, 0)
+            self.assertIn("Archived wine log", af["content"])
+
+            rc_rd, rd = self._run_cli(["fco-wine-read-recording", "--name", rec_file.name, "--offset", "0", "--length", "10"])
+            self.assertEqual(rc_rd, 0)
+            self.assertEqual(rd["bytes_read"], 10)
+            self.assertFalse(rd["eof"])
+
+            rc_sym, sym_err = self._run_cli(["--cockpit", "fco-wine-read-recording", "--name", "escape.mp4"])
+            self.assertEqual(rc_sym, 0)
+            self.assertEqual(sym_err["code"], "VALIDATION_ERROR")
+
+            # fco-set-backend updates .env and refreshes vm service unit if installed
+            (self.systemd_dir / "nas-game-updater-vm.service").write_text("[Service]\n", encoding="utf-8")
+            with patch.object(nc, "run_capture", return_value=_cp(0, "ok")) as mock_cap:
+                rc_be, be = self._run_cli(["fco-set-backend", "--backend", "vm", "--region", "TH", "--record-video", "false"])
+            self.assertEqual(rc_be, 0)
+            self.assertEqual(be["backend"], "vm")
+            self.assertTrue(be["service_updated"])
+            self.assertIn("FCO_BACKEND=vm", dotenv_path.read_text(encoding="utf-8"))
+            self.assertTrue(any("install_schedule.sh" in " ".join(c.args[0]) for c in mock_cap.call_args_list))
+
+            # fco-wine-setup launches systemd-run on wine_host_session.py
+            with patch.object(nc, "run_capture", return_value=_cp(0, "ok")) as mock_cap2:
+                rc_su, su = self._run_cli(["fco-wine-setup"])
+            self.assertEqual(rc_su, 0)
+            self.assertEqual(su["mode"], "setup")
+            self.assertTrue(any("wine_host_session.py" in " ".join(c.args[0]) and "--mode" in c.args[0] for c in mock_cap2.call_args_list))
+
+            # fco-wine-delete-recording removes file safely
+            rc_del, dl = self._run_cli(["fco-wine-delete-recording", "--name", rec_file.name])
+            self.assertEqual(rc_del, 0)
+            self.assertEqual(dl["recordings"], [])
+            self.assertFalse(rec_file.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
