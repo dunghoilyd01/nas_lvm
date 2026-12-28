@@ -8029,13 +8029,7 @@
         if (!hasAdminAccess()) {
             return;
         }
-        const iqns = [];
-        for (const lbl of Array.isArray(targetLabels) ? targetLabels : []) {
-            const iqn = H.extractIqnFromTargetLabel(lbl);
-            if (iqn && iqn.startsWith("iqn.") && !iqns.includes(iqn)) {
-                iqns.push(iqn);
-            }
-        }
+        const iqns = H.extractUniqueTargetIqns(targetLabels);
         if (!iqns.length) {
             showToast(`No iSCSI target IQN found for ${displayLabel}.`, "warn");
             return;

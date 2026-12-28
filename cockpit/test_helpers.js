@@ -2,6 +2,8 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
 
 const H = require("./helpers.js");
 
@@ -478,6 +480,23 @@ test("storage tab routing, iSCSI IQN validation/suggestion, and RAID/cache forma
         H.extractIqnFromTargetLabel("iqn.2026-01.lan.nas-host:game-pc1/tpg1"),
         "iqn.2026-01.lan.nas-host:game-pc1"
     );
+    assert.deepEqual(
+        H.extractUniqueTargetIqns([
+            "iqn.2026-01.lan.nas-host:game-master/tpg1",
+            "tgt:IQN.2026-01.LAN.NAS-HOST:GAME-MASTER/tpg2",
+            "iqn.2026-01.lan.nas-host:game-master-alt (1 lun)",
+            "eui.02004567a425678d/tpg1",
+            "not-an-iqn",
+            "",
+            null,
+        ]),
+        [
+            "iqn.2026-01.lan.nas-host:game-master",
+            "iqn.2026-01.lan.nas-host:game-master-alt",
+            "eui.02004567a425678d",
+        ]
+    );
+    assert.deepEqual(H.extractUniqueTargetIqns(null), []);
     assert.equal(
         H.suggestCloneIqn("lv_game_pc4", ["iqn.2026-01.lan.my-box:game-pc1/tpg1"]),
         "iqn.2026-01.lan.my-box:game-pc4"
@@ -1318,4 +1337,20 @@ test("OpenZFS custom mixed vdev validation and capacity estimation", () => {
         () => H.validateZfsCustomVdevs([{ type: "stripe", devices: ["sda"] }]),
         /invalid device path/i
     );
+});
+
+test("all H.* helper references in app.js and zfs_ui.js are exported by helpers.js", () => {
+    const exported = new Set(Object.keys(H));
+    for (const file of ["app.js", "zfs_ui.js"]) {
+        const src = fs.readFileSync(path.join(__dirname, file), "utf8");
+        const missing = [];
+        src.split("\n").forEach((line, idx) => {
+            for (const m of line.matchAll(/\bH\.([A-Za-z_$][A-Za-z0-9_$]*)/g)) {
+                if (!exported.has(m[1])) {
+                    missing.push(`${file}:${idx + 1}: H.${m[1]}`);
+                }
+            }
+        });
+        assert.deepEqual(missing, [], `Missing helper exports referenced in ${file}`);
+    }
 });

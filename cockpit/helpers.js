@@ -1435,6 +1435,21 @@
         return cleaned.toLowerCase();
     }
 
+    function extractUniqueTargetIqns(targetLabels) {
+        const iqns = [];
+        for (const lbl of Array.isArray(targetLabels) ? targetLabels : []) {
+            const iqn = extractIqnFromTargetLabel(lbl);
+            if (
+                iqn &&
+                (iqn.startsWith("iqn.") || iqn.startsWith("eui.") || iqn.startsWith("naa.")) &&
+                !iqns.includes(iqn)
+            ) {
+                iqns.push(iqn);
+            }
+        }
+        return iqns;
+    }
+
     function suggestCloneIqn(cloneLv, existingTargets, fallbackHost) {
         let suffix = String(cloneLv || "").trim();
         if (suffix.startsWith("lv_")) {
@@ -3239,6 +3254,7 @@
         validateBackstoreName,
         suggestBackstoreName,
         extractIqnFromTargetLabel,
+        extractUniqueTargetIqns,
         suggestCloneIqn,
         MD_RAID_MIN_DEVICES,
         formatRaidBadgeLabel,
