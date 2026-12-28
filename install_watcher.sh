@@ -88,8 +88,7 @@ validate_clones_csv() {
   local cleaned
   cleaned="$(printf '%s' "$raw" | tr -d ' \t')"
   if [[ -z "${cleaned//,/}" ]]; then
-    echo "Error: --clones / WATCH_CLONES must specify at least one LV name." >&2
-    exit 1
+    return 0
   fi
   local IFS=','
   local item

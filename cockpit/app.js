@@ -1973,10 +1973,8 @@
                 desc: "Stop serving iSCSI and delete this PC clone",
                 variant: "danger",
                 separatorBefore: true,
-                disabled: !canEdit || busy || clones.length <= 1,
-                tip: clones.length <= 1
-                    ? "Cannot Remove Last Clone\n\nAt least one PC clone must remain configured on the NAS."
-                    : `Remove PC Clone\n\nStops sharing ${clone.clone_lv} over iSCSI, removes it from the disconnect watcher, and optionally deletes its LVM thin snapshot.`,
+                disabled: !canEdit || busy,
+                tip: `Remove PC Clone\n\nStops sharing ${clone.clone_lv} over iSCSI, removes it from the disconnect watcher, and optionally deletes its clone volume.`,
                 onClick: () => openRemoveCloneModal(clone),
             });
 

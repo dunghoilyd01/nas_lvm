@@ -6942,12 +6942,6 @@ def cmd_remove_clone(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any
             f"Clone {clone_lv!r} is not in the configured clones list ({', '.join(cur_clones)}).",
             exit_code=2,
         )
-    if len(cur_clones) <= 1:
-        raise ApiError(
-            "VALIDATION_ERROR",
-            "At least one clone must remain configured.",
-            exit_code=2,
-        )
 
     require_privileged(f"remove thin clone {clone_lv}")
     units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
