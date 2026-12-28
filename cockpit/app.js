@@ -125,6 +125,9 @@
         fcoLogSourceInitialized: false,
         fcoSshTunnelText: "",
         fcoDownloadingRec: "",
+        fcoPreparedRecs: Object.create(null),
+        fcoRecStatusMsg: "",
+        fcoRecStatusIsError: false,
         prevManagerRunning: false,
         prevUpdaterRunning: false,
         cancelInFlight: false,
@@ -304,7 +307,7 @@
             "fco-wine-prefix-text", "fco-wine-tools-text", "fco-wine-installer-input",
             "btn-fco-wine-setup", "btn-fco-wine-import", "btn-fco-wine-stop-setup",
             "btn-fco-copy-vnc", "fco-wine-connect-info",
-            "fco-recordings-count", "fco-recordings-list",
+            "fco-recordings-count", "fco-recordings-status", "fco-recordings-list",
             "fco-live-auto-toggle", "btn-fco-live-refresh", "fco-live-canvas", "fco-live-frame-meta",
             "vm-iscsi-badge", "vm-toggle-master-expose", "vm-iscsi-target",
             "vm-safety-detail", "btn-vm-start", "btn-vm-stop", "btn-vm-force-stop",
@@ -3500,20 +3503,123 @@
         }
     }
 
+    function getPreferredDownloadContext() {
+        let doc = document;
+        let urlApi = window.URL || URL;
+        try {
+            if (window.top && window.top !== window && window.top.document && window.top.URL) {
+                doc = window.top.document;
+                urlApi = window.top.URL;
+            }
+        } catch (_err) {
+            doc = document;
+            urlApi = window.URL || URL;
+        }
+        return { doc, urlApi };
+    }
+
+    function setFcoRecordingsStatus(message, isError) {
+        state.fcoRecStatusMsg = message || "";
+        state.fcoRecStatusIsError = Boolean(isError && message);
+        const el = dom["fco-recordings-status"];
+        if (!el) {
+            return;
+        }
+        if (!state.fcoRecStatusMsg) {
+            el.hidden = true;
+            el.textContent = "";
+            el.classList.remove("is-error");
+            return;
+        }
+        el.hidden = false;
+        el.textContent = state.fcoRecStatusMsg;
+        el.classList.toggle("is-error", state.fcoRecStatusIsError);
+    }
+
+    function revokePreparedFcoRec(name) {
+        const prev = state.fcoPreparedRecs[name];
+        if (!prev) {
+            return;
+        }
+        delete state.fcoPreparedRecs[name];
+        if (prev.url && prev.urlApi && typeof prev.urlApi.revokeObjectURL === "function") {
+            try {
+                prev.urlApi.revokeObjectURL(prev.url);
+            } catch (_err) {
+                // ignore
+            }
+        }
+    }
+
+    function revokeAllPreparedFcoRecs() {
+        for (const name of Object.keys(state.fcoPreparedRecs)) {
+            revokePreparedFcoRec(name);
+        }
+    }
+
+    function prunePreparedFcoRecs(items) {
+        const byName = Object.create(null);
+        for (const rec of items) {
+            if (rec && rec.name) {
+                byName[rec.name] = rec;
+            }
+        }
+        for (const cachedName of Object.keys(state.fcoPreparedRecs)) {
+            const current = byName[cachedName];
+            const cached = state.fcoPreparedRecs[cachedName];
+            if (!current || (cached && current.mtime_epoch_ms !== cached.mtimeMs)) {
+                revokePreparedFcoRec(cachedName);
+            }
+        }
+    }
+
+    function triggerBlobDownload(blobUrl, name, targetDoc) {
+        const doc = targetDoc || document;
+        const host = doc.body || doc.documentElement;
+        if (!host) {
+            return false;
+        }
+        const a = doc.createElement("a");
+        a.href = blobUrl;
+        a.download = name;
+        a.rel = "noopener";
+        a.hidden = true;
+        host.appendChild(a);
+        a.click();
+        // Keep anchor mounted long enough for WebKit/Chromium to hand off the download.
+        window.setTimeout(() => {
+            try {
+                a.remove();
+            } catch (_err) {
+                // ignore
+            }
+        }, 15000);
+        return true;
+    }
+
     async function downloadFcoRecording(name) {
         if (!name || state.fcoDownloadingRec) {
             return;
         }
         state.fcoDownloadingRec = name;
+        setFcoRecordingsStatus(`Fetching ${name}...`, false);
+        const recItems = (state.status && state.status.fco && state.status.fco.wine && state.status.fco.wine.recordings) || [];
         renderFcoRecordings(
-            ((state.status && state.status.fco && state.status.fco.wine && state.status.fco.wine.recordings) || []),
+            recItems,
             hasAdminAccess(),
             state.busyAction || isJobRunning()
         );
         try {
             const chunks = [];
             let offset = 0;
-            const chunkSize = 2 * 1024 * 1024;
+            const chunkSize = 512 * 1024;
+            let expectedMtime = null;
+            for (const rec of recItems) {
+                if (rec && rec.name === name) {
+                    expectedMtime = rec.mtime_epoch_ms;
+                    break;
+                }
+            }
             while (true) {
                 const res = await runApi(
                     [
@@ -3536,17 +3642,26 @@
                 }
             }
             const blob = new Blob(chunks, { type: "video/mp4" });
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement("a");
-            a.href = url;
-            a.download = name;
-            document.body.appendChild(a);
-            a.click();
-            a.remove();
-            window.setTimeout(() => URL.revokeObjectURL(url), 5000);
-            showToast(`Downloaded ${name}`, "ok");
+            const dlCtx = getPreferredDownloadContext();
+            revokePreparedFcoRec(name);
+            const url = dlCtx.urlApi.createObjectURL(blob);
+            state.fcoPreparedRecs[name] = {
+                url,
+                urlApi: dlCtx.urlApi,
+                doc: dlCtx.doc,
+                sizeBytes: blob.size,
+                mtimeMs: expectedMtime,
+            };
+            triggerBlobDownload(url, name, dlCtx.doc);
+            setFcoRecordingsStatus(
+                `Prepared ${name} (${H.formatBytes(blob.size)}). Click "Save MP4" below if your browser did not start saving automatically.`,
+                false
+            );
+            showToast(`Ready to save ${name}`, "ok");
         } catch (err) {
-            showToast(`Failed to download ${name}: ${H.formatCockpitError(err)}`, "error");
+            const msg = H.formatCockpitError(err);
+            setFcoRecordingsStatus(`Failed to download ${name}: ${msg}`, true);
+            showToast(`Failed to download ${name}: ${msg}`, "error");
         } finally {
             state.fcoDownloadingRec = "";
             if (state.status) {
@@ -3562,6 +3677,8 @@
             "Delete",
             () => {
                 runMutatingAction("Delete Recording", ["fco-wine-delete-recording", "--name", name], (payload) => {
+                    revokePreparedFcoRec(name);
+                    setFcoRecordingsStatus("", false);
                     showToast(payload.message || `Deleted ${name}.`, "ok");
                 });
             },
@@ -3576,6 +3693,8 @@
             return;
         }
         const items = Array.isArray(recordings) ? recordings : [];
+        prunePreparedFcoRecs(items);
+        setFcoRecordingsStatus(state.fcoRecStatusMsg, state.fcoRecStatusIsError);
         if (countEl) {
             countEl.textContent = `${items.length} video${items.length === 1 ? "" : "s"}`;
         }
@@ -3604,15 +3723,32 @@
 
             const btns = document.createElement("div");
             btns.className = "btn-row";
-            const dlBtn = document.createElement("button");
-            dlBtn.type = "button";
-            dlBtn.className = "btn btn-xs btn-secondary";
-            dlBtn.textContent = state.fcoDownloadingRec === rec.name ? "Downloading..." : "Download MP4";
-            dlBtn.disabled = Boolean(state.fcoDownloadingRec);
-            dlBtn.addEventListener("click", () => {
-                downloadFcoRecording(rec.name);
-            });
-            btns.appendChild(dlBtn);
+            const prepared = state.fcoPreparedRecs[rec.name];
+            if (prepared && prepared.url && state.fcoDownloadingRec !== rec.name) {
+                const saveLink = document.createElement("a");
+                saveLink.className = "btn btn-xs btn-primary";
+                saveLink.href = prepared.url;
+                saveLink.download = rec.name;
+                saveLink.rel = "noopener";
+                saveLink.textContent = "Save MP4";
+                saveLink.addEventListener("click", (ev) => {
+                    if (prepared.doc && prepared.doc !== document) {
+                        ev.preventDefault();
+                        triggerBlobDownload(prepared.url, rec.name, prepared.doc);
+                    }
+                });
+                btns.appendChild(saveLink);
+            } else {
+                const dlBtn = document.createElement("button");
+                dlBtn.type = "button";
+                dlBtn.className = "btn btn-xs btn-secondary";
+                dlBtn.textContent = state.fcoDownloadingRec === rec.name ? "Fetching..." : "Download MP4";
+                dlBtn.disabled = Boolean(state.fcoDownloadingRec);
+                dlBtn.addEventListener("click", () => {
+                    downloadFcoRecording(rec.name);
+                });
+                btns.appendChild(dlBtn);
+            }
 
             const delBtn = document.createElement("button");
             delBtn.type = "button";
@@ -16325,6 +16461,7 @@
         window.addEventListener("beforeunload", () => {
             stopJournalStream();
             stopStorageIoStream();
+            revokeAllPreparedFcoRecs();
             if (state.aiPullProc) {
                 try {
                     state.aiPullProc.close("terminated");

@@ -2880,6 +2880,19 @@ details.sub-details[open] > summary .sub-details-label::before {
 .btn-xs {
   padding: 3px 8px;
   font-size: 11.5px;
+  min-height: 26px;
+}
+
+a.btn {
+  text-decoration: none;
+}
+
+.fco-recordings-status {
+  margin: 0;
+}
+
+.fco-recordings-status.is-error {
+  color: var(--danger-fg);
 }
 
 @media (max-width: 1024px) {
