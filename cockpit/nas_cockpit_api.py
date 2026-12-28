@@ -7226,6 +7226,13 @@ def cmd_storage_zfs_pool_create(paths: ApiPaths, args: argparse.Namespace) -> di
         parsed = _parse_json_arg(args.custom_vdevs_json, "custom vdevs JSON")
         if not isinstance(parsed, list):
             raise ApiError("VALIDATION_ERROR", "custom_vdevs JSON must be a list.", exit_code=2)
+        for idx, spec in enumerate(parsed):
+            if not isinstance(spec, dict):
+                raise ApiError(
+                    "VALIDATION_ERROR",
+                    f"custom_vdevs entry #{idx + 1} must be an object with 'type' and 'devices'.",
+                    exit_code=2,
+                )
         custom_vdevs = parsed
 
     kwargs = dict(
@@ -7762,12 +7769,23 @@ def cmd_storage_zfs_setup_stack(paths: ApiPaths, args: argparse.Namespace) -> di
     pool_name = str(plan.get("pool_name") or "").strip()
     if not pool_name:
         raise ApiError("VALIDATION_ERROR", "plan_json.pool_name is required.", exit_code=2)
+    raw_custom_vdevs = plan.get("custom_vdevs")
+    if raw_custom_vdevs is not None and not isinstance(raw_custom_vdevs, list):
+        raise ApiError("VALIDATION_ERROR", "plan_json.custom_vdevs must be a list.", exit_code=2)
+    if isinstance(raw_custom_vdevs, list):
+        for idx, spec in enumerate(raw_custom_vdevs):
+            if not isinstance(spec, dict):
+                raise ApiError(
+                    "VALIDATION_ERROR",
+                    f"plan_json.custom_vdevs entry #{idx + 1} must be an object with 'type' and 'devices'.",
+                    exit_code=2,
+                )
 
     kwargs = dict(
         use_existing_pool=bool(plan.get("use_existing_pool", False)),
         devices=list(plan.get("devices") or []),
         raid_type=str(plan.get("raid_type") or "raidz1"),
-        custom_vdevs=plan.get("custom_vdevs") or None,
+        custom_vdevs=raw_custom_vdevs or None,
         ashift=int(plan.get("ashift", 12)),
         autotrim=str(plan.get("autotrim") or "on"),
         pool_compression=str(plan.get("pool_compression") or "lz4"),

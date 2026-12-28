@@ -520,5 +520,408 @@ class TestZfsRuntimeIntegration(unittest.TestCase):
             self.assertEqual(health["raid_arrays"][0]["name"], "zpool:zpool_games")
 
 
+    def test_create_and_manage_zpool_allow_lv_and_idle_stale_md(self) -> None:
+        gib = 1024**3
+        disks = [
+            {
+                "name": f"/dev/sd{c}",
+                "kname": f"sd{c}",
+                "protected": False,
+                "in_use": False,
+                "reasons": [],
+                "partitions": [],
+            }
+            for c in ("c", "d", "e")
+        ]
+        lvs = [
+            {
+                "vg_name": "vg_data",
+                "lv_name": "lv_a",
+                "dev_path": "/dev/vg_data/lv_a",
+                "role": "thick",
+                "is_active": True,
+                "is_open": False,
+                "mountpoints": [],
+                "protected": False,
+                "in_use": False,
+            },
+            {
+                "vg_name": "vg_data",
+                "lv_name": "lv_b",
+                "dev_path": "/dev/vg_data/lv_b",
+                "role": "thick",
+                "is_active": True,
+                "is_open": False,
+                "mountpoints": [],
+                "protected": False,
+                "in_use": False,
+            },
+        ]
+        vgs = [{"vg_name": "vg_data", "protected": False, "system_mounts": []}]
+        md = {
+            "name": "/dev/md0",
+            "kname": "md0",
+            "alias_paths": [],
+            "array_name": "md0",
+            "protected": False,
+            "in_use": False,
+            "reasons": [],
+            "holders": ["/dev/md0p1"],
+            "active_holders": [],
+            "stale_holders": ["/dev/md0p1"],
+            "members": [{"device": "/dev/sdf", "state": "active"}],
+        }
+        inv_patches = (
+            mock.patch.object(sm, "query_pvs", return_value=[]),
+            mock.patch.object(sm, "query_vgs", return_value=vgs),
+            mock.patch.object(sm, "query_lvs", return_value=lvs),
+            mock.patch.object(sm, "query_block_devices", return_value=disks),
+            mock.patch.object(sm, "query_md_arrays", return_value=[md]),
+            mock.patch.object(nc, "find_mounted_children", return_value=[]),
+        )
+        for p in inv_patches:
+            p.start()
+        try:
+            with mock.patch.object(zb, "query_zpools", return_value=[]), \
+                 mock.patch.object(zb.shutil, "which", side_effect=lambda c: f"/usr/sbin/{c}"):
+                custom = [
+                    {"type": "raidz1", "devices": ["/dev/sdc", "/dev/sdd", "/dev/sde"]},
+                    {"type": "mirror", "devices": ["/dev/vg_data/lv_a", "/dev/vg_data/lv_b"]},
+                ]
+                res = zb.create_zpool(
+                    "zpool_mixed",
+                    custom_vdevs=custom,
+                    wipe_signatures=True,
+                    dry_run=True,
+                )
+            self.assertTrue(res["dry_run"])
+            self.assertEqual(res["raid_type"], "custom")
+            self.assertIn("/dev/vg_data/lv_a", res["devices"])
+            joined = "\n".join(res["commands"])
+            self.assertIn("wipefs -a /dev/sdc", joined)
+            self.assertIn("wipefs -a /dev/vg_data/lv_a", joined)
+            self.assertRegex(joined, r"zpool create -f .*zpool_mixed raidz1 /dev/sdc /dev/sdd /dev/sde mirror /dev/vg_data/lv_a /dev/vg_data/lv_b")
+
+            # Idle MD array with stale child partitions is usable as a ZFS vdev
+            with mock.patch.object(zb, "query_zpools", return_value=[]), \
+                 mock.patch.object(zb.shutil, "which", side_effect=lambda c: f"/usr/sbin/{c}"):
+                md_res = zb.create_zpool("zpool_md", ["/dev/md0"], raid_type="stripe", dry_run=True)
+            self.assertTrue(md_res["uses_md_member"])
+            self.assertIn("zpool create", md_res["commands"][0])
+            self.assertIn("/dev/md0", md_res["commands"][0])
+
+            # Single custom RAIDZ1 group does not auto-force
+            with mock.patch.object(zb, "query_zpools", return_value=[]), \
+                 mock.patch.object(zb.shutil, "which", side_effect=lambda c: f"/usr/sbin/{c}"):
+                rz_res = zb.create_zpool(
+                    "zpool_rz",
+                    custom_vdevs=[{"type": "raidz1", "devices": ["/dev/sdc", "/dev/sdd", "/dev/sde"]}],
+                    dry_run=True,
+                )
+            self.assertNotIn("zpool create -f", rz_res["commands"][-1])
+
+            # manage_zpool add_vdev supports safe LVs and runs wipefs before zpool add
+            with mock.patch.object(zb, "query_zpools", return_value=[{"name": "zpool_games"}]), \
+                 mock.patch.object(zb.shutil, "which", side_effect=lambda c: f"/usr/sbin/{c}"):
+                add_res = zb.manage_zpool(
+                    "zpool_games",
+                    action="add_vdev",
+                    vdev_role="data",
+                    vdev_raid_type="mirror",
+                    devices=["/dev/vg_data/lv_a", "/dev/vg_data/lv_b"],
+                    wipe_signatures=True,
+                    dry_run=True,
+                )
+            self.assertTrue(add_res["dry_run"])
+            self.assertEqual(add_res["commands"][0], "wipefs -a /dev/vg_data/lv_a")
+            self.assertEqual(add_res["commands"][1], "wipefs -a /dev/vg_data/lv_b")
+            self.assertEqual(
+                add_res["commands"][2],
+                "zpool add zpool_games mirror /dev/vg_data/lv_a /dev/vg_data/lv_b",
+            )
+
+            # Missing wipefs fails loudly instead of silently skipping requested wipe
+            def only_zpool(cmd: str):
+                return f"/usr/sbin/{cmd}" if cmd == "zpool" else None
+
+            with mock.patch.object(zb, "query_zpools", return_value=[{"name": "zpool_games"}]), \
+                 mock.patch.object(zb.shutil, "which", side_effect=only_zpool):
+                with self.assertRaises(zb.ZfsError) as wipe_ctx:
+                    zb.manage_zpool(
+                        "zpool_games",
+                        action="add_vdev",
+                        vdev_role="data",
+                        devices=["/dev/vg_data/lv_a"],
+                        wipe_signatures=True,
+                        dry_run=False,
+                    )
+            self.assertEqual(wipe_ctx.exception.code, "TOOL_MISSING")
+        finally:
+            for p in reversed(inv_patches):
+                p.stop()
+
+    def test_create_zpool_auto_forces_mixed_sizes_and_orders_stripe_vdevs_first(self) -> None:
+        gib = 1024**3
+        sizes = {"sdb": 10 * gib, "sdc": 5 * gib, "sdd": 10 * gib, "sde": 5 * gib, "sdf": 5 * gib}
+        disks = [
+            {
+                "name": f"/dev/{name}",
+                "kname": name,
+                "protected": False,
+                "in_use": False,
+                "reasons": [],
+                "partitions": [],
+                "size_bytes": size,
+            }
+            for name, size in sizes.items()
+        ]
+        with (
+            mock.patch.object(sm, "query_pvs", return_value=[]),
+            mock.patch.object(sm, "query_vgs", return_value=[]),
+            mock.patch.object(sm, "query_lvs", return_value=[]),
+            mock.patch.object(sm, "query_block_devices", return_value=disks),
+            mock.patch.object(sm, "query_md_arrays", return_value=[]),
+            mock.patch.object(nc, "find_mounted_children", return_value=[]),
+            mock.patch.object(zb, "query_zpools", return_value=[]),
+            mock.patch.object(zb.shutil, "which", side_effect=lambda c: f"/usr/sbin/{c}"),
+        ):
+            # A single mixed-size RAIDZ1 group needs -f at real zpool-create time.
+            std_res = zb.create_zpool(
+                "zpool_std_mixed",
+                ["/dev/sdb", "/dev/sdc", "/dev/sdd"],
+                raid_type="raidz1",
+                dry_run=True,
+            )
+            self.assertIn("zpool create -f", std_res["commands"][-1])
+
+            # A stripe group placed after a RAIDZ1 group in the plan must still be
+            # emitted before the keyword group, otherwise ZFS absorbs the bare
+            # disks into the RAIDZ1 vdev and silently changes the topology.
+            stripe_res = zb.create_zpool(
+                "zpool_stripe_mix",
+                custom_vdevs=[
+                    {"type": "raidz1", "devices": ["/dev/sdb", "/dev/sdc", "/dev/sdd"]},
+                    {"type": "stripe", "devices": ["/dev/sde", "/dev/sdf"]},
+                ],
+                dry_run=True,
+            )
+            self.assertRegex(
+                stripe_res["commands"][-1],
+                r"zpool create -f .*zpool_stripe_mix /dev/sde /dev/sdf "
+                r"raidz1 /dev/sdb /dev/sdc /dev/sdd$",
+            )
+
+    def test_create_zpool_rejects_unsafe_lv_and_busy_md(self) -> None:
+        lvs = [
+            {
+                "vg_name": "vg_data",
+                "lv_name": "lv_inactive",
+                "dev_path": "/dev/vg_data/lv_inactive",
+                "role": "thick",
+                "is_active": False,
+                "is_open": False,
+                "mountpoints": [],
+                "protected": False,
+                "in_use": False,
+            },
+            {
+                "vg_name": "vg_os",
+                "lv_name": "lv_os",
+                "dev_path": "/dev/vg_os/lv_os",
+                "role": "thick",
+                "is_active": True,
+                "is_open": False,
+                "mountpoints": [],
+                "protected": True,
+                "in_use": True,
+            },
+            {
+                "vg_name": "vg_data",
+                "lv_name": "tp_data",
+                "dev_path": "/dev/vg_data/tp_data",
+                "role": "thin-pool",
+                "is_active": False,
+                "is_open": False,
+                "mountpoints": [],
+                "protected": False,
+                "in_use": False,
+            },
+        ]
+        vgs = [
+            {"vg_name": "vg_data", "protected": False, "system_mounts": []},
+            {"vg_name": "vg_os", "protected": True, "system_mounts": ["/"]},
+        ]
+        md = {
+            "name": "/dev/md0",
+            "kname": "md0",
+            "alias_paths": [],
+            "array_name": "md0",
+            "protected": False,
+            "in_use": True,
+            "reasons": ["Mounted (/mnt/old)"],
+            "mounts": ["/mnt/old"],
+            "system_mounts": [],
+            "holders": [],
+            "members": [],
+        }
+        with (
+            mock.patch.object(sm, "query_pvs", return_value=[]),
+            mock.patch.object(sm, "query_vgs", return_value=vgs),
+            mock.patch.object(sm, "query_lvs", return_value=lvs),
+            mock.patch.object(sm, "query_block_devices", return_value=[]),
+            mock.patch.object(sm, "query_md_arrays", return_value=[md]),
+            mock.patch.object(nc, "find_mounted_children", return_value=[]),
+            mock.patch.object(zb, "query_zpools", return_value=[]),
+            mock.patch.object(zb.shutil, "which", side_effect=lambda c: f"/usr/sbin/{c}"),
+        ):
+            for dev, code in (
+                ("/dev/vg_data/lv_inactive", "DEVICE_BUSY"),
+                ("/dev/vg_os/lv_os", "PROTECTED_DEVICE"),
+                ("/dev/vg_data/tp_data", "VALIDATION_ERROR"),
+                ("/dev/md0", "DEVICE_BUSY"),
+            ):
+                with self.assertRaises(zb.ZfsError) as ctx:
+                    zb.create_zpool("zpool_bad", [dev], raid_type="stripe", dry_run=True)
+                self.assertEqual(ctx.exception.code, code, dev)
+
+    def test_cockpit_api_pool_create_custom_vdevs_dry_run(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            paths = api.ApiPaths(
+                repo_dir=REPO_DIR,
+                schedule_config=root / "sched",
+                watcher_config=root / "watch",
+                systemd_dir=root / "systemd",
+                lock_file=root / "updater.lock",
+                log_dir=root / "logs",
+                vg="zpool_games",
+                master_lv="lv_game_master",
+                thinpool_lv="thinpool_game",
+                vm_name="tiny10",
+                mount_dir=root / "mnt",
+                run_as_user="nasuser",
+                python_bin=sys.executable,
+                env_file=root / ".env",
+                storage_backend="zfs",
+                zfs_pool="zpool_games",
+            )
+            parser = api.build_arg_parser()
+            custom = [
+                {"type": "raidz1", "devices": ["/dev/sdc", "/dev/sdd", "/dev/sde"]},
+                {"type": "mirror", "devices": ["/dev/vg_data/lv_a", "/dev/vg_data/lv_b"]},
+            ]
+            lvs = [
+                {
+                    "vg_name": "vg_data",
+                    "lv_name": name,
+                    "dev_path": f"/dev/vg_data/{name}",
+                    "role": "thick",
+                    "is_active": True,
+                    "is_open": False,
+                    "mountpoints": [],
+                    "protected": False,
+                    "in_use": False,
+                }
+                for name in ("lv_a", "lv_b")
+            ]
+            disks = [
+                {
+                    "name": f"/dev/sd{c}",
+                    "kname": f"sd{c}",
+                    "protected": False,
+                    "in_use": False,
+                    "reasons": [],
+                    "partitions": [],
+                }
+                for c in ("c", "d", "e")
+            ]
+            args = parser.parse_args([
+                "storage-zfs-pool-create",
+                "--pool", "zpool_mixed",
+                "--custom-vdevs-json", json.dumps(custom),
+                "--dry-run",
+            ])
+            with (
+                mock.patch.object(sm, "query_pvs", return_value=[]),
+                mock.patch.object(sm, "query_vgs", return_value=[{"vg_name": "vg_data", "protected": False}]),
+                mock.patch.object(sm, "query_lvs", return_value=lvs),
+                mock.patch.object(sm, "query_block_devices", return_value=disks),
+                mock.patch.object(sm, "query_md_arrays", return_value=[]),
+                mock.patch.object(nc, "find_mounted_children", return_value=[]),
+                mock.patch.object(zb, "query_zpools", return_value=[]),
+                mock.patch.object(zb.shutil, "which", side_effect=lambda c: f"/usr/sbin/{c}"),
+            ):
+                res = api.dispatch(args, paths)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["dry_run"])
+            joined = "\n".join(res["commands"])
+            self.assertIn("zpool create -f", joined)
+            self.assertIn("raidz1 /dev/sdc /dev/sdd /dev/sde mirror /dev/vg_data/lv_a /dev/vg_data/lv_b", joined)
+
+            # Non-object entries in custom_vdevs JSON are rejected before backend call
+            bad_args = parser.parse_args([
+                "storage-zfs-pool-create",
+                "--pool", "zpool_bad",
+                "--custom-vdevs-json", json.dumps(["not-an-object"]),
+                "--dry-run",
+            ])
+            with self.assertRaises(api.ApiError) as bad_ctx:
+                api.dispatch(bad_args, paths)
+            self.assertEqual(bad_ctx.exception.code, "VALIDATION_ERROR")
+
+            # Guided setup-stack wizard forwards custom_vdevs all the way to zpool create
+            plan = {
+                "pool_name": "zpool_mixed",
+                "use_existing_pool": False,
+                "devices": [],
+                "custom_vdevs": custom,
+                "raid_type": "raidz1",
+                "ashift": 12,
+                "autotrim": "on",
+                "pool_compression": "lz4",
+                "wipe_signatures": True,
+                "master_name": "lv_game_master",
+                "master_size": "2T",
+                "filesystem": "gpt-ntfs",
+                "save_env_paths": False,
+            }
+            stack_args = parser.parse_args([
+                "storage-zfs-setup-stack",
+                "--plan-json", json.dumps(plan),
+                "--dry-run",
+            ])
+            with (
+                mock.patch.object(sm, "query_pvs", return_value=[]),
+                mock.patch.object(sm, "query_vgs", return_value=[{"vg_name": "vg_data", "protected": False}]),
+                mock.patch.object(sm, "query_lvs", return_value=lvs),
+                mock.patch.object(sm, "query_block_devices", return_value=disks),
+                mock.patch.object(sm, "query_md_arrays", return_value=[]),
+                mock.patch.object(nc, "find_mounted_children", return_value=[]),
+                mock.patch.object(zb, "query_zpools", return_value=[]),
+                mock.patch.object(zb, "query_zfs_datasets", return_value={"datasets": [], "zvols": [], "snapshots": []}),
+                mock.patch.object(zb.shutil, "which", side_effect=lambda c: f"/usr/sbin/{c}"),
+            ):
+                stack_res = api.dispatch(stack_args, paths)
+            self.assertTrue(stack_res["ok"])
+            self.assertTrue(stack_res["dry_run"])
+            pool_commands = "\n".join(stack_res["pool_result"]["commands"])
+            self.assertIn("zpool create -f", pool_commands)
+            self.assertIn(
+                "raidz1 /dev/sdc /dev/sdd /dev/sde mirror /dev/vg_data/lv_a /dev/vg_data/lv_b",
+                pool_commands,
+            )
+
+            # Non-object custom_vdevs in setup-stack plan are rejected too
+            bad_plan = dict(plan, custom_vdevs=["bad"])
+            bad_stack_args = parser.parse_args([
+                "storage-zfs-setup-stack",
+                "--plan-json", json.dumps(bad_plan),
+                "--dry-run",
+            ])
+            with self.assertRaises(api.ApiError) as bad_stack_ctx:
+                api.dispatch(bad_stack_args, paths)
+            self.assertEqual(bad_stack_ctx.exception.code, "VALIDATION_ERROR")
+
+
 if __name__ == "__main__":
     unittest.main()

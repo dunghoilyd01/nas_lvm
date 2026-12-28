@@ -2937,6 +2937,73 @@
         return "neutral";
     }
 
+    const ZFS_RAID_MIN_DEVICES = Object.freeze({
+        stripe: 1,
+        mirror: 2,
+        raidz1: 3,
+        raidz2: 4,
+        raidz3: 5,
+    });
+
+    function validateZfsCustomVdevs(customVdevs) {
+        if (!Array.isArray(customVdevs) || customVdevs.length === 0) {
+            throw new Error("Custom topology requires at least one vdev group.");
+        }
+        const seenDevices = new Set();
+        return customVdevs.map((spec, idx) => {
+            const label = `Custom vdev #${idx + 1}`;
+            if (!spec || typeof spec !== "object" || Array.isArray(spec)) {
+                throw new Error(`${label} must define a vdev type and devices.`);
+            }
+            const type = String(spec.type || "").trim().toLowerCase();
+            if (!Object.prototype.hasOwnProperty.call(ZFS_RAID_MIN_DEVICES, type)) {
+                throw new Error(
+                    `${label}: unsupported type '${type || "(empty)"}'. Use stripe, mirror, raidz1, raidz2, or raidz3.`
+                );
+            }
+            const rawDevices = Array.isArray(spec.devices) ? spec.devices : [];
+            const devices = [];
+            for (const raw of rawDevices) {
+                const dev = String(raw || "").trim();
+                if (!dev) continue;
+                if (!dev.startsWith("/dev/")) {
+                    throw new Error(`${label}: invalid device path '${dev}'.`);
+                }
+                if (seenDevices.has(dev)) {
+                    throw new Error(`Device '${dev}' is assigned to more than one custom vdev group.`);
+                }
+                seenDevices.add(dev);
+                devices.push(dev);
+            }
+            const minDevices = ZFS_RAID_MIN_DEVICES[type];
+            if (devices.length < minDevices) {
+                throw new Error(
+                    `${label} (${type}) requires at least ${minDevices} device(s) (got ${devices.length}).`
+                );
+            }
+            return { type, devices };
+        });
+    }
+
+    function lookupZfsDeviceSize(sizesByDevice, dev) {
+        if (!sizesByDevice) {
+            return 0;
+        }
+        if (typeof sizesByDevice === "function") {
+            return Number(sizesByDevice(dev)) || 0;
+        }
+        if (sizesByDevice instanceof Map) {
+            return Number(sizesByDevice.get(dev)) || 0;
+        }
+        if (Array.isArray(sizesByDevice)) {
+            const found = sizesByDevice.find(
+                (it) => it && (it.value === dev || it.name === dev || it.device === dev)
+            );
+            return Number(found && found.sizeBytes) || 0;
+        }
+        return Number(sizesByDevice[dev]) || 0;
+    }
+
     function estimateZfsUsableBytes(raidType, deviceSizesBytes) {
         const sizes = (Array.isArray(deviceSizesBytes) ? deviceSizesBytes : [])
             .map((x) => Number(x) || 0)
@@ -2949,13 +3016,19 @@
         const minSize = Math.min(...sizes);
         const maxSize = Math.max(...sizes);
         const mismatched = maxSize > minSize * 1.05;
+        const wastedRaw = Math.max(0, total - minSize * n);
         const rt = String(raidType || "raidz1").toLowerCase();
         let usable = 0;
         let warning = "";
+        const mismatchNote =
+            wastedRaw > 0 ? ` (wastes ~${formatStorageSize(wastedRaw)} raw)` : "";
 
         if (rt === "stripe") {
             usable = total;
             warning = "No redundancy — losing any single disk loses the entire pool.";
+            if (mismatched) {
+                warning = "Mismatched disk sizes in a stripe use full capacity, but no disk can fail without losing the pool.";
+            }
         } else if (rt === "mirror") {
             if (n < 2) {
                 return { rawBytes: total, usableBytes: 0, comfortableBytes: 0, warning: "Mirror needs >= 2 disks." };
@@ -2967,13 +3040,20 @@
             } else {
                 usable = minSize;
             }
+            if (mismatched) {
+                warning =
+                    `Mismatched disk sizes in mirror pairs truncate larger drives to the smaller member's size${mismatchNote}. ` +
+                    "Use Custom Mixed Vdevs to put equal-size disks together.";
+            }
         } else if (rt === "raidz1") {
             if (n < 3) {
                 return { rawBytes: total, usableBytes: 0, comfortableBytes: 0, warning: "RAIDZ1 needs >= 3 disks." };
             }
             usable = minSize * (n - 1);
             if (mismatched) {
-                warning = "Mismatched disk sizes in RAIDZ1 truncate larger drives to the smallest drive's size.";
+                warning =
+                    `Mismatched disk sizes in RAIDZ1 truncate larger drives to the smallest drive's size${mismatchNote}. ` +
+                    "Consider Custom Mixed Vdevs (e.g. RAIDZ1 on equal-size disks + mirror/stripe for the rest).";
             }
         } else if (rt === "raidz2") {
             if (n < 4) {
@@ -2981,7 +3061,9 @@
             }
             usable = minSize * (n - 2);
             if (mismatched) {
-                warning = "Mismatched disk sizes in RAIDZ2 truncate larger drives to the smallest drive's size.";
+                warning =
+                    `Mismatched disk sizes in RAIDZ2 truncate larger drives to the smallest drive's size${mismatchNote}. ` +
+                    "Consider Custom Mixed Vdevs (e.g. RAIDZ2 on equal-size disks + mirror/stripe for the rest).";
             }
         } else if (rt === "raidz3") {
             if (n < 5) {
@@ -2989,7 +3071,9 @@
             }
             usable = minSize * (n - 3);
             if (mismatched) {
-                warning = "Mismatched disk sizes in RAIDZ3 truncate larger drives to the smallest drive's size.";
+                warning =
+                    `Mismatched disk sizes in RAIDZ3 truncate larger drives to the smallest drive's size${mismatchNote}. ` +
+                    "Consider Custom Mixed Vdevs (e.g. RAIDZ3 on equal-size disks + mirror/stripe for the rest).";
             }
         }
         return {
@@ -2997,6 +3081,41 @@
             usableBytes: usable,
             comfortableBytes: Math.floor(usable * 0.8),
             warning,
+        };
+    }
+
+    function estimateZfsCustomVdevs(customVdevs, sizesByDevice) {
+        const vdevs = validateZfsCustomVdevs(customVdevs);
+        let rawBytes = 0;
+        let usableBytes = 0;
+        const warnings = [];
+        const groups = vdevs.map((vdev, idx) => {
+            const sizes = vdev.devices.map((dev) => lookupZfsDeviceSize(sizesByDevice, dev));
+            const est = estimateZfsUsableBytes(vdev.type, sizes);
+            rawBytes += est.rawBytes;
+            usableBytes += est.usableBytes;
+            const missing = sizes.filter((s) => !(s > 0)).length;
+            if (missing > 0) {
+                warnings.push(`Vdev ${idx + 1} (${vdev.type}): missing size for ${missing} device(s).`);
+            }
+            if (est.warning) {
+                warnings.push(`Vdev ${idx + 1} (${vdev.type}): ${est.warning}`);
+            }
+            return {
+                type: vdev.type,
+                devices: vdev.devices.slice(),
+                deviceCount: vdev.devices.length,
+                rawBytes: est.rawBytes,
+                usableBytes: est.usableBytes,
+                warning: est.warning || "",
+            };
+        });
+        return {
+            rawBytes,
+            usableBytes,
+            comfortableBytes: Math.floor(usableBytes * 0.8),
+            warning: warnings.join(" "),
+            groups,
         };
     }
 
@@ -3168,7 +3287,10 @@
         validateZfsSnapshotName,
         formatZfsBlockSize,
         classifyZfsPoolHealthVariant,
+        ZFS_RAID_MIN_DEVICES,
+        validateZfsCustomVdevs,
         estimateZfsUsableBytes,
+        estimateZfsCustomVdevs,
         formatZfsArcSummary,
         buildZfsTuningPayload,
     };

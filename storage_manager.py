@@ -1686,12 +1686,25 @@ def parse_mdadm_detail(output: str) -> dict[str, Any]:
     return info
 
 
-def _collect_md_subtree_info(node: Mapping[str, Any]) -> dict[str, Any]:
-    """Collect mounts, system mounts, and non-MD child holders under an `lsblk` MD node."""
+def _collect_md_subtree_info(
+    node: Mapping[str, Any],
+    *,
+    pv_by_canon: Mapping[str, Mapping[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Collect mounts, system mounts, and non-MD child holders under an `lsblk` MD node.
+
+    Unmounted direct child partition nodes with no PV/RAID/ZFS signatures and no
+    active descendants (e.g. stale `md0p1` / `md0p9` kernel nodes left behind after
+    an interrupted teardown) are tracked separately in ``stale_holders`` so they
+    do not make an otherwise idle MD array look busy.
+    """
     mounts = _extract_node_mounts(node)
     sys_mounts = [m for m in mounts if _is_protected_mount(m)]
     holders: list[str] = []
+    active_holders: list[str] = []
+    stale_holders: list[str] = []
     outer_mds: list[str] = []
+    pv_lookup = pv_by_canon or {}
 
     for child in node.get("children") or []:
         if not isinstance(child, Mapping):
@@ -1699,26 +1712,54 @@ def _collect_md_subtree_info(node: Mapping[str, Any]) -> dict[str, Any]:
         cname = str(child.get("name") or "").strip()
         ctype = str(child.get("type") or "").strip().lower()
         ckname = str(child.get("kname") or "").strip()
-        if ctype.startswith("raid") or ctype == "md" or _MD_KNAME_RE.match(ckname):
-            if cname and cname not in outer_mds:
-                outer_mds.append(cname)
-            if cname and cname not in holders:
-                holders.append(cname)
-            continue
-        if cname and cname not in holders:
-            holders.append(cname)
-        sub = _collect_md_subtree_info(child)
+        c_fstype = str(child.get("fstype") or "").strip().lower()
+        child_is_md = bool(
+            ctype.startswith("raid") or ctype == "md" or _MD_KNAME_RE.match(ckname)
+        )
+        sub = _collect_md_subtree_info(child, pv_by_canon=pv_lookup)
         for m in sub["mounts"]:
             if m not in mounts:
                 mounts.append(m)
         for sm in sub["system_mounts"]:
             if sm not in sys_mounts:
                 sys_mounts.append(sm)
+        if child_is_md:
+            if cname and cname not in outer_mds:
+                outer_mds.append(cname)
+        if cname and cname not in holders:
+            holders.append(cname)
+
+        child_is_pv = bool(
+            c_fstype == "lvm2_member"
+            or any(
+                alias in pv_lookup
+                for alias in nc.canonical_dev_identities(cname)
+            )
+        )
+        child_is_active = bool(
+            child_is_md
+            or child_is_pv
+            or sub["mounts"]
+            or sub["system_mounts"]
+            or sub["active_holders"]
+            or sub["outer_mds"]
+            or bool(c_fstype)
+            or ctype not in {"part"}
+        )
+        if cname:
+            if child_is_active:
+                if cname not in active_holders:
+                    active_holders.append(cname)
+            elif ctype == "part":
+                if cname not in stale_holders:
+                    stale_holders.append(cname)
 
     return {
         "mounts": mounts,
         "system_mounts": sys_mounts,
         "holders": holders,
+        "active_holders": active_holders,
+        "stale_holders": stale_holders,
         "outer_mds": outer_mds,
     }
 
@@ -1756,7 +1797,7 @@ def query_md_arrays(
             n_type != "part" and bool(n_kname) and _MD_KNAME_RE.match(n_kname)
         )
         if is_md and n_kname:
-            sub = _collect_md_subtree_info(node)
+            sub = _collect_md_subtree_info(node, pv_by_canon=pv_by_canon)
             rec = lsblk_md_by_kname.setdefault(
                 n_kname,
                 {
@@ -1769,6 +1810,8 @@ def query_md_arrays(
                     "uuid": str(node.get("uuid") or "").strip(),
                     "parents": [],
                     "holders": [],
+                    "active_holders": [],
+                    "stale_holders": [],
                     "outer_mds": [],
                     "mounts": [],
                     "system_mounts": [],
@@ -1783,6 +1826,12 @@ def query_md_arrays(
             for h in sub["holders"]:
                 if h not in rec["holders"]:
                     rec["holders"].append(h)
+            for ah in sub["active_holders"]:
+                if ah not in rec["active_holders"]:
+                    rec["active_holders"].append(ah)
+            for sh in sub["stale_holders"]:
+                if sh not in rec["stale_holders"]:
+                    rec["stale_holders"].append(sh)
             for om in sub["outer_mds"]:
                 if om not in rec["outer_mds"]:
                     rec["outer_mds"].append(om)
@@ -1976,6 +2025,8 @@ def query_md_arrays(
             "mounts": md_mounts,
             "system_mounts": sys_mounts,
             "holders": list(ls_info.get("holders") or []),
+            "active_holders": list(ls_info.get("active_holders") or []),
+            "stale_holders": list(ls_info.get("stale_holders") or []),
             "outer_mds": list(ls_info.get("outer_mds") or []),
             "parent_md_array": "",
             "is_nested_member": False,
@@ -2048,8 +2099,9 @@ def query_md_arrays(
             reasons.append("Initialized as LVM PV")
         if md["is_nested_member"] and md["parent_md_array"]:
             reasons.append(f"Nested member of {md['parent_md_array']}")
+        active_holders = list(md.get("active_holders") or [])
         non_md_holders = [
-            h for h in md.get("holders") or []
+            h for h in active_holders
             if not md["vg_name"] and h not in (md.get("outer_mds") or [])
         ]
         if non_md_holders and not reasons:
@@ -2057,7 +2109,16 @@ def query_md_arrays(
 
         md["protected"] = bool(md["system_mounts"])
         md["reasons"] = reasons
-        md["in_use"] = bool(reasons) or bool(md["is_pv"]) or bool(md["is_nested_member"]) or bool(md["holders"])
+        # Stale, unmounted child partition nodes (e.g. leftover md0p1/md0p9)
+        # are intentionally kept in `holders` for display, but only active
+        # holders/mounts/PVs/nesting/ZFS membership make the array busy.
+        md["in_use"] = (
+            bool(reasons)
+            or bool(md["is_pv"])
+            or bool(md["is_nested_member"])
+            or bool(active_holders)
+            or bool(md.get("zfs_pool"))
+        )
         md["can_delete"] = not md["protected"] and not md["is_nested_member"]
         md["can_use_as_raid_member"] = not md["protected"] and not md["in_use"]
         md["can_pvcreate"] = not md["protected"] and not md["in_use"] and not md["is_pv"]
@@ -2581,6 +2642,32 @@ def collect_storage_inventory(
                 for alias in nc.canonical_dev_identities(m_dev):
                     md_member_lookup[alias] = (md["name"], m_state)
 
+    # Enrich LVs with VG protection, open/mount busy state, and ZFS membership
+    for lv in lvs:
+        vg_name = str(lv.get("vg_name") or "")
+        lv_name = str(lv.get("lv_name") or "")
+        vg_entry = vg_by_name.get(vg_name) if vg_name else None
+        lv_protected = bool(vg_entry and vg_entry.get("protected"))
+        lv["protected"] = lv_protected
+        lv_reasons: list[str] = []
+        if lv_protected:
+            lv_reasons.append(f"In protected VG '{vg_name}'")
+        if lv.get("is_open"):
+            lv_reasons.append("Logical volume is open")
+        if lv.get("mountpoints"):
+            lv_reasons.append(f"Mounted ({', '.join(str(m) for m in lv.get('mountpoints') or [])})")
+        lv_ids = nc.clone_dev_identities(vg_name, lv_name)
+        lv_zfs = next(
+            (zfs_member_lookup[a] for a in lv_ids if a in zfs_member_lookup),
+            ("", ""),
+        )
+        lv["zfs_pool"] = lv_zfs[0]
+        lv["zfs_vdev_role"] = lv_zfs[1]
+        if lv_zfs[0]:
+            lv_reasons.append(f"In ZFS pool '{lv_zfs[0]}' ({lv_zfs[1]})")
+        lv["reasons"] = lv_reasons
+        lv["in_use"] = bool(lv_reasons)
+
     for d in disks:
         d_md_match = next(
             (md_member_lookup[a] for a in nc.canonical_dev_identities(d["name"]) if a in md_member_lookup),
@@ -2864,11 +2951,15 @@ def verify_device_safe_for_destructive_op(
     allow_md_array: bool = False,
     disks: Sequence[Mapping[str, Any]] | None = None,
     lvs: Sequence[Mapping[str, Any]] | None = None,
+    vgs: Sequence[Mapping[str, Any]] | None = None,
     md_arrays: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """
     Confirm `dev_path` is NOT an OS/protected disk/partition/MD-array, has NO active mounts,
     and is not open/held by active consumers before partitioning, wiping, or formatting.
+
+    `vgs` is optional for backwards compatibility; when provided, LVs in a protected VG
+    (a VG that backs OS/system mounts) are rejected as well.
     """
     cleaned = validate_dev_path(dev_path)
     target_ids = nc.canonical_dev_identities(cleaned)
@@ -2908,29 +2999,67 @@ def verify_device_safe_for_destructive_op(
 
     if allow_lvm_lv:
         lv_list = list(lvs) if lvs is not None else query_lvs()
+        vg_by_name: dict[str, Mapping[str, Any]] = {}
+        for vg in vgs or ():
+            vg_name = str(vg.get("vg_name") or "").strip()
+            if vg_name:
+                vg_by_name[vg_name] = vg
         for lv in lv_list:
-            lv_ids = nc.clone_dev_identities(lv["vg_name"], lv["lv_name"])
+            vg_name = str(lv.get("vg_name") or "")
+            lv_name = str(lv.get("lv_name") or "")
+            lv_ids = nc.clone_dev_identities(vg_name, lv_name)
             if target_ids & lv_ids:
                 if lv.get("role") == "thin-pool":
                     raise StorageError(
                         "VALIDATION_ERROR",
-                        f"Cannot format thin-pool metadata container {lv['vg_name']}/{lv['lv_name']} directly.",
+                        f"Cannot format thin-pool metadata container {vg_name}/{lv_name} directly.",
                         "Create or select a thin LV inside the pool instead.",
                     )
-                mounted_kids = nc.find_mounted_children(lv["dev_path"])
+                vg_entry = vg_by_name.get(vg_name)
+                vg_protected = bool(lv.get("protected")) or bool(
+                    vg_entry and vg_entry.get("protected")
+                )
+                if vg_protected:
+                    vg_reasons = list(vg_entry.get("system_mounts") or []) if vg_entry else []
+                    detail = (
+                        f"VG {vg_name!r} contains protected OS/system mount(s): {', '.join(vg_reasons)}."
+                        if vg_reasons
+                        else f"VG {vg_name!r} is marked protected."
+                    )
+                    raise StorageError(
+                        "PROTECTED_DEVICE",
+                        f"Refusing destructive operation on logical volume {vg_name}/{lv_name} in protected VG {vg_name!r}.",
+                        detail,
+                    )
+                if lv.get("is_active") is False:
+                    raise StorageError(
+                        "DEVICE_BUSY",
+                        f"Logical volume {vg_name}/{lv_name} is not active (attr={lv.get('lv_attr')}).",
+                        f"Activate it first (lvchange -ay {vg_name}/{lv_name}) and make sure it is not open or mounted.",
+                    )
+                lv_dev_path = str(lv.get("dev_path") or f"/dev/{vg_name}/{lv_name}")
+                mountpoints = [
+                    str(mp) for mp in (lv.get("mountpoints") or []) if str(mp).strip()
+                ]
+                if mountpoints:
+                    raise StorageError(
+                        "DEVICE_BUSY",
+                        f"Logical volume {vg_name}/{lv_name} is currently mounted ({', '.join(mountpoints)}).",
+                    )
+                mounted_kids = nc.find_mounted_children(lv_dev_path)
                 if mounted_kids:
                     desc = ", ".join(f"{dev}->{mp}" for dev, mp in mounted_kids)
                     raise StorageError(
                         "DEVICE_BUSY",
-                        f"Logical volume {lv['vg_name']}/{lv['lv_name']} is currently mounted ({desc}).",
+                        f"Logical volume {vg_name}/{lv_name} is currently mounted ({desc}).",
                     )
                 if lv.get("is_open"):
                     raise StorageError(
                         "DEVICE_BUSY",
-                        f"Logical volume {lv['vg_name']}/{lv['lv_name']} is currently open (attr={lv.get('lv_attr')}).",
+                        f"Logical volume {vg_name}/{lv_name} is currently open (attr={lv.get('lv_attr')}).",
                         "Stop any VM, iSCSI export, or maintenance mount using this volume first.",
                     )
-                return {"kind": "lv", "device": lv["dev_path"], "info": dict(lv)}
+                return {"kind": "lv", "device": lv_dev_path, "info": dict(lv)}
 
         # Also support OpenZFS ZVOLs (/dev/zvol/<pool>/<vol>)
         if cleaned.startswith("/dev/zvol/") or shutil.which("zfs"):

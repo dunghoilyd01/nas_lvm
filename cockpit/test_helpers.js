@@ -1250,3 +1250,72 @@ test("OpenZFS validation, formatting, capacity estimation, and tuning payload he
     assert.equal(tune.l2arc_write_max, 64 * 1024 * 1024);
     assert.equal(tune.zfs_compressed_arc_enabled, 1);
 });
+
+test("OpenZFS custom mixed vdev validation and capacity estimation", () => {
+    const tb = 1000 * 1000 * 1000 * 1000;
+    const gb = 500 * 1000 * 1000 * 1000;
+    const custom = [
+        { type: "raidz1", devices: ["/dev/sdb", "/dev/sdc", "/dev/sdd"] },
+        { type: "mirror", devices: ["/dev/sde", "/dev/sdf"] },
+    ];
+    const validated = H.validateZfsCustomVdevs(custom);
+    assert.deepEqual(validated, custom);
+
+    const sizes = {
+        "/dev/sdb": tb,
+        "/dev/sdc": tb,
+        "/dev/sdd": tb,
+        "/dev/sde": gb,
+        "/dev/sdf": gb,
+    };
+    const est = H.estimateZfsCustomVdevs(custom, sizes);
+    assert.equal(est.rawBytes, 4 * tb);
+    assert.equal(est.usableBytes, 2 * tb + gb);
+    assert.equal(est.comfortableBytes, Math.floor((2 * tb + gb) * 0.8));
+    assert.equal(est.groups.length, 2);
+    assert.equal(est.warning, "");
+
+    const stripeEst = H.estimateZfsCustomVdevs(
+        [
+            { type: "raidz1", devices: ["/dev/sdb", "/dev/sdc", "/dev/sdd"] },
+            { type: "stripe", devices: ["/dev/sde", "/dev/sdf"] },
+        ],
+        sizes
+    );
+    assert.equal(stripeEst.usableBytes, 3 * tb);
+    assert.match(stripeEst.warning, /No redundancy/);
+
+    const mismatched = H.estimateZfsCustomVdevs(
+        [{ type: "raidz1", devices: ["/dev/sdb", "/dev/sdc", "/dev/sde"] }],
+        { "/dev/sdb": tb, "/dev/sdc": tb, "/dev/sde": gb }
+    );
+    assert.match(mismatched.warning, /Mismatched disk sizes/);
+    assert.match(mismatched.warning, /wastes/i);
+
+    const rzMix = H.estimateZfsUsableBytes("raidz1", [gb, tb, tb, tb, tb]);
+    assert.match(rzMix.warning, /Mismatched disk sizes/);
+    assert.match(rzMix.warning, /Custom Mixed Vdevs/);
+    assert.match(rzMix.warning, /1\.5 TB|1,5|wastes/i);
+
+    assert.throws(() => H.validateZfsCustomVdevs([]), /at least one/i);
+    assert.throws(
+        () => H.validateZfsCustomVdevs([{ type: "raidz1", devices: ["/dev/sdb", "/dev/sdc"] }]),
+        /requires at least 3/i
+    );
+    assert.throws(
+        () => H.validateZfsCustomVdevs([{ type: "bogus", devices: ["/dev/sda"] }]),
+        /unsupported/i
+    );
+    assert.throws(
+        () =>
+            H.validateZfsCustomVdevs([
+                { type: "stripe", devices: ["/dev/sda"] },
+                { type: "stripe", devices: ["/dev/sda"] },
+            ]),
+        /more than one/i
+    );
+    assert.throws(
+        () => H.validateZfsCustomVdevs([{ type: "stripe", devices: ["sda"] }]),
+        /invalid device path/i
+    );
+});

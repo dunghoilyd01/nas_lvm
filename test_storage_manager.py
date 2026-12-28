@@ -341,6 +341,10 @@ class TestStorageManager(unittest.TestCase):
         self.assertEqual(pool["cache"]["used_percent"], 64.0)
         self.assertEqual(pool["cache"]["read_hit_percent"], 90.0)
         self.assertEqual(pool["cache"]["cache_lv"], "cache_thinpool_game_cvol")
+        # Enriched LV safety fields: thin-pool is open/busy, idle master LV is eligible
+        self.assertFalse(lvs_by_name["lv_game_master"]["protected"])
+        self.assertFalse(lvs_by_name["lv_game_master"]["in_use"])
+        self.assertTrue(pool["in_use"])
 
         # OS disk must be hard-blocked against destructive operations
         with self.assertRaises(sm.StorageError) as ctx:
@@ -1921,6 +1925,203 @@ class TestStorageManager(unittest.TestCase):
                     lvs=[],
                 )
         self.assertIn(["lvremove", "-y", "vg_raid0/lv_media"], cleanup_calls)
+
+
+    def test_md_stale_child_nodes_do_not_hide_idle_array(self) -> None:
+        gib = 1024**3
+        mdstat = self.tmp_path / "mdstat_stale"
+        mdstat.write_text(
+            "Personalities : [raid0]\n"
+            "md0 : active raid0 sdb[0] sdc[1]\n"
+            "      976759808 blocks super 1.2 512k chunks\n",
+            encoding="utf-8",
+        )
+
+        def make_nodes(child_specs):
+            return [
+                {
+                    "name": "/dev/sdb",
+                    "kname": "sdb",
+                    "type": "disk",
+                    "size": 500 * gib,
+                    "fstype": "linux_raid_member",
+                    "children": [
+                        {
+                            "name": "/dev/md0",
+                            "kname": "md0",
+                            "type": "raid0",
+                            "size": 1000 * gib,
+                            "fstype": "",
+                            "children": child_specs,
+                        }
+                    ],
+                }
+            ]
+
+        stale_children = [
+            {"name": "/dev/md0p1", "kname": "md0p1", "type": "part", "size": 1 * gib, "fstype": None, "mountpoints": []},
+            {"name": "/dev/md0p9", "kname": "md0p9", "type": "part", "size": 1 * gib, "fstype": None, "mountpoints": []},
+        ]
+        with patch.object(sm.shutil, "which", return_value=None):
+            mds = sm.query_md_arrays(
+                pvs=[],
+                disks=[],
+                lsblk_nodes=make_nodes(stale_children),
+                proc_mounts=[],
+                mdstat_path=mdstat,
+            )
+        self.assertEqual(len(mds), 1)
+        md = mds[0]
+        self.assertEqual(md["name"], "/dev/md0")
+        self.assertEqual(md["holders"], ["/dev/md0p1", "/dev/md0p9"])
+        self.assertEqual(md["active_holders"], [])
+        self.assertEqual(md["stale_holders"], ["/dev/md0p1", "/dev/md0p9"])
+        self.assertFalse(md["in_use"])
+        self.assertFalse(md["protected"])
+        self.assertTrue(md["can_use_as_raid_member"])
+        self.assertTrue(md["can_pvcreate"])
+
+        # Mounted stale child node must still be considered active/busy
+        mounted_children = [
+            {"name": "/dev/md0p1", "kname": "md0p1", "type": "part", "size": 1 * gib, "fstype": "ext4", "mountpoints": ["/mnt/old"]},
+            {"name": "/dev/md0p9", "kname": "md0p9", "type": "part", "size": 1 * gib, "fstype": None, "mountpoints": []},
+        ]
+        with patch.object(sm.shutil, "which", return_value=None):
+            mounted_mds = sm.query_md_arrays(
+                pvs=[],
+                disks=[],
+                lsblk_nodes=make_nodes(mounted_children),
+                proc_mounts=[],
+                mdstat_path=mdstat,
+            )
+        self.assertTrue(mounted_mds[0]["in_use"])
+        self.assertIn("/dev/md0p1", mounted_mds[0]["active_holders"])
+        self.assertEqual(mounted_mds[0]["stale_holders"], ["/dev/md0p9"])
+
+        # PV signature child node (even without live PV report) must remain busy
+        pv_children = [
+            {"name": "/dev/md0p1", "kname": "md0p1", "type": "part", "size": 1 * gib, "fstype": "LVM2_member", "mountpoints": []},
+        ]
+        with patch.object(sm.shutil, "which", return_value=None):
+            pv_mds = sm.query_md_arrays(
+                pvs=[],
+                disks=[],
+                lsblk_nodes=make_nodes(pv_children),
+                proc_mounts=[],
+                mdstat_path=mdstat,
+            )
+        self.assertTrue(pv_mds[0]["in_use"])
+        self.assertEqual(pv_mds[0]["active_holders"], ["/dev/md0p1"])
+
+    def test_lvm_lv_safety_for_zfs_creation(self) -> None:
+        lvs = [
+            {
+                "vg_name": "vg_data",
+                "lv_name": "lv_safe",
+                "dev_path": "/dev/vg_data/lv_safe",
+                "role": "thick",
+                "is_active": True,
+                "is_open": False,
+                "mountpoints": [],
+            },
+            {
+                "vg_name": "vg_data",
+                "lv_name": "lv_inactive",
+                "dev_path": "/dev/vg_data/lv_inactive",
+                "role": "thick",
+                "is_active": False,
+                "is_open": False,
+                "mountpoints": [],
+            },
+            {
+                "vg_name": "vg_data",
+                "lv_name": "lv_mounted",
+                "dev_path": "/dev/vg_data/lv_mounted",
+                "role": "thick",
+                "is_active": True,
+                "is_open": False,
+                "mountpoints": ["/mnt/data"],
+            },
+            {
+                "vg_name": "vg_data",
+                "lv_name": "lv_open",
+                "dev_path": "/dev/vg_data/lv_open",
+                "role": "thick",
+                "is_active": True,
+                "is_open": True,
+                "mountpoints": [],
+            },
+            {
+                "vg_name": "vg_data",
+                "lv_name": "tp_data",
+                "dev_path": "/dev/vg_data/tp_data",
+                "role": "thin-pool",
+                "is_active": True,
+                "is_open": False,
+                "mountpoints": [],
+            },
+            {
+                "vg_name": "vg_os",
+                "lv_name": "lv_os",
+                "dev_path": "/dev/vg_os/lv_os",
+                "role": "thick",
+                "is_active": True,
+                "is_open": False,
+                "mountpoints": [],
+            },
+        ]
+        vgs = [
+            {"vg_name": "vg_data", "protected": False, "system_mounts": []},
+            {"vg_name": "vg_os", "protected": True, "system_mounts": ["/"]},
+        ]
+        with patch.object(nc, "find_mounted_children", return_value=[]):
+            safe = sm.verify_device_safe_for_destructive_op(
+                "/dev/vg_data/lv_safe",
+                allow_lvm_lv=True,
+                disks=[],
+                lvs=lvs,
+                vgs=vgs,
+            )
+            self.assertEqual(safe["kind"], "lv")
+            self.assertEqual(safe["device"], "/dev/vg_data/lv_safe")
+
+            expected = {
+                "/dev/vg_data/lv_inactive": "DEVICE_BUSY",
+                "/dev/vg_data/lv_mounted": "DEVICE_BUSY",
+                "/dev/vg_data/lv_open": "DEVICE_BUSY",
+                "/dev/vg_data/tp_data": "VALIDATION_ERROR",
+                "/dev/vg_os/lv_os": "PROTECTED_DEVICE",
+            }
+            for dev, code in expected.items():
+                with self.assertRaises(sm.StorageError) as ctx:
+                    sm.verify_device_safe_for_destructive_op(
+                        dev,
+                        allow_lvm_lv=True,
+                        disks=[],
+                        lvs=lvs,
+                        vgs=vgs,
+                    )
+                self.assertEqual(ctx.exception.code, code, dev)
+
+            # Backward compatibility: callers passing only lvs still honor pre-enriched protected flag
+            protected_lvs = [
+                {
+                    "vg_name": "vg_os",
+                    "lv_name": "lv_os",
+                    "dev_path": "/dev/vg_os/lv_os",
+                    "role": "thick",
+                    "is_active": True,
+                    "protected": True,
+                }
+            ]
+            with self.assertRaises(sm.StorageError) as prot_ctx:
+                sm.verify_device_safe_for_destructive_op(
+                    "/dev/vg_os/lv_os",
+                    allow_lvm_lv=True,
+                    disks=[],
+                    lvs=protected_lvs,
+                )
+            self.assertEqual(prot_ctx.exception.code, "PROTECTED_DEVICE")
 
 
 class TestDiskActivityAndHealth(unittest.TestCase):

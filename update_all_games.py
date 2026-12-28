@@ -107,6 +107,7 @@ class OrchestratorConfig:
     python_bin: str = field(default_factory=lambda: sys.executable or "/usr/bin/python3")
     maintenance_state_dir: Path | None = None
     storage_backend: str = field(default_factory=nc.resolve_default_storage_backend)
+    fco_backend: str = field(default_factory=nc.resolve_default_fco_backend)
 
     @property
     def master_dev_path(self) -> str:
@@ -779,6 +780,84 @@ def _prepare_fco_status_file(status_path: Path, run_as_user: str, logger: nc.Run
         logger.log(f"[WARN] Could not prepare {status_path}: {exc}")
 
 
+def _prepare_fco_wine_runtime_dir(run_as_user: str, logger: nc.RunLogger) -> Path | None:
+    runtime_dir = Path("/run/nas-game-updater")
+    try:
+        if runtime_dir.is_symlink():
+            logger.log(f"[WARN] Refusing symlinked runtime directory: {runtime_dir}")
+            return None
+        runtime_dir.mkdir(parents=True, exist_ok=True)
+        if os.geteuid() == 0:
+            uid, gid = 0, 0
+            if run_as_user and run_as_user != "root":
+                try:
+                    uid, gid, _home = nc.lookup_user_info(run_as_user)
+                except KeyError:
+                    uid, gid = 0, 0
+            dir_flags = (
+                os.O_RDONLY
+                | getattr(os, "O_DIRECTORY", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+            )
+            fd = os.open(str(runtime_dir), dir_flags)
+            try:
+                if stat.S_ISDIR(os.fstat(fd).st_mode):
+                    os.fchown(fd, uid, gid)
+                    os.fchmod(fd, 0o755)
+            finally:
+                os.close(fd)
+        return runtime_dir
+    except OSError as exc:
+        logger.log(f"[WARN] Could not prepare {runtime_dir}: {exc}")
+        return None
+
+
+def run_fco_wine_update(
+    cfg: OrchestratorConfig, mount_dir: Path, logger: nc.RunLogger
+) -> nc.StepResult:
+    updater = cfg.repo_dir / "fco" / "fco_update_wine.py"
+    if not updater.is_file():
+        return nc.StepResult("FCO", "FAILED", f"Missing Wine updater script: {updater}")
+
+    logger.log(f"=== [Phase 1c] Updating FC Online via Wine in {mount_dir} ===")
+    extra_args: list[str] = [
+        cfg.python_bin,
+        str(updater),
+        "--mode",
+        "update",
+        "--game-mount",
+        str(mount_dir),
+        "--changed-exit-code",
+        str(CHANGED_EXIT_CODE),
+        "--archive-log-dir",
+        str(cfg.repo_dir / "fco"),
+    ]
+    rt_dir = _prepare_fco_wine_runtime_dir(cfg.run_as_user, logger)
+    if rt_dir is not None:
+        extra_args.extend(
+            [
+                "--live-frame",
+                str(rt_dir / "fco_live.jpg"),
+                "--session-file",
+                str(rt_dir / "fco_wine_session.json"),
+                "--status-log",
+                str(rt_dir / "fco_wine_status.log"),
+            ]
+        )
+
+    cmd, env = nc.build_user_command(
+        extra_args,
+        run_as_user=cfg.run_as_user,
+        extra_env={"PYTHONUNBUFFERED": "1"},
+    )
+    rc = nc.run_streaming(cmd, logger, prefix="[FCO]", env=env, term_grace_sec=20.0)
+    if rc == CHANGED_EXIT_CODE:
+        return nc.StepResult("FCO", "UPDATED", "Wine updater applied patch")
+    if rc == 0:
+        return nc.StepResult("FCO", "OK", "Wine updater (no update)")
+    return nc.StepResult("FCO", "FAILED", f"Wine updater exit code {rc}")
+
+
 def run_fco_update(cfg: OrchestratorConfig, logger: nc.RunLogger) -> nc.StepResult:
     updater = cfg.repo_dir / "fco" / "update-fco.sh"
     if not updater.is_file():
@@ -925,6 +1004,12 @@ def build_arg_parser():
         "--vm-name",
         default=nc.resolve_default_vm_name(),
         help=f"Incus Windows updater VM name for FCO (default: NAS_VM_NAME or {DEFAULT_VM_NAME})",
+    )
+    parser.add_argument(
+        "--fco-backend",
+        choices=list(nc.SUPPORTED_FCO_BACKENDS),
+        default=nc.resolve_default_fco_backend(),
+        help="FC Online updater backend: 'vm' (Incus tiny10) or 'wine' (headless Wine/Proton)",
     )
     parser.add_argument(
         "--run-as",
@@ -1154,8 +1239,11 @@ def _orchestrate_inner(cfg: OrchestratorConfig, logger: nc.RunLogger, start_ts: 
                     )
                     pre_snap_taken = True
 
-                # Phase 1: Host-mounted updates (HoYo + Steam in one single mount/unmount cycle)
-                need_host_mount = cfg.run_hoyo or cfg.run_steam
+                run_fco_in_mount = cfg.run_fco and cfg.fco_backend == "wine"
+                run_fco_in_vm = cfg.run_fco and cfg.fco_backend != "wine"
+
+                # Phase 1: Host-mounted updates (HoYo + Steam + optional Wine FCO in one mount cycle)
+                need_host_mount = cfg.run_hoyo or cfg.run_steam or run_fco_in_mount
                 if need_host_mount:
                     if cfg.dry_run:
                         if cfg.run_hoyo:
@@ -1170,6 +1258,11 @@ def _orchestrate_inner(cfg: OrchestratorConfig, logger: nc.RunLogger, start_ts: 
                                 f"(steam-user={cfg.steam_user})"
                             )
                             update_results.append(nc.StepResult("Steam", "DRY_RUN", cfg.steam_subdir))
+                        if run_fco_in_mount:
+                            logger.log(
+                                f"[DRY-RUN] Would update FC Online via Wine ({cfg.repo_dir / 'fco' / 'fco_update_wine.py'}) in {cfg.mount_dir}"
+                            )
+                            update_results.append(nc.StepResult("FCO", "DRY_RUN", "Wine"))
                     else:
                         try:
                             mount_mgr = MasterVolumeMount(cfg, logger)
@@ -1198,6 +1291,19 @@ def _orchestrate_inner(cfg: OrchestratorConfig, logger: nc.RunLogger, start_ts: 
                                             )
                                         except Exception as exc:
                                             logger.log(f"[WARN] Could not bump master gen for Steam: {exc}")
+                                if run_fco_in_mount:
+                                    fco_wine_res = run_fco_wine_update(cfg, mnt, logger)
+                                    update_results.append(fco_wine_res)
+                                    if fco_wine_res.status == "UPDATED":
+                                        try:
+                                            mcc.bump_master_generation(
+                                                getattr(cfg, "clone_state_dir", None),
+                                                updated_by="updater:fco",
+                                                scope_ids=("fco:core",),
+                                                path_prefixes=("fco",),
+                                            )
+                                        except Exception as exc:
+                                            logger.log(f"[WARN] Could not bump master gen for FCO: {exc}")
                                 if (
                                     update_results
                                     and any(r.status == "UPDATED" for r in update_results)
@@ -1233,7 +1339,7 @@ def _orchestrate_inner(cfg: OrchestratorConfig, logger: nc.RunLogger, start_ts: 
                             update_results.append(nc.StepResult("Phase1-Mount", "FAILED", str(exc)))
 
                 # Phase 2: Windows VM update (FC Online via tiny10)
-                if cfg.run_fco:
+                if run_fco_in_vm:
                     if had_fatal_error:
                         logger.log("[WARN] Skipping Phase 2 (FCO) because Phase 1 mount/teardown failed.")
                         update_results.append(
@@ -1428,6 +1534,7 @@ def main(argv: list[str] | None = None) -> int:
         refresh_on_partial_error=not args.no_refresh_on_error,
         dry_run=args.dry_run,
         storage_backend=args.storage_backend,
+        fco_backend=args.fco_backend,
     )
 
     lock = nc.ExclusiveLock(cfg.lock_file)

@@ -2119,6 +2119,30 @@ details.sub-details[open] > summary .sub-details-label::before {
   background-color: var(--bg-subtle);
 }
 
+.zfs-custom-vdev-group {
+  margin-top: 8px;
+  padding: 10px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.zfs-custom-vdev-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.zfs-custom-vdev-head .btn-row {
+  margin: 0;
+  align-items: center;
+}
+
 .col-actions-wrap {
   display: inline-flex;
   flex-wrap: nowrap;

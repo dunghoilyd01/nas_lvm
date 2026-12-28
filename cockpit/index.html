@@ -5141,9 +5141,18 @@
             </div>
           </div>
           <div class="form-row">
-            <span class="form-label">Data Vdev Devices (Unused Disks, Partitions, or mdadm Arrays)</span>
+            <span class="form-label">Data Vdev Devices (Unused Disks, Partitions, LVM LVs, or mdadm Arrays)</span>
             <div id="zfs-wiz-devices-list" class="pv-checklist"></div>
             <div id="zfs-wiz-capacity" class="helper-text"></div>
+            <label class="check-label" data-tip="Build a custom pool from multiple top-level vdev groups. Example for 3×1TB + 2×500GB: one RAIDZ1 group on the 3×1TB disks plus a mirror or stripe group on the 2×500GB disks. Mixed redundancy levels automatically enable zpool create -f."><input id="zfs-wiz-custom-toggle" type="checkbox"><span>Use custom mixed vdevs (advanced — group equal-size disks for best capacity)</span></label>
+            <div id="zfs-wiz-custom-builder" hidden>
+              <p class="helper-text">Assign each device to exactly one vdev group. Different-size devices inside the same RAIDZ or mirror vdev are truncated to the smallest member's size.</p>
+              <div id="zfs-wiz-custom-groups"></div>
+              <div class="btn-row">
+                <button id="btn-zfs-wiz-custom-add" type="button" class="btn btn-sm btn-secondary">Add Vdev Group</button>
+                <button id="btn-zfs-wiz-custom-autogroup" type="button" class="btn btn-sm btn-secondary">Auto-group Checked Devices by Size</button>
+              </div>
+            </div>
           </div>
           <div class="cards-grid cards-grid-2">
             <div class="form-row">
@@ -5157,7 +5166,7 @@
           </div>
           <div class="btn-row">
             <label class="check-label"><input id="zfs-wiz-wipe" type="checkbox" checked><span>Wipe existing signatures</span></label>
-            <label class="check-label"><input id="zfs-wiz-force" type="checkbox"><span>Force (-f for mismatched disk sizes)</span></label>
+            <label class="check-label"><input id="zfs-wiz-force" type="checkbox"><span>Force (-f; auto-used when ZFS needs it for mixed sizes or vdev groups)</span></label>
           </div>
         </div>
 
@@ -5305,9 +5314,18 @@
           </div>
         </div>
         <div class="form-row">
-          <span class="form-label">Data Vdev Devices (Disks, Partitions, or mdadm Arrays like /dev/md0)</span>
+          <span class="form-label">Data Vdev Devices (Disks, Partitions, LVM LVs, or mdadm Arrays like /dev/md0)</span>
           <div id="zfs-pool-devices-list" class="pv-checklist"></div>
           <div id="zfs-pool-capacity" class="helper-text"></div>
+          <label class="check-label" data-tip="Build a custom pool from multiple top-level vdev groups. Example for 3×1TB + 2×500GB: one RAIDZ1 group on the 3×1TB disks plus a mirror or stripe group on the 2×500GB disks. Mixed redundancy levels automatically enable zpool create -f."><input id="zfs-pool-custom-toggle" type="checkbox"><span>Use custom mixed vdevs (advanced — group equal-size disks for best capacity)</span></label>
+          <div id="zfs-pool-custom-builder" hidden>
+            <p class="helper-text">Assign each device to exactly one vdev group. Different-size devices inside the same RAIDZ or mirror vdev are truncated to the smallest member's size.</p>
+            <div id="zfs-pool-custom-groups"></div>
+            <div class="btn-row">
+              <button id="btn-zfs-pool-custom-add" type="button" class="btn btn-sm btn-secondary">Add Vdev Group</button>
+              <button id="btn-zfs-pool-custom-autogroup" type="button" class="btn btn-sm btn-secondary">Auto-group Checked Devices by Size</button>
+            </div>
+          </div>
         </div>
         <div class="cards-grid cards-grid-3">
           <div class="form-row">
@@ -5325,7 +5343,7 @@
         </div>
         <div class="btn-row">
           <label class="check-label"><input id="zfs-pool-wipe" type="checkbox" checked><span>Wipe existing signatures</span></label>
-          <label class="check-label"><input id="zfs-pool-force" type="checkbox"><span>Force (-f)</span></label>
+          <label class="check-label"><input id="zfs-pool-force" type="checkbox"><span>Force (-f; auto-used when ZFS needs it for mixed sizes or vdev groups)</span></label>
         </div>
         <div class="btn-row">
           <button id="btn-zfs-pool-preview" type="button" class="btn btn-sm btn-secondary">Preview</button>

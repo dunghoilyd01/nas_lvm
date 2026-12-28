@@ -1962,10 +1962,21 @@ def _build_vdev_args(
         for mixed pools (e.g., `raidz1 (3x1TB) + mirror (2x500GB)`).
     """
     if custom_vdevs:
-        args: list[str] = []
+        if not isinstance(custom_vdevs, Sequence) or isinstance(custom_vdevs, (str, bytes)):
+            raise ZfsError("VALIDATION_ERROR", "custom_vdevs must be a list of vdev definitions.")
+        # IMPORTANT: a bare device after a raidz/mirror keyword is parsed as a
+        # member of that group.  Emit all stripe (bare) devices first so they
+        # stay independent top-level vdevs, then append keyword-led groups.
+        stripe_devs: list[str] = []
+        keyword_groups: list[tuple[str, list[str]]] = []
         for idx, spec in enumerate(custom_vdevs):
+            if not isinstance(spec, Mapping):
+                raise ZfsError("VALIDATION_ERROR", f"Custom vdev #{idx + 1} must be an object with type and devices.")
             vtype = str(spec.get("type") or "stripe").strip().lower()
-            vdevs = [validate_dev_path(d) for d in (spec.get("devices") or [])]
+            raw_devs = spec.get("devices") or []
+            if not isinstance(raw_devs, Sequence) or isinstance(raw_devs, (str, bytes)):
+                raise ZfsError("VALIDATION_ERROR", f"Custom vdev #{idx + 1} devices must be a list.")
+            vdevs = [validate_dev_path(d) for d in raw_devs]
             if vtype not in SUPPORTED_ZFS_RAID_TYPES:
                 raise ZfsError("VALIDATION_ERROR", f"Unsupported custom vdev #{idx + 1} type: {vtype!r}.")
             min_d = SUPPORTED_ZFS_RAID_TYPES[vtype]["min_devices"]
@@ -1973,7 +1984,12 @@ def _build_vdev_args(
                 raise ZfsError("VALIDATION_ERROR", f"Custom vdev #{idx + 1} ({vtype}) requires at least {min_d} device(s).")
             kw = SUPPORTED_ZFS_RAID_TYPES[vtype]["vdev_keyword"]
             if kw:
-                args.append(kw)
+                keyword_groups.append((kw, vdevs))
+            else:
+                stripe_devs.extend(vdevs)
+        args: list[str] = list(stripe_devs)
+        for kw, vdevs in keyword_groups:
+            args.append(kw)
             args.extend(vdevs)
         if not args:
             raise ZfsError("VALIDATION_ERROR", "At least one data vdev is required.")
@@ -2036,6 +2052,191 @@ def ensure_mdadm_zfs_boot_ordering(
     return {"dry_run": False, "paths": [str(p) for p in paths], "commands": commands}
 
 
+def _collect_zfs_device_validation_inventory() -> tuple[Any, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Collect storage inventory needed to validate ZFS candidate devices (disks/partitions, LVs, MD arrays)."""
+    import storage_manager as sm
+
+    inv_pvs = sm.query_pvs()
+    inv_disks = sm.query_block_devices(pvs=inv_pvs)
+    inv_lvs = sm.query_lvs()
+    inv_vgs = sm.query_vgs()
+
+    # Raw `vgs` entries do not include protection; enrich only when missing so
+    # callers/tests that already provide protected flags avoid extra probes.
+    if any("protected" not in vg for vg in inv_vgs):
+        try:
+            proc_mounts = sm.parse_proc_mounts()
+        except Exception:
+            proc_mounts = []
+        for vg in inv_vgs:
+            if "protected" in vg:
+                continue
+            vg_name = str(vg.get("vg_name") or "")
+            try:
+                mount_info = sm._find_vg_mounts(
+                    vg_name, inv_lvs, inv_pvs, inv_disks, proc_mounts=proc_mounts
+                )
+            except Exception:
+                mount_info = {"system_mounts": []}
+            sys_mounts = list(mount_info.get("system_mounts") or [])
+            vg["system_mounts"] = sys_mounts
+            vg["protected"] = bool(sys_mounts)
+
+    inv_mds = sm.query_md_arrays(pvs=inv_pvs, disks=inv_disks)
+    return sm, inv_disks, inv_lvs, inv_vgs, inv_mds
+
+
+def _validate_zfs_pool_devices(
+    devices: Sequence[str],
+    inv: tuple[Any, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]],
+) -> None:
+    sm, inv_disks, inv_lvs, inv_vgs, inv_mds = inv
+    try:
+        sm._validate_no_overlapping_devices(devices, inv_disks, inv_mds)
+    except sm.StorageError as exc:
+        raise ZfsError(exc.code, exc.message, exc.detail) from exc
+    for d in devices:
+        try:
+            sm.verify_device_safe_for_destructive_op(
+                d,
+                allow_lvm_lv=True,
+                allow_md_array=True,
+                disks=inv_disks,
+                lvs=inv_lvs,
+                vgs=inv_vgs,
+                md_arrays=inv_mds,
+            )
+        except sm.StorageError as exc:
+            raise ZfsError(exc.code, exc.message, exc.detail) from exc
+
+
+_ZPOOL_SIZE_FUZZ = 16 * 1024 * 1024
+
+
+def _zfs_device_size_map(
+    inv: tuple[Any, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]],
+) -> dict[str, int]:
+    """Map candidate device paths to their known byte sizes (best effort)."""
+    _sm, inv_disks, inv_lvs, inv_vgs, inv_mds = inv
+    sizes: dict[str, int] = {}
+
+    def add(path: str, raw_size: Any) -> None:
+        path = str(path or "").strip()
+        try:
+            size = int(raw_size or 0)
+        except (TypeError, ValueError):
+            return
+        if not path or size <= 0:
+            return
+        sizes[path] = size
+        canon = _canonicalize_member_dev(path)
+        if canon:
+            sizes[canon] = size
+
+    for disk in inv_disks or []:
+        if not isinstance(disk, Mapping):
+            continue
+        add(str(disk.get("name") or ""), disk.get("size_bytes"))
+        for part in disk.get("partitions") or []:
+            if isinstance(part, Mapping):
+                add(str(part.get("name") or ""), part.get("size_bytes"))
+    for lv in inv_lvs or []:
+        if not isinstance(lv, Mapping):
+            continue
+        vg = str(lv.get("vg_name") or "").strip()
+        name = str(lv.get("lv_name") or "").strip()
+        dev_path = str(lv.get("dev_path") or "").strip() or (f"/dev/{vg}/{name}" if vg and name else "")
+        add(dev_path, lv.get("lv_size_bytes"))
+    for md in inv_mds or []:
+        if not isinstance(md, Mapping):
+            continue
+        add(str(md.get("name") or ""), md.get("size_bytes"))
+        for alias in md.get("alias_paths") or []:
+            add(str(alias or ""), md.get("size_bytes"))
+    return sizes
+
+
+def _zfs_create_vdev_groups(
+    raid_type: str,
+    devices: Sequence[str],
+    custom_vdevs: Sequence[Mapping[str, Any]] | None,
+) -> list[tuple[str, list[str]]]:
+    """Return logical top-level member groups used for ZFS replication/size checks."""
+    groups: list[tuple[str, list[str]]] = []
+    if custom_vdevs:
+        for spec in custom_vdevs:
+            if not isinstance(spec, Mapping):
+                continue
+            vtype = str(spec.get("type") or "stripe").strip().lower()
+            raw_devs = spec.get("devices") or []
+            if not isinstance(raw_devs, Sequence) or isinstance(raw_devs, (str, bytes)):
+                continue
+            devs = [validate_dev_path(d) for d in raw_devs]
+            if vtype == "stripe":
+                # A stripe group is represented as independent bare-disk vdevs.
+                groups.extend(("stripe", [dev]) for dev in devs)
+            else:
+                groups.append((vtype, devs))
+        return groups
+
+    rt = (raid_type or "raidz1").strip().lower()
+    clean_devs = [validate_dev_path(d) for d in devices]
+    if rt == "stripe":
+        groups.extend(("stripe", [dev]) for dev in clean_devs)
+    elif rt == "mirror":
+        if len(clean_devs) >= 4 and len(clean_devs) % 2 == 0:
+            groups.extend(("mirror", clean_devs[i:i + 2]) for i in range(0, len(clean_devs), 2))
+        elif clean_devs:
+            groups.append(("mirror", clean_devs))
+    elif clean_devs:
+        groups.append((rt, clean_devs))
+    return groups
+
+
+def _zfs_replication_signature(vtype: str, members: Sequence[str]) -> tuple[str, int, int]:
+    if vtype == "mirror":
+        return ("mirror", len(members), 0)
+    if vtype in ("raidz1", "raidz2", "raidz3"):
+        return ("raidz", len(members), int(vtype[-1]))
+    return ("disk", 1, 0)
+
+
+def _zfs_replication_needs_force(groups: Sequence[tuple[str, list[str]]]) -> bool:
+    """Mirror ZFS's create-time consistency checks for top-level vdev groups."""
+    signatures = [_zfs_replication_signature(vtype, members) for vtype, members in groups if members]
+    for prev, cur in zip(signatures, signatures[1:]):
+        ptype, pchildren, pparity = prev
+        ctype, cchildren, cparity = cur
+        if ptype == "raidz" and ctype == "mirror":
+            if pparity != cchildren - 1:
+                return True
+        elif ptype == "mirror" and ctype == "raidz":
+            if cparity != pchildren - 1:
+                return True
+        elif ptype != ctype:
+            return True
+        elif ptype == "disk":
+            continue
+        elif pparity != cparity or pchildren != cchildren:
+            return True
+    return False
+
+
+def _zfs_group_sizes_need_force(
+    groups: Sequence[tuple[str, list[str]]],
+    sizes: Mapping[str, int],
+) -> bool:
+    """ZFS refuses mixed-size devices inside one raidz/mirror group without -f."""
+    for vtype, members in groups:
+        if vtype == "stripe":
+            continue
+        known = [int(sizes.get(dev) or 0) for dev in members]
+        known = [size for size in known if size > 0]
+        if len(known) >= 2 and max(known) - min(known) > _ZPOOL_SIZE_FUZZ:
+            return True
+    return False
+
+
 def create_zpool(
     pool_name: str,
     devices: Sequence[str] = (),
@@ -2091,26 +2292,42 @@ def create_zpool(
             raise ZfsError("VALIDATION_ERROR", f"Duplicate device selected for ZFS pool: {d}")
         seen_devs.add(canon)
 
-    # Validate non-OS safety via storage_manager if available
-    import storage_manager as sm
-    inv_disks = sm.query_block_devices()
-    inv_mds = sm.query_md_arrays(disks=inv_disks)
-    for d in all_devs:
-        try:
-            sm.verify_device_safe_for_destructive_op(
-                d, allow_lvm_lv=False, allow_md_array=True, disks=inv_disks, md_arrays=inv_mds,
-            )
-        except sm.StorageError as exc:
-            raise ZfsError(exc.code, exc.message, exc.detail) from exc
+    # Validate non-OS safety (including LVM LVs, MD arrays with stale partitions, and overlaps)
+    inv = _collect_zfs_device_validation_inventory()
+    _validate_zfs_pool_devices(all_devs, inv)
+
+    wipefs_bin = shutil.which("wipefs")
+    if wipe_signatures and not wipefs_bin and not dry_run:
+        raise ZfsError(
+            "TOOL_MISSING",
+            "Required wipe utility 'wipefs' is not installed.",
+            "Install util-linux (provides wipefs), or uncheck 'Wipe existing signatures'.",
+        )
 
     commands: list[str] = []
-    if wipe_signatures and shutil.which("wipefs"):
+    wipe_requested = bool(wipe_signatures and (wipefs_bin or dry_run))
+    if wipe_requested:
         for d in all_devs:
             commands.append(format_cmd(["wipefs", "-a", d]))
 
     zpool_cmd = ["zpool", "create"]
-    # Mixed vdevs or mismatched device sizes often require -f
-    need_force = bool(force or (custom_vdevs and len(custom_vdevs) > 1))
+    # ZFS requires -f for mixed redundancy levels, inconsistent group widths,
+    # and differently-sized devices inside one raidz/mirror group.  Detect the
+    # latter two cases up front so the UI's "Create" action works without
+    # making the user guess whether -f is needed.
+    custom_types = {
+        str(spec.get("type") or "stripe").strip().lower()
+        for spec in (custom_vdevs or ())
+        if isinstance(spec, Mapping)
+    }
+    vdev_groups = _zfs_create_vdev_groups(raid_type, devices, custom_vdevs)
+    size_map = _zfs_device_size_map(inv)
+    need_force = bool(
+        force
+        or len(custom_types) > 1
+        or _zfs_replication_needs_force(vdev_groups)
+        or _zfs_group_sizes_need_force(vdev_groups, size_map)
+    )
     if need_force:
         zpool_cmd.append("-f")
     zpool_cmd.extend([
@@ -2156,7 +2373,7 @@ def create_zpool(
             "detail": f"Dry-run: would create ZFS pool '{pname}' ({'custom' if custom_vdevs else raid_type}).",
         }
 
-    if wipe_signatures and shutil.which("wipefs"):
+    if wipe_requested:
         for d in all_devs:
             _run_zfs_cmd(["wipefs", "-a", d], timeout=30, error_code="WIPE_FAILED")
         nc.udev_settle()
@@ -2245,17 +2462,16 @@ def manage_zpool(
         clean_devs = [validate_dev_path(d) for d in devices]
         if not clean_devs:
             raise ZfsError("VALIDATION_ERROR", "Select at least one device to add.")
-        import storage_manager as sm
-        inv_disks = sm.query_block_devices()
-        inv_mds = sm.query_md_arrays(disks=inv_disks)
-        for d in clean_devs:
-            try:
-                sm.verify_device_safe_for_destructive_op(
-                    d, allow_lvm_lv=False, allow_md_array=True, disks=inv_disks, md_arrays=inv_mds,
-                )
-            except sm.StorageError as exc:
-                raise ZfsError(exc.code, exc.message, exc.detail) from exc
-        if wipe_signatures and shutil.which("wipefs"):
+        inv = _collect_zfs_device_validation_inventory()
+        _validate_zfs_pool_devices(clean_devs, inv)
+        wipefs_bin = shutil.which("wipefs")
+        if wipe_signatures and not wipefs_bin and not dry_run:
+            raise ZfsError(
+                "TOOL_MISSING",
+                "Required wipe utility 'wipefs' is not installed.",
+                "Install util-linux (provides wipefs), or uncheck 'Wipe existing signatures'.",
+            )
+        if wipe_signatures and (wipefs_bin or dry_run):
             for d in clean_devs:
                 run_cmds.append(["wipefs", "-a", d])
         cmd = ["zpool", "add"]
@@ -2283,7 +2499,18 @@ def manage_zpool(
         new_d = validate_dev_path(new_device)
         if not old_d:
             raise ZfsError("VALIDATION_ERROR", "Specify the old device to replace.")
-        if wipe_signatures and shutil.which("wipefs"):
+        if _canonicalize_member_dev(old_d) == _canonicalize_member_dev(new_d):
+            raise ZfsError("VALIDATION_ERROR", "Replacement device must differ from the current pool device.")
+        inv = _collect_zfs_device_validation_inventory()
+        _validate_zfs_pool_devices([new_d], inv)
+        wipefs_bin = shutil.which("wipefs")
+        if wipe_signatures and not wipefs_bin and not dry_run:
+            raise ZfsError(
+                "TOOL_MISSING",
+                "Required wipe utility 'wipefs' is not installed.",
+                "Install util-linux (provides wipefs), or uncheck 'Wipe existing signatures'.",
+            )
+        if wipe_signatures and (wipefs_bin or dry_run):
             run_cmds.append(["wipefs", "-a", new_d])
         cmd = ["zpool", "replace"]
         if force:
@@ -2319,6 +2546,8 @@ def manage_zpool(
 
     for c in run_cmds:
         _run_zfs_cmd(c, timeout=180, error_code="ZPOOL_MANAGE_FAILED")
+        if len(c) >= 2 and c[0] == "wipefs":
+            nc.udev_settle()
     nc.udev_settle()
     return {
         "dry_run": False,

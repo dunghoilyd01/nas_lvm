@@ -12,6 +12,10 @@
         cloneCustomIqn: false,
         cloneCustomBs: false,
         destroyTarget: null, // { kind: "pool" | "dataset", name: string, isZvol: boolean }
+        customVdevBuilders: {
+            pool: { enabled: false, items: [], groups: [] },
+            wiz: { enabled: false, items: [], groups: [] },
+        },
     };
 
     function el(id) {
@@ -40,6 +44,36 @@
                     label: `${md.name} — MD ${String(md.raid_level || "").toUpperCase()} ${H.formatStorageSize(md.size_bytes)}`,
                 });
             }
+        }
+        const lvs = Array.isArray(inv && inv.lvs) ? inv.lvs : [];
+        for (const lv of lvs) {
+            const mounted = Array.isArray(lv.mountpoints) && lv.mountpoints.length > 0;
+            if (
+                lv.protected ||
+                lv.in_use ||
+                lv.zfs_pool ||
+                mounted ||
+                lv.role === "thin-pool" ||
+                lv.is_open ||
+                lv.is_active === false
+            ) {
+                continue;
+            }
+            const devPath = lv.dev_path || `/dev/${lv.vg_name}/${lv.lv_name}`;
+            const sizeBytes = Number(lv.lv_size_bytes) || 0;
+            const lvMedia = lv.media || "lv";
+            const extras = [];
+            if (lv.raid_type) extras.push(String(lv.raid_type).toUpperCase());
+            if (lv.role === "thin") extras.push("thin");
+            items.push({
+                value: devPath,
+                sizeBytes,
+                media: lvMedia,
+                fast: lvMedia === "nvme" || lvMedia === "ssd",
+                label:
+                    `${devPath} — LVM LV ${H.formatStorageSize(sizeBytes)}` +
+                    ` (${lv.vg_name}/${lv.lv_name}${extras.length ? `, ${extras.join(", ")}` : ""})`,
+            });
         }
         const disks = Array.isArray(inv && inv.disks) ? inv.disks : [];
         for (const d of disks) {
@@ -75,7 +109,7 @@
         if (!items.length) {
             const span = document.createElement("span");
             span.className = "helper-text";
-            span.textContent = "No unused disks, partitions, or MD arrays detected.";
+            span.textContent = "No unused disks, partitions, LVM logical volumes, or MD arrays detected.";
             container.replaceChildren(span);
             return;
         }
@@ -135,6 +169,331 @@
             parts.push(`⚠ ${est.warning}`);
         }
         outEl.textContent = parts.join(" · ");
+    }
+
+    // -----------------------------------------------------------------------
+    // Custom Mixed Vdev Builder (pool create + setup wizard)
+    // -----------------------------------------------------------------------
+
+    const ZFS_CUSTOM_VDEV_TYPES = [
+        { value: "stripe", label: "Stripe (1+ devices, no redundancy)" },
+        { value: "mirror", label: "Mirror (2+ devices)" },
+        { value: "raidz1", label: "RAIDZ1 (3+ devices, 1-disk tolerance)" },
+        { value: "raidz2", label: "RAIDZ2 (4+ devices, 2-disk tolerance)" },
+        { value: "raidz3", label: "RAIDZ3 (5+ devices, 3-disk tolerance)" },
+    ];
+
+    function customBuilderIds(prefix) {
+        if (prefix === "wiz") {
+            return {
+                toggle: "zfs-wiz-custom-toggle",
+                builder: "zfs-wiz-custom-builder",
+                groups: "zfs-wiz-custom-groups",
+                addBtn: "btn-zfs-wiz-custom-add",
+                autoBtn: "btn-zfs-wiz-custom-autogroup",
+                devicesList: "zfs-wiz-devices-list",
+                raidSelect: "zfs-wiz-raid",
+                capacity: "zfs-wiz-capacity",
+            };
+        }
+        return {
+            toggle: "zfs-pool-custom-toggle",
+            builder: "zfs-pool-custom-builder",
+            groups: "zfs-pool-custom-groups",
+            addBtn: "btn-zfs-pool-custom-add",
+            autoBtn: "btn-zfs-pool-custom-autogroup",
+            devicesList: "zfs-pool-devices-list",
+            raidSelect: "zfs-pool-raid",
+            capacity: "zfs-pool-capacity",
+        };
+    }
+
+    function getCustomBuilder(prefix) {
+        return zState.customVdevBuilders[prefix === "wiz" ? "wiz" : "pool"];
+    }
+
+    function resetCustomBuilder(prefix, items) {
+        const b = getCustomBuilder(prefix);
+        b.enabled = false;
+        b.items = Array.isArray(items) ? items.slice() : [];
+        b.groups = [];
+        const ids = customBuilderIds(prefix);
+        const toggle = el(ids.toggle);
+        if (toggle) toggle.checked = false;
+        const builder = el(ids.builder);
+        if (builder) builder.hidden = true;
+        const devicesList = el(ids.devicesList);
+        if (devicesList) devicesList.hidden = false;
+        renderCustomBuilder(prefix);
+    }
+
+    function autoGroupDevicesBySize(selectedValues, items) {
+        const selectedSet = new Set(selectedValues || []);
+        const chosen = (items || [])
+            .filter((it) => selectedSet.has(it.value))
+            .slice()
+            .sort((a, b) => (Number(b.sizeBytes) || 0) - (Number(a.sizeBytes) || 0) || String(a.value).localeCompare(String(b.value)));
+        if (!chosen.length) {
+            return [];
+        }
+        const buckets = [];
+        for (const it of chosen) {
+            const size = Number(it.sizeBytes) || 0;
+            let bucket = buckets.find((b) => {
+                const ref = b.avgSize || Number(b.items[0].sizeBytes) || 0;
+                if (!ref || !size) return false;
+                return Math.abs(size - ref) <= Math.max(size, ref) * 0.05;
+            });
+            if (!bucket) {
+                bucket = { avgSize: size, items: [] };
+                buckets.push(bucket);
+            }
+            bucket.items.push(it);
+        }
+        return buckets.map((b) => {
+            const n = b.items.length;
+            const type = n >= 3 ? "raidz1" : n === 2 ? "mirror" : "stripe";
+            return { type, devices: b.items.map((it) => it.value) };
+        });
+    }
+
+    function readCustomVdevsFromBuilder(prefix) {
+        const b = getCustomBuilder(prefix);
+        const groups = b.groups
+            .map((g) => ({ type: g.type, devices: (g.devices || []).slice() }))
+            .filter((g) => g.devices.length > 0);
+        return H.validateZfsCustomVdevs(groups);
+    }
+
+    function builderSizeMap(prefix) {
+        const b = getCustomBuilder(prefix);
+        const sizes = {};
+        for (const it of b.items || []) {
+            sizes[it.value] = Number(it.sizeBytes) || 0;
+        }
+        return sizes;
+    }
+
+    function updateCustomBuilderGroupEstimate(prefix, group, outEl) {
+        const b = getCustomBuilder(prefix);
+        const sizes = (group.devices || []).map((dev) => Number(builderSizeMap(prefix)[dev]) || 0);
+        if (!sizes.length) {
+            outEl.textContent = "No devices checked in this vdev group.";
+            return;
+        }
+        const est = H.estimateZfsUsableBytes(group.type, sizes);
+        const parts = [
+            `${sizes.length} device${sizes.length === 1 ? "" : "s"}`,
+            `Raw: ${H.formatStorageSize(est.rawBytes)}`,
+            `Usable: ~${H.formatStorageSize(est.usableBytes)}`,
+        ];
+        if (est.warning) parts.push(`⚠ ${est.warning}`);
+        outEl.textContent = parts.join(" · ");
+    }
+
+    function renderCustomBuilder(prefix) {
+        const ids = customBuilderIds(prefix);
+        const b = getCustomBuilder(prefix);
+        const container = el(ids.groups);
+        if (!container) {
+            return;
+        }
+        if (!b.groups.length) {
+            const note = document.createElement("div");
+            note.className = "helper-text";
+            note.textContent = "No vdev groups yet. Click 'Add Vdev Group' to define a custom mixed topology.";
+            container.replaceChildren(note);
+            return;
+        }
+        container.replaceChildren(
+            ...b.groups.map((group, idx) => {
+                const wrap = document.createElement("div");
+                wrap.className = "zfs-custom-vdev-group";
+
+                const head = document.createElement("div");
+                head.className = "zfs-custom-vdev-head";
+                const title = document.createElement("span");
+                title.className = "form-label";
+                title.textContent = `Vdev Group ${idx + 1}`;
+                head.appendChild(title);
+
+                const controls = document.createElement("div");
+                controls.className = "btn-row";
+                const typeSelect = document.createElement("select");
+                typeSelect.className = "form-control";
+                typeSelect.setAttribute("aria-label", `Vdev group ${idx + 1} type`);
+                for (const t of ZFS_CUSTOM_VDEV_TYPES) {
+                    const opt = document.createElement("option");
+                    opt.value = t.value;
+                    opt.textContent = t.label;
+                    typeSelect.appendChild(opt);
+                }
+                typeSelect.value = group.type || "stripe";
+                typeSelect.addEventListener("change", () => {
+                    group.type = typeSelect.value;
+                    renderCustomBuilder(prefix);
+                    updateModalCapacity(prefix);
+                });
+                controls.appendChild(typeSelect);
+
+                const removeBtn = document.createElement("button");
+                removeBtn.type = "button";
+                removeBtn.className = "btn btn-sm btn-ghost";
+                removeBtn.textContent = "Remove";
+                removeBtn.disabled = b.groups.length <= 1;
+                removeBtn.addEventListener("click", () => {
+                    if (b.groups.length <= 1) return;
+                    b.groups.splice(idx, 1);
+                    renderCustomBuilder(prefix);
+                    updateModalCapacity(prefix);
+                });
+                controls.appendChild(removeBtn);
+                head.appendChild(controls);
+                wrap.appendChild(head);
+
+                const checklist = document.createElement("div");
+                checklist.className = "pv-checklist";
+                for (const item of b.items || []) {
+                    const ownerIdx = b.groups.findIndex((g) => (g.devices || []).includes(item.value));
+                    const checked = ownerIdx === idx;
+                    const lbl = document.createElement("label");
+                    lbl.className = "check-label";
+                    const cb = document.createElement("input");
+                    cb.type = "checkbox";
+                    cb.value = item.value;
+                    cb.checked = checked;
+                    cb.disabled = ownerIdx !== -1 && ownerIdx !== idx;
+                    cb.addEventListener("change", () => {
+                        if (cb.checked) {
+                            if (!group.devices.includes(item.value)) group.devices.push(item.value);
+                        } else {
+                            group.devices = group.devices.filter((v) => v !== item.value);
+                        }
+                        renderCustomBuilder(prefix);
+                        updateModalCapacity(prefix);
+                    });
+                    const txt = document.createElement("span");
+                    txt.textContent =
+                        item.label +
+                        (cb.disabled ? ` (assigned to group ${ownerIdx + 1})` : "");
+                    lbl.append(cb, txt);
+                    checklist.appendChild(lbl);
+                }
+                if (!(b.items || []).length) {
+                    const empty = document.createElement("span");
+                    empty.className = "helper-text";
+                    empty.textContent = "No eligible devices detected.";
+                    checklist.appendChild(empty);
+                }
+                wrap.appendChild(checklist);
+
+                const estEl = document.createElement("div");
+                estEl.className = "helper-text";
+                updateCustomBuilderGroupEstimate(prefix, group, estEl);
+                wrap.appendChild(estEl);
+                return wrap;
+            })
+        );
+    }
+
+    function updateModalCapacity(prefix) {
+        const ids = customBuilderIds(prefix);
+        const b = getCustomBuilder(prefix);
+        const outEl = el(ids.capacity);
+        if (!outEl) {
+            return;
+        }
+        if (!b.enabled) {
+            updateCapacityEstimate(el(ids.devicesList), el(ids.raidSelect), outEl);
+            return;
+        }
+        if (b.groups.every((g) => !(g.devices || []).length)) {
+            outEl.textContent = "Select devices in the custom vdev groups to estimate usable capacity.";
+            return;
+        }
+        let groups;
+        try {
+            groups = readCustomVdevsFromBuilder(prefix);
+        } catch (err) {
+            outEl.textContent = `⚠ ${err && err.message ? err.message : String(err)}`;
+            return;
+        }
+        if (!groups.length) {
+            outEl.textContent = "Select devices in custom vdev groups to estimate usable capacity.";
+            return;
+        }
+        const est = H.estimateZfsCustomVdevs(groups, builderSizeMap(prefix));
+        const devCount = groups.reduce((sum, g) => sum + g.devices.length, 0);
+        const parts = [
+            `${groups.length} custom vdev group${groups.length === 1 ? "" : "s"} · ${devCount} selected`,
+            `Raw: ${H.formatStorageSize(est.rawBytes)}`,
+            `Usable: ~${H.formatStorageSize(est.usableBytes)}`,
+            `80% ZFS comfortable target: ~${H.formatStorageSize(est.comfortableBytes)}`,
+        ];
+        if (est.warning) parts.push(`⚠ ${est.warning}`);
+        outEl.textContent = parts.join(" · ");
+    }
+
+    function setCustomMode(prefix, enabled) {
+        const b = getCustomBuilder(prefix);
+        const ids = customBuilderIds(prefix);
+        b.enabled = Boolean(enabled);
+        const toggle = el(ids.toggle);
+        if (toggle) toggle.checked = b.enabled;
+        const builder = el(ids.builder);
+        if (builder) builder.hidden = !b.enabled;
+        const devicesList = el(ids.devicesList);
+        if (devicesList) devicesList.hidden = b.enabled;
+        if (b.enabled) {
+            if (!b.groups.length) {
+                const checked = devicesList
+                    ? Array.from(devicesList.querySelectorAll("input[type='checkbox']:checked")).map((c) => c.value)
+                    : [];
+                b.groups = autoGroupDevicesBySize(checked, b.items);
+                if (!b.groups.length) {
+                    b.groups = [{ type: "stripe", devices: [] }];
+                }
+            }
+            renderCustomBuilder(prefix);
+        }
+        updateModalCapacity(prefix);
+    }
+
+    function autoGroupCustomBuilder(prefix) {
+        const b = getCustomBuilder(prefix);
+        const ids = customBuilderIds(prefix);
+        const devicesList = el(ids.devicesList);
+        const groupsEl = el(ids.groups);
+        const checked = new Set();
+        const groupBoxes = groupsEl
+            ? Array.from(groupsEl.querySelectorAll("input[type='checkbox']"))
+            : [];
+        if (groupBoxes.length) {
+            // In custom mode every eligible device is rendered in each group's
+            // checklist, so use those selections instead of the hidden standard list.
+            for (const c of groupBoxes) {
+                if (c.checked) checked.add(c.value);
+            }
+        } else if (devicesList) {
+            for (const c of devicesList.querySelectorAll("input[type='checkbox']:checked")) {
+                checked.add(c.value);
+            }
+        }
+        if (!checked.size) {
+            const outEl = el(ids.capacity);
+            if (outEl) outEl.textContent = "⚠ Select at least one device before auto-grouping.";
+            return;
+        }
+        b.groups = autoGroupDevicesBySize(Array.from(checked), b.items);
+        renderCustomBuilder(prefix);
+        updateModalCapacity(prefix);
+    }
+
+    function addCustomBuilderGroup(prefix) {
+        const b = getCustomBuilder(prefix);
+        b.groups.push({ type: "stripe", devices: [] });
+        renderCustomBuilder(prefix);
+        updateModalCapacity(prefix);
     }
 
     // -----------------------------------------------------------------------
@@ -692,6 +1051,7 @@
         const zfs = inv.zfs || {};
         const pools = Array.isArray(zfs.pools) ? zfs.pools : [];
         const items = collectEligibleZfsDevices(inv);
+        resetCustomBuilder("wiz", items);
 
         el("zfs-wiz-pool-existing").replaceChildren(
             ...(pools.length ? pools : [{ name: "", free_bytes: 0 }]).map((p) => {
@@ -702,9 +1062,7 @@
             })
         );
         el("zfs-wiz-pool-mode").value = pools.length && !items.length ? "existing" : "new";
-        renderDeviceCheckboxes(el("zfs-wiz-devices-list"), items, () =>
-            updateCapacityEstimate(el("zfs-wiz-devices-list"), el("zfs-wiz-raid"), el("zfs-wiz-capacity"))
-        );
+        renderDeviceCheckboxes(el("zfs-wiz-devices-list"), items, () => updateModalCapacity("wiz"));
         populateOptionalDeviceSelect(el("zfs-wiz-l2arc"), items, true);
         populateOptionalDeviceSelect(el("zfs-wiz-spare"), items, false);
         el("zfs-wiz-preview").hidden = true;
@@ -719,7 +1077,7 @@
         el("zfs-wiz-pool-existing-row").hidden = !isExisting;
         el("zfs-wiz-new-pool-fields").hidden = isExisting;
         if (!isExisting) {
-            updateCapacityEstimate(el("zfs-wiz-devices-list"), el("zfs-wiz-raid"), el("zfs-wiz-capacity"));
+            updateModalCapacity("wiz");
         }
     }
 
@@ -731,7 +1089,9 @@
                 throw new Error("Select or enter a ZFS pool name.");
             }
             const devs = Array.from(el("zfs-wiz-devices-list").querySelectorAll("input[type='checkbox']:checked")).map((c) => c.value);
-            if (!isExisting && !devs.length) {
+            const customEnabled = getCustomBuilder("wiz").enabled;
+            const customVdevs = !isExisting && customEnabled ? readCustomVdevsFromBuilder("wiz") : null;
+            if (!isExisting && !customVdevs && !devs.length) {
                 throw new Error("Select at least one data vdev device for the new ZFS pool.");
             }
             const l2arc = el("zfs-wiz-l2arc").value;
@@ -743,7 +1103,7 @@
             const plan = {
                 pool_name: poolName,
                 use_existing_pool: isExisting,
-                devices: devs,
+                devices: customVdevs ? [] : devs,
                 raid_type: el("zfs-wiz-raid").value,
                 ashift: Number(el("zfs-wiz-ashift").value) || 12,
                 autotrim: el("zfs-wiz-autotrim").value,
@@ -768,6 +1128,9 @@
                 initial_clones: clones,
                 save_env_paths: el("zfs-wiz-save-env").checked,
             };
+            if (customVdevs) {
+                plan.custom_vdevs = customVdevs;
+            }
             const args = ["storage-zfs-setup-stack", "--plan-json", JSON.stringify(plan)];
             if (dryRun) args.push("--dry-run");
             ctx.state.busyAction = true;
@@ -801,13 +1164,12 @@
             return;
         }
         const items = collectEligibleZfsDevices(inv);
-        renderDeviceCheckboxes(el("zfs-pool-devices-list"), items, () =>
-            updateCapacityEstimate(el("zfs-pool-devices-list"), el("zfs-pool-raid"), el("zfs-pool-capacity"))
-        );
+        resetCustomBuilder("pool", items);
+        renderDeviceCheckboxes(el("zfs-pool-devices-list"), items, () => updateModalCapacity("pool"));
         populateOptionalDeviceSelect(el("zfs-pool-cache-dev"), items, true);
         populateOptionalDeviceSelect(el("zfs-pool-log-dev"), items, true);
         populateOptionalDeviceSelect(el("zfs-pool-spare-dev"), items, false);
-        updateCapacityEstimate(el("zfs-pool-devices-list"), el("zfs-pool-raid"), el("zfs-pool-capacity"));
+        updateModalCapacity("pool");
         el("zfs-pool-preview").hidden = true;
         ctx.setValidationMessage(el("zfs-pool-msg"), "");
         el("storage-zfs-pool-modal").hidden = false;
@@ -817,19 +1179,24 @@
         try {
             const pname = H.validateZfsPoolName(el("zfs-pool-name").value);
             const devs = Array.from(el("zfs-pool-devices-list").querySelectorAll("input[type='checkbox']:checked")).map((c) => c.value);
-            if (!devs.length) {
+            const customEnabled = getCustomBuilder("pool").enabled;
+            const customVdevs = customEnabled ? readCustomVdevsFromBuilder("pool") : null;
+            if (!customVdevs && !devs.length) {
                 throw new Error("Select at least one data vdev device.");
             }
             const args = [
                 "storage-zfs-pool-create",
                 "--pool", pname,
-                "--devices", devs.join(","),
+                "--devices", customVdevs ? "" : devs.join(","),
                 "--raid-type", el("zfs-pool-raid").value,
                 "--ashift", el("zfs-pool-ashift").value,
                 "--autotrim", el("zfs-pool-autotrim").value,
                 "--compression", el("zfs-pool-comp").value,
                 "--atime", el("zfs-pool-atime").value,
             ];
+            if (customVdevs) {
+                args.push("--custom-vdevs-json", JSON.stringify(customVdevs));
+            }
             if (el("zfs-pool-cache-dev").value) args.push("--cache-devices", el("zfs-pool-cache-dev").value);
             if (el("zfs-pool-log-dev").value) args.push("--log-devices", el("zfs-pool-log-dev").value);
             if (el("zfs-pool-spare-dev").value) args.push("--spare-devices", el("zfs-pool-spare-dev").value);
@@ -1528,13 +1895,19 @@
 
         // Wizard modal
         on("zfs-wiz-pool-mode", "change", syncWizardState);
-        on("zfs-wiz-raid", "change", () => updateCapacityEstimate(el("zfs-wiz-devices-list"), el("zfs-wiz-raid"), el("zfs-wiz-capacity")));
+        on("zfs-wiz-raid", "change", () => updateModalCapacity("wiz"));
+        on("zfs-wiz-custom-toggle", "change", (ev) => setCustomMode("wiz", ev.target.checked));
+        on("btn-zfs-wiz-custom-add", "click", () => addCustomBuilderGroup("wiz"));
+        on("btn-zfs-wiz-custom-autogroup", "click", () => autoGroupCustomBuilder("wiz"));
         on("btn-zfs-wiz-preview", "click", () => runWizard(true));
         on("btn-zfs-wiz-ok", "click", () => runWizard(false));
         on("btn-zfs-wiz-cancel", "click", () => { el("storage-zfs-wizard-modal").hidden = true; });
 
         // Pool create modal
-        on("zfs-pool-raid", "change", () => updateCapacityEstimate(el("zfs-pool-devices-list"), el("zfs-pool-raid"), el("zfs-pool-capacity")));
+        on("zfs-pool-raid", "change", () => updateModalCapacity("pool"));
+        on("zfs-pool-custom-toggle", "change", (ev) => setCustomMode("pool", ev.target.checked));
+        on("btn-zfs-pool-custom-add", "click", () => addCustomBuilderGroup("pool"));
+        on("btn-zfs-pool-custom-autogroup", "click", () => autoGroupCustomBuilder("pool"));
         on("btn-zfs-pool-preview", "click", () => runPoolCreate(true));
         on("btn-zfs-pool-ok", "click", () => runPoolCreate(false));
         on("btn-zfs-pool-cancel", "click", () => { el("storage-zfs-pool-modal").hidden = true; });

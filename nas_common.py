@@ -87,6 +87,8 @@ DEFAULT_MOUNT_DIR = "/mnt/game_master"
 DEFAULT_HOYO_SUBDIR = "hoyo"
 DEFAULT_STEAM_SUBDIR = "SteamLibrary"
 DEFAULT_VM_NAME = "tiny10"
+DEFAULT_FCO_BACKEND = "vm"
+SUPPORTED_FCO_BACKENDS = ("vm", "wine")
 DEFAULT_RUN_AS = ""
 DEFAULT_LOCK_FILE = "/run/lock/nas-game-updater.lock"
 DEFAULT_STORAGE_LOCK_FILE = "/run/lock/nas-game-updater.storage.lock"
@@ -1384,6 +1386,14 @@ class ProgressTracker:
             milestone = ("steam", "checking", "Checking SteamLibrary updates...", None)
         elif "=== [phase 2] updating fc online" in low:
             milestone = ("fco", "booting_vm", "Starting Windows VM for FC Online...", 5.0)
+        elif "=== [phase 1c] updating fc online via wine" in low:
+            milestone = ("fco", "starting", "Starting FC Online (Wine)...", 5.0)
+        elif self.data.get("phase") == "fco" and "checking fc online update status" in low:
+            milestone = ("fco", "checking", "Checking FC Online update status...", 15.0)
+        elif self.data.get("phase") == "fco" and "clicked 'update app selected'" in low:
+            milestone = ("fco", "downloading", "Downloading and applying FC Online patch...", 40.0)
+        elif self.data.get("phase") == "fco" and "setup desktop closed" in low:
+            milestone = ("fco", "finalizing", "Saving Garena metadata...", 90.0)
         elif "=== [phase 3]" in low or "=== [clone refresh]" in low:
             milestone = ("clones", "refreshing", "Refreshing idle PC thin clones...", None)
         elif "quiescing master" in low or "detaching lio" in low:
@@ -1662,6 +1672,18 @@ def resolve_default_vm_name(*, env_file: Path | None = None) -> str:
     return resolve_env_value("NAS_VM_NAME", DEFAULT_VM_NAME, env_file=env_file)
 
 
+def normalize_fco_backend(raw: str | None) -> str:
+    val = (raw or "").strip().lower()
+    if val in SUPPORTED_FCO_BACKENDS:
+        return val
+    return DEFAULT_FCO_BACKEND
+
+
+def resolve_default_fco_backend(*, env_file: Path | None = None) -> str:
+    raw = resolve_env_value("FCO_BACKEND", DEFAULT_FCO_BACKEND, env_file=env_file)
+    return normalize_fco_backend(raw)
+
+
 def resolve_default_hoyo_subdir(*, env_file: Path | None = None) -> str:
     return resolve_env_value("NAS_HOYO_SUBDIR", DEFAULT_HOYO_SUBDIR, env_file=env_file)
 
@@ -1877,6 +1899,23 @@ _USER_ENV_PASSTHROUGH_KEYS: tuple[str, ...] = (
     "DOTNET_gcServer",
     "DOTNET_GCConserveMemory",
     "MALLOC_ARENA_MAX",
+    "FCO_BACKEND",
+    "FCO_WINE_RUNTIME",
+    "FCO_WINE_PREFIX",
+    "FCO_PROTON_DIR",
+    "FCO_UMU_BIN",
+    "FCO_WINE_BIN",
+    "FCO_WINESERVER_BIN",
+    "FCO_GARENA_REGION",
+    "FCO_WINE_DISPLAY",
+    "FCO_WINE_VNC_PORT",
+    "FCO_WINE_NOVNC_PORT",
+    "FCO_WINE_VNC_BIND",
+    "FCO_WINE_RECORD_VIDEO",
+    "FCO_WINE_VIDEO_KEEP",
+    "FCO_WINE_LIVE_FRAME",
+    "FCO_WINE_SESSION_FILE",
+    "FCO_WINE_STATUS_LOG",
 )
 
 
