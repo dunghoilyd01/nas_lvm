@@ -1518,6 +1518,21 @@ class TestUpdateAllGames(unittest.TestCase):
         self.assertIn("MemoryMax=2560M", res_wine.stdout)
         self.assertIn("TasksMax=256", res_wine.stdout)
 
+        # Root runtime directory setup uses stat.S_ISDIR and sets 0755 ownership without NameError
+        rt_dir = self.tmp_path / "run_fco_wine"
+        with (
+            patch.object(uag.os, "geteuid", return_value=0),
+            patch.object(nc, "lookup_user_info", return_value=(1000, 1000, "/home/nasuser")),
+            patch.object(uag.os, "fchown") as mock_chown,
+            patch.object(uag.os, "fchmod") as mock_chmod,
+        ):
+            prepared = uag._prepare_fco_wine_runtime_dir("nasuser", self.logger, runtime_dir=rt_dir)
+        self.assertEqual(prepared, rt_dir)
+        self.assertTrue(rt_dir.is_dir())
+        mock_chown.assert_called_once()
+        mock_chmod.assert_called_once()
+        self.assertEqual(mock_chmod.call_args.args[1], 0o755)
+
 
 if __name__ == "__main__":
     unittest.main()

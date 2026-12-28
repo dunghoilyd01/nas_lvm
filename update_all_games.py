@@ -37,6 +37,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import sys
 import time
 from typing import Any
@@ -807,8 +808,11 @@ def _prepare_fco_status_file(status_path: Path, run_as_user: str, logger: nc.Run
         logger.log(f"[WARN] Could not prepare {status_path}: {exc}")
 
 
-def _prepare_fco_wine_runtime_dir(run_as_user: str, logger: nc.RunLogger) -> Path | None:
-    runtime_dir = Path("/run/nas-game-updater")
+def _prepare_fco_wine_runtime_dir(
+    run_as_user: str,
+    logger: nc.RunLogger,
+    runtime_dir: Path = Path("/run/nas-game-updater"),
+) -> Path | None:
     try:
         if runtime_dir.is_symlink():
             logger.log(f"[WARN] Refusing symlinked runtime directory: {runtime_dir}")
