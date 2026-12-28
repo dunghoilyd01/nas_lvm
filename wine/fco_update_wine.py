@@ -321,16 +321,61 @@ class WineRuntime:
         env.setdefault("WINEDEBUG", "fixme-all,err+all")
         if display:
             env["DISPLAY"] = display
+            # Headless Xvfb uses unauthenticated TCP-disabled X11 sockets; strip inherited host display auth/Wayland.
+            env.pop("WAYLAND_DISPLAY", None)
+            env.pop("XAUTHORITY", None)
         if winepath:
             env["WINEPATH"] = winepath
         if self.kind == "umu":
-            env["GAMEID"] = env.get("GAMEID") or "0"
+            # UMU-Proton 11 protonfixes crashes with IndexError if GAMEID lacks '-' (e.g. "0").
+            gid = (env.get("GAMEID") or "").strip()
+            if not gid or gid == "0" or "-" not in gid:
+                env["GAMEID"] = "umu-0"
+            else:
+                env["GAMEID"] = gid
+            env.setdefault("PROTONFIXES_DISABLE", "1")
+            if display:
+                # Xvfb has no GPU Vulkan DRI3 device; use WineD3D (Mesa/OpenGL) by default.
+                env.setdefault("PROTON_USE_WINED3D", "1")
             if self.proton_path:
                 env["PROTONPATH"] = self.proton_path
         return env
 
     def build_command(self, exe_or_tool: str, *args: str) -> list[str]:
         return [self.executable, exe_or_tool, *args]
+
+    def build_tool_command(
+        self,
+        tool_name: str,
+        *args: str,
+        prefix_root: Path | None = None,
+    ) -> list[str]:
+        """Build command for a built-in Wine utility (`reg`, `regedit`, `wineboot`, `winefile`)."""
+        if self.kind != "umu":
+            return [self.executable, tool_name, *args]
+        exe_name = tool_name if tool_name.lower().endswith(".exe") else f"{tool_name}.exe"
+        candidates: list[Path] = []
+        if prefix_root is not None:
+            candidates.extend(
+                [
+                    prefix_root / "drive_c" / "windows" / "system32" / exe_name,
+                    prefix_root / "drive_c" / "windows" / exe_name,
+                ]
+            )
+        pdir = Path(self.proton_path) if self.proton_path and Path(self.proton_path).is_dir() else None
+        if pdir is not None:
+            candidates.extend(
+                [
+                    pdir / "files" / "share" / "default_pfx" / "drive_c" / "windows" / "system32" / exe_name,
+                    pdir / "files" / "share" / "default_pfx" / "drive_c" / "windows" / exe_name,
+                    pdir / "files" / "lib" / "wine" / "x86_64-windows" / exe_name,
+                    pdir / "files" / "lib" / "wine" / "i386-windows" / exe_name,
+                ]
+            )
+        for cand in candidates:
+            if cand.is_file():
+                return [self.executable, str(cand), *args]
+        return [self.executable, exe_name, *args]
 
 
 def resolve_prefix_root(prefix_base: Path) -> Path:
@@ -601,7 +646,7 @@ def stop_wineserver(
     # Fallback when wineserver path isn't known (e.g. UMU-Proton cached in non-standard location)
     try:
         subprocess.run(
-            runtime.build_command("wineboot", "-k"),
+            runtime.build_tool_command("wineboot", "-k", prefix_root=prefix_root),
             env=env,
             capture_output=True,
             timeout=15,
@@ -752,7 +797,9 @@ def export_garena_registry(
             # Z:\ maps to Linux / inside Wine
             wine_tmp = "Z:" + str(tmp_file).replace("/", "\\")
             res = subprocess.run(
-                runtime.build_command("reg", "export", reg_key, wine_tmp, "/y"),
+                runtime.build_tool_command(
+                    "reg", "export", reg_key, wine_tmp, "/y", prefix_root=prefix_root
+                ),
                 env=env,
                 capture_output=True,
                 timeout=30,
@@ -823,7 +870,7 @@ def import_from_master(
         if logger:
             logger.log(f"[*] Importing Garena registry entries from '{reg_file}'...")
         subprocess.run(
-            runtime.build_command("regedit", "/S", wine_reg),
+            runtime.build_tool_command("regedit", "/S", wine_reg, prefix_root=prefix_root),
             env=env,
             capture_output=True,
             timeout=30,
@@ -2091,6 +2138,7 @@ def run_setup_workflow(args: argparse.Namespace, logger: _StatusLogger) -> int:
 
     stop_event = threading.Event()
     proc: subprocess.Popen | None = None
+    setup_failed = False
 
     with VirtualDisplaySession(
         preferred_display=args.display_num,
@@ -2119,6 +2167,8 @@ def run_setup_workflow(args: argparse.Namespace, logger: _StatusLogger) -> int:
             env = runtime.build_env(prefix_root, display=vdisp.display)
             garena_exe = find_garena_exe(prefix_root)
             installer_exe = _discover_garena_installer(game_mount, args.installer)
+            ran_installer = False
+            installer_rc: int | None = None
 
             if garena_exe is None and installer_exe is not None:
                 logger.log(f"[*] Launching Garena installer: {installer_exe}")
@@ -2130,8 +2180,17 @@ def run_setup_workflow(args: argparse.Namespace, logger: _StatusLogger) -> int:
                 )
                 while proc.poll() is None and not stop_event.is_set():
                     time.sleep(1.0)
+                installer_rc = proc.returncode
                 proc = None
+                ran_installer = True
                 garena_exe = find_garena_exe(prefix_root)
+                if garena_exe is None and not stop_event.is_set():
+                    # Give stub installers a moment to flush files on exit
+                    for _ in range(4):
+                        time.sleep(1.0)
+                        garena_exe = find_garena_exe(prefix_root)
+                        if garena_exe is not None:
+                            break
 
             if garena_exe is not None:
                 logger.log(f"[*] Launching Garena client: {garena_exe}")
@@ -2146,6 +2205,12 @@ def run_setup_workflow(args: argparse.Namespace, logger: _StatusLogger) -> int:
                 )
                 while proc.poll() is None and not stop_event.is_set():
                     time.sleep(1.0)
+            elif ran_installer:
+                setup_failed = True
+                logger.log(
+                    f"[-] Installer '{installer_exe.name}' exited (code={installer_rc}) and Garena.exe was not found in '{prefix_root}'."
+                )
+                return 1
             else:
                 logger.log(
                     "[!] Garena.exe is not installed in this Wine prefix yet, and no installer .exe was found."
@@ -2156,7 +2221,7 @@ def run_setup_workflow(args: argparse.Namespace, logger: _StatusLogger) -> int:
                     f"or open it using the Wine File Manager ('winefile') on the VNC desktop."
                 )
                 proc = subprocess.Popen(
-                    runtime.build_command("winefile"),
+                    runtime.build_tool_command("winefile", prefix_root=prefix_root),
                     cwd=str(prefix_root),
                     env=env,
                 )
@@ -2180,7 +2245,7 @@ def run_setup_workflow(args: argparse.Namespace, logger: _StatusLogger) -> int:
                     logger=logger,
                 )
                 stop_wineserver(runtime, prefix_root, logger=logger)
-            logger.log("STATUS=SETUP_COMPLETE")
+            logger.log("STATUS=ERROR_SETUP_FAILED" if setup_failed else "STATUS=SETUP_COMPLETE")
 
 
 def run_import_workflow(args: argparse.Namespace, logger: _StatusLogger) -> int:

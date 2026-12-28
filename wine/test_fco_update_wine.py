@@ -71,10 +71,20 @@ class TestFcoWineHelpers(unittest.TestCase):
         self.assertEqual(rt.proton_path, str(fake_proton))
         self.assertEqual(rt.wineserver_bin, str(fake_ws))
         env = rt.build_env(self.root / "pfx", winepath="C:\\a;C:\\b", display=":99")
-        self.assertEqual(env["GAMEID"], "0")
+        self.assertEqual(env["GAMEID"], "umu-0")
+        self.assertEqual(env["PROTONFIXES_DISABLE"], "1")
+        self.assertEqual(env["PROTON_USE_WINED3D"], "1")
         self.assertEqual(env["PROTONPATH"], str(fake_proton))
         self.assertEqual(env["WINEPATH"], "C:\\a;C:\\b")
         self.assertEqual(env["DISPLAY"], ":99")
+
+        # Built-in tool lookup resolves .exe paths for umu-run when present
+        sys32 = self.root / "pfx" / "drive_c" / "windows" / "system32"
+        sys32.mkdir(parents=True)
+        wf_exe = sys32 / "winefile.exe"
+        wf_exe.write_bytes(b"MZ")
+        self.assertEqual(rt.build_tool_command("winefile", prefix_root=self.root / "pfx"), [str(fake_umu), str(wf_exe)])
+        self.assertEqual(rt.build_tool_command("reg", "export", prefix_root=self.root / "pfx"), [str(fake_umu), "reg.exe", "export"])
 
         fake_wine = self.root / "wine"
         fake_wine.write_text("#!/bin/sh\n", encoding="utf-8")
@@ -399,6 +409,38 @@ class TestFcoWineHelpers(unittest.TestCase):
         mock_sync.assert_called_once()
         mock_reg.assert_called_once()
         self.assertGreaterEqual(mock_ws.call_count, 2)
+
+        # Failed installer does not fall through to winefile or return 0
+        pfx_fail = self.root / "pfx_fail"
+        inst_exe = self.root / "Garena.exe"
+        inst_exe.write_bytes(b"MZ")
+        fail_proc = MagicMock()
+        fail_proc.poll.return_value = 1
+        fail_proc.returncode = 1
+        with (
+            patch.object(fcow, "resolve_wine_runtime", return_value=rt),
+            patch.object(fcow, "VirtualDisplaySession", FakeVDisp),
+            patch.object(fcow.subprocess, "Popen", return_value=fail_proc) as mock_popen,
+            patch.object(fcow, "capture_display_image", return_value=None),
+            patch.object(fcow, "stop_wineserver"),
+            patch.object(fcow.time, "sleep"),
+        ):
+            rc_fail = fcow.main(
+                [
+                    "--mode",
+                    "setup",
+                    "--game-mount",
+                    str(mnt),
+                    "--prefix",
+                    str(pfx_fail),
+                    "--installer",
+                    str(inst_exe),
+                    "--status-log",
+                    "none",
+                ]
+            )
+        self.assertEqual(rc_fail, 1)
+        mock_popen.assert_called_once()
 
     def test_prune_old_recordings_and_shell_scripts_cli(self) -> None:
         vdir = self.root / "rec"
