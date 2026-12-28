@@ -2875,7 +2875,7 @@ def create_zfs_filesystem(
 
     if chown_user and eff_mount.startswith("/") and os.path.isdir(eff_mount):
         try:
-            uid, gid = nc.resolve_uid_gid(chown_user)
+            uid, gid, _home = nc.lookup_user_info(chown_user)
             os.chown(eff_mount, uid, gid)
         except Exception:
             pass

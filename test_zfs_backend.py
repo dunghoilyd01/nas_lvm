@@ -997,6 +997,33 @@ class TestZfsRuntimeIntegration(unittest.TestCase):
             self.assertEqual(miss_ctx.exception.code, "LV_NOT_FOUND")
             self.assertIn("Master ZFS ZVOL zpool_games/lv_game_master", miss_ctx.exception.message)
 
+    def test_create_zfs_filesystem_chowns_mountpoint_via_lookup_user_info(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mp = Path(td) / "steam-staging"
+            mp.mkdir()
+
+            def fake_run(cmd, **_kwargs):
+                if cmd[:3] == ["zfs", "get", "-Hp"]:
+                    return _cp(str(mp) + "\n")
+                return _cp("")
+
+            with (
+                mock.patch.object(zb.shutil, "which", return_value="/usr/sbin/zfs"),
+                mock.patch.object(nc, "run_capture", side_effect=fake_run),
+                mock.patch.object(nc, "lookup_user_info", return_value=(1000, 1000, "/home/huynguyen")) as mock_lookup,
+                mock.patch.object(zb.os, "chown") as mock_chown,
+            ):
+                res = zb.create_zfs_filesystem(
+                    "zpool_games/lv_steam_staging",
+                    mountpoint=str(mp),
+                    chown_user="huynguyen",
+                    dry_run=False,
+                )
+
+            self.assertEqual(res["mountpoint"], str(mp))
+            mock_lookup.assert_called_once_with("huynguyen")
+            mock_chown.assert_called_once_with(str(mp), 1000, 1000)
+
 
 if __name__ == "__main__":
     unittest.main()
