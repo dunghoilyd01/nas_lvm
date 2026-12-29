@@ -40,7 +40,7 @@
           id="btn-hdr-force-update"
           type="button"
           class="btn btn-primary"
-          data-tip="Run Full Game Update Now&#10;&#10;Checks and downloads updates across HoYoPlay, Steam, and the Windows VM onto the master game drive right away.&#10;Safe to click anytime: connected PCs keep playing uninterrupted on their own clones, and idle PC clones refresh automatically afterward."
+          data-tip="Run Full Game Update Now&#10;&#10;Checks and downloads updates across HoYoPlay, Steam, and Garena (FC Online) onto the master game drive right away.&#10;Safe to click anytime: connected PCs keep playing uninterrupted on their own clones, and idle PC clones refresh automatically afterward."
         >
           Update Now
         </button>
@@ -150,14 +150,26 @@
 
     <nav class="tabs-bar" role="tablist" aria-label="NAS Game Updater Sections">
       <button
-        id="tab-clones"
+        id="tab-dashboard"
         class="tab-btn is-active"
         type="button"
         role="tab"
         aria-selected="true"
+        aria-controls="panel-dashboard"
+        data-tab="dashboard"
+        data-tip="NAS Dashboard &amp; Guided Setup&#10;&#10;Live overview of NAS status, real-time disk activity graphs, storage capacity &amp; cache performance, current running tasks, and the hands-on Guided New-NAS Setup Tour."
+      >
+        Dashboard
+      </button>
+      <button
+        id="tab-clones"
+        class="tab-btn"
+        type="button"
+        role="tab"
+        aria-selected="false"
         aria-controls="panel-clones"
         data-tab="clones"
-        data-tip="PC Clones &amp; Master Overview&#10;&#10;Check the master game drive status, thin-pool storage space, disconnect watcher, and all iSCSI gaming PC clones."
+        data-tip="PC Clones &amp; Master Overview&#10;&#10;Manage the master game drive, thin-pool/ZFS storage space, disconnect watcher, and all iSCSI gaming PC clones."
       >
         Clones
       </button>
@@ -173,18 +185,7 @@
       >
         Changes
       </button>
-      <button
-        id="tab-ai-advisor"
-        class="tab-btn"
-        type="button"
-        role="tab"
-        aria-selected="false"
-        aria-controls="panel-ai-advisor"
-        data-tab="ai-advisor"
-        data-tip="Local AI Folder Assistant&#10;&#10;Configure the local LLM assistant that classifies unknown game folders into shared patches, GPU shader caches, user configs, or junk—and review, approve, or revert its decisions."
-      >
-        AI <span id="tab-ai-badge" class="pill pill-neutral tab-inline-badge" hidden>0</span>
-      </button>
+      <span class="tabs-divider" aria-hidden="true"></span>
       <button
         id="tab-steam"
         class="tab-btn"
@@ -221,29 +222,30 @@
       >
         Garena
       </button>
+      <span class="tabs-divider" aria-hidden="true"></span>
       <button
-        id="tab-vm"
+        id="tab-ai-advisor"
         class="tab-btn"
         type="button"
         role="tab"
         aria-selected="false"
-        aria-controls="panel-vm"
-        data-tab="vm"
-        data-tip="FC Online (Wine / Windows VM)&#10;&#10;Choose between headless Wine/Proton or the Windows updater VM (tiny10), run interactive Garena setup over VNC/noVNC, watch live screen previews, download recorded update videos, and schedule daily updates."
+        aria-controls="panel-ai-advisor"
+        data-tab="ai-advisor"
+        data-tip="Local AI Folder Assistant&#10;&#10;Configure the local LLM assistant that classifies unknown game folders into shared patches, GPU shader caches, user configs, or junk—and review, approve, or revert its decisions."
       >
-        FC Online / VM
+        AI <span id="tab-ai-badge" class="pill pill-neutral tab-inline-badge" hidden>0</span>
       </button>
       <button
-        id="tab-updates"
+        id="tab-storage"
         class="tab-btn"
         type="button"
         role="tab"
         aria-selected="false"
-        aria-controls="panel-updates"
-        data-tab="updates"
-        data-tip="Manual Updates &amp; Service Logs&#10;&#10;Launch custom manual update runs with specific platforms or options, check all timers at a glance, and stream live or archived service logs."
+        aria-controls="panel-storage"
+        data-tab="storage"
+        data-tip="Storage, RAID &amp; Disk Management&#10;&#10;Monitor live disk I/O and SMART/Pool health, manage your active storage backend (OpenZFS or LVM), partition drives, and manage host mounts."
       >
-        Logs
+        Storage
       </button>
       <button
         id="tab-settings"
@@ -258,22 +260,565 @@
         Schedule
       </button>
       <button
-        id="tab-storage"
+        id="tab-updates"
         class="tab-btn"
         type="button"
         role="tab"
         aria-selected="false"
-        aria-controls="panel-storage"
-        data-tab="storage"
-        data-tip="Storage, RAID &amp; Disk Management&#10;&#10;Monitor live disk I/O and SMART/RAID health, partition drives, build MD or LVM RAID arrays, tune SSD/NVMe dm-cache, and manage host mounts and .env paths."
+        aria-controls="panel-updates"
+        data-tab="updates"
+        data-tip="Manual Updates &amp; Service Logs&#10;&#10;Launch custom manual update runs with specific platforms or options, check all timers at a glance, and stream live or archived service logs."
       >
-        Storage
+        Logs
+      </button>
+      <span class="tabs-divider" aria-hidden="true"></span>
+      <button
+        id="tab-vm"
+        class="tab-btn"
+        type="button"
+        role="tab"
+        aria-selected="false"
+        aria-controls="panel-vm"
+        data-tab="vm"
+        data-tip="Windows VM (Maintenance &amp; NTFS Recovery)&#10;&#10;Boot the Windows VM (tiny10) safely for manual maintenance or repairing NTFS partition corruption (chkdsk) after a sudden power loss. Legacy VM game updating is optional and hidden by default."
+      >
+        Windows VM
+      </button>
+      <button
+        id="tab-wine"
+        class="tab-btn tab-btn-legacy"
+        type="button"
+        role="tab"
+        aria-selected="false"
+        aria-controls="panel-wine"
+        data-tab="wine"
+        data-tip="Wine / Proton Updater (Legacy — May Be Deprecated)&#10;&#10;Standalone headless Wine/Proton runner for Garena FC Online with VNC setup, live screen preview, and MP4 recording. Native Garena GPipe in the Garena tab is recommended instead."
+      >
+        Wine
       </button>
     </nav>
 
     <main class="tab-panels">
+      <!-- TAB 0: Dashboard & Guided New-NAS Setup Tour -->
+      <section id="panel-dashboard" class="tab-panel" role="tabpanel" aria-labelledby="tab-dashboard">
+        <!-- Guided Setup Tour Hero / Status Bar -->
+        <article id="dash-setup-banner" class="card card-full dash-setup-banner">
+          <div class="card-body dash-setup-banner-row">
+            <div class="dash-setup-banner-info">
+              <div class="dash-setup-title-line">
+                <strong id="dash-setup-title">New NAS Guided Setup</strong>
+                <span id="dash-setup-pill" class="pill pill-info">Checking...</span>
+              </div>
+              <p id="dash-setup-summary" class="helper-text">
+                Follow the interactive hands-on tour to pick disks, choose OpenZFS or LVM, build your master game drive, and serve iSCSI clones.
+              </p>
+              <div class="dash-setup-progress-wrap">
+                <progress id="dash-setup-progress" class="meter-progress meter-ok" max="100" value="0"></progress>
+                <div id="dash-setup-step-pills" class="dash-setup-step-pills"></div>
+              </div>
+            </div>
+            <div class="btn-row">
+              <button
+                id="btn-dash-open-tour"
+                type="button"
+                class="btn btn-primary"
+                data-tip="Launch the step-by-step hands-on setup tour to select disks, choose your storage backend, and make the NAS ready for installing games and serving PC clones."
+              >
+                Start Guided Setup Tour
+              </button>
+            </div>
+          </div>
+        </article>
+
+        <!-- Interactive 6-Step Hands-On Guided Setup Tour -->
+        <article id="dash-tour-card" class="card card-full dash-tour-card" hidden>
+          <div class="card-header">
+            <div>
+              <h2>
+                Guided New-NAS Setup Tour
+                <span id="dash-tour-step-badge" class="pill pill-info pill-ml">Step 1 of 6</span>
+              </h2>
+              <p id="dash-tour-subtitle" class="helper-text">Hands-on setup from bare disks to serving gaming PC clones.</p>
+            </div>
+            <div class="btn-row">
+              <button id="btn-tour-close" type="button" class="btn btn-sm btn-ghost">Close Tour</button>
+            </div>
+          </div>
+          <div class="card-body">
+            <ol id="dash-tour-stepper" class="tour-stepper" aria-label="Setup tour steps">
+              <li class="tour-step-item is-active" data-tour-step="1"><span class="tour-step-num">1</span><span class="tour-step-label">Preflight</span></li>
+              <li class="tour-step-item" data-tour-step="2"><span class="tour-step-num">2</span><span class="tour-step-label">Select Disks</span></li>
+              <li class="tour-step-item" data-tour-step="3"><span class="tour-step-num">3</span><span class="tour-step-label">Backend</span></li>
+              <li class="tour-step-item" data-tour-step="4"><span class="tour-step-num">4</span><span class="tour-step-label">Layout &amp; Clones</span></li>
+              <li class="tour-step-item" data-tour-step="5"><span class="tour-step-num">5</span><span class="tour-step-label">Review &amp; Build</span></li>
+              <li class="tour-step-item" data-tour-step="6"><span class="tour-step-num">6</span><span class="tour-step-label">Ready!</span></li>
+            </ol>
+
+            <!-- Step 1: Welcome & Preflight -->
+            <div id="dash-tour-step-1" class="tour-pane">
+              <div class="tour-callout">
+                <strong>Welcome to the hands-on NAS tour!</strong>
+                In a few guided steps, you will select your storage drives, pick <strong>OpenZFS</strong> or <strong>LVM Thin Pool</strong>, create and format your master NTFS game library, and automatically expose copy-on-write iSCSI clones so your gaming PCs can connect immediately.
+              </div>
+              <div id="dash-tour-preflight-list" class="tour-preflight-grid"></div>
+              <div id="dash-tour-setup-mode-row" class="alert alert-info" hidden>
+                <div class="alert-row">
+                  <span id="dash-tour-setup-mode-msg">Tip: If you are rebuilding existing NAS disks, enter Setup Mode first so active timers or mounts don't interfere.</span>
+                  <button id="btn-tour-setup-mode" type="button" class="btn btn-sm btn-warning">Setup Mode...</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Step 2: Visual Disk Selection -->
+            <div id="dash-tour-step-2" class="tour-pane" hidden>
+              <div class="tour-section-head">
+                <div>
+                  <h3>Select Game Storage Disks</h3>
+                  <p class="helper-text">Click available drives or partitions below to include them in your game storage pool/array. OS and in-use disks are locked for safety.</p>
+                </div>
+                <div class="btn-row">
+                  <button id="btn-tour-open-partitioner" type="button" class="btn btn-sm btn-secondary">Partitioner...</button>
+                  <button id="btn-tour-reload-disks" type="button" class="btn btn-sm btn-ghost">Reload Disks</button>
+                </div>
+              </div>
+              <div id="dash-tour-disks-grid" class="tour-disk-grid"></div>
+              <div class="tour-ssd-row">
+                <div class="form-row">
+                  <label for="dash-tour-ssd-select" class="form-label">
+                    Optional Fast SSD / NVMe (Read Cache &amp; Steam Staging)
+                    <span class="info-tip" tabindex="0" role="note" data-tip="Pick a separate SSD/NVMe (or free partition) to use as L2ARC (OpenZFS) or dm-cache + Steam staging (LVM). Leave on None if using only your data disks.">?</span>
+                  </label>
+                  <select id="dash-tour-ssd-select" class="form-control">
+                    <option value="">(None — skip dedicated cache SSD)</option>
+                  </select>
+                </div>
+              </div>
+              <div id="dash-tour-disk-hint" class="alert alert-info">Select one or more disks above to see tailored recommendations.</div>
+            </div>
+
+            <!-- Step 3: Choose Backend -->
+            <div id="dash-tour-step-3" class="tour-pane" hidden>
+              <div class="tour-section-head">
+                <div>
+                  <h3>Choose Storage Backend</h3>
+                  <p class="helper-text">Your Storage tab will automatically streamline itself around the backend you pick here.</p>
+                </div>
+              </div>
+              <div class="cards-grid cards-grid-2 tour-backend-grid">
+                <button id="btn-tour-backend-zfs" type="button" class="tour-backend-card" data-tour-backend="zfs">
+                  <div class="tour-backend-card-head">
+                    <strong>OpenZFS ZVOLs</strong>
+                    <span id="tour-backend-zfs-pill" class="pill pill-info">Checking...</span>
+                  </div>
+                  <p class="helper-text">Modern copy-on-write storage with native RAIDZ/Mirror, instant clones, and built-in RAM/SSD caching.</p>
+                  <ul class="tour-feature-list">
+                    <li>Transparent LZ4 compression (~15–25% extra game capacity)</li>
+                    <li>Shared L1 ARC (RAM) + optional persistent L2ARC SSD cache</li>
+                    <li>Atomic <code>@gen_N</code> snapshots &amp; instant rollback</li>
+                    <li>Built-in dynamic ZFS dataset for fast Steam staging</li>
+                  </ul>
+                </button>
+                <button id="btn-tour-backend-lvm" type="button" class="tour-backend-card" data-tour-backend="lvm">
+                  <div class="tour-backend-card-head">
+                    <strong>LVM Thin Pool</strong>
+                    <span id="tour-backend-lvm-pill" class="pill pill-ok">Ready</span>
+                  </div>
+                  <p class="helper-text">Classic Linux LVM RAID + Thin Provisioning with optional <code>dm-cache</code> SSD acceleration.</p>
+                  <ul class="tour-feature-list">
+                    <li>Zero extra kernel modules — works out of the box on Debian/Ubuntu</li>
+                    <li>Supports LVM RAID 0/1/5/6/10 and Linux <code>mdadm</code> arrays</li>
+                    <li>Optional <code>dm-cache</code> writethrough SSD read acceleration</li>
+                    <li>Dedicated <code>ext4</code> Steam download staging LV</li>
+                  </ul>
+                </button>
+              </div>
+              <p id="dash-tour-backend-note" class="helper-text mt-sm"></p>
+            </div>
+
+            <!-- Step 4: Configure Storage, Master & PC Clones -->
+            <div id="dash-tour-step-4" class="tour-pane" hidden>
+              <div class="cards-grid cards-grid-2">
+                <div class="tour-config-box">
+                  <h3>Storage Pool &amp; Master Drive</h3>
+                  <div class="cards-grid cards-grid-2">
+                    <div class="form-row">
+                      <label for="tour-pool-name" class="form-label" id="tour-pool-name-label">Pool / VG Name</label>
+                      <input id="tour-pool-name" type="text" class="form-control" value="zpool_games">
+                    </div>
+                    <div class="form-row">
+                      <label for="tour-raid-select" class="form-label">RAID / Topology</label>
+                      <select id="tour-raid-select" class="form-control"></select>
+                    </div>
+                  </div>
+                  <p id="tour-raid-note" class="helper-text"></p>
+                  <div id="tour-capacity-summary" class="alert alert-info tour-capacity-box"></div>
+                  <label id="tour-zfs-custom-row" class="check-label" hidden>
+                    <input id="tour-zfs-custom-autogroup" type="checkbox">
+                    <span>Auto-group mixed-size disks into separate ZFS vdevs (recommended for mixed capacities)</span>
+                  </label>
+                  <div class="cards-grid cards-grid-3">
+                    <div class="form-row">
+                      <label for="tour-master-name" class="form-label">Master Name</label>
+                      <input id="tour-master-name" type="text" class="form-control" value="lv_game_master">
+                    </div>
+                    <div class="form-row">
+                      <label for="tour-master-size" class="form-label">Virtual Size</label>
+                      <input id="tour-master-size" type="text" class="form-control" value="2T" placeholder="2T">
+                    </div>
+                    <div class="form-row">
+                      <label for="tour-fs-label" class="form-label">NTFS Label</label>
+                      <input id="tour-fs-label" type="text" class="form-control" value="Games">
+                    </div>
+                  </div>
+                  <div class="checkbox-row mt-sm">
+                    <label class="check-label">
+                      <input id="tour-enable-staging" type="checkbox" checked>
+                      <span>Create fast Steam Staging (<code>/mnt/steam-staging</code>)</span>
+                    </label>
+                    <label id="tour-enable-cache-row" class="check-label" hidden>
+                      <input id="tour-enable-cache" type="checkbox" checked>
+                      <span id="tour-enable-cache-label">Attach selected SSD as Read Cache</span>
+                    </label>
+                    <label class="check-label">
+                      <input id="tour-wipe-signatures" type="checkbox" checked>
+                      <span>Wipe existing partition/FS signatures on selected data disks</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="tour-config-box">
+                  <h3>PC Clones &amp; iSCSI Serving</h3>
+                  <div class="cards-grid cards-grid-2">
+                    <div class="form-row">
+                      <label for="tour-clone-count" class="form-label">Number of Gaming PCs</label>
+                      <input id="tour-clone-count" type="number" min="0" max="16" value="3" class="form-control">
+                    </div>
+                    <div class="form-row">
+                      <label for="tour-acl-mode" class="form-label">iSCSI Access Mode</label>
+                      <select id="tour-acl-mode" class="form-control">
+                        <option value="demo" selected>Open (LAN Demo Mode — Easiest)</option>
+                        <option value="static">Static Initiator ACL</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="form-row">
+                    <label for="tour-clone-names" class="form-label">Clone Names (CSV)</label>
+                    <input id="tour-clone-names" type="text" class="form-control" value="lv_game_pc1,lv_game_pc2,lv_game_pc3">
+                  </div>
+                  <div id="tour-initiators-row" class="form-row" hidden>
+                    <label for="tour-initiators" class="form-label">Allowed Client Initiator IQN(s)</label>
+                    <input id="tour-initiators" type="text" class="form-control" placeholder="iqn.1991-05.com.microsoft:pc1">
+                  </div>
+                  <div class="checkbox-row mt-sm">
+                    <label class="check-label">
+                      <input id="tour-provision-master-iscsi" type="checkbox" checked>
+                      <span>Prepare Master iSCSI target (saved standby, unexposed)</span>
+                    </label>
+                    <label class="check-label">
+                      <input id="tour-enable-automation" type="checkbox" checked>
+                      <span>Install Disconnect Watcher &amp; Split Auto-Update Timers (Steam, HoYoPlay, Garena)</span>
+                    </label>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Step 5: Review, Dry-Run & Live Execution -->
+            <div id="dash-tour-step-5" class="tour-pane" hidden>
+              <div id="dash-tour-review-summary" class="tour-review-grid"></div>
+              <div class="btn-row mt-sm">
+                <button id="btn-tour-dry-run" type="button" class="btn btn-sm btn-secondary">Preview Exact Commands (Dry Run)</button>
+              </div>
+              <pre id="dash-tour-preview-box" class="cmd-preview-box" hidden></pre>
+              <div id="tour-confirm-wipe-row" class="danger-confirm-box mt-sm">
+                <label class="check-label">
+                  <input id="tour-confirm-wipe" type="checkbox">
+                  <span><strong>I understand:</strong> Selected disks will be initialized and formatted for the NAS game library.</span>
+                </label>
+              </div>
+              <ul id="dash-tour-exec-steps" class="tour-exec-list" hidden></ul>
+            </div>
+
+            <!-- Step 6: Ready! Next Steps -->
+            <div id="dash-tour-step-6" class="tour-pane" hidden>
+              <div class="alert alert-info tour-done-banner">
+                <strong>Your Gaming NAS is Ready!</strong>
+                <span id="dash-tour-done-summary">Master volume, PC clones, and iSCSI targets are provisioned and ready for installing games.</span>
+              </div>
+              <div id="dash-tour-iqns-wrap" class="form-row">
+                <span class="form-label">Ready PC Clone iSCSI Targets (Portal: <code id="dash-tour-portal-addr">-:3260</code>)</span>
+                <div id="dash-tour-iqns-list" class="tour-iqns-list"></div>
+                <p class="helper-text">On each Windows PC: run <code>powercfg /h off</code> in Admin CMD, connect its IQN in iSCSI Initiator (<code>iscsicpl</code>), assign drive <code>E:</code>, then run <code>client/setup-windows-client.ps1</code>.</p>
+              </div>
+              <div class="tour-next-grid">
+                <button id="btn-tour-go-steam" type="button" class="btn btn-primary">Install Steam Games &rarr;</button>
+                <button id="btn-tour-go-hoyo" type="button" class="btn btn-primary">Install HoYoPlay Games &rarr;</button>
+                <button id="btn-tour-go-garena" type="button" class="btn btn-primary">Install FC Online (Garena) &rarr;</button>
+                <button id="btn-tour-go-clones" type="button" class="btn btn-secondary">Manage PC Clones</button>
+                <button id="btn-tour-finish" type="button" class="btn btn-ghost">Return to Dashboard</button>
+              </div>
+            </div>
+
+            <p id="dash-tour-msg" class="validation-msg mt-sm"></p>
+            <div class="tour-footer-nav">
+              <button id="btn-tour-prev" type="button" class="btn btn-secondary" disabled>&larr; Back</button>
+              <div class="btn-row">
+                <button id="btn-tour-next" type="button" class="btn btn-primary">Next &rarr;</button>
+                <button id="btn-tour-run" type="button" class="btn btn-primary" hidden disabled>Build &amp; Prepare NAS</button>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- Dashboard Row 1: Graph-First Visual Telemetry (Live Disk Activity + Storage/Cache/Health) -->
+        <div class="dash-main-grid">
+          <!-- Left (2/3): Live Disk Activity Time-Series Graph + Per-Disk Table -->
+          <article id="dash-io-card" class="card">
+            <div class="card-header">
+              <div>
+                <h2>
+                  Live Disk Activity
+                  <span id="dash-io-live-badge" class="pill pill-neutral pill-ml">Idle</span>
+                  <span id="dash-io-scope-badge" class="pill pill-info pill-ml">-</span>
+                </h2>
+              </div>
+              <div class="btn-row">
+                <div class="segmented-control" role="group" aria-label="Disk graph metric">
+                  <button id="btn-dash-io-mode-bw" type="button" class="seg-btn is-active" data-dash-io-mode="bw">MB/s</button>
+                  <button id="btn-dash-io-mode-iops" type="button" class="seg-btn" data-dash-io-mode="iops">IOPS</button>
+                </div>
+                <button id="btn-dash-io-toggle" type="button" class="btn btn-sm btn-secondary">Pause</button>
+                <button id="btn-dash-open-storage" type="button" class="btn btn-sm btn-ghost">Storage &rarr;</button>
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="dash-io-kpis">
+                <div class="dash-io-kpi">
+                  <span class="dash-io-dot dot-read"></span>
+                  <span class="muted">Read</span>
+                  <strong id="dash-io-read-now">0 B/s</strong>
+                </div>
+                <div class="dash-io-kpi">
+                  <span class="dash-io-dot dot-write"></span>
+                  <span class="muted">Write</span>
+                  <strong id="dash-io-write-now">0 B/s</strong>
+                </div>
+                <div class="dash-io-kpi">
+                  <span class="muted">Total IOPS</span>
+                  <strong id="dash-io-iops-now">0</strong>
+                </div>
+                <div class="dash-io-kpi">
+                  <span class="muted">60s Peak</span>
+                  <strong id="dash-io-peak-now">0 B/s</strong>
+                </div>
+              </div>
+              <div class="dash-chart-wrap">
+                <canvas id="dash-io-canvas" class="dash-io-canvas" width="760" height="190" aria-label="Real-time disk read and write graph"></canvas>
+                <div id="dash-io-tooltip" class="dash-chart-tooltip" hidden></div>
+              </div>
+              <div class="table-wrap dash-io-mini-wrap">
+                <table class="data-table storage-io-table">
+                  <thead>
+                    <tr>
+                      <th>Disk</th>
+                      <th>Role</th>
+                      <th class="col-num">Read</th>
+                      <th class="col-num">Write</th>
+                      <th class="col-num">IOPS</th>
+                      <th class="col-num">Util / QD</th>
+                    </tr>
+                  </thead>
+                  <tbody id="dash-io-tbody">
+                    <tr>
+                      <td colspan="6" class="empty-cell">Connecting to live disk stream...</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </article>
+
+          <!-- Right (1/3): Storage Capacity Donut, Cache Hit Gauge & Health -->
+          <article id="dash-storage-card" class="card">
+            <div class="card-header">
+              <h2>
+                Storage &amp; Cache
+                <span id="dash-backend-badge" class="pill pill-info pill-ml">-</span>
+              </h2>
+            </div>
+            <div class="card-body dash-storage-body">
+              <div class="dash-donut-row">
+                <div class="dash-donut-wrap">
+                  <svg id="dash-pool-donut" class="dash-donut-svg" viewBox="0 0 120 120" role="img" aria-label="Storage pool usage percentage">
+                    <circle class="dash-donut-track" cx="60" cy="60" r="46"></circle>
+                    <circle id="dash-pool-donut-arc" class="dash-donut-arc is-ok" cx="60" cy="60" r="46" stroke-dasharray="289.03" stroke-dashoffset="289.03"></circle>
+                  </svg>
+                  <div class="dash-donut-center">
+                    <strong id="dash-pool-donut-pct">-</strong>
+                    <span id="dash-pool-donut-sub" class="muted">used</span>
+                  </div>
+                </div>
+                <dl class="kv-list dash-pool-kv">
+                  <div class="kv-row">
+                    <dt>Pool</dt>
+                    <dd><code id="dash-pool-name">-</code></dd>
+                  </div>
+                  <div class="kv-row">
+                    <dt>Used</dt>
+                    <dd id="dash-pool-used-text">-</dd>
+                  </div>
+                  <div class="kv-row">
+                    <dt>Free</dt>
+                    <dd id="dash-pool-free-text">-</dd>
+                  </div>
+                  <div class="kv-row">
+                    <dt>Limit</dt>
+                    <dd id="dash-pool-limit-text">-</dd>
+                  </div>
+                </dl>
+              </div>
+
+              <div id="dash-cache-section" class="dash-cache-section">
+                <div class="dash-subhead" id="dash-cache-title">Cache Performance</div>
+                <div class="meter-block">
+                  <div class="meter-label">
+                    <span id="dash-cache-label-1">Hit Rate</span>
+                    <strong id="dash-cache-val-1">-</strong>
+                  </div>
+                  <progress id="dash-cache-bar-1" class="meter-progress meter-ok" max="100" value="0"></progress>
+                </div>
+                <div class="meter-block">
+                  <div class="meter-label">
+                    <span id="dash-cache-label-2">Secondary</span>
+                    <strong id="dash-cache-val-2">-</strong>
+                  </div>
+                  <progress id="dash-cache-bar-2" class="meter-progress meter-ok" max="100" value="0"></progress>
+                </div>
+                <p id="dash-cache-detail" class="helper-text">-</p>
+              </div>
+
+              <div id="dash-health-strip" class="dash-health-strip">
+                <div>
+                  <span class="muted">Health:</span>
+                  <span id="dash-raid-health-pill" class="pill pill-neutral pill-ml">Checking...</span>
+                </div>
+                <div class="dash-health-right">
+                  <span id="dash-smart-summary" class="helper-text">-</span>
+                  <button id="btn-dash-open-health" type="button" class="btn btn-xs btn-ghost">Details &rarr;</button>
+                </div>
+              </div>
+            </div>
+          </article>
+        </div>
+
+        <!-- Dashboard Row 2: Current Running Task + Master / Clones / Automation -->
+        <div class="cards-grid cards-grid-2">
+          <!-- Left: Current Running Task & Queue -->
+          <article id="dash-task-card" class="card">
+            <div class="card-header">
+              <h2>Current Running Task</h2>
+              <span id="dash-task-status-pill" class="pill pill-neutral">Idle</span>
+            </div>
+            <div class="card-body">
+              <div id="dash-task-active" hidden>
+                <div class="dash-task-head">
+                  <div>
+                    <strong id="dash-task-title">Running job...</strong>
+                    <div id="dash-task-detail" class="helper-text">-</div>
+                  </div>
+                  <div class="btn-row">
+                    <button id="btn-dash-task-logs" type="button" class="btn btn-sm btn-secondary">Live Logs</button>
+                    <button id="btn-dash-task-cancel" type="button" class="btn btn-sm btn-danger">Cancel</button>
+                  </div>
+                </div>
+                <div class="job-progress-wrap mt-sm">
+                  <progress id="dash-task-progress" class="job-progress-bar is-indeterminate" max="100"></progress>
+                  <span id="dash-task-pct" class="job-progress-pct"></span>
+                </div>
+                <div id="dash-task-io" class="helper-text mt-sm"></div>
+                <div id="dash-task-sparkline-wrap" class="dash-sparkline-wrap" hidden>
+                  <canvas id="dash-task-sparkline" width="420" height="54" aria-label="Live task transfer speed sparkline"></canvas>
+                </div>
+              </div>
+
+              <div id="dash-task-idle">
+                <div class="dash-idle-box">
+                  <strong>NAS Idle — Lock Free</strong>
+                  <p id="dash-task-last-run" class="helper-text">No task is currently running. Master game volume is ready for updates or game installs.</p>
+                </div>
+                <div class="btn-row mt-sm">
+                  <button id="btn-dash-update-now" type="button" class="btn btn-sm btn-primary">Update Now</button>
+                  <button id="btn-dash-refresh-clones" type="button" class="btn btn-sm btn-secondary">Refresh Idle Clones</button>
+                  <button id="btn-dash-open-logs" type="button" class="btn btn-sm btn-ghost">View Logs</button>
+                </div>
+              </div>
+
+              <div id="dash-task-queue-wrap" class="dash-queue-wrap" hidden>
+                <div class="dash-subhead">
+                  Install Queue <span id="dash-task-queue-summary" class="pill pill-info pill-ml">0 pending</span>
+                </div>
+                <ul id="dash-task-queue-list" class="install-queue-list"></ul>
+              </div>
+            </div>
+          </article>
+
+          <!-- Right: Master, PC Clones Stacked Bar & Automation -->
+          <article id="dash-clones-card" class="card">
+            <div class="card-header">
+              <h2>Master, Clones &amp; Automation</h2>
+              <span id="dash-master-quiescent-pill" class="pill pill-neutral">-</span>
+            </div>
+            <div class="card-body">
+              <div class="dash-master-strip">
+                <div>
+                  <span class="muted">Master:</span>
+                  <code id="dash-master-vol">-</code>
+                </div>
+                <div class="pill-group">
+                  <span id="dash-master-mount-pill" class="pill pill-neutral">Mount: -</span>
+                  <span id="dash-master-iscsi-pill" class="pill pill-neutral">iSCSI: -</span>
+                </div>
+              </div>
+
+              <div class="dash-clones-block">
+                <div class="dash-subhead-row">
+                  <span class="dash-subhead">PC Clones</span>
+                  <div class="btn-row">
+                    <button id="btn-dash-refresh-idle" type="button" class="btn btn-xs btn-secondary">Refresh Idle</button>
+                    <button id="btn-dash-open-clones" type="button" class="btn btn-xs btn-ghost">Clones &rarr;</button>
+                  </div>
+                </div>
+                <div id="dash-clones-bar" class="dash-stacked-bar" role="img" aria-label="PC clones status breakdown"></div>
+                <div id="dash-clones-legend" class="dash-stacked-legend"></div>
+              </div>
+
+              <dl class="kv-list dash-auto-kv">
+                <div class="kv-row">
+                  <dt>Disconnect Watcher</dt>
+                  <dd>
+                    <span id="dash-watcher-pill" class="pill pill-neutral">-</span>
+                    <span id="dash-watcher-delay" class="muted"></span>
+                  </dd>
+                </div>
+                <div class="kv-row">
+                  <dt>Next Auto-Update</dt>
+                  <dd id="dash-next-sched-text">-</dd>
+                </div>
+                <div class="kv-row">
+                  <dt>AI Assistant</dt>
+                  <dd>
+                    <span id="dash-ai-pill" class="pill pill-neutral">OFF</span>
+                    <button id="btn-dash-open-ai" type="button" class="btn btn-xs btn-ghost">Open AI &rarr;</button>
+                  </dd>
+                </div>
+              </dl>
+            </div>
+          </article>
+        </div>
+      </section>
+
       <!-- TAB 1: Clones & Serving -->
-      <section id="panel-clones" class="tab-panel" role="tabpanel" aria-labelledby="tab-clones">
+      <section id="panel-clones" class="tab-panel" role="tabpanel" aria-labelledby="tab-clones" hidden>
         <div class="cards-grid cards-grid-3">
           <article class="card">
             <div class="card-header">
@@ -1552,27 +2097,300 @@
         </div>
       </section>
 
-      <!-- TAB 5: FC Online / Windows VM -->
+      <!-- TAB 5: Windows VM (Maintenance & NTFS Recovery) -->
       <section id="panel-vm" class="tab-panel" role="tabpanel" aria-labelledby="tab-vm" hidden>
+        <div class="cards-grid cards-grid-2">
+          <article id="vm-power-card" class="card">
+            <div class="card-header">
+              <h2>
+                Windows VM
+                <span class="info-tip" tabindex="0" role="note" data-tip="Lightweight Windows VM running in Incus (default: tiny10) intended for manual maintenance and NTFS partition recovery (chkdsk) after a power loss.&#10;Before starting, the NAS automatically verifies the master drive is unmounted on Linux and unexposed from iSCSI so Windows has exclusive, corruption-free NTFS access.">?</span>
+              </h2>
+              <span id="vm-state-badge" class="pill pill-neutral">-</span>
+            </div>
+            <div class="card-body">
+              <dl class="kv-list">
+                <div class="kv-row">
+                  <dt data-tip="Incus virtual machine name configured in NAS_VM_NAME.">VM</dt>
+                  <dd><code id="vm-name-text">-</code></dd>
+                </div>
+                <div class="kv-row">
+                  <dt data-tip="Must be Unmounted before starting the Windows VM.">Host Mount</dt>
+                  <dd id="vm-host-mount-text">-</dd>
+                </div>
+                <div class="kv-row">
+                  <dt data-tip="Must be Unexposed before starting the Windows VM.">Master iSCSI</dt>
+                  <dd><span id="vm-iscsi-badge" class="pill pill-neutral">-</span></dd>
+                </div>
+              </dl>
+              <div class="master-expose-row">
+                <label class="toggle-switch toggle-switch-sm" data-tip="Share the master game drive directly over iSCSI for manual PC access. Must be turned OFF while the Windows VM is running.">
+                  <input id="vm-toggle-master-expose" type="checkbox">
+                  <span class="toggle-slider" aria-hidden="true"></span>
+                  <span>Expose Master</span>
+                </label>
+                <div id="vm-iscsi-target" class="helper-text">-</div>
+              </div>
+              <p id="vm-safety-detail" class="helper-text">-</p>
+              <div class="btn-row">
+                <button id="btn-vm-start" type="button" class="btn btn-primary" data-tip="Boot the Windows maintenance/recovery VM. Automatically ensures the master drive is unmounted and safe first.">
+                  Start VM
+                </button>
+                <button id="btn-vm-stop" type="button" class="btn btn-secondary" data-tip="Send a clean ACPI shutdown signal to Windows so it flushes NTFS buffers before powering off.">
+                  Shutdown
+                </button>
+                <button id="btn-vm-force-stop" type="button" class="btn btn-danger" data-tip="Immediately kill the VM power (like pulling the plug). Only use if Windows is completely frozen.">
+                  Force Stop
+                </button>
+              </div>
+            </div>
+          </article>
+
+          <article id="vm-recovery-card" class="card">
+            <div class="card-header">
+              <h2>
+                Maintenance &amp; NTFS Recovery
+                <span class="info-tip" tabindex="0" role="note" data-tip="Use the Windows VM when a sudden power loss or unclean shutdown leaves the master NTFS partition dirty or unreadable on Linux (ntfs3).">?</span>
+              </h2>
+              <span class="pill pill-info">Recovery Mode</span>
+            </div>
+            <div class="card-body">
+              <p class="helper-text">
+                Use this Windows VM for <strong>manual maintenance or recovering the master NTFS partition after a power loss</strong>. Routine game updates run natively on Linux (Steam, HoYoPlay, Garena).
+              </p>
+              <ol class="vm-recovery-steps">
+                <li>Confirm <strong>Host Mount</strong> is unmounted and <strong>Master iSCSI</strong> is unexposed (enforced automatically).</li>
+                <li>Click <strong>Start VM</strong> to boot Windows with exclusive access to the master NTFS disk.</li>
+                <li>Open the VM console (Incus UI / VNC) and run <code>chkdsk E: /f</code> in an Administrator Command Prompt to repair dirty NTFS metadata.</li>
+                <li>Click <strong>Shutdown</strong> so Windows flushes NTFS cleanly before Linux updates or clone refreshes resume.</li>
+              </ol>
+            </div>
+          </article>
+        </div>
+
+        <article id="vm-legacy-toggle-card" class="card card-full">
+          <div class="card-body vm-legacy-toggle-row">
+            <label class="check-label" data-tip="Show hidden legacy Windows VM game-update controls on this tab and show the Windows VM update schedule in the Schedule and Logs tabs.">
+              <input id="vm-allow-legacy-update" type="checkbox">
+              <span><strong>Allow legacy updating by using Windows VM</strong></span>
+            </label>
+            <span id="vm-legacy-timer-warn-pill" class="pill pill-warn" hidden data-tip="nas-game-updater-vm.timer is currently enabled on disk. Tick the checkbox to view or disable its schedule.">Legacy VM timer active</span>
+            <span class="helper-text">Disabled by default — enable only if you still run automated Windows VM update scripts or schedules.</span>
+          </div>
+        </article>
+
+        <!-- Hidden unless "Allow legacy updating by using Windows VM" is checked -->
+        <div id="vm-legacy-updates-section" hidden>
+          <article id="vm-updates-card" class="card card-full">
+            <div class="card-header">
+              <div>
+                <h2>
+                  Legacy VM Updates
+                  <span class="info-tip" tabindex="0" role="note" data-tip="Boots the Windows VM, runs automated Windows game updater scripts, cleanly shuts down the VM, and optionally refreshes idle PC clones afterward.&#10;Master drive safety (unmounted on host &amp; unexposed from iSCSI) is enforced automatically.">?</span>
+                </h2>
+              </div>
+              <span class="pill pill-warn">Legacy</span>
+            </div>
+            <div class="card-body">
+              <div class="vm-legacy-actions-row">
+                <label class="check-label" data-tip="Automatically refresh idle PC clones as soon as the Windows VM finishes updating and shuts down.">
+                  <input id="vm-refresh-clones" type="checkbox" checked>
+                  <span>Auto-refresh clones</span>
+                </label>
+                <div class="btn-row">
+                  <button id="btn-vm-update-all" type="button" class="btn btn-primary" data-tip="Boot the Windows VM right now, run configured Windows game updates, shut down the VM, and refresh idle clones.">
+                    Run VM Updates
+                  </button>
+                  <button id="btn-vm-dry-run" type="button" class="btn btn-secondary" data-tip="Run preflight safety checks for the VM update without booting the VM or modifying any files.">
+                    Dry Run
+                  </button>
+                  <button id="btn-vm-open-logs" type="button" class="btn btn-ghost" data-tip="Switch to the Logs tab to view full systemd journal output for VM updates.">
+                    Full Logs
+                  </button>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <article id="vm-games-card" class="card card-full">
+            <div class="card-header">
+              <div>
+                <h2>
+                  VM Games
+                  <span class="info-tip" tabindex="0" role="note" data-tip="Windows VM Managed Games&#10;&#10;Games configured for legacy updates inside the Windows VM.&#10;Click Update on any row to boot the VM, run its update script, shut down cleanly, and refresh idle clones.">?</span>
+                </h2>
+              </div>
+              <span id="vm-games-count-badge" class="pill pill-neutral">0 games</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th data-tip="Game Title&#10;&#10;Name and description of the game updated inside the Windows VM.">Game</th>
+                    <th data-tip="Launcher &amp; VM&#10;&#10;Which Windows launcher and Incus VM handles updating this game.">Launcher</th>
+                    <th data-tip="Updater Phase &amp; Script&#10;&#10;The automation phase name and script executed when updating this game.">Script</th>
+                    <th data-tip="Most Recent Run&#10;&#10;Latest archived log file and how long ago this game's VM update last ran.">Last Run</th>
+                    <th class="col-actions">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="vm-games-tbody">
+                  <tr>
+                    <td colspan="5" class="empty-cell">Loading...</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </article>
+
+          <details id="vm-schedule-card" class="card card-full card-collapsible">
+            <summary class="card-collapsible-summary" data-tip="Daily Windows VM Update Schedule&#10;&#10;Expand to configure the daily clock times when the Windows VM automatically boots to run legacy game updates (nas-game-updater-vm.timer).">
+              <span class="card-collapsible-title">
+                <h2>
+                  Daily Schedule (Legacy VM)
+                  <span class="info-tip" tabindex="0" role="note" data-tip="Automatic VM Update Times&#10;&#10;Daily clock times in your NAS server's local timezone when nas-game-updater-vm.timer boots the Windows VM, updates Windows-only games, shuts down the VM, and refreshes idle clones.">?</span>
+                </h2>
+              </span>
+              <span class="card-collapsible-meta">
+                <span id="sched-dirty-badge" class="pill pill-warn" hidden>Unsaved</span>
+                <span id="vm-sched-active-badge" class="pill pill-neutral" data-tip="Timer Active State&#10;&#10;Shows whether nas-game-updater-vm.timer is currently active and waiting for the next scheduled hour.">-</span>
+                <span id="vm-sched-enabled-badge" class="pill pill-neutral" data-tip="Boot Auto-Start State&#10;&#10;Shows whether the VM update timer starts automatically when the NAS boots.">-</span>
+              </span>
+            </summary>
+            <div class="card-body">
+              <div class="cards-grid cards-grid-2">
+                <div class="form-row">
+                  <span class="form-label">
+                    Times (<span id="sched-tz-note">-</span>)
+                    <span class="info-tip" tabindex="0" role="note" data-tip="Scheduled Daily Hours&#10;&#10;Daily times (in the NAS's local timezone) when the Windows VM update triggers. Click the × on any time chip to remove it.">?</span>
+                  </span>
+                  <div id="sched-chips" class="chips-editor" aria-live="polite"></div>
+
+                  <label for="sched-time-picker" class="form-label">Add Time</label>
+                  <div class="inline-input-row">
+                    <input id="sched-time-picker" type="time" class="form-control" value="04:00">
+                    <button id="btn-sched-add-time" type="button" class="btn btn-secondary" data-tip="Add Time Chip&#10;&#10;Adds the selected clock time to the daily VM update schedule list above. Click Save afterward to apply.">
+                      Add
+                    </button>
+                  </div>
+
+                  <label for="sched-times-input" class="form-label">
+                    Bulk Input
+                    <span class="info-tip" tabindex="0" role="note" data-tip="Type Multiple Times at Once&#10;&#10;Enter comma-separated times in 24-hour (04:00, 06:00) or 12-hour (4AM, 6:30AM) format, then click Apply.">?</span>
+                  </label>
+                  <div class="inline-input-row">
+                    <input
+                      id="sched-times-input"
+                      type="text"
+                      class="form-control"
+                      placeholder="04:00, 06:00 or 4AM, 6:30AM"
+                    >
+                    <button id="btn-sched-apply-input" type="button" class="btn btn-secondary" data-tip="Apply Bulk Times&#10;&#10;Parses the comma-separated times you typed and replaces the schedule chips above.">
+                      Apply
+                    </button>
+                    <button id="btn-sched-default-times" type="button" class="btn btn-ghost" data-tip="Restore Default Times&#10;&#10;Resets the VM schedule list back to the built-in default off-peak hours (04:00, 06:00, 08:00).">
+                      Defaults
+                    </button>
+                  </div>
+                  <p id="sched-validation-msg" class="validation-msg"></p>
+                </div>
+
+                <div class="form-row">
+                  <dl class="kv-list">
+                    <div class="kv-row">
+                      <dt data-tip="Next Scheduled Run&#10;&#10;The next time the Windows VM update timer will trigger.">Next Run</dt>
+                      <dd id="vm-sched-next">-</dd>
+                    </div>
+                    <div class="kv-row">
+                      <dt data-tip="Last Scheduled Run&#10;&#10;The most recent time the VM update timer ran.">Last Run</dt>
+                      <dd id="vm-sched-last">-</dd>
+                    </div>
+                    <div class="kv-row">
+                      <dt data-tip="Last Run Outcome&#10;&#10;Whether the previous Windows VM update job succeeded or encountered an error.">Result</dt>
+                      <dd id="vm-sched-result">-</dd>
+                    </div>
+                  </dl>
+                  <span class="form-label" data-tip="Systemd OnCalendar Expression&#10;&#10;Generated systemd calendar rule written to /etc/default/nas-game-updater when you click Save.">Calendar</span>
+                  <pre id="sched-oncalendar-preview" class="code-preview">-</pre>
+                </div>
+              </div>
+
+              <div class="btn-row">
+                <button id="btn-sched-save" type="button" class="btn btn-primary" data-tip="Save VM Schedule&#10;&#10;Saves these daily run times to /etc/default/nas-game-updater and reloads the systemd timer.">
+                  Save
+                </button>
+                <button id="btn-sched-install" type="button" class="btn btn-secondary" data-tip="Install &amp; Enable Timer&#10;&#10;Installs and enables nas-game-updater-vm.timer so scheduled Windows VM updates run automatically.">
+                  Install Timer
+                </button>
+                <button id="btn-sched-toggle-enable" type="button" class="btn btn-secondary" data-tip="Pause or Resume Timer&#10;&#10;Temporarily disables or re-enables scheduled Windows VM updates without losing your saved times.">
+                  Disable
+                </button>
+                <button id="btn-sched-reset" type="button" class="btn btn-ghost" data-tip="Discard Unsaved Edits&#10;&#10;Cancels your unsaved schedule edits and reloads the currently active times.">
+                  Reset
+                </button>
+              </div>
+            </div>
+          </details>
+        </div>
+
+        <details class="card card-full card-collapsible" open>
+          <summary class="card-collapsible-summary" data-tip="Windows VM Serial Console &amp; Logs&#10;&#10;Inspect live progress lines sent from Windows over COM1 serial (/tmp/fco_vm_status.log), or read archived log files from past VM runs.">
+            <span class="card-collapsible-title">
+              <h2>
+                VM Console
+                <span class="info-tip" tabindex="0" role="note" data-tip="VM Console Output&#10;&#10;Streams live status updates sent by Windows over COM1 serial (/tmp/fco_vm_status.log) or lets you open saved log files from previous runs.">?</span>
+              </h2>
+            </span>
+            <span class="card-collapsible-meta">
+              <span class="muted">COM1 &amp; Archived Logs</span>
+            </span>
+          </summary>
+          <div class="card-header log-header">
+            <div class="log-controls-left">
+              <span id="vm-log-meta" class="muted">Select COM1 or an archived log.</span>
+            </div>
+            <div class="log-controls-right">
+              <label class="inline-control">
+                <select id="vm-log-source" class="form-control form-control-sm" aria-label="VM Log Source" data-tip="Log Source&#10;&#10;Switch between the live COM1 serial stream from Windows and saved log files from past runs.">
+                  <option value="serial" selected>Live COM1</option>
+                  <option value="file">Archived Logs</option>
+                </select>
+              </label>
+              <label id="vm-log-file-wrap" class="inline-control" hidden>
+                <select id="vm-log-file-select" class="form-control form-control-sm" aria-label="VM Log File">
+                  <option value="">(no logs)</option>
+                </select>
+              </label>
+              <button id="btn-vm-log-reload" type="button" class="btn btn-sm btn-secondary" data-tip="Reload VM Console&#10;&#10;Fetches the latest lines from COM1 serial or the currently selected archived VM log file.">Reload</button>
+            </div>
+          </div>
+          <pre id="vm-log-output" class="log-console log-console-compact">(loading...)</pre>
+        </details>
+      </section>
+
+      <!-- TAB 5.5: Wine (Standalone Legacy — May Be Deprecated) -->
+      <section id="panel-wine" class="tab-panel" role="tabpanel" aria-labelledby="tab-wine" hidden>
+        <div class="alert alert-warning wine-deprecation-banner">
+          <div class="alert-row">
+            <div>
+              <strong>Legacy / May be deprecated in the future:</strong>
+              Native Linux <strong>Garena GPipe</strong> in the <strong>Garena</strong> tab now handles FC Online installs, updates, SHA-1 verification, and repairs directly without Wine or Windows. This Wine tab is kept separate for troubleshooting and backward compatibility.
+            </div>
+            <button id="btn-wine-goto-garena" type="button" class="btn btn-sm btn-primary">Open Garena Tab &rarr;</button>
+          </div>
+        </div>
+
         <article id="fco-wine-card" class="card card-full">
           <div class="card-header">
             <div>
               <h2>
-                FC Online Updater Backend
-                <span class="info-tip" tabindex="0" role="note" data-tip="Choose how FC Online (Garena) updates run:&#10;• Headless Wine / Proton: runs gxxupdate.exe directly on the mounted NAS drive inside Xvfb, with VNC/noVNC login &amp; setup, live screen preview, and automatic MP4 video recording.&#10;• Windows VM (tiny10): boots the Incus Windows VM and streams COM1 logs.">?</span>
+                Wine / Proton Updater (Garena)
+                <span class="info-tip" tabindex="0" role="note" data-tip="Runs gxxupdate.exe directly on the mounted NAS drive inside headless Xvfb Wine/Proton, with VNC/noVNC login &amp; setup, live screen preview, and automatic MP4 video recording.">?</span>
               </h2>
             </div>
-            <span id="fco-backend-badge" class="pill pill-neutral">-</span>
+            <span id="fco-backend-badge" class="pill pill-neutral">Wine</span>
           </div>
           <div class="card-body">
             <div class="fco-backend-row">
-              <label class="inline-control" for="fco-backend-select">
-                <span class="form-label">Backend</span>
-                <select id="fco-backend-select" class="form-control form-control-sm">
-                  <option value="vm">Windows VM (tiny10)</option>
-                  <option value="wine">Linux Wine / Proton (Headless X11)</option>
-                </select>
-              </label>
               <label class="inline-control" for="fco-wine-runtime">
                 <span class="form-label">Wine Runtime</span>
                 <select id="fco-wine-runtime" class="form-control form-control-sm">
@@ -1589,9 +2407,17 @@
                 <input id="fco-wine-record-video" type="checkbox" checked>
                 <span>Record video (.mp4)</span>
               </label>
-              <button id="btn-fco-backend-save" type="button" class="btn btn-sm btn-primary" data-tip="Save FC Online backend and Wine runtime settings into .env (and refresh systemd VM service limits if installed).">
-                Save Backend
+              <button id="btn-fco-backend-save" type="button" class="btn btn-sm btn-secondary" data-tip="Save Wine runtime, region, and recording settings to .env.">
+                Save Wine Settings
               </button>
+              <div class="btn-row">
+                <button id="btn-wine-run-update" type="button" class="btn btn-sm btn-primary" data-tip="Run a one-off FC Online update via headless Wine/Proton right now.">
+                  Run Wine Update
+                </button>
+                <button id="btn-wine-dry-run" type="button" class="btn btn-sm btn-ghost" data-tip="Run preflight safety checks for the Wine updater without modifying any files.">
+                  Dry Run
+                </button>
+              </div>
             </div>
 
             <div id="fco-wine-details">
@@ -1632,7 +2458,7 @@
                         Copy SSH Tunnel
                       </button>
                     </div>
-                    <pre id="fco-wine-connect-info" class="code-preview">Start Setup / Login (VNC) or Run Updates to inspect connection details.</pre>
+                    <pre id="fco-wine-connect-info" class="code-preview">Start Setup / Login (VNC) or Run Wine Update to inspect connection details.</pre>
                   </div>
 
                   <div class="fco-subbox">
@@ -1670,234 +2496,35 @@
           </div>
         </article>
 
-        <div class="cards-grid cards-grid-2">
-          <article id="vm-power-card" class="card">
-            <div class="card-header">
-              <h2>
-                Updater VM
-                <span class="info-tip" tabindex="0" role="note" data-tip="Lightweight Windows VM running in Incus (default: tiny10) used to update games that only have a Windows launcher (like FC Online).&#10;Before starting, the NAS automatically verifies the master drive is unmounted on Linux and unexposed from iSCSI so Windows has exclusive, corruption-free NTFS access.">?</span>
-              </h2>
-              <span id="vm-state-badge" class="pill pill-neutral">-</span>
-            </div>
-            <div class="card-body">
-              <dl class="kv-list">
-                <div class="kv-row">
-                  <dt data-tip="Incus virtual machine name configured in NAS_VM_NAME.">VM</dt>
-                  <dd><code id="vm-name-text">-</code></dd>
-                </div>
-                <div class="kv-row">
-                  <dt data-tip="Must be Unmounted before starting the Windows VM.">Host Mount</dt>
-                  <dd id="vm-host-mount-text">-</dd>
-                </div>
-                <div class="kv-row">
-                  <dt data-tip="Must be Unexposed before starting the Windows VM.">Master iSCSI</dt>
-                  <dd><span id="vm-iscsi-badge" class="pill pill-neutral">-</span></dd>
-                </div>
-              </dl>
-              <div class="master-expose-row">
-                <label class="toggle-switch toggle-switch-sm" data-tip="Share the master game drive directly over iSCSI for manual PC access. Must be turned OFF while the Windows VM is running.">
-                  <input id="vm-toggle-master-expose" type="checkbox">
-                  <span class="toggle-slider" aria-hidden="true"></span>
-                  <span>Expose Master</span>
-                </label>
-                <div id="vm-iscsi-target" class="helper-text">-</div>
-              </div>
-              <p id="vm-safety-detail" class="helper-text">-</p>
-              <div class="btn-row">
-                <button id="btn-vm-start" type="button" class="btn btn-primary" data-tip="Boot the Windows updater VM. Automatically ensures the master drive is unmounted and safe first.">
-                  Start
-                </button>
-                <button id="btn-vm-stop" type="button" class="btn btn-secondary" data-tip="Send a clean ACPI shutdown signal to Windows so it flushes NTFS buffers before powering off.">
-                  Shutdown
-                </button>
-                <button id="btn-vm-force-stop" type="button" class="btn btn-danger" data-tip="Immediately kill the VM power (like pulling the plug). Only use if Windows is completely frozen.">
-                  Force Stop
-                </button>
-              </div>
-            </div>
-          </article>
-
-          <article class="card">
-            <div class="card-header">
-              <div>
-                <h2>
-                  VM Updates
-                  <span class="info-tip" tabindex="0" role="note" data-tip="Boots the Windows VM, runs automated Windows game updater scripts (such as FC Online), cleanly shuts down the VM, and optionally refreshes idle PC clones afterward.&#10;Master drive safety (unmounted on host &amp; unexposed from iSCSI) is enforced automatically.">?</span>
-                </h2>
-              </div>
-            </div>
-            <div class="card-body">
-              <label class="check-label" data-tip="Automatically refresh idle PC clones as soon as the Windows VM finishes updating and shuts down.">
-                <input id="vm-refresh-clones" type="checkbox" checked>
-                <span>Auto-refresh clones</span>
-              </label>
-              <div class="btn-row">
-                <button id="btn-vm-update-all" type="button" class="btn btn-primary" data-tip="Boot the Windows VM right now, run all configured Windows game updates, shut down the VM, and refresh idle clones.">
-                  Run Updates
-                </button>
-                <button id="btn-vm-dry-run" type="button" class="btn btn-secondary" data-tip="Run preflight safety checks for the VM update without booting the VM or modifying any files.">
-                  Dry Run
-                </button>
-                <button id="btn-vm-open-logs" type="button" class="btn btn-ghost" data-tip="Switch to the Logs tab to view full systemd journal output for VM updates.">
-                  Full Logs
-                </button>
-              </div>
-            </div>
-          </article>
-        </div>
-
-        <article class="card card-full">
-          <div class="card-header">
-            <div>
-              <h2>
-                VM Games
-                <span class="info-tip" tabindex="0" role="note" data-tip="Windows VM Managed Games&#10;&#10;Games that update inside the Windows VM because their launchers only run on Windows (such as FC Online).&#10;Click Update on any row to boot the VM, run its update script, shut down cleanly, and refresh idle clones.">?</span>
-              </h2>
-            </div>
-            <span id="vm-games-count-badge" class="pill pill-neutral">0 games</span>
-          </div>
-          <div class="table-wrap">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th data-tip="Game Title&#10;&#10;Name and description of the game updated inside the Windows VM.">Game</th>
-                  <th data-tip="Launcher &amp; VM&#10;&#10;Which Windows launcher and Incus VM handles updating this game.">Launcher</th>
-                  <th data-tip="Updater Phase &amp; Script&#10;&#10;The automation phase name and script executed when updating this game.">Script</th>
-                  <th data-tip="Most Recent Run&#10;&#10;Latest archived log file and how long ago this game's VM update last ran.">Last Run</th>
-                  <th class="col-actions">Actions</th>
-                </tr>
-              </thead>
-              <tbody id="vm-games-tbody">
-                <tr>
-                  <td colspan="5" class="empty-cell">Loading...</td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </article>
-
-        <details class="card card-full card-collapsible">
-          <summary class="card-collapsible-summary" data-tip="Daily Windows VM Update Schedule&#10;&#10;Expand to configure the daily clock times when the Windows VM automatically boots to run Windows-only game updates (nas-game-updater-vm.timer).&#10;Choose quiet off-peak hours (like 04:00) so the VM doesn't compete with gaming or nightly AI triage.">
-            <span class="card-collapsible-title">
-              <h2>
-                Daily Schedule
-                <span class="info-tip" tabindex="0" role="note" data-tip="Automatic VM Update Times&#10;&#10;Daily clock times in your NAS server's local timezone when nas-game-updater-vm.timer boots the Windows VM, updates Windows-only games, shuts down the VM, and refreshes idle clones.">?</span>
-              </h2>
-            </span>
-            <span class="card-collapsible-meta">
-              <span id="sched-dirty-badge" class="pill pill-warn" hidden>Unsaved</span>
-              <span id="vm-sched-active-badge" class="pill pill-neutral" data-tip="Timer Active State&#10;&#10;Shows whether nas-game-updater-vm.timer is currently active and waiting for the next scheduled hour.">-</span>
-              <span id="vm-sched-enabled-badge" class="pill pill-neutral" data-tip="Boot Auto-Start State&#10;&#10;Shows whether the VM update timer starts automatically when the NAS boots.">-</span>
-            </span>
-          </summary>
-          <div class="card-body">
-            <div class="cards-grid cards-grid-2">
-              <div class="form-row">
-                <span class="form-label">
-                  Times (<span id="sched-tz-note">-</span>)
-                  <span class="info-tip" tabindex="0" role="note" data-tip="Scheduled Daily Hours&#10;&#10;Daily times (in the NAS's local timezone) when the Windows VM update triggers. Click the × on any time chip to remove it.">?</span>
-                </span>
-                <div id="sched-chips" class="chips-editor" aria-live="polite"></div>
-
-                <label for="sched-time-picker" class="form-label">Add Time</label>
-                <div class="inline-input-row">
-                  <input id="sched-time-picker" type="time" class="form-control" value="04:00">
-                  <button id="btn-sched-add-time" type="button" class="btn btn-secondary" data-tip="Add Time Chip&#10;&#10;Adds the selected clock time to the daily VM update schedule list above. Click Save afterward to apply.">
-                    Add
-                  </button>
-                </div>
-
-                <label for="sched-times-input" class="form-label">
-                  Bulk Input
-                  <span class="info-tip" tabindex="0" role="note" data-tip="Type Multiple Times at Once&#10;&#10;Enter comma-separated times in 24-hour (04:00, 06:00) or 12-hour (4AM, 6:30AM) format, then click Apply.">?</span>
-                </label>
-                <div class="inline-input-row">
-                  <input
-                    id="sched-times-input"
-                    type="text"
-                    class="form-control"
-                    placeholder="04:00, 06:00 or 4AM, 6:30AM"
-                  >
-                  <button id="btn-sched-apply-input" type="button" class="btn btn-secondary" data-tip="Apply Bulk Times&#10;&#10;Parses the comma-separated times you typed and replaces the schedule chips above.">
-                    Apply
-                  </button>
-                  <button id="btn-sched-default-times" type="button" class="btn btn-ghost" data-tip="Restore Default Times&#10;&#10;Resets the VM schedule list back to the built-in default off-peak hours (04:00, 06:00, 08:00).">
-                    Defaults
-                  </button>
-                </div>
-                <p id="sched-validation-msg" class="validation-msg"></p>
-              </div>
-
-              <div class="form-row">
-                <dl class="kv-list">
-                  <div class="kv-row">
-                    <dt data-tip="Next Scheduled Run&#10;&#10;The next time the Windows VM update timer will trigger.">Next Run</dt>
-                    <dd id="vm-sched-next">-</dd>
-                  </div>
-                  <div class="kv-row">
-                    <dt data-tip="Last Scheduled Run&#10;&#10;The most recent time the VM update timer ran.">Last Run</dt>
-                    <dd id="vm-sched-last">-</dd>
-                  </div>
-                  <div class="kv-row">
-                    <dt data-tip="Last Run Outcome&#10;&#10;Whether the previous Windows VM update job succeeded or encountered an error.">Result</dt>
-                    <dd id="vm-sched-result">-</dd>
-                  </div>
-                </dl>
-                <span class="form-label" data-tip="Systemd OnCalendar Expression&#10;&#10;Generated systemd calendar rule written to /etc/default/nas-game-updater when you click Save.">Calendar</span>
-                <pre id="sched-oncalendar-preview" class="code-preview">-</pre>
-              </div>
-            </div>
-
-            <div class="btn-row">
-              <button id="btn-sched-save" type="button" class="btn btn-primary" data-tip="Save VM Schedule&#10;&#10;Saves these daily run times to /etc/default/nas-game-updater and reloads the systemd timer.">
-                Save
-              </button>
-              <button id="btn-sched-install" type="button" class="btn btn-secondary" data-tip="Install &amp; Enable Timer&#10;&#10;Installs and enables nas-game-updater-vm.timer so scheduled Windows VM updates run automatically.">
-                Install Timer
-              </button>
-              <button id="btn-sched-toggle-enable" type="button" class="btn btn-secondary" data-tip="Pause or Resume Timer&#10;&#10;Temporarily disables or re-enables scheduled Windows VM updates without losing your saved times.">
-                Disable
-              </button>
-              <button id="btn-sched-reset" type="button" class="btn btn-ghost" data-tip="Discard Unsaved Edits&#10;&#10;Cancels your unsaved schedule edits and reloads the currently active times.">
-                Reset
-              </button>
-            </div>
-          </div>
-        </details>
-
         <details class="card card-full card-collapsible" open>
-          <summary class="card-collapsible-summary" data-tip="Windows VM Serial Console &amp; Logs&#10;&#10;Inspect live progress lines sent from the Windows updater over COM1 serial (/tmp/fco_vm_status.log), or read archived log files from past VM runs.">
+          <summary class="card-collapsible-summary" data-tip="Live Wine Status Log &amp; Archived Wine Logs">
             <span class="card-collapsible-title">
-              <h2>
-                VM Console
-                <span class="info-tip" tabindex="0" role="note" data-tip="VM Console Output&#10;&#10;Streams live status updates sent by Windows over COM1 serial (/tmp/fco_vm_status.log) or lets you open saved log files from previous runs.">?</span>
-              </h2>
+              <h2>Wine Console</h2>
             </span>
             <span class="card-collapsible-meta">
-              <span class="muted">COM1 &amp; Archived Logs</span>
+              <span class="muted">Live Wine Log &amp; Archives</span>
             </span>
           </summary>
           <div class="card-header log-header">
             <div class="log-controls-left">
-              <span id="vm-log-meta" class="muted">Select COM1 or an archived log.</span>
+              <span id="wine-log-meta" class="muted">Select Live Wine Log or an archived log.</span>
             </div>
             <div class="log-controls-right">
               <label class="inline-control">
-                <select id="vm-log-source" class="form-control form-control-sm" aria-label="VM Log Source" data-tip="Log Source&#10;&#10;Switch between the live Wine log, live COM1 serial stream from Windows, and saved log files from past runs.">
-                  <option value="wine">Live Wine Log</option>
-                  <option value="serial">Live COM1</option>
+                <select id="wine-log-source" class="form-control form-control-sm" aria-label="Wine Log Source">
+                  <option value="wine" selected>Live Wine Log</option>
                   <option value="file">Archived Logs</option>
                 </select>
               </label>
-              <label id="vm-log-file-wrap" class="inline-control" hidden>
-                <select id="vm-log-file-select" class="form-control form-control-sm" aria-label="VM Log File">
+              <label id="wine-log-file-wrap" class="inline-control" hidden>
+                <select id="wine-log-file-select" class="form-control form-control-sm" aria-label="Wine Log File">
                   <option value="">(no logs)</option>
                 </select>
               </label>
-              <button id="btn-vm-log-reload" type="button" class="btn btn-sm btn-secondary" data-tip="Reload VM Console&#10;&#10;Fetches the latest lines from COM1 serial or the currently selected archived VM log file.">Reload</button>
+              <button id="btn-wine-log-reload" type="button" class="btn btn-sm btn-secondary">Reload</button>
             </div>
           </div>
-          <pre id="vm-log-output" class="log-console log-console-compact">(loading...)</pre>
+          <pre id="wine-log-output" class="log-console log-console-compact">(loading...)</pre>
         </details>
       </section>
 
@@ -1928,9 +2555,9 @@
                     <input id="phase-garena" type="checkbox" checked>
                     <span>Garena (FC Online)</span>
                   </label>
-                  <label class="check-label" data-tip="Legacy FC Online update via Wine or the Windows VM (tiny10). Disabled by default when using native Garena GPipe.">
+                  <label id="phase-fco-wrap" class="check-label" hidden data-tip="Legacy FC Online update via the Windows VM (tiny10). Only shown when 'Allow legacy updating by using Windows VM' is enabled.">
                     <input id="phase-fco" type="checkbox">
-                    <span>FC Online (Legacy VM / Wine)</span>
+                    <span>Legacy Windows VM Update</span>
                   </label>
                 </div>
               </fieldset>
@@ -2262,10 +2889,28 @@
         <article class="card card-full">
           <div class="card-body games-toolbar">
             <div class="games-toolbar-left">
-              <strong>Storage &amp; RAID</strong>
-              <span class="muted">Manage physical disks, software/LVM RAID, SSD cache, and mounts.</span>
+              <strong>Storage</strong>
+              <span id="storage-active-backend-pill" class="pill pill-info">Backend: -</span>
+              <span id="storage-toolbar-desc" class="muted">Showing settings for your active storage backend.</span>
             </div>
             <div class="games-toolbar-right btn-row">
+              <button
+                id="btn-storage-toggle-hidden"
+                type="button"
+                class="btn btn-ghost"
+                aria-pressed="false"
+                data-tip="Show or hide storage cards, .env fields, and options belonging to other storage backends or advanced setups."
+              >
+                Show hidden settings <span id="storage-hidden-count-badge" class="pill pill-neutral pill-ml" hidden>0</span>
+              </button>
+              <button
+                id="btn-storage-open-tour"
+                type="button"
+                class="btn btn-secondary"
+                data-tip="Open the hands-on Guided New-NAS Setup Tour on the Dashboard."
+              >
+                Guided Setup...
+              </button>
               <button
                 id="btn-storage-setup-mode-enter"
                 type="button"
@@ -2278,6 +2923,7 @@
                 id="btn-storage-mount-open"
                 type="button"
                 class="btn btn-secondary"
+                data-backend-scope="lvm"
                 data-tip="Mount an ext4 Filesystem&#10;&#10;Mounts an existing Linux ext4 partition or Logical Volume onto a host folder (and optionally adds a UUID entry to /etc/fstab)."
               >
                 Mount ext4...
@@ -2286,7 +2932,7 @@
                 id="btn-storage-setup-staging"
                 type="button"
                 class="btn btn-primary"
-                data-tip="Setup Fast Steam Staging&#10;&#10;Guided wizard to create or assign a fast Linux ext4 folder (STEAM_DOWNLOAD_STAGING) for temporary SteamCMD downloads so large patches never stall on NTFS."
+                data-tip="Setup Fast Steam Staging&#10;&#10;Guided wizard to create or assign a fast Linux folder (STEAM_DOWNLOAD_STAGING) for temporary SteamCMD downloads so large patches never stall on NTFS."
               >
                 Setup Staging...
               </button>
@@ -2294,7 +2940,7 @@
                 id="btn-storage-reload"
                 type="button"
                 class="btn btn-ghost"
-                data-tip="Reload Storage Inventory&#10;&#10;Rescans all physical disks, partitions, MD RAID arrays, LVM Volume Groups, Logical Volumes, SSD caches, and host mounts."
+                data-tip="Reload Storage Inventory&#10;&#10;Rescans all physical disks, partitions, pools/RAID arrays, caches, and host mounts."
               >
                 Reload
               </button>
@@ -2317,8 +2963,8 @@
           <div id="storage-tools-warning" class="alert alert-warning" hidden></div>
         </article>
 
-        <!-- Card 0: Guided From-Scratch NAS Setup Readiness -->
-        <details class="card card-full card-collapsible">
+        <!-- Card 0: Guided From-Scratch NAS Setup Readiness (hidden by default; Dashboard hosts the interactive tour) -->
+        <details id="storage-setup-checklist-card" class="card card-full card-collapsible" data-hidden-setting="true">
           <summary class="card-collapsible-summary" data-tip="NAS Setup Readiness Checklist&#10;&#10;Expand for a step-by-step guided checklist covering everything from blank drives and SSD cache to LVM RAID, ext4 Steam staging, master iSCSI target, and PC clones.">
             <span class="card-collapsible-title">
               <h2>
@@ -2362,42 +3008,42 @@
                   <option value="zfs">OpenZFS ZVOLs (zfs)</option>
                 </select>
               </div>
-              <div class="form-row">
+              <div class="form-row" data-backend-scope="zfs">
                 <label for="storage-cfg-zfs-pool" class="form-label">
                   ZFS Pool
                   <span class="info-tip" tabindex="0" role="note" data-tip="NAS_ZFS_POOL&#10;&#10;OpenZFS pool name holding your master ZVOL and PC clones when Storage Backend is set to zfs (for example: tank or zpool_games).">?</span>
                 </label>
                 <input id="storage-cfg-zfs-pool" type="text" class="form-control" list="storage-zpools-datalist" placeholder="zpool_games">
               </div>
-              <div class="form-row">
+              <div class="form-row" data-backend-scope="zfs">
                 <label for="storage-cfg-zfs-parent" class="form-label">
                   ZFS Parent Dataset
                   <span class="info-tip" tabindex="0" role="note" data-tip="NAS_ZFS_PARENT_DATASET&#10;&#10;Optional parent dataset inside the ZFS pool (leave blank for pool root, e.g. zpool_games/lv_game_master, or set 'games' for zpool_games/games/lv_game_master).">?</span>
                 </label>
                 <input id="storage-cfg-zfs-parent" type="text" class="form-control" placeholder="(optional, e.g. games)">
               </div>
-              <div class="form-row">
+              <div class="form-row" data-backend-scope="zfs">
                 <label for="storage-cfg-zfs-max-pct" class="form-label">
                   ZFS Pool Limit %
                   <span class="info-tip" tabindex="0" role="note" data-tip="NAS_ZFS_MAX_POOL_PCT&#10;&#10;Abort updates/refreshes if ZFS pool capacity reaches this percentage (default: 85% to prevent Copy-on-Write fragmentation slowdown).">?</span>
                 </label>
                 <input id="storage-cfg-zfs-max-pct" type="number" min="50" max="98" step="1" class="form-control" placeholder="85">
               </div>
-              <div class="form-row">
+              <div class="form-row" data-backend-scope="zfs">
                 <label for="storage-cfg-zfs-snap-keep" class="form-label">
                   ZFS Snapshots Kept
                   <span class="info-tip" tabindex="0" role="note" data-tip="NAS_ZFS_SNAP_KEEP&#10;&#10;Number of recent automated @gen_N / @pre-update rollback snapshots retained during automatic snapshot garbage collection (default: 3).">?</span>
                 </label>
                 <input id="storage-cfg-zfs-snap-keep" type="number" min="1" max="100" step="1" class="form-control" placeholder="3">
               </div>
-              <div class="form-row">
+              <div class="form-row" data-backend-scope="lvm">
                 <label for="storage-cfg-vg" class="form-label">
                   Volume Group (LVM)
                   <span class="info-tip" tabindex="0" role="note" data-tip="NAS_VG&#10;&#10;The LVM Volume Group holding your thin pool, master game volume, and PC clones (for example: vg_raid0).">?</span>
                 </label>
                 <input id="storage-cfg-vg" type="text" class="form-control" list="storage-vgs-datalist" placeholder="vg_raid0">
               </div>
-              <div class="form-row">
+              <div class="form-row" data-backend-scope="lvm">
                 <label for="storage-cfg-thinpool" class="form-label">
                   Thin Pool
                   <span class="info-tip" tabindex="0" role="note" data-tip="NAS_THINPOOL_LV&#10;&#10;The LVM thin pool Logical Volume where the master drive and all instant copy-on-write PC clones live.">?</span>
@@ -2406,8 +3052,8 @@
               </div>
               <div class="form-row">
                 <label for="storage-cfg-master-lv" class="form-label">
-                  Master LV
-                  <span class="info-tip" tabindex="0" role="note" data-tip="NAS_MASTER_LV&#10;&#10;The thin Logical Volume containing the master NTFS game library (default: lv_game_master).">?</span>
+                  <span id="storage-cfg-master-lv-label">Master LV</span>
+                  <span class="info-tip" tabindex="0" role="note" data-tip="NAS_MASTER_LV&#10;&#10;The Master volume name (LVM Thin LV or OpenZFS ZVOL) containing the master NTFS game library (default: lv_game_master).">?</span>
                 </label>
                 <input id="storage-cfg-master-lv" type="text" class="form-control" list="storage-lvs-datalist" placeholder="lv_game_master">
               </div>
@@ -2497,7 +3143,7 @@
               <thead>
                 <tr>
                   <th>Disk</th>
-                  <th>VG / Role</th>
+                  <th id="storage-io-col-vg">VG / Role</th>
                   <th class="col-num" data-tip="Current read throughput from this drive.">Read</th>
                   <th class="col-num" data-tip="Current write throughput to this drive.">Write</th>
                   <th class="col-num" data-tip="Input/Output operations per second (Total and Read/Write split).">IOPS</th>
@@ -2515,12 +3161,12 @@
         </article>
 
         <!-- Card 1.75: RAID Health & Predictive Disk Health (SMART) -->
-        <article class="card card-full">
+        <article id="storage-health-card" class="card card-full">
           <div class="card-header">
             <div>
               <h2>
-                Health (RAID &amp; SMART)
-                <span class="info-tip" tabindex="0" role="note" data-tip="Monitors RAID array redundancy (checked live) and predictive drive health from SMART/NVMe attributes (cached for 30 minutes to avoid waking sleeping drives).">?</span>
+                <span id="storage-health-title">Health (RAID &amp; SMART)</span>
+                <span class="info-tip" tabindex="0" role="note" data-tip="Monitors Pool/RAID redundancy (checked live) and predictive drive health from SMART/NVMe attributes (cached for 30 minutes to avoid waking sleeping drives).">?</span>
                 <span id="storage-raid-overall-badge" class="pill pill-neutral pill-ml">Checking...</span>
               </h2>
               <p id="storage-smart-cache-meta" class="helper-text">
@@ -2535,8 +3181,9 @@
           </div>
           <div class="card-body">
             <div id="storage-health-alert" class="alert alert-danger" hidden></div>
+            <div id="storage-health-hidden-warn" class="alert alert-warning" hidden></div>
 
-            <h3 class="storage-subtable-heading">RAID Health</h3>
+            <h3 id="storage-raid-health-heading" class="storage-subtable-heading">RAID Health</h3>
             <div class="table-wrap">
               <table class="data-table">
                 <thead>
@@ -2590,7 +3237,10 @@
               </h2>
             </div>
             <div class="btn-row">
-              <button id="btn-storage-open-create-raid" type="button" class="btn btn-primary" data-tip="Create a new Linux mdadm RAID array or LVM RAID volume from selected disks, partitions, or nested arrays.">
+              <button id="btn-storage-disks-open-zfs-pool" type="button" class="btn btn-primary" data-backend-scope="zfs" data-tip="Create a new OpenZFS pool from selected unused disks or partitions.">
+                + ZFS Pool...
+              </button>
+              <button id="btn-storage-open-create-raid" type="button" class="btn btn-primary" data-backend-scope="lvm" data-tip="Create a new Linux mdadm RAID array or LVM RAID volume from selected disks, partitions, or nested arrays.">
                 + RAID...
               </button>
               <button id="btn-storage-open-part-plan" type="button" class="btn btn-secondary" data-tip="Split a blank or unused disk visually into multiple partitions (for example an SSD cache PV plus an ext4 staging partition).">
@@ -2609,7 +3259,7 @@
                   <th>Type</th>
                   <th>Model</th>
                   <th>Size</th>
-                  <th>FS / LVM</th>
+                  <th id="storage-disks-col-fs">FS / LVM</th>
                   <th>Status</th>
                   <th class="col-actions">Actions</th>
                 </tr>
@@ -2624,7 +3274,7 @@
         </article>
 
         <!-- Card 2.5: Software RAID Arrays (mdadm / mdraid & Nested RAID) -->
-        <article class="card card-full">
+        <article id="storage-md-card" class="card card-full" data-backend-scope="lvm">
           <div class="card-header">
             <div>
               <h2>
@@ -2661,7 +3311,7 @@
         </article>
 
         <!-- Card 3: LVM Volume Groups, LVM RAID & Logical Volumes -->
-        <article class="card card-full">
+        <article id="storage-lvm-card" class="card card-full" data-backend-scope="lvm">
           <div class="card-header">
             <div>
               <h2>
@@ -2749,7 +3399,7 @@
         </article>
 
         <!-- Card 3.5: OpenZFS Storage (Pools, ZVOLs, Datasets & Snapshots) -->
-        <article id="storage-zfs-card" class="card card-full">
+        <article id="storage-zfs-card" class="card card-full" data-backend-scope="zfs">
           <div class="card-header">
             <div>
               <h2>
@@ -2821,7 +3471,7 @@
         </article>
 
         <!-- Card 3.6: OpenZFS Cache Tuning (L1 ARC, L2ARC & Dynamic VM Shrink) -->
-        <article id="storage-zfs-cache-card" class="card card-full">
+        <article id="storage-zfs-cache-card" class="card card-full" data-backend-scope="zfs">
           <div class="card-header">
             <div>
               <h2>
@@ -2969,7 +3619,7 @@
         </article>
 
         <!-- Card 4: LVM SSD / NVMe Cache -->
-        <article class="card card-full">
+        <article id="storage-cache-card" class="card card-full" data-backend-scope="lvm">
           <div class="card-header">
             <div>
               <h2>
@@ -6344,6 +6994,7 @@
   <script src="../base1/cockpit.js"></script>
   <script src="helpers.js"></script>
   <script src="zfs_ui.js"></script>
+  <script src="dashboard_ui.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

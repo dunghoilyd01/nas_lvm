@@ -86,6 +86,7 @@ PLUGIN_FILES=(
   "styles.css"
   "helpers.js"
   "zfs_ui.js"
+  "dashboard_ui.js"
   "app.js"
 )
 

@@ -3966,6 +3966,62 @@ class TestCockpitApi(unittest.TestCase):
         self.assertEqual(len(out_scan["detected_installs"]), 1)
         self.assertEqual(out_scan["detected_installs"][0]["subdir"], "32837")
 
+    def test_set_legacy_vm_update_and_force_update_fco_backend_override(self) -> None:
+        env_file = self.tmp_path / "legacy_test.env"
+        env_file.write_text("NAS_STORAGE_BACKEND=zfs\n", encoding="utf-8")
+
+        def _run_with_env(argv: list[str]) -> tuple[int, dict]:
+            buf = io.StringIO()
+            env_patch = {
+                "NAS_SCHEDULE_CONFIG": str(self.sched_cfg),
+                "NAS_WATCHER_CONFIG": str(self.watch_cfg),
+                "NAS_SYSTEMD_DIR": str(self.systemd_dir),
+                "NAS_LOCK_FILE": str(self.lock_file),
+                "NAS_LOG_DIR": str(self.log_dir),
+                "NAS_MOUNT_DIR": str(self.paths.mount_dir),
+                "NAS_CLONE_STATE_DIR": str(self.paths.clone_state_dir),
+                "NAS_MAINTENANCE_STATE_DIR": str(self.paths.maintenance_state_dir),
+                "NAS_RUN_AS_USER": "nasuser",
+                "NAS_ENV_FILE": str(env_file),
+                "NAS_ALLOW_NONROOT_TEST": "1",
+            }
+            with patch.dict(os.environ, env_patch, clear=False):
+                with redirect_stdout(buf):
+                    rc_val = api.main(argv)
+            return rc_val, json.loads(buf.getvalue())
+
+        rc_on, out_on = _run_with_env(["set-legacy-vm-update", "--enabled", "true"])
+        self.assertEqual(rc_on, 0)
+        self.assertTrue(out_on["ok"])
+        self.assertTrue(out_on["allow_legacy_update"])
+        self.assertIn("NAS_ALLOW_LEGACY_VM_UPDATE=true", env_file.read_text(encoding="utf-8"))
+
+        rc_off, out_off = _run_with_env(["set-legacy-vm-update", "--enabled", "false"])
+        self.assertEqual(rc_off, 0)
+        self.assertTrue(out_off["ok"])
+        self.assertFalse(out_off["allow_legacy_update"])
+        self.assertIn("NAS_ALLOW_LEGACY_VM_UPDATE=false", env_file.read_text(encoding="utf-8"))
+
+        captured: list[list[str]] = []
+
+        def _fake_helper(cmd, **_kw):
+            captured.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with (
+            patch.object(api.shutil, "which", return_value="/usr/bin/systemd-run"),
+            patch.object(api, "query_systemd_units", return_value={u: {"installed": False, "running": False, "active_state": "inactive"} for u in api.ALL_STATUS_UNITS}),
+            patch.object(api, "_maintenance_guard", return_value=None),
+            patch.object(api, "_run_helper_command", side_effect=_fake_helper),
+            patch.object(api.nc, "run_capture", return_value=subprocess.CompletedProcess([], 0, "", "")),
+        ):
+            rc_u, out_u = _run_with_env(["force-update", "--only", "fco", "--fco-backend", "wine"])
+        self.assertEqual(rc_u, 0)
+        self.assertTrue(out_u["ok"])
+        self.assertTrue(captured)
+        self.assertIn("--fco-backend", captured[0])
+        self.assertIn("wine", captured[0])
+
 
 if __name__ == "__main__":
     unittest.main()

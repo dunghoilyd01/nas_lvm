@@ -1750,6 +1750,14 @@ def resolve_default_fco_backend(*, env_file: Path | None = None) -> str:
     return normalize_fco_backend(raw)
 
 
+def resolve_default_allow_legacy_vm_update(*, env_file: Path | None = None) -> bool:
+    raw = resolve_env_value("NAS_ALLOW_LEGACY_VM_UPDATE", "", env_file=env_file)
+    try:
+        return parse_bool_flag(raw, default=False, name="NAS_ALLOW_LEGACY_VM_UPDATE")
+    except ValueError:
+        return False
+
+
 def resolve_default_hoyo_subdir(*, env_file: Path | None = None) -> str:
     return resolve_env_value("NAS_HOYO_SUBDIR", DEFAULT_HOYO_SUBDIR, env_file=env_file)
 

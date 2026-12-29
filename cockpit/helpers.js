@@ -24,6 +24,7 @@
         "anime",
     ]);
     const VALID_TABS = new Set([
+        "dashboard",
         "clones",
         "clone-changes",
         "ai-advisor",
@@ -31,6 +32,7 @@
         "hoyo",
         "garena",
         "vm",
+        "wine",
         "updates",
         "settings",
         "storage",
@@ -586,14 +588,18 @@
         }
         const raw = String(segments[0] || "").trim().toLowerCase();
         const first =
-            raw === "games"
-                ? "steam"
-                : raw === "disks"
-                    ? "storage"
-                    : (raw === "ai" || raw === "ai-decisions")
-                        ? "ai-advisor"
-                        : raw;
-        return VALID_TABS.has(first) ? first : "clones";
+            raw === "home" || raw === "overview"
+                ? "dashboard"
+                : raw === "games"
+                    ? "steam"
+                    : raw === "disks"
+                        ? "storage"
+                        : raw === "windows-vm"
+                            ? "vm"
+                            : (raw === "ai" || raw === "ai-decisions")
+                                ? "ai-advisor"
+                                : raw;
+        return VALID_TABS.has(first) ? first : "dashboard";
     }
 
     function formatCockpitError(err) {
@@ -3339,6 +3345,276 @@
         return params;
     }
 
+    // -----------------------------------------------------------------------
+    // UI Revamp Helpers: Backend Visibility, Schedule Filtering, Setup Tour
+    // -----------------------------------------------------------------------
+
+    function normalizeStorageBackend(raw) {
+        return String(raw || "").trim().toLowerCase() === "zfs" ? "zfs" : "lvm";
+    }
+
+    function isStorageElementVisibleForBackend(elementBackend, activeBackend, showHidden) {
+        const elB = String(elementBackend || "").trim().toLowerCase();
+        if (!elB || elB === "all" || elB === "shared") {
+            return true;
+        }
+        if (Boolean(showHidden)) {
+            return true;
+        }
+        return elB === normalizeStorageBackend(activeBackend);
+    }
+
+    function filterRaidHealthForBackend(raidArrays, activeBackend, showHidden) {
+        const list = Array.isArray(raidArrays) ? raidArrays : [];
+        const active = normalizeStorageBackend(activeBackend);
+        const visible = [];
+        const hiddenDegraded = [];
+        let hiddenCount = 0;
+
+        for (const r of list) {
+            const kind = String((r && r.kind) || "").toLowerCase();
+            const isZfsRow = kind === "zfs";
+            const matches = active === "zfs" ? isZfsRow : !isZfsRow;
+            if (matches || Boolean(showHidden)) {
+                visible.push(r);
+            } else {
+                hiddenCount += 1;
+                if (["degraded", "failed", "inactive", "rebuilding", "warning"].includes(String(r.health_status || ""))) {
+                    hiddenDegraded.push(r);
+                }
+            }
+        }
+        return {
+            visible,
+            hiddenCount,
+            hiddenDegraded,
+        };
+    }
+
+    function filterScheduleTargets(defs, allowLegacyVmUpdate) {
+        const list = Array.isArray(defs) ? defs : [];
+        if (Boolean(allowLegacyVmUpdate)) {
+            return list.slice();
+        }
+        return list.filter((item) => {
+            const target = typeof item === "string" ? item : (item && item.target);
+            return String(target || "").toLowerCase() !== "vm";
+        });
+    }
+
+    function generateDefaultCloneNames(count, prefix) {
+        const n = Math.max(0, Math.min(16, Number.parseInt(String(count || 0), 10) || 0));
+        const pfx = String(prefix || "lv_game_pc").trim() || "lv_game_pc";
+        const out = [];
+        for (let i = 1; i <= n; i += 1) {
+            out.push(`${pfx}${i}`);
+        }
+        return out;
+    }
+
+    function recommendTourLayout(selectedDisks, backend) {
+        const disks = Array.isArray(selectedDisks) ? selectedDisks : [];
+        const b = normalizeStorageBackend(backend);
+        const sizes = disks.map((d) => Number(d && d.sizeBytes) || 0);
+        const count = disks.length;
+
+        if (count === 0) {
+            return {
+                raid: b === "zfs" ? "raidz1" : "raid5",
+                mixedSizes: false,
+                useCustomVdevs: false,
+                rawBytes: 0,
+                usableBytes: 0,
+                comfortableBytes: 0,
+                note: "Select one or more available disks to see recommended layout and capacity.",
+            };
+        }
+
+        const positiveSizes = sizes.filter((s) => s > 0);
+        const minSize = positiveSizes.length ? Math.min(...positiveSizes) : 0;
+        const maxSize = positiveSizes.length ? Math.max(...positiveSizes) : 0;
+        const mixedSizes = positiveSizes.length >= 2 && minSize > 0 && (maxSize - minSize) / maxSize > 0.08;
+
+        let raid;
+        let note;
+        let useCustomVdevs = false;
+
+        if (b === "zfs") {
+            if (count === 1) {
+                raid = "stripe";
+                note = "Single disk ZFS pool (no redundancy). Good for testing or single large SSD/HDD.";
+            } else if (count === 2) {
+                raid = mixedSizes ? "stripe" : "mirror";
+                note = mixedSizes
+                    ? "2 mixed-size disks: Stripe uses full capacity (no redundancy); Mirror limits capacity to the smaller disk."
+                    : "2 equal disks: ZFS Mirror (RAID 1) recommended for high random read IOPS and 1-disk fault tolerance.";
+            } else if (count === 3) {
+                raid = "raidz1";
+                useCustomVdevs = mixedSizes;
+                note = mixedSizes
+                    ? "Mixed disk sizes detected: custom vdev grouping can maximize usable space."
+                    : "3 disks: RAIDZ1 recommended (1-disk fault tolerance with ~67% usable capacity).";
+            } else if (count === 4) {
+                raid = mixedSizes ? "raidz1" : "mirror";
+                useCustomVdevs = mixedSizes;
+                note = mixedSizes
+                    ? "Mixed disk sizes detected: custom vdev groups recommended to pair equal-size drives."
+                    : "4 equal disks: Striped Mirrors (RAID 10) gives the fastest multi-PC gaming IOPS, or choose RAIDZ1 for more space.";
+            } else {
+                raid = "raidz1";
+                useCustomVdevs = mixedSizes;
+                note = mixedSizes
+                    ? "Mixed disk sizes detected: custom vdev groups recommended to pair equal-size drives."
+                    : `${count} disks: RAIDZ1 (or RAIDZ2 for 2-disk fault tolerance) gives balanced capacity and protection.`;
+            }
+            const est = estimateZfsUsableBytes(raid, sizes);
+            return {
+                raid,
+                mixedSizes,
+                useCustomVdevs,
+                rawBytes: est.rawBytes,
+                usableBytes: est.usableBytes,
+                comfortableBytes: est.comfortableBytes,
+                warning: est.warning || "",
+                note,
+            };
+        }
+
+        // LVM backend
+        if (count === 1) {
+            raid = "linear";
+            note = "Single disk LVM Volume Group + Thin Pool (no redundancy).";
+        } else if (count === 2) {
+            raid = mixedSizes ? "linear" : "raid1";
+            note = mixedSizes
+                ? "2 mixed-size disks: Linear spans full space; RAID 1/0 limits each leg to the smaller disk."
+                : "2 equal disks: LVM RAID 1 (mirrored) for fault tolerance, or RAID 0/Striped for maximum speed & capacity.";
+        } else if (count === 3) {
+            raid = "raid5";
+            note = "3 disks: LVM RAID 5 recommended (1-disk fault tolerance with ~67% usable space).";
+        } else if (count === 4) {
+            raid = mixedSizes ? "raid5" : "raid10";
+            note = mixedSizes
+                ? "4 mixed-size disks: LVM RAID 5 (or Linear) recommended."
+                : "4 equal disks: LVM RAID 10 gives the best multi-PC IOPS, or choose RAID 5 for more capacity.";
+        } else {
+            raid = "raid5";
+            note = `${count} disks: LVM RAID 5 (or RAID 6 for 2-disk fault tolerance) balances capacity and protection.`;
+        }
+
+        const estLvm = estimateRaidUsableBytes(raid, sizes, { mirrors: 1 });
+        return {
+            raid,
+            mixedSizes,
+            useCustomVdevs: false,
+            rawBytes: estLvm.rawBytes,
+            usableBytes: estLvm.usableBytes,
+            comfortableBytes: Math.floor(estLvm.usableBytes * 0.9),
+            warning: estLvm.warning || "",
+            note,
+        };
+    }
+
+    function computeSetupReadiness(st, inv) {
+        const status = st || {};
+        const storage = inv || null;
+        const pathsInfo = (storage && storage.paths) || {};
+        const backend = normalizeStorageBackend(
+            pathsInfo.storage_backend || status.storage_backend || "lvm"
+        );
+        const master = status.master || {};
+        const mIscsi = master.iscsi || {};
+        const clones = Array.isArray(status.clones) ? status.clones : [];
+        const units = status.units || {};
+
+        const hasMaster = Boolean(master.exists);
+        const masterIscsiReady = Boolean(mIscsi.exposed || mIscsi.has_saved_backup);
+        const existingClones = clones.filter((c) => Boolean(c && c.lv_exists));
+        const servedClones = existingClones.filter(
+            (c) => (Array.isArray(c.targets) && c.targets.length > 0) || c.backend === "lio" || c.backend === "tgt"
+        );
+        const clonesReady = existingClones.length > 0 && servedClones.length === existingClones.length;
+
+        const stagingPath = pathsInfo.steam_download_staging || (status.system && status.system.steam_download_staging) || "";
+        const stagingMount = (pathsInfo.mounts && pathsInfo.mounts.staging) || {};
+        const stagingReady = Boolean(stagingPath) && !stagingMount.is_windows_fs;
+
+        const watcherUnit = units["nas-clone-watcher.service"] || {};
+        const watcherReady = Boolean(watcherUnit.installed && (watcherUnit.running || watcherUnit.enabled));
+
+        const anyTimerInstalled = ["steam", "hoyo", "garena"].some((t) => {
+            const info = status.schedule && status.schedule.targets && status.schedule.targets[t];
+            return Boolean(info && info.timer_installed);
+        });
+
+        const steps = [
+            {
+                id: "master",
+                label: backend === "zfs" ? "ZFS Pool & Master ZVOL" : "RAID & Master Volume",
+                done: hasMaster,
+                required: true,
+                detail: hasMaster ? `${master.vg}/${master.lv}` : "Not created yet",
+            },
+            {
+                id: "master_iscsi",
+                label: "Master iSCSI Standby",
+                done: masterIscsiReady,
+                required: true,
+                detail: masterIscsiReady ? "Target saved" : "Not configured",
+            },
+            {
+                id: "clones",
+                label: "PC Clones & iSCSI Serving",
+                done: clonesReady,
+                required: true,
+                detail: clonesReady
+                    ? `${servedClones.length} clone${servedClones.length === 1 ? "" : "s"} serving`
+                    : existingClones.length > 0
+                        ? `${servedClones.length}/${existingClones.length} serving`
+                        : "No PC clones yet",
+            },
+            {
+                id: "staging",
+                label: "Fast Steam Staging",
+                done: stagingReady,
+                required: false,
+                detail: stagingReady ? stagingPath : "Optional (recommended)",
+            },
+            {
+                id: "automation",
+                label: "Watcher & Update Timers",
+                done: watcherReady && anyTimerInstalled,
+                required: false,
+                detail:
+                    watcherReady && anyTimerInstalled
+                        ? "Watcher & timers active"
+                        : watcherReady
+                            ? "Watcher active; timers optional"
+                            : "Not installed yet",
+            },
+        ];
+
+        const requiredSteps = steps.filter((s) => s.required);
+        const requiredDone = requiredSteps.filter((s) => s.done).length;
+        const doneCount = steps.filter((s) => s.done).length;
+        const configured = requiredDone === requiredSteps.length;
+        const percent = Math.round((doneCount / steps.length) * 100);
+
+        return {
+            backend,
+            configured,
+            requiredDone,
+            requiredTotal: requiredSteps.length,
+            doneCount,
+            totalCount: steps.length,
+            percent,
+            steps,
+            summaryText: configured
+                ? `NAS ready (${doneCount}/${steps.length} checks complete)`
+                : `Setup incomplete (${requiredDone}/${requiredSteps.length} core steps done)`,
+        };
+    }
+
     return {
         WATCHER_SLIDER_MIN_SEC,
         WATCHER_SLIDER_MAX_SEC,
@@ -3451,5 +3727,12 @@
         estimateZfsCustomVdevs,
         formatZfsArcSummary,
         buildZfsTuningPayload,
+        normalizeStorageBackend,
+        isStorageElementVisibleForBackend,
+        filterRaidHealthForBackend,
+        filterScheduleTargets,
+        generateDefaultCloneNames,
+        recommendTourLayout,
+        computeSetupReadiness,
     };
 }));

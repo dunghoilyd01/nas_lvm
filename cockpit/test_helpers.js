@@ -157,16 +157,22 @@ test("formatRelativeTime and formatBytes", () => {
 });
 
 test("resolveTabFromLocation and formatCockpitError", () => {
-    assert.equal(H.resolveTabFromLocation([]), "clones");
+    assert.equal(H.resolveTabFromLocation([]), "dashboard");
+    assert.equal(H.resolveTabFromLocation(["dashboard"]), "dashboard");
+    assert.equal(H.resolveTabFromLocation(["home"]), "dashboard");
+    assert.equal(H.resolveTabFromLocation(["clones"]), "clones");
     assert.equal(H.resolveTabFromLocation(["steam"]), "steam");
     assert.equal(H.resolveTabFromLocation(["hoyo"]), "hoyo");
     assert.equal(H.resolveTabFromLocation(["vm"]), "vm");
+    assert.equal(H.resolveTabFromLocation(["windows-vm"]), "vm");
+    assert.equal(H.resolveTabFromLocation(["wine"]), "wine");
     assert.equal(H.resolveTabFromLocation(["games"]), "steam");
     assert.equal(H.resolveTabFromLocation(["updates"]), "updates");
     assert.equal(H.resolveTabFromLocation(["settings"]), "settings");
-    assert.equal(H.resolveTabFromLocation(["unknown"]), "clones");
+    assert.equal(H.resolveTabFromLocation(["unknown"]), "dashboard");
     assert.equal(H.resolveTabFromLocation("#/games"), "steam");
     assert.equal(H.resolveTabFromLocation("#/vm"), "vm");
+    assert.equal(H.resolveTabFromLocation("#/wine"), "wine");
     assert.equal(H.resolveTabFromLocation("#/settings"), "settings");
 
     assert.match(H.formatCockpitError({ problem: "access-denied" }), /Administrative privileges/);
@@ -1388,9 +1394,111 @@ test("Garena helpers validate subdirs, custom X-minute intervals, tab routing, a
     assert.match(model.metaText, /10 \/ 20 files/);
 });
 
-test("all H.* helper references in app.js and zfs_ui.js are exported by helpers.js", () => {
+test("UI revamp helpers: backend visibility, schedule filtering, setup readiness, and tour recommendations", () => {
+    assert.equal(H.normalizeStorageBackend("zfs"), "zfs");
+    assert.equal(H.normalizeStorageBackend("ZFS"), "zfs");
+    assert.equal(H.normalizeStorageBackend("lvm"), "lvm");
+    assert.equal(H.normalizeStorageBackend(""), "lvm");
+
+    assert.equal(H.isStorageElementVisibleForBackend("zfs", "zfs", false), true);
+    assert.equal(H.isStorageElementVisibleForBackend("lvm", "zfs", false), false);
+    assert.equal(H.isStorageElementVisibleForBackend("lvm", "zfs", true), true);
+    assert.equal(H.isStorageElementVisibleForBackend("shared", "zfs", false), true);
+
+    const raidHealth = H.filterRaidHealthForBackend(
+        [
+            { kind: "zfs", name: "zpool:tank", health_status: "healthy" },
+            { kind: "mdraid", name: "/dev/md0", health_status: "degraded" },
+            { kind: "lvm-raid", name: "vg/lv", health_status: "healthy" },
+        ],
+        "zfs",
+        false
+    );
+    assert.equal(raidHealth.visible.length, 1);
+    assert.equal(raidHealth.visible[0].kind, "zfs");
+    assert.equal(raidHealth.hiddenCount, 2);
+    assert.equal(raidHealth.hiddenDegraded.length, 1);
+    assert.equal(raidHealth.hiddenDegraded[0].name, "/dev/md0");
+
+    const raidHealthShown = H.filterRaidHealthForBackend(
+        [
+            { kind: "zfs", name: "zpool:tank", health_status: "healthy" },
+            { kind: "mdraid", name: "/dev/md0", health_status: "degraded" },
+        ],
+        "zfs",
+        true
+    );
+    assert.equal(raidHealthShown.visible.length, 2);
+    assert.equal(raidHealthShown.hiddenDegraded.length, 0);
+
+    const schedDefs = [
+        { target: "steam", label: "Steam" },
+        { target: "hoyo", label: "HoYo" },
+        { target: "garena", label: "Garena" },
+        { target: "vm", label: "Windows VM" },
+    ];
+    assert.deepEqual(
+        H.filterScheduleTargets(schedDefs, false).map((d) => d.target),
+        ["steam", "hoyo", "garena"]
+    );
+    assert.deepEqual(
+        H.filterScheduleTargets(schedDefs, true).map((d) => d.target),
+        ["steam", "hoyo", "garena", "vm"]
+    );
+
+    assert.deepEqual(H.generateDefaultCloneNames(3, "lv_game_pc"), [
+        "lv_game_pc1",
+        "lv_game_pc2",
+        "lv_game_pc3",
+    ]);
+
+    const tb = 1000 * 1000 * 1000 * 1000;
+    const zfsRec = H.recommendTourLayout(
+        [{ sizeBytes: tb }, { sizeBytes: tb }, { sizeBytes: tb }],
+        "zfs"
+    );
+    assert.equal(zfsRec.raid, "raidz1");
+    assert.equal(zfsRec.mixedSizes, false);
+    assert.ok(zfsRec.usableBytes > 0);
+
+    const zfsMixedRec = H.recommendTourLayout(
+        [{ sizeBytes: tb }, { sizeBytes: tb }, { sizeBytes: tb / 2 }],
+        "zfs"
+    );
+    assert.equal(zfsMixedRec.mixedSizes, true);
+    assert.equal(zfsMixedRec.useCustomVdevs, true);
+
+    const lvmRec = H.recommendTourLayout(
+        [{ sizeBytes: tb }, { sizeBytes: tb }],
+        "lvm"
+    );
+    assert.equal(lvmRec.raid, "raid1");
+
+    const unready = H.computeSetupReadiness(
+        { storage_backend: "zfs", master: { exists: false }, clones: [], units: {} },
+        null
+    );
+    assert.equal(unready.configured, false);
+    assert.equal(unready.requiredDone, 0);
+
+    const ready = H.computeSetupReadiness(
+        {
+            storage_backend: "zfs",
+            master: { exists: true, vg: "zpool_games", lv: "lv_game_master", iscsi: { has_saved_backup: true } },
+            clones: [{ clone_lv: "lv_game_pc1", lv_exists: true, targets: ["iqn.2026:pc1"], backend: "lio" }],
+            system: { steam_download_staging: "/mnt/steam-staging" },
+            units: { "nas-clone-watcher.service": { installed: true, running: true } },
+            schedule: { targets: { steam: { timer_installed: true } } },
+        },
+        null
+    );
+    assert.equal(ready.configured, true);
+    assert.equal(ready.percent, 100);
+});
+
+test("all H.* helper references in app.js, zfs_ui.js, and dashboard_ui.js are exported by helpers.js", () => {
     const exported = new Set(Object.keys(H));
-    for (const file of ["app.js", "zfs_ui.js"]) {
+    for (const file of ["app.js", "zfs_ui.js", "dashboard_ui.js"]) {
         const src = fs.readFileSync(path.join(__dirname, file), "utf8");
         const missing = [];
         src.split("\n").forEach((line, idx) => {

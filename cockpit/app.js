@@ -28,7 +28,7 @@
 
     const state = {
         config: Object.assign({}, DEFAULT_CONFIG),
-        activeTab: "clones",
+        activeTab: "dashboard",
         adminAllowed: false,
         status: null,
         statusInFlight: null,
@@ -129,6 +129,10 @@
         vmLogLoading: false,
         vmLogLoaded: false,
         vmLogReqId: 0,
+        wineLogLoading: false,
+        wineLogLoaded: false,
+        wineLogReqId: 0,
+        storageShowHidden: false,
         fcoBackendDirty: false,
         fcoBackendSignature: "",
         fcoLiveTimer: null,
@@ -224,8 +228,8 @@
             "banner-install-queue", "install-queue-summary", "btn-install-queue-start",
             "btn-install-queue-clear-finished", "btn-install-queue-clear-pending",
             "install-queue-list",
-            "tab-clones", "tab-steam", "tab-hoyo", "tab-garena", "tab-vm", "tab-updates", "tab-settings",
-            "panel-clones", "panel-steam", "panel-hoyo", "panel-garena", "panel-vm", "panel-updates", "panel-settings",
+            "tab-dashboard", "tab-clones", "tab-steam", "tab-hoyo", "tab-garena", "tab-vm", "tab-wine", "tab-updates", "tab-settings",
+            "panel-dashboard", "panel-clones", "panel-steam", "panel-hoyo", "panel-garena", "panel-vm", "panel-wine", "panel-updates", "panel-settings",
             "tab-clone-changes", "panel-clone-changes", "clone-changes-sections",
             "clone-changes-notice", "btn-clone-changes-reload",
             "tab-ai-advisor", "tab-ai-badge", "panel-ai-advisor",
@@ -328,8 +332,12 @@
             "batch-hoyo-voice-zh-cn", "batch-hoyo-voice-ko-kr", "batch-games-msg",
             "btn-batch-games-cancel", "btn-batch-games-ok",
             "vm-state-badge", "vm-name-text", "vm-host-mount-text",
-            "vm-power-card",
-            "fco-wine-card", "fco-backend-badge", "fco-backend-select",
+            "vm-power-card", "vm-recovery-card", "vm-legacy-toggle-card",
+            "vm-allow-legacy-update", "vm-legacy-timer-warn-pill", "vm-legacy-updates-section",
+            "btn-wine-goto-garena", "btn-wine-run-update", "btn-wine-dry-run",
+            "wine-log-source", "wine-log-file-wrap", "wine-log-file-select",
+            "btn-wine-log-reload", "wine-log-meta", "wine-log-output",
+            "fco-wine-card", "fco-backend-badge",
             "fco-wine-runtime", "fco-wine-region", "fco-wine-record-video",
             "btn-fco-backend-save", "fco-wine-details",
             "fco-wine-deps-badge", "fco-wine-garena-badge", "fco-wine-gxx-badge",
@@ -360,7 +368,7 @@
             "btn-watcher-card-apply", "watcher-card-validation-msg",
             "btn-watcher-card-primary", "btn-watcher-card-restart", "btn-watcher-card-settings",
             "btn-clones-force-refresh", "btn-clones-dry-refresh", "clones-tbody",
-            "phase-hoyo", "phase-steam", "phase-garena", "phase-fco", "opt-clone-refresh-mode",
+            "phase-hoyo", "phase-steam", "phase-garena", "phase-fco", "phase-fco-wrap", "opt-clone-refresh-mode",
             "opt-dry-run", "opt-no-fstrim", "btn-force-update-now", "btn-dry-run-update",
             "sched-sum-tbody", "sched-sum-autorefresh-badge", "btn-sched-sum-edit",
             "log-source-select", "log-file-wrap", "log-file-select",
@@ -394,6 +402,11 @@
             "confirm-modal", "confirm-title", "confirm-body",
             "btn-confirm-cancel", "btn-confirm-ok", "toast-container",
             "tab-storage", "panel-storage", "btn-master-edit-iqn", "btn-master-edit-initiator", "btn-clones-add",
+            "storage-active-backend-pill", "storage-toolbar-desc",
+            "btn-storage-toggle-hidden", "storage-hidden-count-badge", "btn-storage-open-tour",
+            "storage-cfg-master-lv-label", "storage-io-col-vg",
+            "storage-health-title", "storage-health-hidden-warn", "storage-raid-health-heading",
+            "btn-storage-disks-open-zfs-pool", "storage-disks-col-fs",
             "storage-paths-dirty-badge", "btn-storage-mount-open", "btn-storage-reload",
             "storage-path-warnings",
             "storage-cfg-vg", "storage-cfg-thinpool", "storage-cfg-master-lv",
@@ -759,6 +772,7 @@
         state.activeTab = resolved;
 
         const tabs = [
+            ["dashboard", dom["tab-dashboard"], dom["panel-dashboard"]],
             ["clones", dom["tab-clones"], dom["panel-clones"]],
             ["clone-changes", dom["tab-clone-changes"], dom["panel-clone-changes"]],
             ["ai-advisor", dom["tab-ai-advisor"], dom["panel-ai-advisor"]],
@@ -766,11 +780,13 @@
             ["hoyo", dom["tab-hoyo"], dom["panel-hoyo"]],
             ["garena", dom["tab-garena"], dom["panel-garena"]],
             ["vm", dom["tab-vm"], dom["panel-vm"]],
+            ["wine", dom["tab-wine"], dom["panel-wine"]],
             ["updates", dom["tab-updates"], dom["panel-updates"]],
             ["settings", dom["tab-settings"], dom["panel-settings"]],
             ["storage", dom["tab-storage"], dom["panel-storage"]],
         ];
         for (const [name, btn, panel] of tabs) {
+            if (!btn || !panel) continue;
             const active = name === resolved;
             btn.classList.toggle("is-active", active);
             btn.setAttribute("aria-selected", active ? "true" : "false");
@@ -781,13 +797,13 @@
             cockpit.location.go([resolved]);
         }
 
-        if (resolved !== "storage") {
+        if (resolved !== "storage" && resolved !== "dashboard") {
             stopStorageIoStream();
         }
         if (resolved !== "updates") {
             stopJournalStream();
         }
-        if (resolved !== "vm") {
+        if (resolved !== "wine") {
             stopFcoLivePreviewTimer();
         }
         if (resolved !== "clone-changes") {
@@ -799,7 +815,9 @@
         if (state.status) {
             renderActiveTab(state.status);
         }
-        if (resolved === "steam") {
+        if (resolved === "dashboard") {
+            onDashboardTabActivated();
+        } else if (resolved === "steam") {
             onSteamTabActivated();
         } else if (resolved === "hoyo") {
             onHoyoTabActivated();
@@ -811,6 +829,8 @@
             onAiAdvisorTabActivated();
         } else if (resolved === "vm") {
             onVmTabActivated();
+        } else if (resolved === "wine") {
+            onWineTabActivated();
         } else if (resolved === "updates") {
             refreshLogViewIfNeeded();
         } else if (resolved === "storage") {
@@ -1335,11 +1355,18 @@
         return state.statusInFlight;
     }
 
+    function renderTabDashboard(st) {
+        if (window.NasDashboardUi && typeof window.NasDashboardUi.renderDashboard === "function") {
+            window.NasDashboardUi.renderDashboard(st, state.storageData, state.storageHealthData);
+        }
+    }
+
     function renderActiveTab(st) {
         if (!st) {
             return;
         }
         const tabRenderers = {
+            dashboard: () => renderTabDashboard(st),
             clones: () => renderTabClones(st),
             "clone-changes": () => renderTabCloneChanges(st),
             "ai-advisor": () => renderTabAiAdvisor(st),
@@ -1347,6 +1374,7 @@
             hoyo: () => renderTabHoyo(st),
             garena: () => renderTabGarena(st),
             vm: () => renderTabVm(st),
+            wine: () => renderTabWine(st),
             updates: () => renderTabUpdates(st),
             settings: () => renderTabSettings(st),
             storage: () => renderTabStorage(st),
@@ -3965,6 +3993,7 @@
                     onClick: () => {
                         triggerForceUpdate({
                             phases: [phaseName],
+                            fcoBackend: "vm",
                             dryRun: false,
                             noFstrim: false,
                             cloneMode: state.refreshClonesAfterOp ? "refresh" : "skip",
@@ -3982,6 +4011,7 @@
                     onClick: () => {
                         triggerForceUpdate({
                             phases: [phaseName],
+                            fcoBackend: "vm",
                             dryRun: true,
                             noFstrim: false,
                             cloneMode: state.refreshClonesAfterOp ? "refresh" : "skip",
@@ -4026,7 +4056,7 @@
         stopFcoLivePreviewTimer();
         if (
             document.hidden ||
-            state.activeTab !== "vm" ||
+            state.activeTab !== "wine" ||
             !dom["fco-live-auto-toggle"] ||
             !dom["fco-live-auto-toggle"].checked
         ) {
@@ -4371,33 +4401,37 @@
             return;
         }
         const fco = st.fco || {};
-        const backend = fco.backend || "vm";
         const wine = fco.wine || {};
         const tools = wine.tools || {};
         const sysInfo = st.system || {};
 
         setPill(
             dom["fco-backend-badge"],
-            backend === "wine" ? "Backend: Wine (Headless)" : "Backend: Windows VM",
-            backend === "wine" ? "ok" : "info"
+            wine.deps_ready ? "Wine (Legacy · Ready)" : "Wine (Legacy · Setup Needed)",
+            wine.deps_ready ? "warn" : "neutral"
         );
 
-        const sig = `${backend}|${wine.runtime || "auto"}|${wine.region || "VN"}|${Boolean(wine.record_video)}`;
+        const sig = `${wine.runtime || "auto"}|${wine.region || "VN"}|${Boolean(wine.record_video)}`;
         if (!state.fcoBackendDirty && state.fcoBackendSignature !== sig) {
             state.fcoBackendSignature = sig;
-            dom["fco-backend-select"].value = backend;
             dom["fco-wine-runtime"].value = wine.runtime || "auto";
             dom["fco-wine-region"].value = wine.region || "VN";
             dom["fco-wine-record-video"].checked = Boolean(wine.record_video);
         }
-        const selectedBackend = dom["fco-backend-select"].value || backend;
-        dom["fco-wine-details"].hidden = selectedBackend !== "wine" && backend !== "wine";
+        if (dom["fco-wine-details"]) {
+            dom["fco-wine-details"].hidden = false;
+        }
 
-        dom["fco-backend-select"].disabled = !canEdit || busy;
         dom["fco-wine-runtime"].disabled = !canEdit || busy;
         dom["fco-wine-region"].disabled = !canEdit || busy;
         dom["fco-wine-record-video"].disabled = !canEdit || busy;
         dom["btn-fco-backend-save"].disabled = !canEdit || busy;
+        if (dom["btn-wine-run-update"]) {
+            dom["btn-wine-run-update"].disabled = !canEdit || busy || !wine.deps_ready;
+        }
+        if (dom["btn-wine-dry-run"]) {
+            dom["btn-wine-dry-run"].disabled = !canEdit || busy;
+        }
 
         setPill(
             dom["fco-wine-deps-badge"],
@@ -4489,12 +4523,48 @@
         renderFcoRecordings(wine.recordings, canEdit, busy);
 
         if (
-            state.activeTab === "vm" &&
+            state.activeTab === "wine" &&
             (sessActive || fcoJobActive || (wine.live_frame_exists && wine.live_frame_mtime_ms !== state.fcoLiveLastMtimeMs))
         ) {
             if (!state.fcoLiveLoading) {
                 loadFcoLiveFrame({ quiet: true });
             }
+        }
+    }
+
+    function renderTabWine(st) {
+        if (!st) {
+            return;
+        }
+        const canEdit = hasAdminAccess();
+        const busy = state.busyAction || isJobRunning() || state.gamesScanning;
+        renderFcoWineCard(st, canEdit, busy);
+
+        const wine = (st.fco && st.fco.wine) || {};
+        const logs = Array.isArray(wine.logs) ? wine.logs : [];
+        const fileSelect = dom["wine-log-file-select"];
+        if (fileSelect) {
+            const prevChoice = fileSelect.value;
+            if (!logs.length) {
+                const opt = document.createElement("option");
+                opt.value = "";
+                opt.textContent = "(no archived wine logs)";
+                fileSelect.replaceChildren(opt);
+            } else {
+                const opts = logs.map((entry) => {
+                    const opt = document.createElement("option");
+                    opt.value = entry.name;
+                    opt.textContent = `${entry.name} (${H.formatBytes(entry.size_bytes)})`;
+                    return opt;
+                });
+                fileSelect.replaceChildren(...opts);
+                if (prevChoice && logs.some((e) => e.name === prevChoice)) {
+                    fileSelect.value = prevChoice;
+                }
+            }
+        }
+        if (dom["wine-log-file-wrap"] && dom["wine-log-source"]) {
+            dom["wine-log-file-wrap"].hidden = dom["wine-log-source"].value !== "file";
         }
     }
 
@@ -4529,16 +4599,25 @@
         dom["btn-vm-update-all"].disabled = !canEdit || busy;
         dom["btn-vm-dry-run"].disabled = !canEdit || busy;
 
-        renderFcoWineCard(st, canEdit, busy);
-        if (!state.fcoLogSourceInitialized) {
-            state.fcoLogSourceInitialized = true;
-            const fcoBackend = (st.fco && st.fco.backend) || "vm";
-            dom["vm-log-source"].value = fcoBackend === "wine" ? "wine" : "serial";
+        const allowLegacy = Boolean(vm.allow_legacy_update);
+        if (dom["vm-allow-legacy-update"]) {
+            dom["vm-allow-legacy-update"].checked = allowLegacy;
+            dom["vm-allow-legacy-update"].disabled = !canEdit || state.busyAction;
         }
+        if (dom["vm-legacy-updates-section"]) {
+            dom["vm-legacy-updates-section"].hidden = !allowLegacy;
+        }
+        if (dom["vm-legacy-timer-warn-pill"]) {
+            const vmTimerInfo = st.schedule && st.schedule.targets && st.schedule.targets.vm;
+            const vmTimerUnit = vmTimerInfo && st.units && st.units[vmTimerInfo.timer_unit];
+            const timerEnabled = Boolean(vmTimerUnit && vmTimerUnit.installed && vmTimerUnit.enabled);
+            dom["vm-legacy-timer-warn-pill"].hidden = !(timerEnabled && !allowLegacy);
+        }
+
         renderVmScheduleCard(st);
         renderVmGamesTable(st, canEdit, busy);
 
-        const logs = Array.isArray(vm.logs) ? vm.logs : [];
+        const logs = Array.isArray(vm.vm_logs) ? vm.vm_logs : (Array.isArray(vm.logs) ? vm.logs : []);
         const fileSelect = dom["vm-log-file-select"];
         const prevChoice = fileSelect.value;
         if (!logs.length) {
@@ -5762,9 +5841,79 @@
         }
     }
 
+    function onDashboardTabActivated() {
+        if (!state.storageLoadedOnce && !state.storageLoading) {
+            loadStorageStatus({ quiet: true, includeHealth: true });
+        } else if (!state.storageHealthData && !state.storageHealthLoading) {
+            loadStorageHealth({ quiet: true, force: false });
+        }
+        if (!state.storageIoPaused) {
+            startStorageIoStream();
+        }
+    }
+
     function onVmTabActivated() {
         if (!state.vmLogLoaded && !state.vmLogLoading) {
             loadVmLog({ quiet: true });
+        }
+    }
+
+    function onWineTabActivated() {
+        if (!state.wineLogLoaded && !state.wineLogLoading) {
+            loadWineLog({ quiet: true });
+        }
+        if (!state.fcoLiveLoading) {
+            loadFcoLiveFrame({ quiet: true });
+        }
+    }
+
+    async function loadWineLog(options) {
+        const opts = options || {};
+        if (!dom["wine-log-source"] || !dom["wine-log-output"]) {
+            return;
+        }
+        const src = dom["wine-log-source"].value || "wine";
+        const isFile = src === "file";
+        if (dom["wine-log-file-wrap"]) {
+            dom["wine-log-file-wrap"].hidden = !isFile;
+        }
+        const fileName = isFile && dom["wine-log-file-select"] ? dom["wine-log-file-select"].value : "";
+        if (isFile && !fileName) {
+            dom["wine-log-output"].textContent = "(No archived Wine log files found in wine/ directory)";
+            if (dom["wine-log-meta"]) dom["wine-log-meta"].textContent = "Archived wine/*.log";
+            state.wineLogLoaded = true;
+            return;
+        }
+        const reqId = ++state.wineLogReqId;
+        state.wineLogLoading = true;
+        if (!opts.quiet && dom["wine-log-meta"]) {
+            dom["wine-log-meta"].textContent = isFile
+                ? `Loading ${fileName}...`
+                : "Loading live Wine updater log...";
+        }
+        const args = ["read-vm-log", "--source", src, "--tail", "300"];
+        if (isFile) {
+            args.push("--name", fileName);
+        }
+        try {
+            const data = await runApi(args, { requireAdmin: false });
+            if (reqId !== state.wineLogReqId) return;
+            state.wineLogLoaded = true;
+            const lines = Array.isArray(data.lines) ? data.lines : [];
+            dom["wine-log-output"].textContent = lines.length
+                ? lines.join("\n")
+                : (data.exists === false ? "(Wine log file does not exist yet)" : "(empty log)");
+            dom["wine-log-output"].scrollTop = dom["wine-log-output"].scrollHeight;
+            if (dom["wine-log-meta"]) {
+                dom["wine-log-meta"].textContent = `${data.path || src} · ${lines.length} line(s)`;
+            }
+        } catch (err) {
+            if (reqId !== state.wineLogReqId) return;
+            dom["wine-log-output"].textContent = `Unable to load Wine log: ${H.formatCockpitError(err)}`;
+        } finally {
+            if (reqId === state.wineLogReqId) {
+                state.wineLogLoading = false;
+            }
         }
     }
 
@@ -7401,12 +7550,16 @@
 
     function buildScheduleSummaryRows(st) {
         const nowMs = st.generated_at_epoch_ms || Date.now();
-        const defs = [
-            { target: "steam", label: "SteamLibrary" },
-            { target: "hoyo", label: "HoYoPlay" },
-            { target: "garena", label: "Garena (FC Online)" },
-            { target: "vm", label: "Legacy VM / Wine (FCO)" },
-        ];
+        const allowLegacyVm = Boolean(st && st.vm && st.vm.allow_legacy_update);
+        const defs = H.filterScheduleTargets(
+            [
+                { target: "steam", label: "SteamLibrary" },
+                { target: "hoyo", label: "HoYoPlay" },
+                { target: "garena", label: "Garena (FC Online)" },
+                { target: "vm", label: "Windows VM (Legacy)" },
+            ],
+            allowLegacyVm
+        );
         return defs.map(({ target, label }) => {
             const info = getScheduleTargetInfo(st, target);
             const timerUnit = (st.units && st.units[info.timer_unit]) || {};
@@ -7444,6 +7597,14 @@
     function renderTabUpdates(st) {
         const canEdit = hasAdminAccess();
         const busy = state.busyAction || isJobRunning();
+        const allowLegacyVm = Boolean(st && st.vm && st.vm.allow_legacy_update);
+
+        if (dom["phase-fco-wrap"]) {
+            dom["phase-fco-wrap"].hidden = !allowLegacyVm;
+        }
+        if (!allowLegacyVm && dom["phase-fco"]) {
+            dom["phase-fco"].checked = false;
+        }
 
         dom["btn-force-update-now"].disabled = !canEdit || busy;
         dom["btn-dry-run-update"].disabled = !canEdit || busy;
@@ -7930,6 +8091,9 @@
 
         if (!allFour) {
             args.push("--only", opts.phases.join(","));
+        }
+        if (opts.fcoBackend) {
+            args.push("--fco-backend", opts.fcoBackend);
         }
         if (opts.cloneMode === "refresh") {
             args.push("--refresh-clones");
@@ -8855,6 +9019,9 @@
             const payload = await runApi(args, { requireAdmin: false });
             state.storageHealthData = payload;
             renderStorageHealthCard();
+            if (state.activeTab === "dashboard" && state.status) {
+                renderTabDashboard(state.status);
+            }
             if (opts.force) {
                 showToast("SMART and RAID health check completed.", "success");
             }
@@ -8885,18 +9052,49 @@
             return;
         }
 
-        const overallStatus = String(data.overall_raid_status || "none");
-        const overallLabel = String(data.overall_raid_label || "No RAID Arrays");
-        badgeEl.className = `pill pill-${H.classifyRaidHealthPillVariant(overallStatus)} pill-ml`;
-        badgeEl.textContent = overallLabel;
+        const activeBackend = H.normalizeStorageBackend(
+            (state.storageData && state.storageData.paths && state.storageData.paths.storage_backend) ||
+            (state.status && state.status.storage_backend) ||
+            "lvm"
+        );
+        const allRaidArrays = Array.isArray(data.raid_arrays) ? data.raid_arrays : [];
+        const raidFiltered = H.filterRaidHealthForBackend(allRaidArrays, activeBackend, state.storageShowHidden);
+        const raidArrays = raidFiltered.visible;
+        const diskRows = Array.isArray(data.disk_health) ? data.disk_health : [];
+
+        // Recompute overall badge for visible backend arrays
+        let visOverallStatus = "none";
+        let visOverallLabel = activeBackend === "zfs" ? "No ZFS Pools" : "No RAID Arrays";
+        if (raidArrays.length > 0) {
+            if (raidArrays.some((r) => ["degraded", "failed", "inactive"].includes(String(r.health_status || "")))) {
+                visOverallStatus = "degraded";
+                visOverallLabel = "Degraded";
+            } else if (raidArrays.some((r) => ["rebuilding", "warning"].includes(String(r.health_status || "")))) {
+                visOverallStatus = "warning";
+                visOverallLabel = "Warning";
+            } else {
+                visOverallStatus = "healthy";
+                visOverallLabel = activeBackend === "zfs" ? "Pool Healthy" : "RAID Healthy";
+            }
+        }
+        badgeEl.className = `pill pill-${H.classifyRaidHealthPillVariant(visOverallStatus)} pill-ml`;
+        badgeEl.textContent = visOverallLabel;
 
         if (metaEl) {
             metaEl.textContent = H.formatSmartCacheSummary(data.smart_cache);
         }
 
-        // Alert banner for degraded RAID or failing/warning disks
-        const raidArrays = Array.isArray(data.raid_arrays) ? data.raid_arrays : [];
-        const diskRows = Array.isArray(data.disk_health) ? data.disk_health : [];
+        if (dom["storage-health-hidden-warn"]) {
+            if (raidFiltered.hiddenDegraded.length > 0) {
+                const names = raidFiltered.hiddenDegraded.map((r) => `${r.name} (${r.health_label || r.health_status})`).join(", ");
+                dom["storage-health-hidden-warn"].textContent = `Hidden non-active backend array needs attention: ${names}. Click "Show hidden settings" to inspect.`;
+                dom["storage-health-hidden-warn"].hidden = false;
+            } else {
+                dom["storage-health-hidden-warn"].hidden = true;
+                dom["storage-health-hidden-warn"].textContent = "";
+            }
+        }
+
         const badRaids = raidArrays.filter((r) =>
             ["degraded", "failed", "inactive", "rebuilding", "warning"].includes(String(r.health_status || ""))
         );
@@ -8948,7 +9146,7 @@
                 }
 
                 const tdType = document.createElement("td");
-                const kindLabel = r.kind === "mdraid" ? "MD" : "LVM";
+                const kindLabel = r.kind === "zfs" ? "ZFS" : r.kind === "mdraid" ? "MD" : "LVM";
                 tdType.appendChild(
                     createPill(
                         `${kindLabel} ${String(r.raid_level || "raid").toUpperCase()}`,
@@ -9095,13 +9293,28 @@
         if (!sel) {
             return;
         }
-        const names = (Array.isArray(vgsList) ? vgsList : [])
+        const activeBackend = H.normalizeStorageBackend(
+            (state.storageData && state.storageData.paths && state.storageData.paths.storage_backend) ||
+            (state.status && state.status.storage_backend) ||
+            "lvm"
+        );
+        const allNames = (Array.isArray(vgsList) ? vgsList : [])
             .map((v) => (typeof v === "string" ? v : v && v.vg_name ? String(v.vg_name) : ""))
             .filter(Boolean);
+        const names = state.storageShowHidden
+            ? allNames
+            : allNames.filter((n) => (activeBackend === "zfs" ? n.startsWith("zfs:") : !n.startsWith("zfs:")));
         const unique = Array.from(new Set(names)).sort();
 
         let vgFilterAutoChanged = false;
-        if (!state.storageIoVgInitialized && unique.length > 0) {
+        if (
+            !state.storageShowHidden &&
+            state.storageIoVgFilter &&
+            !unique.includes(state.storageIoVgFilter)
+        ) {
+            state.storageIoVgFilter = defaultVg && unique.includes(defaultVg) ? defaultVg : (unique[0] || "");
+            vgFilterAutoChanged = true;
+        } else if (!state.storageIoVgInitialized && unique.length > 0) {
             state.storageIoVgInitialized = true;
             if (defaultVg && unique.includes(defaultVg)) {
                 if (state.storageIoVgFilter !== defaultVg) {
@@ -9113,15 +9326,21 @@
 
         const currentValues = Array.from(sel.options).map((o) => o.value);
         const desiredValues = ["", ...unique];
+        const allLabel = state.storageShowHidden
+            ? "All Pools & VGs"
+            : activeBackend === "zfs"
+              ? "All ZFS Pools"
+              : "All Volume Groups";
         if (
             currentValues.length !== desiredValues.length ||
-            currentValues.some((v, idx) => v !== desiredValues[idx])
+            currentValues.some((v, idx) => v !== desiredValues[idx]) ||
+            (sel.options[0] && sel.options[0].textContent !== allLabel)
         ) {
             const opts = [
                 (() => {
                     const o = document.createElement("option");
                     o.value = "";
-                    o.textContent = "All Volume Groups";
+                    o.textContent = allLabel;
                     return o;
                 })(),
                 ...unique.map((vg) => {
@@ -9161,6 +9380,18 @@
         if (btn) {
             btn.textContent = state.storageIoPaused ? "Resume" : "Pause";
         }
+        if (window.NasDashboardUi && typeof window.NasDashboardUi.updateDiskIoHeaderBadges === "function") {
+            window.NasDashboardUi.updateDiskIoHeaderBadges();
+        }
+    }
+
+    function toggleStorageIoPause() {
+        state.storageIoPaused = !state.storageIoPaused;
+        if (state.storageIoPaused) {
+            stopStorageIoStream();
+        } else {
+            startStorageIoStream();
+        }
     }
 
     function stopStorageIoStream() {
@@ -9178,13 +9409,31 @@
     }
 
     function startStorageIoStream() {
-        if (state.activeTab !== "storage" || state.storageIoPaused || document.hidden) {
+        if ((state.activeTab !== "storage" && state.activeTab !== "dashboard") || state.storageIoPaused || document.hidden) {
             return;
         }
         if (typeof cockpit === "undefined") {
             return;
         }
         stopStorageIoStream();
+
+        const activeBackend = H.normalizeStorageBackend(
+            (state.storageData && state.storageData.paths && state.storageData.paths.storage_backend) ||
+            (state.status && state.status.storage_backend) ||
+            "lvm"
+        );
+        let effFilter = state.storageIoVgFilter || "";
+        if (!effFilter && !state.storageShowHidden) {
+            const st = state.status || {};
+            const pathsInfo = (state.storageData && state.storageData.paths) || {};
+            if (activeBackend === "zfs") {
+                const zp = pathsInfo.zfs_pool || (st.system && st.system.zfs_pool) || "";
+                if (zp) effFilter = `zfs:${zp}`;
+            } else {
+                const vg = pathsInfo.vg || (st.master && st.master.vg) || "";
+                if (vg) effFilter = vg;
+            }
+        }
 
         const args = [
             state.config.pythonBin,
@@ -9195,8 +9444,8 @@
             "--interval",
             "1.0",
         ];
-        if (state.storageIoVgFilter) {
-            args.push("--vg", state.storageIoVgFilter);
+        if (effFilter) {
+            args.push("--vg", effFilter);
         }
 
         const proc = cockpit.spawn(args, {
@@ -9205,7 +9454,7 @@
             environ: ["PYTHONDONTWRITEBYTECODE=1", "PYTHONUNBUFFERED=1"],
         });
         state.storageIoStream = proc;
-        state.storageIoStreamVg = state.storageIoVgFilter || "";
+        state.storageIoStreamVg = effFilter;
         state.storageIoBuffer = "";
         updateStorageIoStatusBadge();
 
@@ -9226,12 +9475,18 @@
                         const parsed = JSON.parse(line);
                         if (parsed && parsed.ok) {
                             state.storageIoLastSample = parsed;
-                            const cfgVg =
-                                (state.storageData && state.storageData.paths && state.storageData.paths.vg) ||
-                                (state.status && state.status.master && state.status.master.vg) ||
-                                "";
+                            const pathsInfo = (state.storageData && state.storageData.paths) || {};
+                            const isZfsNow = H.normalizeStorageBackend(
+                                pathsInfo.storage_backend || (state.status && state.status.storage_backend)
+                            ) === "zfs";
+                            const cfgVg = isZfsNow
+                                ? (pathsInfo.zfs_pool ? `zfs:${pathsInfo.zfs_pool}` : "")
+                                : (pathsInfo.vg || (state.status && state.status.master && state.status.master.vg) || "");
                             syncStorageIoVgOptions(parsed.vgs, cfgVg);
                             renderStorageIoTable(parsed);
+                            if (window.NasDashboardUi && typeof window.NasDashboardUi.pushDiskIoSample === "function") {
+                                window.NasDashboardUi.pushDiskIoSample(parsed);
+                            }
                         }
                     } catch (_parseErr) {
                         // ignore partial/non-JSON lines
@@ -9416,6 +9671,9 @@
             if (payload && payload.health) {
                 renderStorageHealthCard();
             }
+            if (state.activeTab === "dashboard" && state.status) {
+                renderTabDashboard(state.status);
+            }
         } catch (err) {
             if (!opts.quiet) {
                 showToast(`Failed to load storage inventory: ${H.formatCockpitError(err)}`, "error");
@@ -9512,16 +9770,102 @@
         container.replaceChildren(...nodes);
     }
 
+    function applyStorageBackendVisibility(activeBackend) {
+        const panel = dom["panel-storage"];
+        if (!panel) {
+            return;
+        }
+        const backend = H.normalizeStorageBackend(activeBackend);
+        const isZfs = backend === "zfs";
+        const showHidden = Boolean(state.storageShowHidden);
+
+        let hiddenCount = 0;
+        const scopedEls = panel.querySelectorAll("[data-backend-scope], [data-hidden-setting]");
+        for (const node of scopedEls) {
+            const scope = node.dataset.backendScope || "";
+            const alwaysHiddenSetting = node.dataset.hiddenSetting === "true";
+            const belongsToActive = alwaysHiddenSetting
+                ? false
+                : H.isStorageElementVisibleForBackend(scope, backend, false);
+            if (!belongsToActive) {
+                hiddenCount += 1;
+            }
+            const visible = belongsToActive || showHidden;
+            node.hidden = !visible;
+            node.classList.toggle("is-revealed-hidden", showHidden && !belongsToActive);
+        }
+
+        if (dom["storage-active-backend-pill"]) {
+            setPill(
+                dom["storage-active-backend-pill"],
+                isZfs ? "Backend: OpenZFS" : "Backend: LVM Thin Pool",
+                "info"
+            );
+        }
+        if (dom["storage-toolbar-desc"]) {
+            dom["storage-toolbar-desc"].textContent = showHidden
+                ? "Showing all settings including hidden non-active backend controls."
+                : isZfs
+                  ? "Showing OpenZFS pools, ZVOLs, ARC/L2ARC cache, disks, and mounts."
+                  : "Showing LVM VGs/LVs, software RAID, SSD cache, disks, and mounts.";
+        }
+        if (dom["btn-storage-toggle-hidden"]) {
+            dom["btn-storage-toggle-hidden"].setAttribute("aria-pressed", showHidden ? "true" : "false");
+            dom["btn-storage-toggle-hidden"].className = showHidden ? "btn btn-secondary" : "btn btn-ghost";
+            const badge = dom["storage-hidden-count-badge"];
+            dom["btn-storage-toggle-hidden"].textContent = showHidden
+                ? "Hide extra settings"
+                : "Show hidden settings";
+            if (badge) {
+                badge.textContent = String(hiddenCount);
+                badge.hidden = showHidden || hiddenCount === 0;
+                dom["btn-storage-toggle-hidden"].appendChild(badge);
+            }
+        }
+        if (dom["storage-cfg-master-lv-label"]) {
+            dom["storage-cfg-master-lv-label"].textContent = isZfs ? "Master ZVOL" : "Master LV";
+        }
+        if (dom["storage-io-col-vg"]) {
+            dom["storage-io-col-vg"].textContent = isZfs ? "Pool / Role" : "VG / Role";
+        }
+        if (dom["storage-disks-col-fs"]) {
+            dom["storage-disks-col-fs"].textContent = isZfs ? "FS / ZFS" : "FS / LVM";
+        }
+        if (dom["storage-health-title"]) {
+            dom["storage-health-title"].textContent = isZfs
+                ? "Health (ZFS Pools & SMART)"
+                : "Health (RAID & SMART)";
+        }
+        if (dom["storage-raid-health-heading"]) {
+            dom["storage-raid-health-heading"].textContent = showHidden
+                ? "Pool & RAID Health"
+                : isZfs
+                  ? "ZFS Pool Health"
+                  : "RAID Health";
+        }
+    }
+
     function renderTabStorage(st) {
         const canEdit = hasAdminAccess();
         const actionBusy = state.busyAction;
         const gameJobBusy = state.busyAction || isJobRunning();
         const inv = state.storageData;
 
+        const activeBackend = H.normalizeStorageBackend(
+            (inv && inv.paths && inv.paths.storage_backend) || (st && st.storage_backend) || "lvm"
+        );
+        applyStorageBackendVisibility(activeBackend);
+
         dom["storage-paths-dirty-badge"].hidden = !state.storagePathsDirty;
         dom["btn-storage-paths-save"].disabled = !canEdit || gameJobBusy;
         dom["btn-storage-paths-reset"].disabled = !state.storagePathsDirty || actionBusy;
         dom["btn-storage-mount-open"].disabled = !canEdit || actionBusy;
+        if (dom["btn-storage-disks-open-zfs-pool"]) {
+            const zfsToolsAvail = Boolean(
+                (inv && inv.zfs && inv.zfs.available) || (inv && inv.tools && inv.tools.zpool && inv.tools.zfs)
+            );
+            dom["btn-storage-disks-open-zfs-pool"].disabled = !canEdit || actionBusy || !zfsToolsAvail;
+        }
         if (dom["btn-storage-setup-staging"]) {
             dom["btn-storage-setup-staging"].disabled = !canEdit || gameJobBusy;
         }
@@ -13270,11 +13614,19 @@
                 dom["storage-stg-zfs-pool"].value = cfgPaths.zfs_pool;
             }
         }
+        const activeBackend = H.normalizeStorageBackend(cfgPaths.storage_backend);
+        for (const opt of Array.from(dom["storage-stg-source"].options || [])) {
+            if (opt.value === "zfs_dataset") {
+                opt.hidden = !H.isStorageElementVisibleForBackend("zfs", activeBackend, state.storageShowHidden);
+            } else if (opt.value === "vg_lv") {
+                opt.hidden = !H.isStorageElementVisibleForBackend("lvm", activeBackend, state.storageShowHidden);
+            }
+        }
         const sourceKind =
             cfg.sourceKind ||
-            (cfgPaths.storage_backend === "zfs" && zfsPools.length > 0
+            (activeBackend === "zfs" && zfsPools.length > 0
                 ? "zfs_dataset"
-                : vgs.length > 0
+                : activeBackend === "lvm" && vgs.length > 0
                   ? "vg_lv"
                   : partOptions.length > 0
                     ? "partition"
@@ -15805,28 +16157,29 @@
             });
         });
 
-        // FC Online Wine / Backend Controls
-        dom["fco-backend-select"].addEventListener("change", () => {
-            state.fcoBackendDirty = true;
-            const val = dom["fco-backend-select"].value || "vm";
-            dom["fco-wine-details"].hidden = val !== "wine" && ((state.status && state.status.fco && state.status.fco.backend) !== "wine");
-        });
-        for (const el of [dom["fco-wine-runtime"], dom["fco-wine-region"], dom["fco-wine-record-video"]]) {
-            el.addEventListener("change", () => {
-                state.fcoBackendDirty = true;
+        // Wine Tab (Standalone Legacy) Controls
+        if (dom["btn-wine-goto-garena"]) {
+            dom["btn-wine-goto-garena"].addEventListener("click", () => {
+                switchTab("garena", true);
             });
         }
+        for (const el of [dom["fco-wine-runtime"], dom["fco-wine-region"], dom["fco-wine-record-video"]]) {
+            if (el) {
+                el.addEventListener("change", () => {
+                    state.fcoBackendDirty = true;
+                });
+            }
+        }
         dom["btn-fco-backend-save"].addEventListener("click", () => {
-            const backend = dom["fco-backend-select"].value || "vm";
             const runtime = dom["fco-wine-runtime"].value || "auto";
             const region = (dom["fco-wine-region"].value || "VN").trim() || "VN";
             const recVideo = dom["fco-wine-record-video"].checked ? "true" : "false";
             runMutatingAction(
-                "Save FC Online Backend",
+                "Save Wine Settings",
                 [
                     "fco-set-backend",
                     "--backend",
-                    backend,
+                    "wine",
                     "--runtime",
                     runtime,
                     "--region",
@@ -15837,11 +16190,32 @@
                 (payload) => {
                     state.fcoBackendDirty = false;
                     state.fcoBackendSignature = "";
-                    dom["vm-log-source"].value = backend === "wine" ? "wine" : "serial";
-                    showToast(payload.message || `Saved backend: ${backend}`, "ok");
+                    showToast(payload.message || "Saved Wine settings.", "ok");
                 }
             );
         });
+        if (dom["btn-wine-run-update"]) {
+            dom["btn-wine-run-update"].addEventListener("click", () => {
+                triggerForceUpdate({
+                    phases: ["fco"],
+                    fcoBackend: "wine",
+                    dryRun: false,
+                    noFstrim: false,
+                    cloneMode: state.refreshClonesAfterOp ? "refresh" : "skip",
+                });
+            });
+        }
+        if (dom["btn-wine-dry-run"]) {
+            dom["btn-wine-dry-run"].addEventListener("click", () => {
+                triggerForceUpdate({
+                    phases: ["fco"],
+                    fcoBackend: "wine",
+                    dryRun: true,
+                    noFstrim: false,
+                    cloneMode: state.refreshClonesAfterOp ? "refresh" : "skip",
+                });
+            });
+        }
         dom["btn-fco-wine-setup"].addEventListener("click", () => {
             const installer = (dom["fco-wine-installer-input"].value || "").trim();
             const args = ["fco-wine-setup"];
@@ -15850,11 +16224,28 @@
             }
             runMutatingAction("Launch Garena Wine Setup", args, (payload) => {
                 showToast(payload.message || "Started interactive Wine setup desktop.", "ok");
-                dom["vm-log-source"].value = "wine";
-                loadVmLog({ quiet: true });
+                if (dom["wine-log-source"]) dom["wine-log-source"].value = "wine";
+                loadWineLog({ quiet: true });
                 loadFcoLiveFrame({ quiet: true });
             });
         });
+        if (dom["wine-log-source"]) {
+            dom["wine-log-source"].addEventListener("change", () => {
+                loadWineLog({ quiet: false });
+            });
+        }
+        if (dom["wine-log-file-select"]) {
+            dom["wine-log-file-select"].addEventListener("change", () => {
+                if (dom["wine-log-source"] && dom["wine-log-source"].value === "file") {
+                    loadWineLog({ quiet: false });
+                }
+            });
+        }
+        if (dom["btn-wine-log-reload"]) {
+            dom["btn-wine-log-reload"].addEventListener("click", () => {
+                loadWineLog({ quiet: false });
+            });
+        }
         dom["btn-fco-wine-import"].addEventListener("click", () => {
             openConfirmModal(
                 "Import Garena Metadata",
@@ -15898,6 +16289,18 @@
         });
 
         // Windows VM Tab actions & logs
+        if (dom["vm-allow-legacy-update"]) {
+            dom["vm-allow-legacy-update"].addEventListener("change", () => {
+                const enabled = dom["vm-allow-legacy-update"].checked;
+                runMutatingAction(
+                    "Update Legacy Windows VM Setting",
+                    ["set-legacy-vm-update", "--enabled", enabled ? "true" : "false"],
+                    (payload) => {
+                        showToast(payload.message || "Updated legacy Windows VM setting.", "ok");
+                    }
+                );
+            });
+        }
         dom["btn-vm-start"].addEventListener("click", () => {
             confirmVmPower("start");
         });
@@ -15910,6 +16313,7 @@
         dom["btn-vm-update-all"].addEventListener("click", () => {
             triggerForceUpdate({
                 phases: ["fco"],
+                fcoBackend: "vm",
                 dryRun: false,
                 noFstrim: false,
                 cloneMode: state.refreshClonesAfterOp ? "refresh" : "skip",
@@ -15918,6 +16322,7 @@
         dom["btn-vm-dry-run"].addEventListener("click", () => {
             triggerForceUpdate({
                 phases: ["fco"],
+                fcoBackend: "vm",
                 dryRun: true,
                 noFstrim: false,
                 cloneMode: state.refreshClonesAfterOp ? "refresh" : "skip",
@@ -17139,6 +17544,31 @@
         dom["btn-storage-sm-ok"].addEventListener("click", () => runStorageSetupMode(false));
         dom["btn-storage-sm-cancel"].addEventListener("click", closeStorageSetupModeModal);
 
+        if (dom["btn-storage-toggle-hidden"]) {
+            dom["btn-storage-toggle-hidden"].addEventListener("click", () => {
+                state.storageShowHidden = !state.storageShowHidden;
+                if (state.status) {
+                    renderTabStorage(state.status);
+                } else {
+                    applyStorageBackendVisibility("lvm");
+                }
+            });
+        }
+        if (dom["btn-storage-open-tour"]) {
+            dom["btn-storage-open-tour"].addEventListener("click", () => {
+                switchTab("dashboard", true);
+                if (window.NasDashboardUi && typeof window.NasDashboardUi.openTour === "function") {
+                    window.NasDashboardUi.openTour(1);
+                }
+            });
+        }
+        if (dom["btn-storage-disks-open-zfs-pool"]) {
+            dom["btn-storage-disks-open-zfs-pool"].addEventListener("click", () => {
+                if (window.NasZfsUi && typeof window.NasZfsUi.openPoolModal === "function") {
+                    window.NasZfsUi.openPoolModal();
+                }
+            });
+        }
         dom["btn-storage-open-create-raid"].addEventListener("click", () => {
             openStorageCreateRaidModal("", []);
         });
@@ -17149,18 +17579,13 @@
         }
         if (dom["btn-storage-io-toggle"]) {
             dom["btn-storage-io-toggle"].addEventListener("click", () => {
-                state.storageIoPaused = !state.storageIoPaused;
-                if (state.storageIoPaused) {
-                    stopStorageIoStream();
-                } else {
-                    startStorageIoStream();
-                }
+                toggleStorageIoPause();
             });
         }
         if (dom["storage-io-vg-select"]) {
             dom["storage-io-vg-select"].addEventListener("change", () => {
                 state.storageIoVgFilter = dom["storage-io-vg-select"].value || "";
-                if (!state.storageIoPaused && state.activeTab === "storage") {
+                if (!state.storageIoPaused && (state.activeTab === "storage" || state.activeTab === "dashboard")) {
                     startStorageIoStream();
                 }
             });
@@ -17300,7 +17725,7 @@
                 stopJournalStream();
             } else {
                 refreshStatus({ quiet: true });
-                if (state.activeTab === "storage" && !state.storageIoPaused) {
+                if ((state.activeTab === "storage" || state.activeTab === "dashboard") && !state.storageIoPaused) {
                     startStorageIoStream();
                 }
                 if (state.activeTab === "updates") {
@@ -17479,6 +17904,30 @@
                 collectExistingTargetLabels,
             });
         }
+        if (window.NasDashboardUi && typeof window.NasDashboardUi.init === "function") {
+            window.NasDashboardUi.init({
+                state,
+                dom,
+                runApi,
+                showToast,
+                setPill,
+                createPill,
+                setValidationMessage,
+                hasAdminAccess,
+                isJobRunning,
+                applyJobProgressBar,
+                refreshStatus,
+                loadStorageStatus,
+                switchTab,
+                toggleStorageIoPause,
+                triggerForceUpdate,
+                confirmForceRefresh,
+                confirmCancelActiveJob,
+                loadSelectedLogSource,
+                openStorageSetupModeModal,
+                openStoragePartPlanModal,
+            });
+        }
 
         if (typeof cockpit === "undefined") {
             showToast("Cockpit bridge library (cockpit.js) not available.", "error");
@@ -17505,12 +17954,16 @@
             });
 
             await refreshStatus({ quiet: false });
-            if (state.activeTab === "steam") {
+            if (state.activeTab === "dashboard") {
+                onDashboardTabActivated();
+            } else if (state.activeTab === "steam") {
                 onSteamTabActivated();
             } else if (state.activeTab === "hoyo") {
                 onHoyoTabActivated();
             } else if (state.activeTab === "vm") {
                 onVmTabActivated();
+            } else if (state.activeTab === "wine") {
+                onWineTabActivated();
             } else if (state.activeTab === "updates") {
                 refreshLogViewIfNeeded();
             } else if (state.activeTab === "storage") {

@@ -1350,6 +1350,8 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
 
     watcher_unit = units[WATCHER_SERVICE_UNIT]
     fco_logs = _list_fco_logs(paths.repo_dir / "wine", paths.repo_dir / "fco")
+    vm_only_logs = _list_fco_logs(paths.repo_dir / "fco")
+    allow_legacy_vm_update = nc.resolve_default_allow_legacy_vm_update(env_file=paths.env_file)
 
     vm_timer_unit = units[TARGET_TIMER_UNITS["vm"]]
     vm_svc_unit = units[TARGET_SERVICE_UNITS["vm"]]
@@ -1480,9 +1482,11 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
         "vm": {
             "name": paths.vm_name,
             "state": vm_state,
+            "allow_legacy_update": allow_legacy_vm_update,
             "status_log": str(paths.vm_status_log),
             "status_log_exists": paths.vm_status_log.is_file(),
             "logs": fco_logs,
+            "vm_logs": vm_only_logs,
             "games": discover_vm_games(paths, fco_logs),
         },
         "fco": _collect_fco_status(paths),
@@ -2139,6 +2143,15 @@ def cmd_force_update(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any
     ]
     if only_phases is not None:
         cmd.extend(["--only", ",".join(only_phases)])
+    fco_backend_override = str(getattr(args, "fco_backend", "") or "").strip().lower()
+    if fco_backend_override:
+        if fco_backend_override not in nc.SUPPORTED_FCO_BACKENDS:
+            raise ApiError(
+                "VALIDATION_ERROR",
+                f"Unsupported --fco-backend {fco_backend_override!r}. Expected 'vm' or 'wine'.",
+                exit_code=2,
+            )
+        cmd.extend(["--fco-backend", fco_backend_override])
     if args.refresh_clones is True:
         cmd.append("--refresh-clones")
     elif args.refresh_clones is False:
@@ -5670,6 +5683,7 @@ def _collect_fco_status(paths: ApiPaths) -> dict[str, Any]:
             pass
 
     recordings = _list_fco_recordings(paths.repo_dir / "wine" / "recordings")
+    wine_logs = _list_fco_logs(paths.repo_dir / "wine")
 
     return {
         "backend": fco_backend,
@@ -5705,6 +5719,7 @@ def _collect_fco_status(paths: ApiPaths) -> dict[str, Any]:
             "live_frame_exists": live_frame_exists,
             "live_frame_mtime_ms": live_frame_mtime_ms,
             "recordings": recordings,
+            "logs": wine_logs,
         },
     }
 
@@ -6053,6 +6068,33 @@ def _resolve_safe_recording_file(recordings_dir: Path, name: str) -> Path:
     if resolved.parent != resolved_dir or not resolved.is_file():
         raise ApiError("VALIDATION_ERROR", f"Recording path outside directory: {name!r}.", exit_code=2)
     return resolved
+
+
+def cmd_set_legacy_vm_update(paths: ApiPaths, enabled_raw: str) -> dict[str, Any]:
+    require_privileged("configure legacy Windows VM updating")
+    if paths.env_file is None:
+        raise ApiError("ENV_FILE_DISABLED", "Cannot save .env settings when NAS_ENV_FILE is disabled.")
+    try:
+        enabled = nc.parse_bool_flag(enabled_raw, name="enabled")
+    except ValueError as exc:
+        raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+    try:
+        nc.upsert_env_file(
+            paths.env_file,
+            {"NAS_ALLOW_LEGACY_VM_UPDATE": "true" if enabled else "false"},
+            owner_user=paths.run_as_user,
+        )
+    except (OSError, ValueError) as exc:
+        raise ApiError("IO_ERROR", f"Failed to update {paths.env_file}: {exc}") from exc
+    return {
+        "ok": True,
+        "allow_legacy_update": enabled,
+        "message": (
+            "Enabled legacy updating using Windows VM."
+            if enabled
+            else "Disabled legacy updating using Windows VM (maintenance & recovery mode only)."
+        ),
+    }
 
 
 def cmd_fco_set_backend(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
@@ -7383,11 +7425,17 @@ def cmd_storage_raid_setup(paths: ApiPaths, args: argparse.Namespace) -> dict[st
                 dry_run=False,
             )
             if update_env and paths.env_file is not None:
+                staging_mp = None
+                staging_res = res.get("staging")
+                if isinstance(staging_res, Mapping) and staging_res.get("mount_point"):
+                    staging_mp = str(staging_res["mount_point"])
                 sm.save_storage_paths_config(
                     paths.env_file,
+                    storage_backend="lvm",
                     vg=res["vg"],
                     thinpool_lv=res["pool_name"] if res["layout"] == "thinpool_master" else None,
                     master_lv=res["lv_name"],
+                    steam_download_staging=staging_mp,
                     owner_user=paths.run_as_user,
                 )
                 env_updated = True
@@ -9851,6 +9899,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     p_update = subparsers.add_parser("force-update", help="Launch an immediate asynchronous game update run")
     p_update.add_argument("--only", default=None, help="Comma-separated phases: hoyo,steam,garena,fco,clones")
+    p_update.add_argument("--fco-backend", default=None, choices=("vm", "wine"), help="Override legacy FCO backend (vm or wine)")
     refresh_grp = p_update.add_mutually_exclusive_group()
     refresh_grp.add_argument(
         "--refresh-clones",
@@ -10901,6 +10950,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_zstack.add_argument("--dry-run", action="store_true")
 
     # AI Mode & Decision Log endpoints
+    p_legacy_vm = subparsers.add_parser("set-legacy-vm-update", help="Enable or disable legacy Windows VM updating UI and schedule visibility")
+    p_legacy_vm.add_argument("--enabled", required=True, help="true or false")
+
     p_ai_status = subparsers.add_parser("ai-status", help="Read AI Mode config, grounding status, and decisions")
     p_ai_status.add_argument("--limit", type=int, default=200)
 
@@ -11075,6 +11127,8 @@ def dispatch(args: argparse.Namespace, paths: ApiPaths) -> dict[str, Any]:
         return cmd_read_vm_log(paths, args.source, args.name, args.tail)
     if cmd == "fco-set-backend":
         return cmd_fco_set_backend(paths, args)
+    if cmd == "set-legacy-vm-update":
+        return cmd_set_legacy_vm_update(paths, args.enabled)
     if cmd == "fco-wine-setup":
         return _launch_fco_wine_host_session(
             paths,

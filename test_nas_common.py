@@ -699,6 +699,20 @@ veth123: 1 1 0 0 0 0 0 0 1 1 0 0 0 0 0 0
             self.assertEqual(data["current_file"], "data/test.big")
             tracker.finish("completed", message="Done")
 
+    def test_resolve_default_allow_legacy_vm_update(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp) / ".env"
+            env_path.write_text("", encoding="utf-8")
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("NAS_ALLOW_LEGACY_VM_UPDATE", None)
+                self.assertFalse(nc.resolve_default_allow_legacy_vm_update(env_file=env_path))
+                env_path.write_text("NAS_ALLOW_LEGACY_VM_UPDATE=true\n", encoding="utf-8")
+                self.assertTrue(nc.resolve_default_allow_legacy_vm_update(env_file=env_path))
+                env_path.write_text("NAS_ALLOW_LEGACY_VM_UPDATE=false\n", encoding="utf-8")
+                self.assertFalse(nc.resolve_default_allow_legacy_vm_update(env_file=env_path))
+                env_path.write_text("NAS_ALLOW_LEGACY_VM_UPDATE=notabool\n", encoding="utf-8")
+                self.assertFalse(nc.resolve_default_allow_legacy_vm_update(env_file=env_path))
+
 
 if __name__ == "__main__":
     unittest.main()
