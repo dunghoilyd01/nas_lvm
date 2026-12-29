@@ -1511,3 +1511,26 @@ test("all H.* helper references in app.js, zfs_ui.js, and dashboard_ui.js are ex
         assert.deepEqual(missing, [], `Missing helper exports referenced in ${file}`);
     }
 });
+
+test("every tab button in index.html resolves cleanly and is registered in switchTab", () => {
+    const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+    const appSrc = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+    const tabMatches = [...html.matchAll(/class="tab-btn[^"]*"[\s\S]*?data-tab="([^"]+)"/g)].map((m) => m[1]);
+    assert.ok(tabMatches.includes("dashboard"), "index.html should include dashboard tab");
+    assert.ok(tabMatches.includes("wine"), "index.html should include wine tab");
+    for (const tabName of tabMatches) {
+        assert.equal(
+            H.resolveTabFromLocation([tabName]),
+            tabName,
+            `resolveTabFromLocation should recognize tab '${tabName}'`
+        );
+        assert.ok(
+            appSrc.includes(`["${tabName}", dom["tab-${tabName}"], dom["panel-${tabName}"]]`),
+            `switchTab in app.js should register tab '${tabName}'`
+        );
+    }
+    assert.ok(
+        appSrc.includes('document.querySelectorAll(".tabs-bar .tab-btn[data-tab]")'),
+        "bindEvents should bind click listeners for all .tabs-bar .tab-btn[data-tab] buttons"
+    );
+});

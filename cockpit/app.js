@@ -15986,19 +15986,8 @@
     // -----------------------------------------------------------------------
 
     function bindEvents() {
-        // Tabs
-        for (const tabBtn of [
-            dom["tab-clones"],
-            dom["tab-clone-changes"],
-            dom["tab-ai-advisor"],
-            dom["tab-steam"],
-            dom["tab-hoyo"],
-            dom["tab-garena"],
-            dom["tab-vm"],
-            dom["tab-updates"],
-            dom["tab-settings"],
-            dom["tab-storage"],
-        ]) {
+        // Tabs (bind every tab button with data-tab so newly added tabs are always clickable)
+        for (const tabBtn of document.querySelectorAll(".tabs-bar .tab-btn[data-tab]")) {
             tabBtn.addEventListener("click", () => {
                 switchTab(tabBtn.dataset.tab, true);
             });

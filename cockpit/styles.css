@@ -2931,8 +2931,7 @@ a.btn {
 }
 
 .tab-btn-legacy {
-  opacity: 0.78;
-  font-style: italic;
+  opacity: 0.85;
 }
 
 .tab-btn-legacy.is-active,
