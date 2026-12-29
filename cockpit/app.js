@@ -8745,8 +8745,19 @@
         );
         setValidationMessage(dom["add-clone-msg"], "");
         const isZfsAdd = st.storage_backend === "zfs";
+        const addTitleEl = document.getElementById("add-clone-modal-title");
+        if (addTitleEl) {
+            addTitleEl.textContent = lvAlreadyExists
+                ? "Serve Existing Clone"
+                : isZfsAdd
+                  ? "Add ZFS PC Clone"
+                  : "Add PC Clone";
+        }
+        if (dom["btn-add-clone-ok"]) {
+            dom["btn-add-clone-ok"].textContent = lvAlreadyExists ? "Serve" : "Create";
+        }
         if (dom["add-clone-create-label"]) {
-            dom["add-clone-create-label"].textContent = isZfsAdd ? "Create ZFS ZVOL clone" : "Create thin snapshot";
+            dom["add-clone-create-label"].textContent = isZfsAdd ? "Create ZFS ZVOL clone" : "Create thin snapshot LV";
         }
         if (dom["add-clone-zfs-opts"]) {
             dom["add-clone-zfs-opts"].hidden = !isZfsAdd;
@@ -8883,6 +8894,11 @@
         dom["remove-clone-summary"].textContent =
             `Remove served clone ${cloneObj.vg}/${cloneObj.clone_lv}${targetsDesc}?` +
             (isActive ? " Warning: a client session is currently connected." : "");
+        const isZfsRm = Boolean(state.status && state.status.storage_backend === "zfs");
+        const rmLvLbl = document.getElementById("remove-clone-delete-lv-label");
+        if (rmLvLbl) {
+            rmLvLbl.textContent = isZfsRm ? "Delete ZFS ZVOL" : "Delete snapshot LV";
+        }
         dom["remove-clone-delete-lv"].checked = true;
         dom["remove-clone-clean-state"].checked = true;
         dom["remove-clone-disconnect"].checked = false;
@@ -9646,15 +9662,25 @@
             "lvm"
         );
         let effFilter = state.storageIoVgFilter || "";
-        if (!effFilter && !state.storageShowHidden) {
+        if (!effFilter && !state.storageShowHidden && !state.storageIoUserChoseAll) {
             const st = state.status || {};
             const pathsInfo = (state.storageData && state.storageData.paths) || {};
+            const invVgs = Array.isArray(state.storageData && state.storageData.vgs)
+                ? state.storageData.vgs.map((v) => String(v.vg_name || ""))
+                : [];
+            const invZfsPools = Array.isArray(state.storageData && state.storageData.zfs && state.storageData.zfs.pools)
+                ? state.storageData.zfs.pools.map((p) => String(p.name || ""))
+                : [];
             if (activeBackend === "zfs") {
                 const zp = pathsInfo.zfs_pool || (st.system && st.system.zfs_pool) || "";
-                if (zp) effFilter = `zfs:${zp}`;
+                if (zp && (!invZfsPools.length || invZfsPools.includes(zp))) {
+                    effFilter = `zfs:${zp}`;
+                }
             } else {
                 const vg = pathsInfo.vg || (st.master && st.master.vg) || "";
-                if (vg) effFilter = vg;
+                if (vg && (!invVgs.length || invVgs.includes(vg))) {
+                    effFilter = vg;
+                }
             }
         }
 
@@ -9725,16 +9751,22 @@
             }
             state.storageIoStream = null;
             updateStorageIoStatusBadge();
-            if (err && err.problem !== "terminated" && state.activeTab === "storage") {
-                const tbody = dom["storage-io-tbody"];
-                if (tbody) {
-                    const tr = document.createElement("tr");
-                    const td = document.createElement("td");
-                    td.colSpan = 6;
-                    td.className = "empty-cell";
-                    td.textContent = `Disk activity stream stopped: ${H.formatCockpitError(err)}`;
-                    tr.appendChild(td);
-                    tbody.replaceChildren(tr);
+            if (err && err.problem !== "terminated") {
+                const errText = `Disk activity stream stopped: ${H.formatCockpitError(err)}`;
+                if (state.activeTab === "storage") {
+                    const tbody = dom["storage-io-tbody"];
+                    if (tbody) {
+                        const tr = document.createElement("tr");
+                        const td = document.createElement("td");
+                        td.colSpan = 6;
+                        td.className = "empty-cell";
+                        td.textContent = errText;
+                        tr.appendChild(td);
+                        tbody.replaceChildren(tr);
+                    }
+                }
+                if (window.NasDashboardUi && typeof window.NasDashboardUi.showDiskIoError === "function") {
+                    window.NasDashboardUi.showDiskIoError(errText);
                 }
             }
         });
@@ -9752,9 +9784,21 @@
             const td = document.createElement("td");
             td.colSpan = 6;
             td.className = "empty-cell";
-            td.textContent = state.storageIoVgFilter
-                ? `No physical disks found backing Volume Group "${state.storageIoVgFilter}".`
-                : "No LVM Volume Group disks detected.";
+            const activeBackend = H.normalizeStorageBackend(
+                (state.storageData && state.storageData.paths && state.storageData.paths.storage_backend) ||
+                (state.status && state.status.storage_backend) ||
+                "lvm"
+            );
+            const effScope = state.storageIoStreamVg || state.storageIoVgFilter || "";
+            if (effScope) {
+                td.textContent = effScope.startsWith("zfs:")
+                    ? `No physical disks found backing ZFS pool "${effScope.slice(4)}".`
+                    : `No physical disks found backing Volume Group "${effScope}".`;
+            } else {
+                td.textContent = activeBackend === "zfs"
+                    ? "No OpenZFS pool disks detected yet."
+                    : "No LVM Volume Group disks detected yet.";
+            }
             tr.appendChild(td);
             tbody.replaceChildren(tr);
             if (tfoot) {
@@ -9958,6 +10002,30 @@
         state.storagePathsDirty = false;
         dom["storage-paths-dirty-badge"].hidden = true;
         setValidationMessage(dom["storage-paths-msg"], "");
+        syncStoragePathsBackendFields();
+    }
+
+    function syncStoragePathsBackendFields() {
+        const sel = dom["storage-cfg-backend"];
+        if (!sel) return;
+        const formCard = sel.closest("article, details, .card");
+        if (!formCard) return;
+        const draftBackend = H.normalizeStorageBackend(sel.value || "lvm");
+        const isZfsDraft = draftBackend === "zfs";
+        const showHidden = Boolean(state.storageShowHidden);
+        const scoped = formCard.querySelectorAll("[data-backend-scope]");
+        for (const node of scoped) {
+            const belongs = H.isStorageElementVisibleForBackend(
+                node.dataset.backendScope || "",
+                draftBackend,
+                false
+            );
+            node.hidden = !(belongs || showHidden);
+            node.classList.toggle("is-revealed-hidden", showHidden && !belongs);
+        }
+        if (dom["storage-cfg-master-lv-label"]) {
+            dom["storage-cfg-master-lv-label"].textContent = isZfsDraft ? "Master ZVOL" : "Master LV";
+        }
     }
 
     function renderMountMetaLine(container, mountInfo, emptyHint) {
@@ -10065,6 +10133,9 @@
                 : isZfs
                   ? "ZFS Pool Health"
                   : "RAID Health";
+        }
+        if (state.storagePathsDirty) {
+            syncStoragePathsBackendFields();
         }
     }
 
@@ -17584,6 +17655,9 @@
                 state.storagePathsDirty = true;
                 dom["storage-paths-dirty-badge"].hidden = false;
                 dom["btn-storage-paths-reset"].disabled = false;
+                if (pathInputId === "storage-cfg-backend") {
+                    syncStoragePathsBackendFields();
+                }
             });
         }
         dom["btn-storage-paths-save"].addEventListener("click", handleSaveStoragePaths);
@@ -17811,7 +17885,9 @@
         }
         if (dom["storage-io-vg-select"]) {
             dom["storage-io-vg-select"].addEventListener("change", () => {
-                state.storageIoVgFilter = dom["storage-io-vg-select"].value || "";
+                const chosen = dom["storage-io-vg-select"].value || "";
+                state.storageIoVgFilter = chosen;
+                state.storageIoUserChoseAll = chosen === "";
                 if (!state.storageIoPaused && (state.activeTab === "storage" || state.activeTab === "dashboard")) {
                     startStorageIoStream();
                 }
@@ -18145,9 +18221,11 @@
                 setValidationMessage,
                 hasAdminAccess,
                 isJobRunning,
+                renderAll,
                 applyJobProgressBar,
                 refreshStatus,
                 loadStorageStatus,
+                restartStorageIoStream: startStorageIoStream,
                 switchTab,
                 openCloneServeModal: openAddCloneModal,
                 toggleStorageIoPause,

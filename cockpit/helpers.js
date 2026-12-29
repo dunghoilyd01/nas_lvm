@@ -3559,6 +3559,307 @@
         };
     }
 
+    const LVM_RAID_MIN_DEVICES = Object.freeze({
+        linear: 1,
+        raid0: 2,
+        striped: 2,
+        raid1: 2,
+        raid5: 3,
+        raid10: 4,
+        raid6: 5,
+    });
+
+    function isRaidValidForDiskCount(raid, diskCount, backend) {
+        const b = normalizeStorageBackend(backend);
+        const rt = String(raid || "").trim().toLowerCase();
+        const n = Math.max(0, Number(diskCount) || 0);
+        const table = b === "zfs" ? ZFS_RAID_MIN_DEVICES : LVM_RAID_MIN_DEVICES;
+        if (!Object.prototype.hasOwnProperty.call(table, rt)) {
+            return {
+                valid: false,
+                minDevices: 1,
+                reason: `Unsupported ${b.toUpperCase()} RAID level '${raid || ""}'.`,
+            };
+        }
+        const minDevices = table[rt];
+        if (n < minDevices) {
+            return {
+                valid: false,
+                minDevices,
+                reason: `${rt.toUpperCase()} requires at least ${minDevices} disk${minDevices === 1 ? "" : "s"} (currently ${n}).`,
+            };
+        }
+        if (b === "lvm" && rt === "raid10" && n % 2 !== 0) {
+            return {
+                valid: false,
+                minDevices: 4,
+                reason: `LVM RAID 10 requires an even number of disks (>= 4; currently ${n}).`,
+            };
+        }
+        return { valid: true, minDevices, reason: "" };
+    }
+
+    function computeTourLvmPlanSizing(opts) {
+        const o = opts || {};
+        const GiB = 1024 * 1024 * 1024;
+        const dataUsableBytes = Math.max(0, Number(o.dataUsableBytes) || 0);
+        const ssdSizeBytes = Math.max(0, Number(o.ssdSizeBytes) || 0);
+        const enableCache = Boolean(o.enableCache);
+        const enableStaging = Boolean(o.enableStaging);
+        const dataGib = dataUsableBytes / GiB;
+        const ssdGib = ssdSizeBytes / GiB;
+
+        let metaSize = "1G";
+        if (dataUsableBytes > 0) {
+            if (dataGib < 20) metaSize = "64M";
+            else if (dataGib < 100) metaSize = "256M";
+            else if (dataGib < 500) metaSize = "512M";
+        }
+
+        let poolSize = "95%FREE";
+        let cacheSize = "90%PVS";
+        let stagingSize = "";
+        let stagingOnSsd = false;
+
+        if (enableStaging) {
+            if (enableCache && ssdGib >= 64) {
+                const stGib = Math.min(120, Math.max(20, Math.floor(ssdGib * 0.35)));
+                const remPct = Math.floor(((ssdGib - stGib) / ssdGib) * 90);
+                const cachePct = Math.max(50, Math.min(80, remPct));
+                stagingOnSsd = true;
+                stagingSize = `${stGib}G`;
+                cacheSize = `${cachePct}%PVS`;
+                poolSize = "95%FREE";
+            } else {
+                stagingOnSsd = false;
+                if (enableCache) {
+                    cacheSize = "90%PVS";
+                }
+                if (dataUsableBytes > 0) {
+                    const poolPct = dataGib >= 1000 ? 85 : dataGib >= 300 ? 80 : 75;
+                    poolSize = `${poolPct}%FREE`;
+                    const freeForStagingGib = dataGib * (1 - poolPct / 100) * 0.75;
+                    const targetGib = dataGib < 30
+                        ? Math.max(2, Math.floor(dataGib * 0.15))
+                        : Math.min(120, Math.max(10, Math.floor(dataGib * 0.12)));
+                    const safeGib = Math.max(2, Math.floor(Math.min(targetGib, freeForStagingGib)));
+                    stagingSize = `${safeGib}G`;
+                } else {
+                    poolSize = "80%FREE";
+                    stagingSize = "60G";
+                }
+            }
+        } else if (enableCache) {
+            cacheSize = "95%PVS";
+        }
+
+        return {
+            poolSize,
+            metaSize,
+            cacheSize,
+            stagingSize,
+            stagingOnSsd,
+        };
+    }
+
+    function assignTourCloneInitiators(cloneNames, customInitiatorsCsv) {
+        const clones = Array.isArray(cloneNames)
+            ? cloneNames.map((c) => String(c || "").trim()).filter(Boolean)
+            : [];
+        const customRaw = String(customInitiatorsCsv || "")
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean);
+
+        const perClone = Object.create(null);
+        if (customRaw.length > 0) {
+            const norm = [];
+            const seen = new Set();
+            for (const rawIqn of customRaw) {
+                const validated = validateIscsiIqn(rawIqn, "Initiator IQN");
+                if (!seen.has(validated)) {
+                    seen.add(validated);
+                    norm.push(validated);
+                }
+            }
+            for (const cname of clones) {
+                perClone[cname] = norm.slice();
+            }
+            return {
+                perClone,
+                masterInitiators: norm.slice(),
+            };
+        }
+
+        const prefix = "iqn.1991-05.com.microsoft:";
+        const usedNumbers = new Set();
+        const masterList = [];
+        const seenMaster = new Set();
+
+        for (const cname of clones) {
+            let num = null;
+            const mPc = /(?:^|[^a-z0-9])pc0*([1-9]\d*)(?:[^a-z0-9]|$)/i.exec(cname);
+            const mTail = /(\d+)$/.exec(cname);
+            if (mPc) {
+                const cand = Number.parseInt(mPc[1], 10);
+                if (Number.isFinite(cand) && cand > 0 && !usedNumbers.has(cand)) {
+                    num = cand;
+                }
+            } else if (mTail) {
+                const cand = Number.parseInt(mTail[1], 10);
+                if (Number.isFinite(cand) && cand > 0 && !usedNumbers.has(cand)) {
+                    num = cand;
+                }
+            }
+            if (num === null) {
+                let seq = 1;
+                while (usedNumbers.has(seq)) {
+                    seq += 1;
+                }
+                num = seq;
+            }
+            usedNumbers.add(num);
+            const iqn = `${prefix}pc${num}`;
+            perClone[cname] = [iqn];
+            if (!seenMaster.has(iqn)) {
+                seenMaster.add(iqn);
+                masterList.push(iqn);
+            }
+        }
+
+        if (masterList.length === 0) {
+            masterList.push(`${prefix}pc1`);
+        }
+
+        return {
+            perClone,
+            masterInitiators: masterList,
+        };
+    }
+
+    function validateTourPlan(plan, selectedDevicesInfo) {
+        const p = plan || {};
+        const errors = [];
+        const warnings = [];
+        const backend = normalizeStorageBackend(p.backend);
+        const isZfs = backend === "zfs";
+        const devices = Array.isArray(p.devices) ? p.devices.filter(Boolean) : [];
+        const devInfoList = Array.isArray(selectedDevicesInfo) ? selectedDevicesInfo : [];
+
+        if (devices.length === 0) {
+            errors.push("Select at least one available disk or partition.");
+        }
+
+        // Check parent disk + child partition conflict and same-disk redundancy
+        const wholeDisks = new Set();
+        const parentDiskCounts = new Map();
+        for (const info of devInfoList) {
+            if (!info || !info.value) continue;
+            if (!info.isPartition) {
+                wholeDisks.add(info.value);
+            }
+            const rootDisk = info.parentDisk || info.value;
+            parentDiskCounts.set(rootDisk, (parentDiskCounts.get(rootDisk) || 0) + 1);
+        }
+        for (const info of devInfoList) {
+            if (info && info.isPartition && info.parentDisk && wholeDisks.has(info.parentDisk)) {
+                errors.push(
+                    `Cannot select both whole disk ${info.parentDisk} and its partition ${info.value}.`
+                );
+            }
+        }
+
+        const poolName = String(p.poolName || "").trim();
+        if (!poolName) {
+            errors.push(isZfs ? "ZFS pool name is required." : "LVM Volume Group name is required.");
+        } else if (isZfs) {
+            try {
+                validateZfsPoolName(poolName);
+            } catch (err) {
+                errors.push(err.message);
+            }
+        } else if (!CLONE_NAME_RE.test(poolName) || poolName.length > 64) {
+            errors.push(
+                `Invalid LVM Volume Group name '${poolName}'. Use letters, digits, '.', '_', '+', or '-' (not starting with '-').`
+            );
+        }
+
+        if (p.customVdevs) {
+            try {
+                validateZfsCustomVdevs(p.customVdevs);
+            } catch (err) {
+                errors.push(err.message);
+            }
+        } else if (devices.length > 0) {
+            const raidCheck = isRaidValidForDiskCount(p.raid, devices.length, backend);
+            if (!raidCheck.valid) {
+                errors.push(raidCheck.reason);
+            }
+        }
+
+        const isRedundantRaid = !["stripe", "linear", "raid0", "striped"].includes(
+            String(p.raid || "").toLowerCase()
+        );
+        if (isRedundantRaid) {
+            const sharedParents = Array.from(parentDiskCounts.entries())
+                .filter(([, cnt]) => cnt > 1)
+                .map(([disk]) => disk);
+            if (sharedParents.length > 0) {
+                warnings.push(
+                    `Multiple partitions from ${sharedParents.join(", ")} are in the same ${String(p.raid || "").toUpperCase()} array — if that physical disk fails, redundancy is lost.`
+                );
+            }
+        }
+
+        const masterName = String(p.masterName || "").trim();
+        if (!masterName) {
+            errors.push("Master volume name is required.");
+        } else if (!CLONE_NAME_RE.test(masterName) || masterName.length > 64) {
+            errors.push(`Invalid master volume name '${masterName}'.`);
+        } else if (masterName === "thinpool_game" || masterName === "lv_steam_staging") {
+            errors.push(`Master volume name '${masterName}' is reserved.`);
+        }
+
+        const masterSize = String(p.masterSize || "").trim();
+        const masterBytes = parseSizeInputToBytes(masterSize);
+        if (!masterSize || !Number.isFinite(masterBytes) || masterBytes < 1024 * 1024 * 1024) {
+            errors.push("Master virtual size must be a valid size >= 1G (for example: 2T or 500G).");
+        }
+
+        const cloneNames = Array.isArray(p.cloneNames) ? p.cloneNames : [];
+        const seenClones = new Set();
+        for (const cname of cloneNames) {
+            const clean = String(cname || "").trim();
+            if (!clean) continue;
+            if (!CLONE_NAME_RE.test(clean) || clean.length > 64) {
+                errors.push(`Invalid clone name '${clean}'.`);
+            } else if (clean === masterName || clean === "thinpool_game" || clean === "lv_steam_staging") {
+                errors.push(`Clone name '${clean}' conflicts with a reserved volume name.`);
+            } else if (seenClones.has(clean)) {
+                errors.push(`Duplicate clone name '${clean}'.`);
+            } else {
+                seenClones.add(clean);
+            }
+        }
+
+        const aclMode = String(p.aclMode || "demo").trim().toLowerCase();
+        if (aclMode !== "demo" && aclMode !== "static") {
+            errors.push(`Unsupported iSCSI ACL mode '${p.aclMode}'.`);
+        } else if (aclMode === "static" && String(p.initiators || "").trim()) {
+            try {
+                assignTourCloneInitiators(cloneNames, p.initiators);
+            } catch (err) {
+                errors.push(err.message);
+            }
+        }
+
+        return {
+            ok: errors.length === 0,
+            errors,
+            warnings,
+        };
+    }
+
     function computeSetupReadiness(st, inv) {
         const status = st || {};
         const storage = inv || null;
@@ -3802,6 +4103,11 @@
         filterScheduleTargets,
         generateDefaultCloneNames,
         recommendTourLayout,
+        LVM_RAID_MIN_DEVICES,
+        isRaidValidForDiskCount,
+        computeTourLvmPlanSizing,
+        assignTourCloneInitiators,
+        validateTourPlan,
         computeSetupReadiness,
     };
 }));

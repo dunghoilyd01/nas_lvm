@@ -983,6 +983,9 @@
     }
 
     async function runZfsTuning(dryRun) {
+        if (ctx.state.busyAction) return;
+        const applyBtn = el("btn-zfs-tune-apply");
+        const previewBtn = el("btn-zfs-tune-preview");
         try {
             const params = H.buildZfsTuningPayload({
                 arcMaxMb: el("zfs-tune-arc-max-mb").value,
@@ -1014,6 +1017,8 @@
                 args.push("--dry-run");
             }
             ctx.state.busyAction = true;
+            if (applyBtn) applyBtn.disabled = true;
+            if (previewBtn) previewBtn.disabled = true;
             const res = await ctx.runApi(args, { requireAdmin: !dryRun });
             if (dryRun) {
                 el("zfs-tune-preview").textContent = (res.commands || []).join("\n");
@@ -1031,16 +1036,23 @@
             ctx.setValidationMessage(el("zfs-tune-msg"), H.formatCockpitError(err), "error");
         } finally {
             ctx.state.busyAction = false;
+            if (applyBtn) applyBtn.disabled = !ctx.hasAdminAccess();
+            if (previewBtn) previewBtn.disabled = false;
         }
     }
 
     async function runZfsDynamicArcNow(action) {
+        if (ctx.state.busyAction) return;
+        const shrinkBtn = el("btn-zfs-tune-shrink-now");
+        const restoreBtn = el("btn-zfs-tune-restore-now");
         const daytimeMb = Math.max(0, Math.round(Number(el("zfs-tune-daytime-mb").value) || 0));
         const vmMb = Math.max(0, Math.round(Number(el("zfs-tune-vm-mb").value) || 0));
         const args = ["storage-zfs-tuning", "--action", action];
         if (daytimeMb > 0) args.push("--daytime-mb", String(daytimeMb));
         if (vmMb > 0) args.push("--vm-mb", String(vmMb));
         ctx.state.busyAction = true;
+        if (shrinkBtn) shrinkBtn.disabled = true;
+        if (restoreBtn) restoreBtn.disabled = true;
         try {
             const res = await ctx.runApi(args, { requireAdmin: true });
             ctx.showToast(res.message || "Updated live ZFS ARC.", "ok");
@@ -1051,6 +1063,8 @@
             ctx.showToast(H.formatCockpitError(err), "error");
         } finally {
             ctx.state.busyAction = false;
+            if (shrinkBtn) shrinkBtn.disabled = !ctx.hasAdminAccess();
+            if (restoreBtn) restoreBtn.disabled = !ctx.hasAdminAccess();
         }
     }
 
@@ -1098,6 +1112,9 @@
     }
 
     async function runWizard(dryRun) {
+        if (ctx.state.busyAction) return;
+        const okBtn = el("btn-zfs-wiz-ok");
+        const prevBtn = el("btn-zfs-wiz-preview");
         try {
             const isExisting = el("zfs-wiz-pool-mode").value === "existing";
             const poolName = isExisting ? el("zfs-wiz-pool-existing").value : H.validateZfsPoolName(el("zfs-wiz-pool-name").value);
@@ -1150,6 +1167,8 @@
             const args = ["storage-zfs-setup-stack", "--plan-json", JSON.stringify(plan)];
             if (dryRun) args.push("--dry-run");
             ctx.state.busyAction = true;
+            if (okBtn) okBtn.disabled = true;
+            if (prevBtn) prevBtn.disabled = true;
             const res = await ctx.runApi(args, { requireAdmin: !dryRun });
             if (dryRun) {
                 el("zfs-wiz-preview").textContent = (res.commands || []).join("\n");
@@ -1166,6 +1185,8 @@
             ctx.setValidationMessage(el("zfs-wiz-msg"), H.formatCockpitError(err), "error");
         } finally {
             ctx.state.busyAction = false;
+            if (okBtn) okBtn.disabled = false;
+            if (prevBtn) prevBtn.disabled = false;
         }
     }
 
@@ -1192,6 +1213,9 @@
     }
 
     async function runPoolCreate(dryRun) {
+        if (ctx.state.busyAction) return;
+        const okBtn = el("btn-zfs-pool-ok");
+        const prevBtn = el("btn-zfs-pool-preview");
         try {
             const pname = H.validateZfsPoolName(el("zfs-pool-name").value);
             const devs = Array.from(el("zfs-pool-devices-list").querySelectorAll("input[type='checkbox']:checked")).map((c) => c.value);
@@ -1220,6 +1244,8 @@
             if (el("zfs-pool-force").checked) args.push("--force");
             if (dryRun) args.push("--dry-run");
             ctx.state.busyAction = true;
+            if (okBtn) okBtn.disabled = true;
+            if (prevBtn) prevBtn.disabled = true;
             const res = await ctx.runApi(args, { requireAdmin: !dryRun });
             if (dryRun) {
                 el("zfs-pool-preview").textContent = (res.commands || []).join("\n");
@@ -1235,6 +1261,8 @@
             ctx.setValidationMessage(el("zfs-pool-msg"), H.formatCockpitError(err), "error");
         } finally {
             ctx.state.busyAction = false;
+            if (okBtn) okBtn.disabled = false;
+            if (prevBtn) prevBtn.disabled = false;
         }
     }
 
@@ -1288,7 +1316,9 @@
     }
 
     async function runPoolManage(dryRun) {
-        if (!zState.poolManageTarget) return;
+        if (ctx.state.busyAction || !zState.poolManageTarget) return;
+        const okBtn = el("btn-zfs-pm-ok");
+        const prevBtn = el("btn-zfs-pm-preview");
         const pname = zState.poolManageTarget.name;
         const act = el("zfs-pm-action").value;
         const args = ["storage-zfs-pool-manage", "--pool", pname, "--action", act];
@@ -1314,6 +1344,8 @@
         }
         if (dryRun) args.push("--dry-run");
         ctx.state.busyAction = true;
+        if (okBtn) okBtn.disabled = true;
+        if (prevBtn) prevBtn.disabled = true;
         try {
             const res = await ctx.runApi(args, { requireAdmin: !dryRun });
             if (dryRun) {
@@ -1330,10 +1362,13 @@
             ctx.setValidationMessage(el("zfs-pm-msg"), H.formatCockpitError(err), "error");
         } finally {
             ctx.state.busyAction = false;
+            if (okBtn) okBtn.disabled = false;
+            if (prevBtn) prevBtn.disabled = false;
         }
     }
 
     async function runQuickPoolAction(poolName, action) {
+        if (ctx.state.busyAction) return;
         ctx.state.busyAction = true;
         try {
             const res = await ctx.runApi(["storage-zfs-pool-manage", "--pool", poolName, "--action", action], { requireAdmin: true });
@@ -1433,6 +1468,9 @@
     }
 
     async function runVolCreate(dryRun) {
+        if (ctx.state.busyAction) return;
+        const okBtn = el("btn-zfs-vol-ok");
+        const prevBtn = el("btn-zfs-vol-preview");
         try {
             const isZvol = el("zfs-vol-kind").value === "zvol";
             const parent = el("zfs-vol-pool").value;
@@ -1477,6 +1515,8 @@
             }
             if (dryRun) args.push("--dry-run");
             ctx.state.busyAction = true;
+            if (okBtn) okBtn.disabled = true;
+            if (prevBtn) prevBtn.disabled = true;
             const res = await ctx.runApi(args, { requireAdmin: !dryRun });
             if (dryRun) {
                 el("zfs-vol-preview").textContent = (res.commands || []).join("\n");
@@ -1492,6 +1532,8 @@
             ctx.setValidationMessage(el("zfs-vol-msg"), H.formatCockpitError(err), "error");
         } finally {
             ctx.state.busyAction = false;
+            if (okBtn) okBtn.disabled = false;
+            if (prevBtn) prevBtn.disabled = false;
         }
     }
 
@@ -1530,7 +1572,9 @@
     }
 
     async function runSetProps(dryRun) {
-        if (!zState.propsTarget) return;
+        if (ctx.state.busyAction || !zState.propsTarget) return;
+        const okBtn = el("btn-zfs-props-ok");
+        const prevBtn = el("btn-zfs-props-preview");
         const item = zState.propsTarget;
         const isZvol = item._kind === "zvol";
         const props = {
@@ -1553,6 +1597,8 @@
         const args = ["storage-zfs-set-props", "--dataset", item.name, "--props-json", JSON.stringify(props)];
         if (dryRun) args.push("--dry-run");
         ctx.state.busyAction = true;
+        if (okBtn) okBtn.disabled = true;
+        if (prevBtn) prevBtn.disabled = true;
         try {
             const res = await ctx.runApi(args, { requireAdmin: !dryRun });
             if (dryRun) {
@@ -1569,6 +1615,8 @@
             ctx.setValidationMessage(el("zfs-props-msg"), H.formatCockpitError(err), "error");
         } finally {
             ctx.state.busyAction = false;
+            if (okBtn) okBtn.disabled = false;
+            if (prevBtn) prevBtn.disabled = false;
         }
     }
 
@@ -1609,6 +1657,9 @@
     }
 
     async function runCloneCreate(dryRun) {
+        if (ctx.state.busyAction) return;
+        const okBtn = el("btn-zfs-cl-ok");
+        const prevBtn = el("btn-zfs-cl-preview");
         try {
             const masterDs = el("zfs-cl-master").value;
             const leaf = String(el("zfs-cl-name").value || "").trim().replace(/^\/+|\/+$/g, "");
@@ -1641,6 +1692,8 @@
             if (el("zfs-cl-register").checked) args.push("--register-clone");
             if (dryRun) args.push("--dry-run");
             ctx.state.busyAction = true;
+            if (okBtn) okBtn.disabled = true;
+            if (prevBtn) prevBtn.disabled = true;
             const res = await ctx.runApi(args, { requireAdmin: !dryRun });
             if (dryRun) {
                 el("zfs-cl-preview").textContent = (res.commands || []).join("\n");
@@ -1656,6 +1709,8 @@
             ctx.setValidationMessage(el("zfs-cl-msg"), H.formatCockpitError(err), "error");
         } finally {
             ctx.state.busyAction = false;
+            if (okBtn) okBtn.disabled = false;
+            if (prevBtn) prevBtn.disabled = false;
         }
     }
 
@@ -1762,10 +1817,13 @@
     }
 
     async function runCreateSnapshot() {
+        if (ctx.state.busyAction) return;
+        const btn = el("btn-zfs-snap-create");
         try {
             const ds = el("zfs-snap-dataset").value;
             const sn = H.validateZfsSnapshotName(el("zfs-snap-new-name").value);
             ctx.state.busyAction = true;
+            if (btn) btn.disabled = true;
             const res = await ctx.runApi(
                 ["storage-zfs-snapshot-create", "--dataset", ds, "--snapshot", sn],
                 { requireAdmin: true }
@@ -1779,16 +1837,19 @@
             ctx.setValidationMessage(el("zfs-snap-msg"), H.formatCockpitError(err), "error");
         } finally {
             ctx.state.busyAction = false;
+            if (btn) btn.disabled = false;
         }
     }
 
     function confirmRollbackSnapshot(sn) {
+        if (ctx.state.busyAction) return;
         const destroyLater = el("zfs-snap-rollback-r").checked;
         ctx.openConfirmModal(
             `Roll Back to @${sn.snapshot}?`,
             `Atomically revert '${sn.dataset}' to snapshot '@${sn.snapshot}'.\n\nAll writes made after this snapshot will be permanently discarded${destroyLater ? " (and intermediate newer snapshots will be destroyed)" : ""}.`,
             "Roll Back Now",
             async () => {
+                if (ctx.state.busyAction) return;
                 const args = ["storage-zfs-snapshot-rollback", "--dataset", sn.dataset, "--snapshot", sn.snapshot];
                 if (destroyLater) args.push("--destroy-later-snaps");
                 ctx.state.busyAction = true;
@@ -1810,6 +1871,7 @@
     }
 
     async function runDestroySnapshot(fullName) {
+        if (ctx.state.busyAction) return;
         ctx.state.busyAction = true;
         try {
             const res = await ctx.runApi(["storage-zfs-snapshot-destroy", "--full-name", fullName], { requireAdmin: true });
@@ -1825,8 +1887,11 @@
     }
 
     async function runSnapshotGc() {
+        if (ctx.state.busyAction) return;
+        const btn = el("btn-zfs-snap-gc");
         const ds = el("zfs-snap-dataset").value;
         ctx.state.busyAction = true;
+        if (btn) btn.disabled = true;
         try {
             const res = await ctx.runApi(["storage-zfs-snapshot-gc", "--dataset", ds], { requireAdmin: true });
             ctx.setValidationMessage(el("zfs-snap-msg"), res.message || "Snapshot GC complete.", "ok");
@@ -1837,6 +1902,7 @@
             ctx.setValidationMessage(el("zfs-snap-msg"), H.formatCockpitError(err), "error");
         } finally {
             ctx.state.busyAction = false;
+            if (btn) btn.disabled = false;
         }
     }
 
@@ -1872,7 +1938,9 @@
     }
 
     async function runDestroy(dryRun) {
-        if (!zState.destroyTarget) return;
+        if (ctx.state.busyAction || !zState.destroyTarget) return;
+        const okBtn = el("btn-zfs-del-ok");
+        const prevBtn = el("btn-zfs-del-preview");
         const { kind, name } = zState.destroyTarget;
         const args =
             kind === "pool"
@@ -1889,6 +1957,8 @@
         }
         if (dryRun) args.push("--dry-run");
         ctx.state.busyAction = true;
+        if (okBtn) okBtn.disabled = true;
+        if (prevBtn) prevBtn.disabled = true;
         try {
             const res = await ctx.runApi(args, { requireAdmin: !dryRun });
             if (dryRun) {
@@ -1905,10 +1975,15 @@
             ctx.setValidationMessage(el("zfs-del-msg"), H.formatCockpitError(err), "error");
         } finally {
             ctx.state.busyAction = false;
+            syncDestroyState();
+            if (prevBtn) prevBtn.disabled = false;
         }
     }
 
     function closeAllModals() {
+        if (ctx && ctx.state && ctx.state.busyAction) {
+            return false;
+        }
         for (const id of [
             "storage-zfs-wizard-modal",
             "storage-zfs-pool-modal",
@@ -2028,7 +2103,9 @@
             const modal = el(id);
             if (modal) {
                 modal.addEventListener("click", (ev) => {
-                    if (ev.target === modal) modal.hidden = true;
+                    if (ev.target === modal && !(ctx && ctx.state && ctx.state.busyAction)) {
+                        modal.hidden = true;
+                    }
                 });
             }
         }

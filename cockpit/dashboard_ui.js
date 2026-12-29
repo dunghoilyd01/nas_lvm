@@ -13,8 +13,6 @@
         ioMode: "bw", // "bw" | "iops"
         ioHistory: [],
         ioHoverIdx: -1,
-        taskSparkHistory: [],
-        taskSparkJobId: "",
         tourOpen: false,
         tourAutoEvaluated: false,
         tourStep: 1,
@@ -23,8 +21,13 @@
         tourSsdDevice: "",
         tourBackend: "zfs",
         tourBackendUserChosen: false,
+        tourRaidUserChosen: false,
+        tourLastDiskSignature: "",
+        tourMasterIqn: "",
         tourCreatedIqns: [],
         tourLastPoolSummary: "",
+        taskSparkHistory: [],
+        taskSparkJobId: "",
     };
 
     function el(id) {
@@ -310,6 +313,14 @@
 
     function extractNumericTaskRateBps(jobProg, jobModel) {
         if (jobProg && typeof jobProg === "object") {
+            const netRx = Number(jobProg.net_rx_bps) || 0;
+            const netTx = Number(jobProg.net_tx_bps) || 0;
+            const diskR = Number(jobProg.disk_read_bps) || 0;
+            const diskW = Number(jobProg.disk_write_bps) || 0;
+            const combined = Math.max(netRx + netTx, diskR + diskW);
+            if (Number.isFinite(combined) && combined > 0) {
+                return combined;
+            }
             const cands = [
                 jobProg.rate_bps,
                 jobProg.bytes_per_sec,
@@ -371,16 +382,33 @@
         g.clearRect(0, 0, w, h);
 
         const maxVal = Math.max(1024, ...pts) * 1.15;
-        const padX = 4;
+        const padX = 6;
         const padY = 6;
         const plotW = w - padX * 2;
         const plotH = h - padY * 2;
         const accent = cssVar("--accent", "#0969da");
+        const count = pts.length;
+        const xFor = (idx) => {
+            const offset = TASK_SPARK_MAX - count + idx;
+            return padX + (offset / (TASK_SPARK_MAX - 1)) * plotW;
+        };
+        const yFor = (val) => padY + plotH - Math.min(1, Math.max(0, val / maxVal)) * plotH;
+
+        if (count === 1) {
+            const px = xFor(0);
+            const py = yFor(pts[0]);
+            g.fillStyle = accent;
+            g.beginPath();
+            g.arc(px, py, 3.5, 0, Math.PI * 2);
+            g.fill();
+            g.restore();
+            return;
+        }
 
         g.beginPath();
-        for (let i = 0; i < pts.length; i += 1) {
-            const x = padX + (pts.length > 1 ? (i / (TASK_SPARK_MAX - 1)) * plotW : plotW);
-            const y = padY + plotH - (pts[i] / maxVal) * plotH;
+        for (let i = 0; i < count; i += 1) {
+            const x = xFor(i);
+            const y = yFor(pts[i]);
             if (i === 0) g.moveTo(x, y);
             else g.lineTo(x, y);
         }
@@ -388,9 +416,8 @@
         g.lineWidth = 2;
         g.stroke();
 
-        const lastX = padX + (pts.length > 1 ? ((pts.length - 1) / (TASK_SPARK_MAX - 1)) * plotW : plotW);
-        g.lineTo(lastX, padY + plotH);
-        g.lineTo(padX, padY + plotH);
+        g.lineTo(xFor(count - 1), padY + plotH);
+        g.lineTo(xFor(0), padY + plotH);
         g.closePath();
         g.fillStyle = accent;
         g.globalAlpha = 0.14;
@@ -460,11 +487,16 @@
             const lastEl = el("dash-task-last-run");
             if (lastEl) {
                 const last = st && st.last_job_progress;
-                if (last && (last.target_name || last.action || last.message)) {
-                    const who = last.target_name || last.action || "Task";
-                    const stStr = last.status ? ` (${last.status})` : "";
-                    const when = last.updated_epoch_ms
-                        ? ` · ${H.formatRelativeTime(last.updated_epoch_ms, st.generated_at_epoch_ms || Date.now())}`
+                if (last && (last.target_name || last.action || last.message || last.label)) {
+                    const who = last.target_name || last.label || last.action || "Task";
+                    const stRaw = last.state || last.status || "";
+                    const stStr = stRaw ? ` (${stRaw})` : "";
+                    const rawTs = last.finished_at || last.updated_at || last.updated_epoch_ms;
+                    const tsMs = typeof rawTs === "number" && Number.isFinite(rawTs)
+                        ? (rawTs < 1e12 ? rawTs * 1000 : rawTs)
+                        : null;
+                    const when = tsMs
+                        ? ` · ${H.formatRelativeTime(tsMs, st.generated_at_epoch_ms || Date.now())}`
                         : "";
                     lastEl.textContent = `Last task: ${who}${stStr}${last.message ? ` — ${last.message}` : ""}${when}`;
                 } else {
@@ -575,7 +607,7 @@
         const segments = [
             { cls: "seg-active", label: "Active", count: activeCnt, color: "var(--accent)" },
             { cls: "seg-idle", label: "Idle", count: idleCnt, color: "var(--ok-fg)" },
-            { cls: "seg-held", label: "Held", count: heldCnt, color: "#d97706" },
+            { cls: "seg-held", label: "Held", count: heldCnt, color: "var(--warn-accent)" },
             { cls: "seg-missing", label: "Missing", count: missingCnt, color: "var(--danger-fg)" },
         ];
         if (barEl) {
@@ -750,7 +782,11 @@
         if (aiPill) {
             const ai = (st && st.ai) || {};
             const mode = H.normalizeAiMode(ai.mode);
-            const pending = Number((ai.counts && ai.counts.pending_advisory) || 0);
+            const pending = Number(
+                (ai.decisions && ai.decisions.advisory_logged) ||
+                (ai.counts && ai.counts.pending_advisory) ||
+                0
+            );
             ctx.setPill(
                 aiPill,
                 mode === "off"
@@ -770,8 +806,14 @@
         renderCurrentTaskCard(st);
         renderMasterClonesAndAutomation(st);
         updateDiskIoHeaderBadges();
+        // Non-destructive refresh during background polls: never wipe user inputs,
+        // validation messages, or Dry Run previews in Steps 2-5.
         if (dState.tourOpen && !dState.tourRunning) {
-            renderTourStep(dState.tourStep);
+            if (dState.tourStep === 1) {
+                renderTourStep1();
+            } else if (dState.tourStep === 5) {
+                renderTourStepper();
+            }
         }
     }
 
@@ -801,14 +843,41 @@
             toggleBtn.textContent = paused ? "Resume" : "Pause";
         }
         if (scopeBadge) {
-            const filter = ctx.state.storageIoVgFilter || "";
+            const filter = ctx.state.storageIoStreamVg !== undefined
+                ? (ctx.state.storageIoStreamVg || "")
+                : (ctx.state.storageIoVgFilter || "");
             const st = getStatus();
             const isZfs = H.normalizeStorageBackend(st && st.storage_backend) === "zfs";
             const label = filter
                 ? (filter.startsWith("zfs:") ? `ZFS: ${filter.slice(4)}` : `VG: ${filter}`)
-                : (isZfs ? "ZFS Pools" : "LVM VGs");
+                : (isZfs ? "All ZFS Pools" : "All Volume Groups");
             scopeBadge.textContent = label;
         }
+    }
+
+    function showDiskIoError(message) {
+        updateDiskIoHeaderBadges();
+        const tbody = el("dash-io-tbody");
+        if (!tbody) return;
+        const tr = document.createElement("tr");
+        const td = document.createElement("td");
+        td.colSpan = 6;
+        td.className = "empty-cell";
+        const span = document.createElement("span");
+        span.textContent = message || "Live disk stream disconnected.";
+        const retryBtn = document.createElement("button");
+        retryBtn.type = "button";
+        retryBtn.className = "btn btn-xs btn-secondary pill-ml";
+        retryBtn.textContent = "Retry";
+        retryBtn.addEventListener("click", () => {
+            if (ctx && typeof ctx.restartStorageIoStream === "function") {
+                ctx.state.storageIoPaused = false;
+                ctx.restartStorageIoStream();
+            }
+        });
+        td.append(span, retryBtn);
+        tr.appendChild(td);
+        tbody.replaceChildren(tr);
     }
 
     function pushDiskIoSample(sample) {
@@ -951,7 +1020,7 @@
         const borderCol = cssVar("--border-color", "#dde2ea");
         const fgSec = cssVar("--fg-secondary", "#57606f");
         const readCol = cssVar("--accent", "#0969da");
-        const writeCol = "#d97706";
+        const writeCol = cssVar("--warn-accent", "#d97706");
 
         const isIops = dState.ioMode === "iops";
         const seriesRead = dState.ioHistory.map((p) => (isIops ? p.readIops : p.readBps));
@@ -999,6 +1068,15 @@
             const yForVal = (val) => padT + plotH - Math.min(1, Math.max(0, val / yMax)) * plotH;
 
             const drawSeries = (vals, color, fillAlpha) => {
+                if (vals.length === 1) {
+                    const px = xForIdx(0);
+                    const py = yForVal(vals[0]);
+                    g.fillStyle = color;
+                    g.beginPath();
+                    g.arc(px, py, 3.5, 0, Math.PI * 2);
+                    g.fill();
+                    return;
+                }
                 g.beginPath();
                 for (let i = 0; i < vals.length; i += 1) {
                     const x = xForIdx(i);
@@ -1111,11 +1189,13 @@
             const available = !d.protected && !d.in_use && !d.zfs_pool && Boolean(d.can_partition);
             list.push({
                 value: d.name,
+                parentDisk: d.name,
                 sizeBytes: Number(d.size_bytes) || 0,
                 media,
                 fast: isFast,
                 model: d.model || "",
                 isPartition: false,
+                isMd: false,
                 available,
                 reason: d.protected
                     ? "OS / Protected"
@@ -1132,29 +1212,63 @@
                 if (pAvail) {
                     list.push({
                         value: p.name,
+                        parentDisk: d.name,
                         sizeBytes: Number(p.size_bytes) || 0,
                         media,
                         fast: isFast,
                         model: `${d.model || d.name} (partition${p.on_os_disk ? " · OS disk free space" : ""})`,
                         isPartition: true,
+                        isMd: false,
                         available: true,
                         reason: "Free Partition",
                     });
                 }
             }
         }
+        const mdArrays = Array.isArray(inv && inv.md_arrays) ? inv.md_arrays : [];
+        for (const md of mdArrays) {
+            const mdAvail = !md.protected && !md.in_use && !md.zfs_pool && !md.is_pv && md.state !== "inactive";
+            if (mdAvail && md.name) {
+                list.push({
+                    value: md.name,
+                    parentDisk: md.name,
+                    sizeBytes: Number(md.size_bytes) || 0,
+                    media: "raid",
+                    fast: false,
+                    model: `Linux MD ${String(md.level || "RAID").toUpperCase()} (${(md.members || []).length} member(s))`,
+                    isPartition: false,
+                    isMd: true,
+                    available: true,
+                    reason: "Unused MD Array",
+                });
+            }
+        }
         return list;
+    }
+
+    function resetTourWipeConfirmation() {
+        const confirmCb = el("tour-confirm-wipe");
+        if (confirmCb) {
+            confirmCb.checked = false;
+        }
     }
 
     function openTour(startStep) {
         dState.tourOpen = true;
         dState.tourStep = startStep || 1;
+        resetTourWipeConfirmation();
         const card = el("dash-tour-card");
         if (card) {
             card.hidden = false;
         }
         if (!getInv() && ctx && typeof ctx.loadStorageStatus === "function") {
-            ctx.loadStorageStatus({ quiet: true });
+            ctx.loadStorageStatus({ quiet: true }).then(() => {
+                if (dState.tourOpen && !dState.tourRunning) {
+                    if (dState.tourStep === 1) renderTourStep1();
+                    else if (dState.tourStep === 2) renderTourStep2();
+                    else if (dState.tourStep === 3) renderTourStep3();
+                }
+            });
         }
         const st = getStatus();
         const inv = getInv();
@@ -1192,16 +1306,32 @@
         const items = document.querySelectorAll("#dash-tour-stepper .tour-step-item");
         for (const li of items) {
             const n = Number(li.dataset.tourStep);
+            const isDone = n < dState.tourStep;
+            const clickable = isDone && !dState.tourRunning && dState.tourStep < 6;
             li.classList.toggle("is-active", n === dState.tourStep);
-            li.classList.toggle("is-done", n < dState.tourStep);
+            li.classList.toggle("is-done", isDone);
+            li.classList.toggle("is-clickable", clickable);
+            if (clickable) {
+                li.setAttribute("tabindex", "0");
+                li.setAttribute("role", "button");
+            } else {
+                li.removeAttribute("tabindex");
+                li.removeAttribute("role");
+            }
         }
         for (let i = 1; i <= 6; i += 1) {
             const pane = el(`dash-tour-step-${i}`);
             if (pane) pane.hidden = i !== dState.tourStep;
         }
+        const closeBtn = el("btn-tour-close");
         const prevBtn = el("btn-tour-prev");
         const nextBtn = el("btn-tour-next");
         const runBtn = el("btn-tour-run");
+        const dryBtn = el("btn-tour-dry-run");
+        const confirmBox = el("tour-confirm-wipe");
+        if (closeBtn) {
+            closeBtn.disabled = dState.tourRunning;
+        }
         if (prevBtn) {
             prevBtn.disabled = dState.tourStep <= 1 || dState.tourStep === 6 || dState.tourRunning;
             prevBtn.hidden = dState.tourStep === 6;
@@ -1210,11 +1340,17 @@
             nextBtn.hidden = dState.tourStep >= 5;
             nextBtn.disabled = dState.tourRunning;
         }
+        if (dryBtn) {
+            dryBtn.disabled = dState.tourRunning;
+        }
+        if (confirmBox) {
+            confirmBox.disabled = dState.tourRunning;
+        }
         if (runBtn) {
             runBtn.hidden = dState.tourStep !== 5;
-            const confirmBox = el("tour-confirm-wipe");
             const confirmed = !confirmBox || confirmBox.checked;
-            runBtn.disabled = dState.tourRunning || !ctx.hasAdminAccess() || !confirmed;
+            runBtn.disabled = dState.tourRunning || ctx.state.busyAction || !ctx.hasAdminAccess() || !confirmed;
+            runBtn.textContent = dState.tourRunning ? "Building NAS..." : "Build & Prepare NAS";
         }
     }
 
@@ -1314,10 +1450,30 @@
         }
 
         const devices = collectTourEligibleDevices(inv);
+        const byValue = new Map(devices.map((d) => [d.value, d]));
         const availValues = new Set(devices.filter((d) => d.available).map((d) => d.value));
         dState.tourSelectedDevices = dState.tourSelectedDevices.filter((v) => availValues.has(v));
-        if (dState.tourSsdDevice && (!availValues.has(dState.tourSsdDevice) || dState.tourSelectedDevices.includes(dState.tourSsdDevice))) {
-            dState.tourSsdDevice = "";
+
+        const selectedInfos = dState.tourSelectedDevices.map((v) => byValue.get(v)).filter(Boolean);
+        const selectedWholeDisks = new Set(
+            selectedInfos.filter((d) => !d.isPartition).map((d) => d.parentDisk)
+        );
+        const selectedPartitionParents = new Set(
+            selectedInfos.filter((d) => d.isPartition).map((d) => d.parentDisk)
+        );
+        const selectedParents = new Set(selectedInfos.map((d) => d.parentDisk));
+
+        if (dState.tourSsdDevice) {
+            const ssdInfo = byValue.get(dState.tourSsdDevice);
+            const ssdConflict =
+                !ssdInfo ||
+                !availValues.has(dState.tourSsdDevice) ||
+                dState.tourSelectedDevices.includes(dState.tourSsdDevice) ||
+                (!ssdInfo.isPartition && selectedPartitionParents.has(ssdInfo.parentDisk)) ||
+                (ssdInfo.isPartition && selectedWholeDisks.has(ssdInfo.parentDisk));
+            if (ssdConflict) {
+                dState.tourSsdDevice = "";
+            }
         }
 
         if (!devices.length) {
@@ -1329,10 +1485,15 @@
             grid.replaceChildren(
                 ...devices.map((d) => {
                     const selected = dState.tourSelectedDevices.includes(d.value);
+                    const blockedByParent =
+                        !selected && d.isPartition && selectedWholeDisks.has(d.parentDisk);
+                    const blockedByChild =
+                        !selected && !d.isPartition && selectedPartitionParents.has(d.parentDisk);
+                    const canPick = d.available && !blockedByParent && !blockedByChild;
                     const btn = document.createElement("button");
                     btn.type = "button";
                     btn.className = `tour-disk-card${selected ? " is-selected" : ""}`;
-                    btn.disabled = !d.available;
+                    btn.disabled = !canPick;
 
                     const head = document.createElement("div");
                     head.className = "tour-disk-card-head";
@@ -1341,12 +1502,19 @@
                     const pills = document.createElement("span");
                     pills.className = "pill-group";
                     pills.appendChild(ctx.createPill(d.media.toUpperCase(), d.fast ? "info" : "neutral"));
-                    pills.appendChild(
-                        ctx.createPill(
-                            selected ? "Selected" : d.reason,
-                            selected ? "ok" : d.available ? "neutral" : "warn"
-                        )
-                    );
+                    const statusLabel = selected
+                        ? "✓ Selected"
+                        : blockedByParent
+                          ? "Parent Selected"
+                          : blockedByChild
+                            ? "Partition Selected"
+                            : d.reason;
+                    const statusVariant = selected
+                        ? "ok"
+                        : canPick
+                          ? "neutral"
+                          : "warn";
+                    pills.appendChild(ctx.createPill(statusLabel, statusVariant));
                     head.append(code, pills);
 
                     const sizeLine = document.createElement("strong");
@@ -1357,7 +1525,7 @@
 
                     btn.append(head, sizeLine, modelLine);
                     btn.addEventListener("click", () => {
-                        if (!d.available) return;
+                        if (!canPick) return;
                         if (dState.tourSelectedDevices.includes(d.value)) {
                             dState.tourSelectedDevices = dState.tourSelectedDevices.filter((x) => x !== d.value);
                         } else {
@@ -1366,6 +1534,8 @@
                                 dState.tourSsdDevice = "";
                             }
                         }
+                        dState.tourRaidUserChosen = false;
+                        resetTourWipeConfirmation();
                         renderTourStep2();
                     });
                     return btn;
@@ -1373,10 +1543,15 @@
             );
         }
 
-        // Populate optional SSD select (available devices not picked as data disks, sorted fast-first)
+        // Populate optional SSD select (available devices not conflicting with picked data disks, fast-first)
         if (ssdSel) {
             const ssdCandidates = devices
-                .filter((d) => d.available && !dState.tourSelectedDevices.includes(d.value))
+                .filter((d) => {
+                    if (!d.available || dState.tourSelectedDevices.includes(d.value)) return false;
+                    if (d.isPartition && selectedWholeDisks.has(d.parentDisk)) return false;
+                    if (!d.isPartition && selectedPartitionParents.has(d.parentDisk)) return false;
+                    return true;
+                })
                 .sort((a, b) => Number(b.fast) - Number(a.fast) || b.sizeBytes - a.sizeBytes);
             const opts = [
                 { value: "", label: "(None — skip dedicated cache SSD)" },
@@ -1399,11 +1574,25 @@
         if (hintEl) {
             const picked = devices.filter((d) => dState.tourSelectedDevices.includes(d.value));
             if (!picked.length) {
+                hintEl.className = "alert alert-info";
                 hintEl.textContent = "Select one or more available drives above for your game storage pool.";
             } else {
                 const rawTotal = picked.reduce((acc, d) => acc + d.sizeBytes, 0);
                 const ssdNote = dState.tourSsdDevice ? ` + SSD cache (${dState.tourSsdDevice})` : "";
-                hintEl.textContent = `Selected ${picked.length} data device(s) totaling ${H.formatStorageSize(rawTotal)} raw${ssdNote}. Click Next to choose your storage backend.`;
+                const parentCounts = new Map();
+                for (const d of picked) {
+                    parentCounts.set(d.parentDisk, (parentCounts.get(d.parentDisk) || 0) + 1);
+                }
+                const sharedParents = Array.from(parentCounts.entries())
+                    .filter(([, cnt]) => cnt > 1)
+                    .map(([p]) => p);
+                if (sharedParents.length > 0) {
+                    hintEl.className = "alert alert-warning";
+                    hintEl.textContent = `Selected ${picked.length} device(s) (${H.formatStorageSize(rawTotal)} raw${ssdNote}). Warning: multiple partitions from ${sharedParents.join(", ")} share one physical disk — RAID redundancy across them will not survive a physical disk failure.`;
+                } else {
+                    hintEl.className = "alert alert-info";
+                    hintEl.textContent = `Selected ${picked.length} data device(s) totaling ${H.formatStorageSize(rawTotal)} raw${ssdNote} across ${selectedParents.size} physical disk(s). Click Next to choose your storage backend.`;
+                }
             }
         }
     }
@@ -1451,18 +1640,28 @@
         const allDevs = collectTourEligibleDevices(inv);
         const picked = allDevs.filter((d) => dState.tourSelectedDevices.includes(d.value));
         const rec = H.recommendTourLayout(picked, dState.tourBackend);
+        const diskSig = `${dState.tourBackend}|${dState.tourSelectedDevices.slice().sort().join(",")}`;
+        const disksChanged = dState.tourLastDiskSignature !== diskSig;
+        dState.tourLastDiskSignature = diskSig;
 
         const poolLabel = el("tour-pool-name-label");
         const poolInput = el("tour-pool-name");
+        const masterLabel = el("tour-master-name-label");
+        const stagingLabel = el("tour-staging-label");
         const raidSel = el("tour-raid-select");
         const raidNote = el("tour-raid-note");
-        const capBox = el("tour-capacity-summary");
         const customRow = el("tour-zfs-custom-row");
         const customCb = el("tour-zfs-custom-autogroup");
         const cacheRow = el("tour-enable-cache-row");
         const cacheLbl = el("tour-enable-cache-label");
 
         if (poolLabel) poolLabel.textContent = isZfs ? "New ZFS Pool Name" : "New LVM Volume Group Name";
+        if (masterLabel) masterLabel.textContent = isZfs ? "Master ZVOL Name" : "Master Thin LV Name";
+        if (stagingLabel) {
+            stagingLabel.textContent = isZfs
+                ? "Create ZFS Steam Staging dataset (/mnt/steam-staging)"
+                : "Create ext4 Steam Staging LV (/mnt/steam-staging)";
+        }
         if (poolInput && (!poolInput.dataset.userEdited || poolInput.dataset.lastBackend !== dState.tourBackend)) {
             poolInput.value = isZfs ? "zpool_games" : "vg_raid0";
             poolInput.dataset.lastBackend = dState.tourBackend;
@@ -1480,30 +1679,40 @@
                 : [
                       { value: "raid5", label: "LVM RAID 5 (3+ disks)" },
                       { value: "raid1", label: "LVM RAID 1 Mirror (2+ disks)" },
-                      { value: "raid10", label: "LVM RAID 10 (4+ disks)" },
+                      { value: "raid10", label: "LVM RAID 10 (4+ even disks)" },
                       { value: "raid0", label: "LVM RAID 0 (2+ disks)" },
                       { value: "striped", label: "LVM Striped (2+ disks)" },
                       { value: "raid6", label: "LVM RAID 6 (5+ disks)" },
                       { value: "linear", label: "Linear / Single Disk (1+ disk)" },
                   ];
             const prevBackend = raidSel.dataset.backend;
-            if (prevBackend !== dState.tourBackend) {
-                raidSel.replaceChildren(
-                    ...opts.map((o) => {
-                        const opt = document.createElement("option");
-                        opt.value = o.value;
-                        opt.textContent = o.label;
-                        return opt;
-                    })
-                );
-                raidSel.dataset.backend = dState.tourBackend;
+            const prevVal = raidSel.value;
+            raidSel.replaceChildren(
+                ...opts.map((o) => {
+                    const opt = document.createElement("option");
+                    opt.value = o.value;
+                    const validity = H.isRaidValidForDiskCount(o.value, picked.length, dState.tourBackend);
+                    opt.disabled = picked.length > 0 && !validity.valid;
+                    opt.textContent = opt.disabled ? `${o.label} (needs ${validity.minDevices}+)` : o.label;
+                    return opt;
+                })
+            );
+            raidSel.dataset.backend = dState.tourBackend;
+            const prevStillValid =
+                prevBackend === dState.tourBackend &&
+                prevVal &&
+                H.isRaidValidForDiskCount(prevVal, picked.length, dState.tourBackend).valid;
+            if (!prevStillValid || (!dState.tourRaidUserChosen && disksChanged)) {
                 raidSel.value = rec.raid;
+                dState.tourRaidUserChosen = false;
+            } else {
+                raidSel.value = prevVal;
             }
         }
 
         if (customRow) {
             customRow.hidden = !(isZfs && rec.mixedSizes && picked.length >= 2);
-            if (customCb && !customCb.dataset.userTouched) {
+            if (customCb && (!customCb.dataset.userTouched || disksChanged)) {
                 customCb.checked = Boolean(rec.useCustomVdevs);
             }
         }
@@ -1533,6 +1742,7 @@
         const picked = allDevs.filter((d) => dState.tourSelectedDevices.includes(d.value));
         const sizes = picked.map((d) => d.sizeBytes);
         if (!sizes.length) {
+            capBox.className = "alert alert-info tour-capacity-box";
             capBox.textContent = "No disks selected. Go back to Step 2 to choose drives.";
             return;
         }
@@ -1547,10 +1757,61 @@
         if (isZfs && est.comfortableBytes) {
             parts.push(`80% ZFS target: ~${H.formatStorageSize(est.comfortableBytes)}`);
         }
+        if (!isZfs) {
+            const ssdDev = allDevs.find((d) => d.value === dState.tourSsdDevice);
+            const enableStaging = Boolean(el("tour-enable-staging") && el("tour-enable-staging").checked);
+            const enableCache = Boolean(dState.tourSsdDevice && el("tour-enable-cache") && el("tour-enable-cache").checked);
+            const sizing = H.computeTourLvmPlanSizing({
+                dataUsableBytes: est.usableBytes,
+                ssdSizeBytes: ssdDev ? ssdDev.sizeBytes : 0,
+                enableCache,
+                enableStaging,
+            });
+            parts.push(`Thin Pool: ${sizing.poolSize} (meta ${sizing.metaSize})`);
+            if (enableStaging) {
+                parts.push(`Staging: ${sizing.stagingSize}${sizing.stagingOnSsd ? " on SSD" : " on VG"}`);
+            }
+        }
         if (est.warning) {
             parts.push(`⚠ ${est.warning}`);
         }
+        capBox.className = est.warning
+            ? "alert alert-warning tour-capacity-box"
+            : "alert alert-info tour-capacity-box";
         capBox.textContent = parts.join(" · ");
+    }
+
+    function updateTourInitiatorsPreview() {
+        const prevEl = el("tour-initiators-preview");
+        const aclSel = el("tour-acl-mode");
+        if (!prevEl || !aclSel) return;
+        if (aclSel.value !== "static") {
+            prevEl.hidden = true;
+            return;
+        }
+        const cloneNames = String((el("tour-clone-names") && el("tour-clone-names").value) || "")
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean);
+        const customRaw = String((el("tour-initiators") && el("tour-initiators").value) || "").trim();
+        try {
+            const assigned = H.assignTourCloneInitiators(cloneNames, customRaw);
+            prevEl.hidden = false;
+            if (cloneNames.length === 0) {
+                prevEl.textContent = `Master standby initiator: ${assigned.masterInitiators.join(", ")}`;
+            } else {
+                const pairs = cloneNames.slice(0, 6).map(
+                    (c) => `${c} → ${(assigned.perClone[c] || []).join(", ")}`
+                );
+                if (cloneNames.length > 6) {
+                    pairs.push(`+${cloneNames.length - 6} more`);
+                }
+                prevEl.textContent = `Assigned initiators: ${pairs.join(" · ")}`;
+            }
+        } catch (err) {
+            prevEl.hidden = false;
+            prevEl.textContent = `Invalid initiator IQN: ${err.message}`;
+        }
     }
 
     function syncTourAclVisibility() {
@@ -1559,6 +1820,7 @@
         if (aclSel && initRow) {
             initRow.hidden = aclSel.value !== "static";
         }
+        updateTourInitiatorsPreview();
     }
 
     function buildTourPlan() {
@@ -1604,11 +1866,30 @@
             }
         }
 
+        const allDevs = collectTourEligibleDevices(getInv());
+        const pickedDevs = allDevs.filter((d) => dState.tourSelectedDevices.includes(d.value));
+        const ssdDevInfo = allDevs.find((d) => d.value === dState.tourSsdDevice) || null;
+        const dataSizes = pickedDevs.map((d) => d.sizeBytes);
+        const lvmEst = !isZfs && dataSizes.length
+            ? H.estimateRaidUsableBytes(raid, dataSizes, { mirrors: 1 })
+            : { usableBytes: 0 };
+        const lvmSizing = !isZfs
+            ? H.computeTourLvmPlanSizing({
+                  dataUsableBytes: lvmEst.usableBytes || 0,
+                  ssdSizeBytes: ssdDevInfo ? ssdDevInfo.sizeBytes : 0,
+                  enableCache,
+                  enableStaging,
+              })
+            : null;
+
         return {
             backend: dState.tourBackend,
             isZfs,
             devices: dState.tourSelectedDevices.slice(),
+            selectedDevicesInfo: pickedDevs,
             ssdDevice: enableCache ? dState.tourSsdDevice : "",
+            ssdSizeBytes: ssdDevInfo ? ssdDevInfo.sizeBytes : 0,
+            lvmSizing,
             poolName,
             raid,
             customVdevs,
@@ -1663,11 +1944,17 @@
             return args;
         }
 
+        const sizing = plan.lvmSizing || H.computeTourLvmPlanSizing({
+            dataUsableBytes: 0,
+            ssdSizeBytes: plan.ssdSizeBytes || 0,
+            enableCache: plan.enableCache,
+            enableStaging: plan.enableStaging,
+        });
         const extraPlan = {};
         if (plan.enableCache && plan.ssdDevice) {
             extraPlan.cache_config = {
-                device: plan.ssdDevice,
-                size: "80%PVS",
+                fast_device: plan.ssdDevice,
+                cache_size: sizing.cacheSize,
                 cache_type: "cache",
                 cache_mode: "writethrough",
                 wipe_signatures: plan.wipe,
@@ -1675,11 +1962,15 @@
         }
         if (plan.enableStaging) {
             extraPlan.staging_config = {
-                source: plan.enableCache && plan.ssdDevice ? "vg_lv_ssd" : "vg_lv",
+                source_kind: "vg_lv",
                 lv_name: "lv_steam_staging",
-                size: "120G",
+                lv_size: sizing.stagingSize,
                 mount_point: "/mnt/steam-staging",
+                persist_fstab: true,
             };
+            if (sizing.stagingOnSsd && plan.ssdDevice) {
+                extraPlan.staging_config.pv_devices = [plan.ssdDevice];
+            }
         }
         const args = [
             "storage-raid-setup",
@@ -1688,8 +1979,8 @@
             "--raid-type", plan.raid,
             "--layout", "thinpool_master",
             "--pool-name", "thinpool_game",
-            "--pool-size", "90%FREE",
-            "--meta-size", "1G",
+            "--pool-size", sizing.poolSize,
+            "--meta-size", sizing.metaSize,
             "--lv-name", plan.masterName,
             "--lv-size", plan.masterSize,
             "--filesystem", "gpt-ntfs",
@@ -1709,14 +2000,30 @@
         const plan = buildTourPlan();
         const grid = el("dash-tour-review-summary");
         if (grid) {
+            let aclSummary = plan.aclMode === "static" ? "Static initiator ACL" : "Open (LAN demo) mode";
+            if (plan.aclMode === "static") {
+                try {
+                    const assigned = H.assignTourCloneInitiators(plan.cloneNames, plan.initiators);
+                    aclSummary = plan.initiators
+                        ? `Static ACL (${assigned.masterInitiators.join(", ")})`
+                        : `Static ACL (auto per-PC: ${assigned.masterInitiators.slice(0, 3).join(", ")}${assigned.masterInitiators.length > 3 ? ", ..." : ""})`;
+                } catch (_err) {
+                    aclSummary = "Static ACL (check IQN)";
+                }
+            }
+            const stagingDesc = !plan.enableStaging
+                ? "Disabled"
+                : plan.isZfs
+                  ? "ZFS dataset (/mnt/steam-staging)"
+                  : `ext4 LV ${plan.lvmSizing ? plan.lvmSizing.stagingSize : ""} (${plan.lvmSizing && plan.lvmSizing.stagingOnSsd ? "on SSD" : "on VG"})`;
             const items = [
                 ["Storage Backend", plan.isZfs ? "OpenZFS ZVOLs (zfs)" : "LVM Thin Pool (lvm)"],
                 ["Selected Disks", `${plan.devices.join(", ") || "(none)"}${plan.ssdDevice ? ` + SSD ${plan.ssdDevice}` : ""}`],
-                ["Pool / RAID", `${plan.poolName} · ${plan.customVdevs ? "Custom mixed vdevs" : plan.raid.toUpperCase()}`],
+                ["Pool / Topology", `${plan.poolName} · ${plan.customVdevs ? "Custom mixed vdevs" : plan.raid.toUpperCase()}`],
                 ["Master Game Drive", `${plan.masterName} (${plan.masterSize}, GPT + NTFS '${plan.fsLabel}')`],
-                ["Steam Staging & Cache", `${plan.enableStaging ? "/mnt/steam-staging" : "Disabled"} · ${plan.enableCache ? "SSD Cache ON" : (plan.isZfs ? "L1 RAM ARC" : "No SSD Cache")}`],
+                ["Steam Staging & Cache", `${stagingDesc} · ${plan.enableCache ? "SSD Cache ON" : (plan.isZfs ? "L1 RAM ARC" : "No SSD Cache")}`],
                 ["PC Clones", plan.cloneNames.length ? `${plan.cloneNames.length} clone(s): ${plan.cloneNames.join(", ")}` : "None (create later)"],
-                ["iSCSI Serving", plan.cloneNames.length ? `Serve clones · ${plan.aclMode === "static" ? "Static initiator ACL" : "Open (demo) mode"}` : "Not configured (no clones)"],
+                ["iSCSI Serving", `${plan.provisionMasterIscsi ? "Master standby + " : ""}${plan.cloneNames.length ? `${plan.cloneNames.length} clone target(s)` : "no clone targets"} · ${aclSummary}`],
             ];
             grid.replaceChildren(
                 ...items.map(([k, v]) => {
@@ -1753,15 +2060,26 @@
             sumEl.textContent = dState.tourLastPoolSummary;
         }
         if (listEl) {
-            const iqns = dState.tourCreatedIqns;
-            if (!iqns.length) {
+            const entries = [];
+            if (dState.tourMasterIqn) {
+                entries.push({
+                    clone: "Master (Standby)",
+                    iqn: dState.tourMasterIqn,
+                    initiators: "",
+                    isMaster: true,
+                });
+            }
+            for (const entry of dState.tourCreatedIqns) {
+                entries.push(entry);
+            }
+            if (!entries.length) {
                 const p = document.createElement("span");
                 p.className = "helper-text";
                 p.textContent = "Master volume is ready. You can add PC clones anytime from the Clones tab.";
                 listEl.replaceChildren(p);
             } else {
                 listEl.replaceChildren(
-                    ...iqns.map((entry) => {
+                    ...entries.map((entry) => {
                         const row = document.createElement("div");
                         row.className = "tour-iqn-row";
                         const left = document.createElement("div");
@@ -1771,6 +2089,12 @@
                         const code = document.createElement("code");
                         code.textContent = entry.iqn;
                         left.append(strong, sep, code);
+                        if (entry.initiators) {
+                            const initNote = document.createElement("div");
+                            initNote.className = "helper-text";
+                            initNote.textContent = `Allowed Initiator: ${entry.initiators}`;
+                            left.appendChild(initNote);
+                        }
                         const copyBtn = document.createElement("button");
                         copyBtn.type = "button";
                         copyBtn.className = "btn btn-xs btn-secondary";
@@ -1810,8 +2134,9 @@
         }
         if (dState.tourStep === 4) {
             const plan = buildTourPlan();
-            if (!plan.poolName || !plan.masterName || !plan.masterSize) {
-                ctx.setValidationMessage(el("dash-tour-msg"), "Pool/VG name, Master name, and Virtual size are required.", "error");
+            const check = H.validateTourPlan(plan, plan.selectedDevicesInfo);
+            if (!check.ok) {
+                ctx.setValidationMessage(el("dash-tour-msg"), check.errors[0], "error");
                 return false;
             }
         }
@@ -1820,19 +2145,34 @@
 
     async function previewTourCommands() {
         const plan = buildTourPlan();
+        const check = H.validateTourPlan(plan, plan.selectedDevicesInfo);
         const preview = el("dash-tour-preview-box");
         ctx.setValidationMessage(el("dash-tour-msg"), "");
+        if (!check.ok) {
+            ctx.setValidationMessage(el("dash-tour-msg"), `Configuration invalid: ${check.errors[0]}`, "error");
+            return;
+        }
         try {
             const res = await ctx.runApi(buildTourStackApiArgs(plan, true), { requireAdmin: false });
             const lines = Array.isArray(res.commands) ? res.commands.slice() : [];
+            const assigned = plan.aclMode === "static"
+                ? H.assignTourCloneInitiators(plan.cloneNames, plan.initiators)
+                : null;
             if (plan.provisionMasterIscsi) {
-                lines.push(`# Step 2: Provision & save Master LIO iSCSI target (${plan.masterName}, unexposed standby)`);
+                const initNote = assigned ? ` (initiators: ${assigned.masterInitiators.join(",")})` : "";
+                lines.push(`# Step 2: Provision & save Master LIO iSCSI target (${plan.masterName}, unexposed standby${initNote})`);
             }
             for (const c of plan.cloneNames) {
-                lines.push(`# Step 3: Create thin clone '${c}' & serve over LIO iSCSI (ACL: ${plan.aclMode})`);
+                const cInitNote = assigned ? `, initiator: ${(assigned.perClone[c] || []).join(",")}` : "";
+                lines.push(`# Step 3: Create clone '${c}' & serve over LIO iSCSI (ACL: ${plan.aclMode}${cInitNote})`);
             }
             if (plan.enableAutomation) {
-                lines.push("# Step 4: Install & enable nas-clone-watcher.service and split update timers (steam, hoyo, garena)");
+                if (plan.cloneNames.length) {
+                    lines.push(`# Step 4a: Install & enable nas-clone-watcher.service for ${plan.cloneNames.join(",")}`);
+                } else {
+                    lines.push("# Step 4a: Skip nas-clone-watcher.service (0 clones configured)");
+                }
+                lines.push("# Step 4b: Install & enable split update timers (steam, hoyo, garena)");
             }
             if (preview) {
                 preview.textContent = lines.join("\n") || "(no commands)";
@@ -1844,10 +2184,19 @@
     }
 
     async function executeTourBuild() {
-        if (dState.tourRunning) {
+        if (dState.tourRunning || ctx.state.busyAction) {
             return;
         }
         const plan = buildTourPlan();
+        const check = H.validateTourPlan(plan, plan.selectedDevicesInfo);
+        if (!check.ok) {
+            ctx.setValidationMessage(el("dash-tour-msg"), `Cannot build: ${check.errors[0]}`, "error");
+            return;
+        }
+        const assignedInitiators = plan.aclMode === "static"
+            ? H.assignTourCloneInitiators(plan.cloneNames, plan.initiators)
+            : null;
+
         const execList = el("dash-tour-exec-steps");
         const stepDefs = [
             {
@@ -1869,6 +2218,7 @@
         }
 
         const stepEls = Object.create(null);
+        const stepStates = Object.create(null);
         if (execList) {
             execList.hidden = false;
             execList.replaceChildren(
@@ -1880,93 +2230,133 @@
                     const pill = ctx.createPill("Pending", "neutral");
                     li.append(lbl, pill);
                     stepEls[sd.id] = { li, pill };
+                    stepStates[sd.id] = "pending";
                     return li;
                 })
             );
         }
 
-        const markStep = (id, text, variant) => {
+        const markStep = (id, text, variant, stateTag) => {
+            if (stateTag) stepStates[id] = stateTag;
             if (stepEls[id] && stepEls[id].pill) {
                 ctx.setPill(stepEls[id].pill, text, variant);
             }
         };
 
+        let currentStepId = "";
         dState.tourRunning = true;
+        ctx.state.busyAction = true;
         dState.tourCreatedIqns = [];
+        dState.tourMasterIqn = "";
         ctx.setValidationMessage(el("dash-tour-msg"), "");
         renderTourStepper();
+        if (typeof ctx.renderAll === "function") {
+            ctx.renderAll();
+        }
 
         try {
             // 1. Provision storage stack + master NTFS + staging + cache + .env
-            markStep("stack", "Running...", "info");
+            currentStepId = "stack";
+            markStep("stack", "Running...", "info", "running");
             await ctx.runApi(buildTourStackApiArgs(plan, false), { requireAdmin: true });
-            markStep("stack", "Done", "ok");
+            markStep("stack", "Done", "ok", "done");
 
             // 2. Master iSCSI standby
             if (plan.provisionMasterIscsi) {
-                markStep("master-iscsi", "Running...", "info");
+                currentStepId = "master-iscsi";
+                markStep("master-iscsi", "Running...", "info", "running");
                 const mArgs = [
                     "provision-master-iscsi",
                     "--acl-mode", plan.aclMode,
                 ];
-                if (plan.aclMode === "static") {
-                    const masterInitiators = plan.initiators || plan.cloneNames
-                        .map((cname) => H.suggestCloneInitiatorIqn(cname, plan.cloneNames))
-                        .join(",");
-                    if (masterInitiators) {
-                        mArgs.push("--initiators", masterInitiators);
-                    }
+                if (assignedInitiators && assignedInitiators.masterInitiators.length > 0) {
+                    mArgs.push("--initiators", assignedInitiators.masterInitiators.join(","));
                 }
-                await ctx.runApi(mArgs, { requireAdmin: true });
-                markStep("master-iscsi", "Done", "ok");
+                const mRes = await ctx.runApi(mArgs, { requireAdmin: true });
+                dState.tourMasterIqn = (mRes && (mRes.target_iqn || (mRes.iscsi && mRes.iscsi.target_iqn))) || "";
+                markStep("master-iscsi", "Done", "ok", "done");
             }
 
-            // 3. Create & serve each PC clone
-            for (const cname of plan.cloneNames) {
-                markStep(`clone:${cname}`, "Running...", "info");
+            // 3. Create & serve each PC clone (replace default list on first clone to prevent phantom clones)
+            for (let idx = 0; idx < plan.cloneNames.length; idx += 1) {
+                const cname = plan.cloneNames[idx];
+                currentStepId = `clone:${cname}`;
+                markStep(currentStepId, "Running...", "info", "running");
                 const cArgs = [
                     "add-clone",
                     "--clone", cname,
                     "--acl-mode", plan.aclMode,
                 ];
-                if (plan.aclMode === "static") {
-                    const cloneInitiators = plan.initiators || H.suggestCloneInitiatorIqn(cname, plan.cloneNames);
-                    if (cloneInitiators) {
-                        cArgs.push("--initiators", cloneInitiators);
-                    }
+                if (idx === 0) {
+                    cArgs.push("--replace-clones");
+                }
+                const cloneInitList = assignedInitiators ? (assignedInitiators.perClone[cname] || []) : [];
+                if (cloneInitList.length > 0) {
+                    cArgs.push("--initiators", cloneInitList.join(","));
                 }
                 const cRes = await ctx.runApi(cArgs, { requireAdmin: true });
                 const iqn = (cRes && cRes.iscsi && cRes.iscsi.target_iqn) || "(served)";
-                dState.tourCreatedIqns.push({ clone: cname, iqn });
-                markStep(`clone:${cname}`, "Serving", "ok");
+                dState.tourCreatedIqns.push({
+                    clone: cname,
+                    iqn,
+                    initiators: cloneInitList.join(", "),
+                });
+                markStep(currentStepId, "Serving", "ok", "done");
             }
 
             // 4. Enable Disconnect Watcher & Split Update Timers
             if (plan.enableAutomation) {
-                markStep("watcher", "Running...", "info");
-                const wArgs = ["save-watcher", "--action", "install"];
-                if (plan.cloneNames.length) {
-                    wArgs.push("--clones", plan.cloneNames.join(","));
+                currentStepId = "watcher";
+                if (plan.cloneNames.length > 0) {
+                    markStep("watcher", "Running...", "info", "running");
+                    const wArgs = [
+                        "save-watcher",
+                        "--action", "install",
+                        "--clones", plan.cloneNames.join(","),
+                    ];
+                    await ctx.runApi(wArgs, { requireAdmin: true });
+                    markStep("watcher", "Done", "ok", "done");
+                } else {
+                    markStep("watcher", "Skipped (no clones)", "neutral", "done");
                 }
-                await ctx.runApi(wArgs, { requireAdmin: true });
-                markStep("watcher", "Done", "ok");
 
-                markStep("timers", "Running...", "info");
+                currentStepId = "timers";
+                markStep("timers", "Running...", "info", "running");
                 for (const t of ["steam", "hoyo", "garena"]) {
                     await ctx.runApi(["save-schedule", "--target", t, "--action", "install"], { requireAdmin: true });
                 }
-                markStep("timers", "Done", "ok");
+                markStep("timers", "Done", "ok", "done");
             }
 
             dState.tourLastPoolSummary = `${plan.isZfs ? "OpenZFS" : "LVM"} pool '${plan.poolName}' with Master '${plan.masterName}' and ${dState.tourCreatedIqns.length} PC clone(s) ready!`;
             ctx.showToast("Guided NAS setup completed successfully!", "ok");
             await ctx.refreshStatus({ quiet: true });
             await ctx.loadStorageStatus({ quiet: true });
+            if (typeof ctx.restartStorageIoStream === "function") {
+                ctx.state.storageIoVgInitialized = false;
+                ctx.restartStorageIoStream();
+            }
             dState.tourRunning = false;
+            ctx.state.busyAction = false;
             renderTourStep(6);
+            if (typeof ctx.renderAll === "function") {
+                ctx.renderAll();
+            }
         } catch (err) {
+            if (currentStepId) {
+                markStep(currentStepId, "Failed", "danger", "failed");
+            }
+            for (const sd of stepDefs) {
+                if (stepStates[sd.id] === "pending") {
+                    markStep(sd.id, "Aborted", "neutral", "aborted");
+                }
+            }
             dState.tourRunning = false;
+            ctx.state.busyAction = false;
             renderTourStepper();
+            if (typeof ctx.renderAll === "function") {
+                ctx.renderAll();
+            }
             const msg = H.formatCockpitError(err);
             ctx.setValidationMessage(el("dash-tour-msg"), `Setup stopped: ${msg}`, "error");
             ctx.showToast(`Guided setup failed: ${msg}`, "error");
@@ -2035,10 +2425,31 @@
                 renderTourStep2();
             });
         }
+        const stepper = el("dash-tour-stepper");
+        if (stepper) {
+            const jumpToStep = (target) => {
+                if (dState.tourRunning || dState.tourStep >= 6) return;
+                const li = target && target.closest ? target.closest(".tour-step-item") : null;
+                if (!li) return;
+                const stepNum = Number(li.dataset.tourStep);
+                if (Number.isFinite(stepNum) && stepNum >= 1 && stepNum < dState.tourStep) {
+                    renderTourStep(stepNum);
+                }
+            };
+            stepper.addEventListener("click", (ev) => jumpToStep(ev.target));
+            stepper.addEventListener("keydown", (ev) => {
+                if (ev.key === "Enter" || ev.key === " ") {
+                    ev.preventDefault();
+                    jumpToStep(ev.target);
+                }
+            });
+        }
+
         const ssdSel = el("dash-tour-ssd-select");
         if (ssdSel) {
             ssdSel.addEventListener("change", () => {
                 dState.tourSsdDevice = ssdSel.value || "";
+                resetTourWipeConfirmation();
                 renderTourStep2();
             });
         }
@@ -2048,6 +2459,8 @@
             zfsCard.addEventListener("click", () => {
                 dState.tourBackend = "zfs";
                 dState.tourBackendUserChosen = true;
+                dState.tourRaidUserChosen = false;
+                resetTourWipeConfirmation();
                 renderTourStep3();
             });
         }
@@ -2056,6 +2469,8 @@
             lvmCard.addEventListener("click", () => {
                 dState.tourBackend = "lvm";
                 dState.tourBackendUserChosen = true;
+                dState.tourRaidUserChosen = false;
+                resetTourWipeConfirmation();
                 renderTourStep3();
             });
         }
@@ -2067,7 +2482,16 @@
             });
         }
         const raidSel = el("tour-raid-select");
-        if (raidSel) raidSel.addEventListener("change", updateTourCapacityPreview);
+        if (raidSel) {
+            raidSel.addEventListener("change", () => {
+                dState.tourRaidUserChosen = true;
+                updateTourCapacityPreview();
+            });
+        }
+        const stagingCb = el("tour-enable-staging");
+        if (stagingCb) stagingCb.addEventListener("change", updateTourCapacityPreview);
+        const cacheCb = el("tour-enable-cache");
+        if (cacheCb) cacheCb.addEventListener("change", updateTourCapacityPreview);
 
         const customCb = el("tour-zfs-custom-autogroup");
         if (customCb) {
@@ -2081,10 +2505,21 @@
         if (cloneCount && cloneNames) {
             cloneCount.addEventListener("input", () => {
                 cloneNames.value = H.generateDefaultCloneNames(cloneCount.value, "lv_game_pc").join(",");
+                updateTourInitiatorsPreview();
+            });
+            cloneNames.addEventListener("input", () => {
+                const count = cloneNames.value
+                    .split(",")
+                    .map((s) => s.trim())
+                    .filter(Boolean).length;
+                cloneCount.value = String(Math.min(16, count));
+                updateTourInitiatorsPreview();
             });
         }
         const aclSel = el("tour-acl-mode");
         if (aclSel) aclSel.addEventListener("change", syncTourAclVisibility);
+        const initInput = el("tour-initiators");
+        if (initInput) initInput.addEventListener("input", updateTourInitiatorsPreview);
 
         // Tour step 6 navigation buttons
         const navMap = [
@@ -2207,6 +2642,7 @@
         init,
         renderDashboard,
         pushDiskIoSample,
+        showDiskIoError,
         updateDiskIoHeaderBadges,
         openTour,
         closeTour,

@@ -1603,3 +1603,159 @@ test("every tab button in index.html resolves cleanly and is registered in switc
         "bindEvents should bind click listeners for all .tabs-bar .tab-btn[data-tab] buttons"
     );
 });
+
+test("Tour Guide helpers: RAID validation, LVM dynamic sizing, initiator assignment, and plan validation", () => {
+    // RAID disk-count checks
+    assert.equal(H.isRaidValidForDiskCount("raidz1", 2, "zfs").valid, false);
+    assert.equal(H.isRaidValidForDiskCount("raidz1", 3, "zfs").valid, true);
+    assert.equal(H.isRaidValidForDiskCount("mirror", 1, "zfs").valid, false);
+    assert.equal(H.isRaidValidForDiskCount("stripe", 1, "zfs").valid, true);
+    assert.equal(H.isRaidValidForDiskCount("raid10", 3, "lvm").valid, false);
+    assert.equal(H.isRaidValidForDiskCount("raid10", 4, "lvm").valid, true);
+    assert.equal(H.isRaidValidForDiskCount("raid10", 5, "lvm").valid, false);
+    assert.equal(H.isRaidValidForDiskCount("linear", 1, "lvm").valid, true);
+
+    // LVM dynamic sizing never overflows SSD or small VGs
+    const GiB = 1024 * 1024 * 1024;
+    const bigSsd = H.computeTourLvmPlanSizing({
+        dataUsableBytes: 4000 * GiB,
+        ssdSizeBytes: 500 * GiB,
+        enableCache: true,
+        enableStaging: true,
+    });
+    assert.equal(bigSsd.stagingOnSsd, true);
+    assert.equal(bigSsd.stagingSize, "120G");
+    assert.equal(bigSsd.poolSize, "95%FREE");
+    assert.equal(bigSsd.metaSize, "1G");
+    assert.match(bigSsd.cacheSize, /^\d+%PVS$/);
+    const bigCachePct = Number.parseInt(bigSsd.cacheSize, 10);
+    assert.ok(bigCachePct >= 50 && bigCachePct <= 80);
+
+    const smallSsd = H.computeTourLvmPlanSizing({
+        dataUsableBytes: 2000 * GiB,
+        ssdSizeBytes: 256 * GiB,
+        enableCache: true,
+        enableStaging: true,
+    });
+    assert.equal(smallSsd.stagingOnSsd, true);
+    const smallStGib = Number.parseInt(smallSsd.stagingSize, 10);
+    const smallCachePct = Number.parseInt(smallSsd.cacheSize, 10);
+    assert.ok(smallStGib + (256 * smallCachePct) / 100 < 256, "SSD cache + staging must fit within 256 GiB");
+
+    const tinyVgNoSsd = H.computeTourLvmPlanSizing({
+        dataUsableBytes: 40 * GiB,
+        ssdSizeBytes: 0,
+        enableCache: false,
+        enableStaging: true,
+    });
+    assert.equal(tinyVgNoSsd.stagingOnSsd, false);
+    assert.equal(tinyVgNoSsd.metaSize, "256M");
+    assert.equal(tinyVgNoSsd.poolSize, "75%FREE");
+    assert.ok(Number.parseInt(tinyVgNoSsd.stagingSize, 10) <= 8);
+
+    // Static ACL initiator assignment (numbered, custom unnumbered, 0 clones, explicit CSV)
+    const numbered = H.assignTourCloneInitiators(["lv_game_pc1", "lv_game_pc3"], "");
+    assert.deepEqual(numbered.perClone.lv_game_pc1, ["iqn.1991-05.com.microsoft:pc1"]);
+    assert.deepEqual(numbered.perClone.lv_game_pc3, ["iqn.1991-05.com.microsoft:pc3"]);
+    assert.deepEqual(numbered.masterInitiators, [
+        "iqn.1991-05.com.microsoft:pc1",
+        "iqn.1991-05.com.microsoft:pc3",
+    ]);
+
+    const unnumbered = H.assignTourCloneInitiators(["pc_living", "pc_bedroom"], "");
+    assert.deepEqual(unnumbered.perClone.pc_living, ["iqn.1991-05.com.microsoft:pc1"]);
+    assert.deepEqual(unnumbered.perClone.pc_bedroom, ["iqn.1991-05.com.microsoft:pc2"]);
+    assert.equal(new Set(unnumbered.masterInitiators).size, 2);
+
+    const zeroClones = H.assignTourCloneInitiators([], "");
+    assert.deepEqual(zeroClones.masterInitiators, ["iqn.1991-05.com.microsoft:pc1"]);
+
+    const custom = H.assignTourCloneInitiators(
+        ["pc_a", "pc_b"],
+        "iqn.1991-05.com.microsoft:desk1, iqn.1991-05.com.microsoft:desk1"
+    );
+    assert.deepEqual(custom.perClone.pc_a, ["iqn.1991-05.com.microsoft:desk1"]);
+    assert.deepEqual(custom.masterInitiators, ["iqn.1991-05.com.microsoft:desk1"]);
+
+    // Full tour plan validation
+    const conflict = H.validateTourPlan(
+        {
+            backend: "zfs",
+            devices: ["/dev/sdb", "/dev/sdb1"],
+            poolName: "zpool_games",
+            raid: "mirror",
+            masterName: "lv_game_master",
+            masterSize: "2T",
+            cloneNames: ["lv_game_pc1"],
+            aclMode: "demo",
+        },
+        [
+            { value: "/dev/sdb", parentDisk: "/dev/sdb", isPartition: false },
+            { value: "/dev/sdb1", parentDisk: "/dev/sdb", isPartition: true },
+        ]
+    );
+    assert.equal(conflict.ok, false);
+    assert.ok(conflict.errors.some((e) => /whole disk/i.test(e)));
+
+    const sameDiskWarn = H.validateTourPlan(
+        {
+            backend: "zfs",
+            devices: ["/dev/sdb1", "/dev/sdb2"],
+            poolName: "zpool_games",
+            raid: "mirror",
+            masterName: "lv_game_master",
+            masterSize: "2T",
+            cloneNames: ["lv_game_pc1"],
+            aclMode: "demo",
+        },
+        [
+            { value: "/dev/sdb1", parentDisk: "/dev/sdb", isPartition: true },
+            { value: "/dev/sdb2", parentDisk: "/dev/sdb", isPartition: true },
+        ]
+    );
+    assert.equal(sameDiskWarn.ok, true);
+    assert.ok(sameDiskWarn.warnings.some((w) => /physical disk/i.test(w)));
+
+    const badRaid = H.validateTourPlan({
+        backend: "zfs",
+        devices: ["/dev/sdb"],
+        poolName: "zpool_games",
+        raid: "raidz1",
+        masterName: "lv_game_master",
+        masterSize: "2T",
+        cloneNames: ["lv_game_pc1", "lv_game_pc1"],
+        aclMode: "static",
+        initiators: "not-an-iqn",
+    });
+    assert.equal(badRaid.ok, false);
+    assert.ok(badRaid.errors.length >= 3);
+});
+
+test("dashboard_ui.js uses valid storage-raid-setup JSON schema, real telemetry keys, and valid HTML IDs", () => {
+    const dashSrc = fs.readFileSync(path.join(__dirname, "dashboard_ui.js"), "utf8");
+    const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+
+    // LVM tour build must send exact storage_manager.py schema keys
+    assert.ok(dashSrc.includes("fast_device:"), "dashboard_ui.js must pass fast_device in cache_config");
+    assert.ok(dashSrc.includes("cache_size:"), "dashboard_ui.js must pass cache_size in cache_config");
+    assert.ok(dashSrc.includes('source_kind: "vg_lv"'), "dashboard_ui.js must pass source_kind in staging_config");
+    assert.ok(dashSrc.includes("lv_size:"), "dashboard_ui.js must pass lv_size in staging_config");
+    assert.ok(!dashSrc.includes('"vg_lv_ssd"'), "dashboard_ui.js must not send invalid source 'vg_lv_ssd'");
+    assert.ok(dashSrc.includes('"--replace-clones"'), "dashboard_ui.js must replace default clones on initial tour add-clone");
+
+    // Real telemetry field names from nas_cockpit_api.py
+    assert.ok(dashSrc.includes("jobProg.net_rx_bps"), "sparkline extractor must read net_rx_bps");
+    assert.ok(dashSrc.includes("jobProg.disk_read_bps"), "sparkline extractor must read disk_read_bps");
+    assert.ok(dashSrc.includes("last.state"), "idle task summary must read last.state");
+    assert.ok(dashSrc.includes("ai.decisions"), "AI dashboard pill must read ai.decisions.advisory_logged");
+
+    // Every static el("...") ID referenced in dashboard_ui.js must exist in index.html
+    const missingIds = [];
+    for (const m of dashSrc.matchAll(/\bel\("([a-zA-Z0-9_-]+)"\)/g)) {
+        const id = m[1];
+        if (!html.includes(`id="${id}"`)) {
+            missingIds.push(id);
+        }
+    }
+    assert.deepEqual(missingIds, [], "All static element IDs in dashboard_ui.js must exist in index.html");
+});
