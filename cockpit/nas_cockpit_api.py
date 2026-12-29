@@ -7874,12 +7874,6 @@ def cmd_add_clone(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
             initiators = [cs.validate_iscsi_iqn(i, "Initiator IQN") for i in initiators]
         except ValueError as exc:
             raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
-        if acl_mode == "static" and not initiators:
-            raise ApiError(
-                "VALIDATION_ERROR",
-                "Static ACL mode requires at least one client initiator IQN.",
-                exit_code=2,
-            )
 
     require_privileged(f"add thin clone {clone_lv}")
     units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
@@ -8290,6 +8284,67 @@ def cmd_set_master_initiator(paths: ApiPaths, args: argparse.Namespace) -> dict[
         raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
     except Exception as exc:
         raise ApiError("SET_MASTER_INITIATOR_FAILED", str(exc)) from exc
+    finally:
+        logger.close()
+        lock.release()
+
+    return {"ok": True, **res, "message": res["detail"]}
+
+
+def cmd_set_clone_initiator(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    (clone_lv,) = validate_clone_names(args.clone)
+    cur_clones = _configured_clones(paths)
+    if clone_lv not in cur_clones:
+        raise ApiError(
+            "VALIDATION_ERROR",
+            f"Unknown clone target {clone_lv!r}; configured clones: {', '.join(cur_clones)}.",
+            exit_code=2,
+        )
+
+    acl_mode = (args.acl_mode or "static").strip().lower()
+    if acl_mode not in {"demo", "static"}:
+        raise ApiError("VALIDATION_ERROR", f"Invalid ACL mode: {args.acl_mode!r}", exit_code=2)
+
+    initiators = [i.strip() for i in (args.initiators or "").split(",") if i.strip()]
+    target_iqn = (args.target_iqn or "").strip()
+    try:
+        if acl_mode == "static":
+            initiators = [cs.validate_iscsi_iqn(i, "Initiator IQN") for i in initiators]
+        else:
+            initiators = []
+        if target_iqn:
+            target_iqn = cs.validate_iscsi_iqn(target_iqn, "Target IQN")
+    except ValueError as exc:
+        raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+
+    require_privileged(f"change iSCSI initiator ACLs for clone {clone_lv}")
+    units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+    _check_busy_or_raise(paths, units)
+    if mm.is_managed(clone_lv, paths.vg, paths.maintenance_state_dir):
+        raise ApiError(
+            "MAINTENANCE_MOUNTED",
+            f"Cannot change initiator ACLs for {clone_lv} while its host maintenance mount is active.",
+            "Switch the maintenance mount OFF first.",
+        )
+
+    lock = _acquire_exclusive_lock_or_raise(paths)
+    logger = _NullLogger(paths.log_dir)
+    try:
+        res = cs.set_clone_initiator_acls(
+            paths.vg,
+            clone_lv,
+            acl_mode,
+            logger,
+            initiator_iqns=initiators,
+            target_iqn=target_iqn,
+            disconnect_clients=bool(args.disconnect_clients),
+        )
+    except nc.SafetyAbortError as exc:
+        raise ApiError("SAFETY_ABORT", str(exc)) from exc
+    except ValueError as exc:
+        raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+    except Exception as exc:
+        raise ApiError("SET_CLONE_INITIATOR_FAILED", str(exc)) from exc
     finally:
         logger.close()
         lock.release()
@@ -10688,6 +10743,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_master_init.add_argument("--target-iqn", default="", help="Optional target IQN if master has multiple targets")
     p_master_init.add_argument("--disconnect-clients", action="store_true")
 
+    p_clone_init = subparsers.add_parser(
+        "set-clone-initiator",
+        help="Update allowed iSCSI initiator IQN(s) and ACL mode for a served PC clone",
+    )
+    p_clone_init.add_argument("--clone", required=True, help="Clone LV name (e.g. lv_game_pc1)")
+    p_clone_init.add_argument("--acl-mode", default="static", choices=("demo", "static"))
+    p_clone_init.add_argument("--initiators", default="", help="Comma-separated allowed client initiator IQNs")
+    p_clone_init.add_argument("--target-iqn", default="", help="Optional target IQN if the clone has multiple targets")
+    p_clone_init.add_argument("--disconnect-clients", action="store_true")
+
     p_md_create = subparsers.add_parser(
         "storage-md-create",
         help="Create an mdadm RAID array (from disks, partitions, or existing MD arrays for nested RAID)",
@@ -11197,6 +11262,8 @@ def dispatch(args: argparse.Namespace, paths: ApiPaths) -> dict[str, Any]:
         return cmd_provision_master_iscsi(paths, args)
     if cmd == "set-master-initiator":
         return cmd_set_master_initiator(paths, args)
+    if cmd == "set-clone-initiator":
+        return cmd_set_clone_initiator(paths, args)
     if cmd == "storage-md-create":
         return cmd_storage_md_create(paths, args)
     if cmd == "storage-md-manage":

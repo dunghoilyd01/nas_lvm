@@ -1367,6 +1367,238 @@ Target 2: iqn.2026-01.lan.nas-host:game-pc2
         self.assertEqual(tpg.attributes["generate_node_acls"], "1")
         self.assertEqual(tpg.node_acls, [])
 
+    def test_clone_initiator_acl_inspection_and_unserved_guard(self) -> None:
+        """Clone ACL inspection reads configfs, and editing refuses unserved clones."""
+        from types import SimpleNamespace
+
+        cfgfs = self.tmp_path / "configfs"
+        tpg_dir = cfgfs / "iscsi" / "iqn.2026-01.lan.nas:game-pc1" / "tpgt_1"
+        (tpg_dir / "attrib").mkdir(parents=True)
+        (tpg_dir / "acls" / "iqn.1991-05.com.microsoft:pc1").mkdir(parents=True)
+        (tpg_dir / "attrib" / "generate_node_acls").write_text("0", encoding="utf-8")
+
+        mode, inits = cs._inspect_lio_tpg_acl_config(
+            ["iqn.2026-01.lan.nas:game-pc1/tpg1"], configfs_root=cfgfs
+        )
+        self.assertEqual(mode, "static")
+        self.assertEqual(inits, ["iqn.1991-05.com.microsoft:pc1"])
+
+        with patch.object(cs, "collect_lio_backups_for_lv", return_value=([], [])):
+            with self.assertRaisesRegex(ValueError, "not served"):
+                cs.set_clone_initiator_acls(
+                    "vg_raid0",
+                    "lv_game_pc1",
+                    "static",
+                    self.logger,
+                    initiator_iqns=["iqn.1991-05.com.microsoft:pc1"],
+                    rtslib_mod=SimpleNamespace(),
+                    configfs_root=cfgfs,
+                )
+
+    def test_set_clone_initiator_acls_static_and_demo(self) -> None:
+        """Apply static and demo initiator ACLs to a served clone's iSCSI target."""
+        from types import SimpleNamespace
+
+        cfgfs = self.tmp_path / "configfs"
+        cfgfs.mkdir()
+        storage_objects: list[Any] = []
+        targets: list[Any] = []
+
+        class FakeSO:
+            def __init__(self, name: str, dev: str):
+                self.plugin = "block"
+                self.name = name
+                self.udev_path = dev
+                self.wwn = "11111111-2222-3333-4444-555555555555"
+
+            def dump(self) -> dict[str, Any]:
+                return {
+                    "plugin": self.plugin,
+                    "name": self.name,
+                    "dev": self.udev_path,
+                    "wwn": self.wwn,
+                    "readonly": False,
+                    "attributes": {},
+                }
+
+        class FakeMappedLun:
+            def __init__(self, acl: Any, mapped_lun: int, tpg_lun: Any, write_protect: bool = False):
+                self.acl = acl
+                self.mapped_lun = mapped_lun
+                self.tpg_lun = SimpleNamespace(lun=tpg_lun)
+                self.write_protect = write_protect
+                acl.mapped_luns.append(self)
+
+        class FakeACL:
+            def __init__(self, tpg: Any, node_wwn: str):
+                self.tpg = tpg
+                self.node_wwn = node_wwn
+                self.mapped_luns: list[Any] = []
+                tpg.node_acls.append(self)
+
+            def delete(self) -> None:
+                if self in self.tpg.node_acls:
+                    self.tpg.node_acls.remove(self)
+
+        class FakeTPG:
+            def __init__(self, target: Any, tag: int = 1):
+                self.parent_target = target
+                self.tag = tag
+                self.luns: list[Any] = []
+                self.node_acls: list[Any] = []
+                self.attributes: dict[str, str] = {
+                    "generate_node_acls": "1",
+                    "demo_mode_write_protect": "0",
+                }
+                target.tpgs.append(self)
+
+            def set_attribute(self, k: str, v: str) -> None:
+                self.attributes[k] = str(v)
+
+            def get_attribute(self, k: str) -> str:
+                return self.attributes[k]
+
+        class FakeLun:
+            def __init__(self, tpg: Any, storage_object: Any, lun: int = 0):
+                self.tpg = tpg
+                self.storage_object = storage_object
+                self.lun = lun
+                tpg.luns.append(self)
+
+            def delete(self) -> None:
+                if self in self.tpg.luns:
+                    self.tpg.luns.remove(self)
+
+        class FakeTarget:
+            def __init__(self, wwn: str):
+                self.fabric_module = SimpleNamespace(name="iscsi")
+                self.wwn = wwn
+                self.tpgs: list[Any] = []
+                targets.append(self)
+
+        class FakeRoot:
+            def __init__(self) -> None:
+                self.storage_objects = storage_objects
+                self.targets = targets
+
+            def save_to_file(self) -> None:
+                pass
+
+        fake_rtslib = SimpleNamespace(
+            RTSRoot=FakeRoot,
+            NodeACL=FakeACL,
+            MappedLUN=FakeMappedLun,
+        )
+
+        so = FakeSO("game_pc1", "/dev/vg_raid0/lv_game_pc1")
+        storage_objects.append(so)
+        tgt = FakeTarget("iqn.2026-01.lan.nas:game-pc1")
+        tpg = FakeTPG(tgt, tag=1)
+        FakeLun(tpg, so, lun=0)
+
+        res1 = cs.set_clone_initiator_acls(
+            "vg_raid0",
+            "lv_game_pc1",
+            "static",
+            self.logger,
+            initiator_iqns=["iqn.1991-05.com.microsoft:pc1"],
+            rtslib_mod=fake_rtslib,
+            configfs_root=cfgfs,
+        )
+        self.assertEqual(res1["target_iqn"], "iqn.2026-01.lan.nas:game-pc1")
+        self.assertEqual(res1["acl_mode"], "static")
+        self.assertEqual(res1["initiator_iqns"], ["iqn.1991-05.com.microsoft:pc1"])
+        self.assertEqual(tpg.attributes["generate_node_acls"], "0")
+        self.assertEqual([a.node_wwn for a in tpg.node_acls], ["iqn.1991-05.com.microsoft:pc1"])
+        self.assertEqual(len(tpg.node_acls[0].mapped_luns), 1)
+
+        res2 = cs.set_clone_initiator_acls(
+            "vg_raid0",
+            "lv_game_pc1",
+            "demo",
+            self.logger,
+            rtslib_mod=fake_rtslib,
+            configfs_root=cfgfs,
+        )
+        self.assertEqual(res2["acl_mode"], "demo")
+        self.assertEqual(res2["initiator_iqns"], [])
+        self.assertEqual(tpg.attributes["generate_node_acls"], "1")
+        self.assertEqual(tpg.node_acls, [])
+
+        # Static without explicit initiators defaults to the target IQN's PC number.
+        res3 = cs.set_clone_initiator_acls(
+            "vg_raid0",
+            "lv_game_pc1",
+            "static",
+            self.logger,
+            rtslib_mod=fake_rtslib,
+            configfs_root=cfgfs,
+        )
+        self.assertEqual(res3["initiator_iqns"], ["iqn.1991-05.com.microsoft:pc1"])
+        self.assertEqual([a.node_wwn for a in tpg.node_acls], ["iqn.1991-05.com.microsoft:pc1"])
+
+    def test_suggest_clone_initiator_iqn_prefers_target_number(self) -> None:
+        """Default initiator follows the target IQN number, then the clone LV number."""
+        self.assertEqual(
+            cs.suggest_clone_initiator_iqn(
+                "lv_game_pc9", target_iqn="iqn.2026-01.lan.nas:game-pc3"
+            ),
+            "iqn.1991-05.com.microsoft:pc3",
+        )
+        self.assertEqual(
+            cs.suggest_clone_initiator_iqn(
+                "lv_game_pc2", target_iqn="iqn.2026-01.lan.nas:game-pc2/tpg1"
+            ),
+            "iqn.1991-05.com.microsoft:pc2",
+        )
+        self.assertEqual(
+            cs.suggest_clone_initiator_iqn("lv_game_pc2"),
+            "iqn.1991-05.com.microsoft:pc2",
+        )
+        self.assertEqual(
+            cs.suggest_clone_initiator_iqn(
+                "custom_clone", ("lv_game_pc1", "lv_game_pc3")
+            ),
+            "iqn.1991-05.com.microsoft:pc4",
+        )
+        self.assertEqual(
+            cs.suggest_clone_initiator_iqn("custom_clone"),
+            "iqn.1991-05.com.microsoft:pc1",
+        )
+
+    def test_set_clone_initiator_acls_requires_target_when_ambiguous(self) -> None:
+        """Multiple attached iSCSI targets require an explicit --target-iqn."""
+        from types import SimpleNamespace
+
+        cfgfs = self.tmp_path / "configfs"
+        cfgfs.mkdir()
+
+        def _spec(target_wwn: str) -> Any:
+            return SimpleNamespace(
+                luns=[
+                    SimpleNamespace(
+                        fabric="iscsi",
+                        target_wwn=target_wwn,
+                        tpg_tag=1,
+                        lun_index=0,
+                    )
+                ]
+            )
+
+        backups = [(SimpleNamespace(), [], _spec("iqn.2026-01.lan.nas:game-pc1")),
+                   (SimpleNamespace(), [], _spec("iqn.2026-01.lan.nas:game-pc1-alt"))]
+        with patch.object(cs, "collect_lio_backups_for_lv", return_value=(backups, [])):
+            with self.assertRaisesRegex(ValueError, "multiple targets"):
+                cs.set_clone_initiator_acls(
+                    "vg_raid0",
+                    "lv_game_pc1",
+                    "static",
+                    self.logger,
+                    initiator_iqns=["iqn.1991-05.com.microsoft:pc1"],
+                    rtslib_mod=SimpleNamespace(RTSRoot=lambda: None),
+                    configfs_root=cfgfs,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

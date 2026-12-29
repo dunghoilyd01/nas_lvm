@@ -3354,6 +3354,55 @@ a.btn {
   margin-bottom: 12px;
 }
 
+.dash-iscsi-block {
+  margin-bottom: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-color);
+}
+
+.dash-iscsi-missing-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.dash-iscsi-missing-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  font-family: inherit;
+  color: var(--danger-fg);
+  background: var(--bg-subtle);
+  border: 1px solid var(--danger-fg);
+  border-radius: 999px;
+  padding: 3px 10px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.dash-iscsi-missing-item:hover {
+  background: var(--danger-fg);
+  color: #fff;
+}
+
+.clones-serving-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border-color);
+  background: var(--bg-subtle);
+  font-size: 13px;
+}
+
+.clones-serving-notice-text {
+  font-weight: 600;
+  color: var(--danger-fg);
+}
+
 .dash-stacked-bar {
   display: flex;
   width: 100%;

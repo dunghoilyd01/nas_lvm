@@ -508,6 +508,36 @@ test("storage tab routing, iSCSI IQN validation/suggestion, and RAID/cache forma
         "iqn.2026-01.lan.my-box:game-pc4"
     );
 
+    // Default per-clone initiator follows the target IQN number, then the LV number.
+    assert.equal(
+        H.suggestCloneInitiatorIqn(
+            "lv_game_pc9",
+            [],
+            "iqn.2026-01.lan.nas:game-pc3"
+        ),
+        "iqn.1991-05.com.microsoft:pc3"
+    );
+    assert.equal(
+        H.suggestCloneInitiatorIqn(
+            "lv_game_pc9",
+            [],
+            "iqn.2026-01.lan.nas:game-pc3/tpg1"
+        ),
+        "iqn.1991-05.com.microsoft:pc3"
+    );
+    assert.equal(
+        H.suggestCloneInitiatorIqn("lv_game_pc2", []),
+        "iqn.1991-05.com.microsoft:pc2"
+    );
+    assert.equal(
+        H.suggestCloneInitiatorIqn("custom_clone", ["lv_game_pc1", "lv_game_pc3"]),
+        "iqn.1991-05.com.microsoft:pc4"
+    );
+    assert.equal(
+        H.suggestCloneInitiatorIqn("custom_clone", []),
+        "iqn.1991-05.com.microsoft:pc1"
+    );
+
     assert.equal(H.formatRaidBadgeLabel({ raid_type: null }), "linear");
     assert.equal(
         H.formatRaidBadgeLabel({ raid_type: "raid5", stripes: 3, raid_health: "ok" }),
@@ -1494,6 +1524,27 @@ test("UI revamp helpers: backend visibility, schedule filtering, setup readiness
     );
     assert.equal(ready.configured, true);
     assert.equal(ready.percent, 100);
+    assert.equal(ready.requiredDone, 4);
+
+    // Existing clone that the server could inspect but is not served over iSCSI
+    const unserved = H.computeSetupReadiness(
+        {
+            storage_backend: "zfs",
+            master: { exists: true, vg: "zpool_games", lv: "lv_game_master", iscsi: { has_saved_backup: true } },
+            clones: [
+                { clone_lv: "lv_game_pc1", lv_exists: true, targets: [], backend: "standalone", serving_known: true },
+            ],
+            system: { steam_download_staging: "/mnt/steam-staging" },
+            units: { "nas-clone-watcher.service": { installed: true, running: true } },
+            schedule: { targets: { steam: { timer_installed: true } } },
+        },
+        null
+    );
+    assert.equal(unserved.configured, false);
+    const cloneStep = unserved.steps.find((s) => s.id === "clones");
+    const servingStep = unserved.steps.find((s) => s.id === "clone_serving");
+    assert.equal(cloneStep.done, true);
+    assert.equal(servingStep.done, false);
 
     // Read-only Cockpit mode (non-root) cannot enumerate LIO targets, so backend='standalone' with lv_exists=true
     const readyReadOnly = H.computeSetupReadiness(
@@ -1511,7 +1562,7 @@ test("UI revamp helpers: backend visibility, schedule filtering, setup readiness
         null
     );
     assert.equal(readyReadOnly.configured, true);
-    assert.equal(readyReadOnly.requiredDone, 3);
+    assert.equal(readyReadOnly.requiredDone, 4);
 });
 
 test("all H.* helper references in app.js, zfs_ui.js, and dashboard_ui.js are exported by helpers.js", () => {

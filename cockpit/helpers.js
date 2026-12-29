@@ -1594,6 +1594,19 @@
         return iqns;
     }
 
+    function isCloneServed(clone) {
+        const c = clone || {};
+        if (typeof c.served === "boolean") {
+            return c.served;
+        }
+        // Backward-compatible fallback for older status payloads
+        return (
+            (Array.isArray(c.targets) && c.targets.length > 0) ||
+            c.backend === "lio" ||
+            c.backend === "tgt"
+        );
+    }
+
     function suggestCloneIqn(cloneLv, existingTargets, fallbackHost) {
         let suffix = String(cloneLv || "").trim();
         if (suffix.startsWith("lv_")) {
@@ -1627,6 +1640,37 @@
             prefix = `iqn.2026-01.lan.${safeHost}`;
         }
         return `${prefix}:${suffixClean}`;
+    }
+
+    const DEFAULT_CLONE_INITIATOR_PREFIX = "iqn.1991-05.com.microsoft:pc";
+
+    function cloneIndexFromLv(cloneLv) {
+        const m = /^lv_game_pc(\d+)$/i.exec(String(cloneLv || "").trim());
+        return m ? parseInt(m[1], 10) || 0 : 0;
+    }
+
+    function cloneIndexFromTargetIqn(targetIqn) {
+        const token = extractIqnFromTargetLabel(targetIqn);
+        const m = /(\d+)$/.exec(token);
+        return m ? parseInt(m[1], 10) || 0 : 0;
+    }
+
+    function suggestCloneInitiatorIqn(cloneLv, cloneRows, targetIqn) {
+        let idx = cloneIndexFromTargetIqn(targetIqn);
+        if (!idx) {
+            idx = cloneIndexFromLv(cloneLv);
+        }
+        if (!idx) {
+            let highest = 0;
+            for (const row of Array.isArray(cloneRows) ? cloneRows : []) {
+                const lv = typeof row === "string" ? row : row && row.clone_lv;
+                const labels = row && typeof row === "object" ? row.targets : null;
+                const rowTarget = Array.isArray(labels) && labels.length ? labels[0] : "";
+                highest = Math.max(highest, cloneIndexFromTargetIqn(rowTarget), cloneIndexFromLv(lv));
+            }
+            idx = highest + 1;
+        }
+        return `${DEFAULT_CLONE_INITIATOR_PREFIX}${idx}`;
     }
 
     function formatRaidBadgeLabel(lv) {
@@ -3533,13 +3577,23 @@
         const unprovClones = (storage && storage.clone_defaults && Array.isArray(storage.clone_defaults.unprovisioned_clones))
             ? storage.clone_defaults.unprovisioned_clones
             : [];
-        const servedClones = existingClones.filter(
-            (c) => (Array.isArray(c.targets) && c.targets.length > 0) || c.backend === "lio" || c.backend === "tgt"
+        const servedClones = existingClones.filter((c) => isCloneServed(c));
+        const unservedClones = existingClones.filter(
+            (c) => !isCloneServed(c) && Boolean(c.serving_known)
         );
         const clonesReady =
             clones.length > 0 &&
             unprovClones.length === 0 &&
             existingClones.length === clones.length;
+        const cloneServingReady =
+            existingClones.length > 0 && unservedClones.length === 0;
+        const cloneServingDetail = !existingClones.length
+            ? "No clone volumes yet"
+            : unservedClones.length > 0
+                ? `${unservedClones.length} of ${existingClones.length} clone(s) not served`
+                : servedClones.length > 0
+                    ? `${servedClones.length}/${existingClones.length} clone(s) served`
+                    : "Serving status unavailable (read-only)";
 
         const stagingPath = pathsInfo.steam_download_staging || (status.system && status.system.steam_download_staging) || "";
         const stagingMount = (pathsInfo.mounts && pathsInfo.mounts.staging) || {};
@@ -3570,16 +3624,21 @@
             },
             {
                 id: "clones",
-                label: "PC Clones & iSCSI Serving",
+                label: "PC Clones",
                 done: clonesReady,
                 required: true,
                 detail: clonesReady
-                    ? servedClones.length > 0
-                        ? `${servedClones.length} clone${servedClones.length === 1 ? "" : "s"} serving`
-                        : `${existingClones.length} clone${existingClones.length === 1 ? "" : "s"} provisioned`
+                    ? `${existingClones.length} clone${existingClones.length === 1 ? "" : "s"} provisioned`
                     : existingClones.length > 0
                         ? `${existingClones.length}/${clones.length} clone(s) provisioned`
                         : "No PC clones yet",
+            },
+            {
+                id: "clone_serving",
+                label: "iSCSI Serving",
+                done: cloneServingReady,
+                required: true,
+                detail: cloneServingDetail,
             },
             {
                 id: "staging",
@@ -3681,7 +3740,9 @@
         suggestBackstoreName,
         extractIqnFromTargetLabel,
         extractUniqueTargetIqns,
+        isCloneServed,
         suggestCloneIqn,
+        suggestCloneInitiatorIqn,
         MD_RAID_MIN_DEVICES,
         formatRaidBadgeLabel,
         formatCacheSummary,

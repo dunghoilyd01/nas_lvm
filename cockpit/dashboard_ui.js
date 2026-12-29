@@ -618,6 +618,84 @@
             }
         }
 
+        // iSCSI serving summary (separate from PC clone existence)
+        const existingClones = clones.filter((c) => c && c.lv_exists);
+        const servedClones = existingClones.filter((c) => H.isCloneServed(c));
+        const unservedClones = existingClones.filter(
+            (c) => !H.isCloneServed(c) && Boolean(c.serving_known)
+        );
+        const unknownServing = existingClones.filter(
+            (c) => !H.isCloneServed(c) && !c.serving_known
+        );
+
+        const cCountPill = el("dash-clones-pill");
+        if (cCountPill) {
+            ctx.setPill(
+                cCountPill,
+                clones.length ? `${clones.length} clone${clones.length === 1 ? "" : "s"}` : "None",
+                clones.length ? (existingClones.length === clones.length ? "ok" : "warn") : "neutral"
+            );
+        }
+
+        const servingPill = el("dash-iscsi-pill");
+        if (servingPill) {
+            if (!clones.length) {
+                ctx.setPill(servingPill, "No clones", "neutral");
+            } else if (unservedClones.length > 0) {
+                ctx.setPill(
+                    servingPill,
+                    `${unservedClones.length} not served`,
+                    "warn"
+                );
+            } else if (unknownServing.length > 0) {
+                ctx.setPill(servingPill, `Check ${unknownServing.length}`, "neutral");
+            } else {
+                ctx.setPill(servingPill, "All served", "ok");
+            }
+        }
+
+        const iscsiDetail = el("dash-iscsi-detail");
+        if (iscsiDetail) {
+            if (!clones.length) {
+                iscsiDetail.textContent =
+                    "No PC clones yet. Create a clone first, then serve it over iSCSI.";
+            } else if (!existingClones.length) {
+                iscsiDetail.textContent =
+                    "No clone volumes exist yet. Create the PC clones before iSCSI serving.";
+            } else {
+                let text = `${servedClones.length}/${existingClones.length} existing clone${
+                    existingClones.length === 1 ? "" : "s"
+                } served over iSCSI`;
+                if (unknownServing.length > 0) {
+                    text += ` · ${unknownServing.length} status unavailable (read-only Cockpit)`;
+                }
+                if (unservedClones.length > 0) {
+                    text += " · click a clone below to serve it";
+                }
+                iscsiDetail.textContent = text;
+            }
+        }
+
+        const missingList = el("dash-iscsi-missing-list");
+        if (missingList) {
+            const items = unservedClones.map((c) => {
+                const btn = document.createElement("button");
+                btn.type = "button";
+                btn.className = "dash-iscsi-missing-item";
+                btn.dataset.cloneLv = c.clone_lv;
+                btn.dataset.tip = `Missing iSCSI Serving\n\n${c.clone_lv} exists but is not exposed over iSCSI. Click to open the Clones tab and serve it (you can set its initiator IQN there).`;
+                btn.textContent = `${c.clone_lv} — not served`;
+                return btn;
+            });
+            if (!items.length && unknownServing.length > 0) {
+                const span = document.createElement("span");
+                span.className = "helper-text";
+                span.textContent = `${unknownServing.length} clone(s) could not be inspected; open the Clones tab to check.`;
+                items.push(span);
+            }
+            missingList.replaceChildren(...items);
+        }
+
         const rIdleBtn = el("btn-dash-refresh-idle");
         if (rIdleBtn) {
             rIdleBtn.disabled = !canEdit || busy || idleCnt === 0;
@@ -1637,7 +1715,8 @@
                 ["Pool / RAID", `${plan.poolName} · ${plan.customVdevs ? "Custom mixed vdevs" : plan.raid.toUpperCase()}`],
                 ["Master Game Drive", `${plan.masterName} (${plan.masterSize}, GPT + NTFS '${plan.fsLabel}')`],
                 ["Steam Staging & Cache", `${plan.enableStaging ? "/mnt/steam-staging" : "Disabled"} · ${plan.enableCache ? "SSD Cache ON" : (plan.isZfs ? "L1 RAM ARC" : "No SSD Cache")}`],
-                ["PC Clones & iSCSI", plan.cloneNames.length ? `${plan.cloneNames.length} clone(s): ${plan.cloneNames.join(", ")} (${plan.aclMode})` : "None (create later)"],
+                ["PC Clones", plan.cloneNames.length ? `${plan.cloneNames.length} clone(s): ${plan.cloneNames.join(", ")}` : "None (create later)"],
+                ["iSCSI Serving", plan.cloneNames.length ? `Serve clones · ${plan.aclMode === "static" ? "Static initiator ACL" : "Open (demo) mode"}` : "Not configured (no clones)"],
             ];
             grid.replaceChildren(
                 ...items.map(([k, v]) => {
@@ -1735,10 +1814,6 @@
                 ctx.setValidationMessage(el("dash-tour-msg"), "Pool/VG name, Master name, and Virtual size are required.", "error");
                 return false;
             }
-            if (plan.aclMode === "static" && !plan.initiators && plan.cloneNames.length > 0) {
-                ctx.setValidationMessage(el("dash-tour-msg"), "Static ACL mode requires at least one client Initiator IQN.", "error");
-                return false;
-            }
         }
         return true;
     }
@@ -1834,8 +1909,13 @@
                     "provision-master-iscsi",
                     "--acl-mode", plan.aclMode,
                 ];
-                if (plan.aclMode === "static" && plan.initiators) {
-                    mArgs.push("--initiators", plan.initiators);
+                if (plan.aclMode === "static") {
+                    const masterInitiators = plan.initiators || plan.cloneNames
+                        .map((cname) => H.suggestCloneInitiatorIqn(cname, plan.cloneNames))
+                        .join(",");
+                    if (masterInitiators) {
+                        mArgs.push("--initiators", masterInitiators);
+                    }
                 }
                 await ctx.runApi(mArgs, { requireAdmin: true });
                 markStep("master-iscsi", "Done", "ok");
@@ -1849,8 +1929,11 @@
                     "--clone", cname,
                     "--acl-mode", plan.aclMode,
                 ];
-                if (plan.aclMode === "static" && plan.initiators) {
-                    cArgs.push("--initiators", plan.initiators);
+                if (plan.aclMode === "static") {
+                    const cloneInitiators = plan.initiators || H.suggestCloneInitiatorIqn(cname, plan.cloneNames);
+                    if (cloneInitiators) {
+                        cArgs.push("--initiators", cloneInitiators);
+                    }
                 }
                 const cRes = await ctx.runApi(cArgs, { requireAdmin: true });
                 const iqn = (cRes && cRes.iscsi && cRes.iscsi.target_iqn) || "(served)";
@@ -2025,6 +2108,21 @@
         }
         const finishBtn = el("btn-tour-finish");
         if (finishBtn) finishBtn.addEventListener("click", closeTour);
+
+        const missingServingList = el("dash-iscsi-missing-list");
+        if (missingServingList) {
+            missingServingList.addEventListener("click", (ev) => {
+                const target = ev.target && ev.target.closest
+                    ? ev.target.closest("[data-clone-lv]")
+                    : null;
+                if (!target) return;
+                const cloneLv = target.dataset.cloneLv || "";
+                ctx.switchTab("clones", true);
+                if (cloneLv && typeof ctx.openCloneServeModal === "function") {
+                    ctx.openCloneServeModal(cloneLv, { preferInitiator: true });
+                }
+            });
+        }
 
         const openHealthBtn = el("btn-dash-open-health");
         if (openHealthBtn) {

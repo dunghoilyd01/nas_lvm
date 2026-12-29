@@ -174,9 +174,11 @@
         storageIoVgInitialized: false,
         storageIoLastSample: null,
         addCloneCustomIqn: false,
+        addCloneCustomInitiator: false,
         addCloneCustomBackstore: false,
         removeCloneTarget: null,
         editIqnTarget: null,
+        editCloneInitiatorTarget: null,
         deleteVgTarget: null,
         deleteLvTarget: null,
         mdManageTarget: null,
@@ -367,7 +369,7 @@
             "watcher-card-delay-range", "watcher-card-delay-input", "watcher-card-delay-unit",
             "btn-watcher-card-apply", "watcher-card-validation-msg",
             "btn-watcher-card-primary", "btn-watcher-card-restart", "btn-watcher-card-settings",
-            "btn-clones-force-refresh", "btn-clones-dry-refresh", "clones-tbody",
+            "btn-clones-force-refresh", "btn-clones-dry-refresh", "clones-tbody", "clones-serving-pill", "clones-serving-notice",
             "phase-hoyo", "phase-steam", "phase-garena", "phase-fco", "phase-fco-wrap", "opt-clone-refresh-mode",
             "opt-dry-run", "opt-no-fstrim", "btn-force-update-now", "btn-dry-run-update",
             "sched-sum-tbody", "sched-sum-autorefresh-badge", "btn-sched-sum-edit",
@@ -435,6 +437,12 @@
             "edit-master-initiators", "edit-master-init-disconnect",
             "edit-master-init-msg", "btn-edit-master-init-cancel",
             "btn-edit-master-init-ok",
+            "edit-clone-initiator-modal", "edit-clone-init-summary",
+            "edit-clone-init-target-row", "edit-clone-init-target",
+            "edit-clone-init-acl-mode", "edit-clone-init-initiators-row",
+            "edit-clone-init-initiators", "edit-clone-init-disconnect",
+            "edit-clone-init-msg", "btn-edit-clone-init-cancel",
+            "btn-edit-clone-init-ok",
             "storage-format-modal", "storage-fmt-device", "storage-fmt-scheme",
             "storage-fmt-label-row", "storage-fmt-label", "storage-fmt-init-dirs-row", "storage-fmt-init-dirs",
             "btn-storage-fmt-preview", "storage-fmt-preview",
@@ -1874,7 +1882,66 @@
         }
         dom["btn-clones-force-refresh"].disabled = !canEdit || busy;
         dom["btn-clones-dry-refresh"].disabled = !canEdit || busy;
+        renderClonesServingSummary(st, canEdit, busy);
         renderClonesTable(st, canEdit, busy);
+    }
+
+    function renderClonesServingSummary(st, canEdit, busy) {
+        const clones = (st && st.clones) || [];
+        const existing = clones.filter((c) => c && c.lv_exists);
+        const served = existing.filter((c) => H.isCloneServed(c));
+        const missing = existing.filter(
+            (c) => !H.isCloneServed(c) && Boolean(c.serving_known)
+        );
+        const unknown = existing.filter(
+            (c) => !H.isCloneServed(c) && !c.serving_known
+        );
+
+        const pill = dom["clones-serving-pill"];
+        if (pill) {
+            if (!clones.length) {
+                setPill(pill, "No clones", "neutral");
+            } else if (missing.length > 0) {
+                setPill(pill, `${missing.length} not served`, "warn");
+            } else if (unknown.length > 0) {
+                setPill(pill, `Serving unknown (${unknown.length})`, "neutral");
+            } else {
+                setPill(pill, `All served (${served.length})`, "ok");
+            }
+            pill.dataset.tip =
+                `iSCSI Serving Status\n\n` +
+                `${served.length}/${existing.length} existing clone(s) exposed over iSCSI.` +
+                (missing.length ? `\nNot served: ${missing.map((c) => c.clone_lv).join(", ")}` : "");
+        }
+
+        const notice = dom["clones-serving-notice"];
+        if (!notice) {
+            return;
+        }
+        if (!missing.length) {
+            notice.hidden = true;
+            notice.replaceChildren();
+            return;
+        }
+        notice.hidden = false;
+        const text = document.createElement("span");
+        text.className = "clones-serving-notice-text";
+        text.textContent = `iSCSI serving missing for ${missing.length} PC clone${
+            missing.length === 1 ? "" : "s"
+        }:`;
+        const buttons = missing.map((c) => {
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "btn btn-sm btn-secondary";
+            btn.textContent = `Serve ${c.clone_lv}`;
+            btn.disabled = !canEdit || busy;
+            btn.dataset.tip = !canEdit
+                ? "Administrative Access Required\n\nTurn on Administrative Access in the top Cockpit bar to serve this clone over iSCSI."
+                : `Serve ${c.clone_lv} over iSCSI\n\nOpens the serve dialog so you can set this PC's initiator IQN and expose the existing clone volume.`;
+            btn.addEventListener("click", () => openAddCloneModal(c.clone_lv));
+            return btn;
+        });
+        notice.replaceChildren(text, ...buttons);
     }
 
     function updateProgressMeter(progressEl, textEl, pct, limitPct) {
@@ -1961,12 +2028,15 @@
             tr.appendChild(tdState);
 
             const tdTargets = document.createElement("td");
+            const isServed = H.isCloneServed(clone);
             if (Array.isArray(clone.targets) && clone.targets.length > 0) {
                 const fullIqn = clone.targets.join(", ");
                 const iqnDiv = document.createElement("div");
                 iqnDiv.className = "iqn-cell";
                 iqnDiv.textContent = fullIqn;
-                iqnDiv.dataset.tip = `iSCSI Target IQN\n\n${fullIqn}\n\nConfigure Windows iSCSI Initiator on the gaming PC to connect to this target address.`;
+                iqnDiv.dataset.tip = isServed
+                    ? `iSCSI Target IQN\n\n${fullIqn}\n\nConfigure Windows iSCSI Initiator on the gaming PC to connect to this target address.`
+                    : `Not Served Over iSCSI\n\n${fullIqn}\n\nA storage backstore exists but it is not attached to an iSCSI target yet. Use the Serve action to expose it.`;
                 tdTargets.appendChild(iqnDiv);
             } else {
                 tdTargets.textContent = "Not served";
@@ -2032,7 +2102,7 @@
             const primaryActions = [];
             const overflowItems = [];
 
-            if (!clone.lv_exists || !hasTargets) {
+            if (!clone.lv_exists || !isServed) {
                 primaryActions.push({
                     label: clone.lv_exists ? "Serve" : "Create",
                     variant: "primary",
@@ -2058,6 +2128,18 @@
                     onClick: () => confirmForceRefresh([clone.clone_lv], false),
                 });
             }
+
+            overflowItems.push({
+                label: "Edit Initiator",
+                desc: "Choose which PC initiator IQN may connect over iSCSI",
+                disabled: !canEdit || busy || !isServed || clone.backend !== "lio",
+                tip: !isServed
+                    ? "Clone Not Served\n\nServe this clone over iSCSI first, then you can restrict it to this PC's initiator IQN."
+                    : clone.backend !== "lio"
+                        ? "Unsupported iSCSI Backend\n\nInitiator ACL editing is only supported for LIO iSCSI targets."
+                        : `Edit iSCSI Initiator ACLs\n\nShows the currently allowed initiator IQN(s) for ${clone.clone_lv} and lets you change or restrict them (Static ACL) or open access (Demo mode).`,
+                onClick: () => openEditCloneInitiatorModal(clone),
+            });
 
             overflowItems.push({
                 label: "Edit Target IQN",
@@ -8619,11 +8701,12 @@
         return labels;
     }
 
-    function openAddCloneModal(preselectCloneLv) {
+    function openAddCloneModal(preselectCloneLv, options) {
         if (!hasAdminAccess()) {
             showToast("Enable Administrative Access in Cockpit to add clones.", "warn");
             return;
         }
+        const opts = options || {};
         const st = state.status || {};
         const cloneRows = Array.isArray(st.clones) ? st.clones : [];
         const curClones = cloneRows.map((c) => c.clone_lv);
@@ -8643,6 +8726,7 @@
 
         state.addCloneCustomIqn = false;
         state.addCloneCustomBackstore = false;
+        state.addCloneCustomInitiator = false;
         dom["add-clone-lv"].value = suggestedLv;
         dom["add-clone-create-lv"].checked = !lvAlreadyExists;
         dom["add-clone-serve-iscsi"].checked = true;
@@ -8651,9 +8735,14 @@
         dom["add-clone-backstore"].value = H.suggestBackstoreName(suggestedLv);
         dom["add-clone-portal-ip"].value = "0.0.0.0";
         dom["add-clone-portal-port"].value = "3260";
-        dom["add-clone-acl-mode"].value = "demo";
-        dom["add-clone-initiators-row"].hidden = true;
-        dom["add-clone-initiators"].value = "";
+        const preferInitiator = Boolean(opts.preferInitiator);
+        dom["add-clone-acl-mode"].value = preferInitiator ? "static" : "demo";
+        dom["add-clone-initiators-row"].hidden = !preferInitiator;
+        dom["add-clone-initiators"].value = H.suggestCloneInitiatorIqn(
+            suggestedLv,
+            cloneRows,
+            dom["add-clone-iqn"].value
+        );
         setValidationMessage(dom["add-clone-msg"], "");
         const isZfsAdd = st.storage_backend === "zfs";
         if (dom["add-clone-create-label"]) {
@@ -8666,7 +8755,11 @@
         if (dom["add-clone-zfs-volmode"]) dom["add-clone-zfs-volmode"].value = "dev";
         if (dom["add-clone-zfs-sync"]) dom["add-clone-zfs-sync"].value = "disabled";
         dom["add-clone-modal"].hidden = false;
-        dom["add-clone-lv"].focus();
+        if (preferInitiator) {
+            dom["add-clone-initiators"].focus();
+        } else {
+            dom["add-clone-lv"].focus();
+        }
     }
 
     function closeAddCloneModal() {
@@ -8676,11 +8769,19 @@
     function syncAddCloneAutoFields() {
         const lvVal = String(dom["add-clone-lv"].value || "").trim();
         const existingTargets = collectExistingTargetLabels();
+        const cloneRows = (state.status && Array.isArray(state.status.clones)) ? state.status.clones : [];
         if (!state.addCloneCustomIqn) {
             dom["add-clone-iqn"].value = H.suggestCloneIqn(lvVal || "lv_game_pc", existingTargets);
         }
         if (!state.addCloneCustomBackstore) {
             dom["add-clone-backstore"].value = H.suggestBackstoreName(lvVal || "lv_game_pc");
+        }
+        if (!state.addCloneCustomInitiator) {
+            dom["add-clone-initiators"].value = H.suggestCloneInitiatorIqn(
+                lvVal || "lv_game_pc1",
+                cloneRows,
+                dom["add-clone-iqn"].value
+            );
         }
     }
 
@@ -8901,6 +9002,128 @@
         } finally {
             state.busyAction = false;
             dom["btn-edit-iqn-ok"].disabled = false;
+            if (state.status) {
+                renderAll();
+            }
+        }
+    }
+
+    function openEditCloneInitiatorModal(clone) {
+        if (!hasAdminAccess()) {
+            showToast("Enable Administrative Access in Cockpit to change clone iSCSI initiators.", "warn");
+            return;
+        }
+        if (!clone || !clone.clone_lv) {
+            return;
+        }
+        if (clone.backend && clone.backend !== "lio") {
+            showToast(
+                `Initiator ACL editing is only supported for LIO iSCSI targets (${clone.clone_lv} uses ${clone.backend}).`,
+                "warn"
+            );
+            return;
+        }
+        const targetLabels = Array.isArray(clone.targets) ? clone.targets : [];
+        const iqns = H.extractUniqueTargetIqns(targetLabels);
+        if (!iqns.length && !targetLabels.length) {
+            showToast(`Clone ${clone.clone_lv} is not served over iSCSI yet. Serve it first.`, "warn");
+            return;
+        }
+        const active = Array.isArray(clone.active_sessions) && clone.active_sessions.length > 0;
+        const curMode = clone.acl_mode === "demo" ? "demo" : "static";
+        const curInits = Array.isArray(clone.initiators) ? clone.initiators : [];
+        const cloneRows = (state.status && Array.isArray(state.status.clones)) ? state.status.clones : [];
+        const defaultInitiator = H.suggestCloneInitiatorIqn(
+            clone.clone_lv,
+            cloneRows,
+            iqns[0] || targetLabels[0] || ""
+        );
+
+        state.editCloneInitiatorTarget = clone.clone_lv;
+        const curInitiatorText = curInits.length ? curInits.join(", ") : "none (open / demo mode)";
+        dom["edit-clone-init-summary"].textContent =
+            `Clone: ${clone.vg}/${clone.clone_lv} · ` +
+            `Target: ${targetLabels.join(", ") || "not served"} · ` +
+            `Current Initiator: ${curInitiatorText}` +
+            (active ? " · Client session is currently ACTIVE." : "");
+
+        const opts = iqns.map((iqn) => {
+            const opt = document.createElement("option");
+            opt.value = iqn;
+            opt.textContent = iqn;
+            return opt;
+        });
+        if (iqns.length) {
+            dom["edit-clone-init-target"].replaceChildren(...opts);
+            dom["edit-clone-init-target-row"].hidden = iqns.length <= 1;
+        } else {
+            const opt = document.createElement("option");
+            opt.value = "";
+            opt.textContent = targetLabels[0] || "not served";
+            dom["edit-clone-init-target"].replaceChildren(opt);
+            dom["edit-clone-init-target-row"].hidden = true;
+        }
+        dom["edit-clone-init-acl-mode"].value = curMode;
+        dom["edit-clone-init-initiators-row"].hidden = curMode !== "static";
+        dom["edit-clone-init-initiators"].value = curInits.length ? curInits.join(", ") : defaultInitiator;
+        dom["edit-clone-init-disconnect"].checked = false;
+        setValidationMessage(dom["edit-clone-init-msg"], "");
+        dom["edit-clone-initiator-modal"].hidden = false;
+        if (curMode === "static") {
+            dom["edit-clone-init-initiators"].focus();
+        }
+    }
+
+    function closeEditCloneInitiatorModal() {
+        dom["edit-clone-initiator-modal"].hidden = true;
+        state.editCloneInitiatorTarget = null;
+    }
+
+    async function submitEditCloneInitiator() {
+        const cloneLv = state.editCloneInitiatorTarget;
+        if (!cloneLv) {
+            return;
+        }
+        const aclMode = dom["edit-clone-init-acl-mode"].value || "static";
+        const args = ["set-clone-initiator", "--clone", cloneLv, "--acl-mode", aclMode];
+        if (aclMode === "static") {
+            const rawInits = String(dom["edit-clone-init-initiators"].value || "")
+                .split(",")
+                .map((s) => s.trim())
+                .filter(Boolean);
+            if (!rawInits.length) {
+                setValidationMessage(dom["edit-clone-init-msg"], "Enter at least one allowed initiator IQN.", "error");
+                return;
+            }
+            let normInits;
+            try {
+                normInits = rawInits.map((i) => H.validateIscsiIqn(i, "Initiator IQN"));
+            } catch (err) {
+                setValidationMessage(dom["edit-clone-init-msg"], err.message, "error");
+                return;
+            }
+            args.push("--initiators", normInits.join(","));
+        }
+        const targetIqn = dom["edit-clone-init-target"].value || "";
+        if (targetIqn) {
+            args.push("--target-iqn", targetIqn);
+        }
+        if (dom["edit-clone-init-disconnect"].checked) {
+            args.push("--disconnect-clients");
+        }
+
+        state.busyAction = true;
+        dom["btn-edit-clone-init-ok"].disabled = true;
+        try {
+            const res = await runApi(args, { requireAdmin: true });
+            closeEditCloneInitiatorModal();
+            showToast(res.message || "Updated clone iSCSI initiator ACLs.", "ok");
+            await refreshStatus({ quiet: true });
+        } catch (err) {
+            setValidationMessage(dom["edit-clone-init-msg"], H.formatCockpitError(err), "error");
+        } finally {
+            state.busyAction = false;
+            dom["btn-edit-clone-init-ok"].disabled = false;
             if (state.status) {
                 renderAll();
             }
@@ -17261,6 +17484,9 @@
         dom["add-clone-backstore"].addEventListener("input", () => {
             state.addCloneCustomBackstore = true;
         });
+        dom["add-clone-initiators"].addEventListener("input", () => {
+            state.addCloneCustomInitiator = true;
+        });
         dom["add-clone-serve-iscsi"].addEventListener("change", () => {
             dom["add-clone-iscsi-fields"].hidden = !dom["add-clone-serve-iscsi"].checked;
         });
@@ -17294,6 +17520,18 @@
         }
         if (dom["btn-edit-master-init-ok"]) {
             dom["btn-edit-master-init-ok"].addEventListener("click", submitEditMasterInitiator);
+        }
+        if (dom["edit-clone-init-acl-mode"]) {
+            dom["edit-clone-init-acl-mode"].addEventListener("change", () => {
+                dom["edit-clone-init-initiators-row"].hidden =
+                    dom["edit-clone-init-acl-mode"].value !== "static";
+            });
+        }
+        if (dom["btn-edit-clone-init-cancel"]) {
+            dom["btn-edit-clone-init-cancel"].addEventListener("click", closeEditCloneInitiatorModal);
+        }
+        if (dom["btn-edit-clone-init-ok"]) {
+            dom["btn-edit-clone-init-ok"].addEventListener("click", submitEditCloneInitiator);
         }
         if (dom["btn-master-setup-iscsi"]) {
             dom["btn-master-setup-iscsi"].addEventListener("click", openProvisionMasterModal);
@@ -17618,6 +17856,7 @@
             ["remove-clone-modal", closeRemoveCloneModal],
             ["edit-iqn-modal", closeEditIqnModal],
             ["edit-master-initiator-modal", closeEditMasterInitiatorModal],
+            ["edit-clone-initiator-modal", closeEditCloneInitiatorModal],
             ["provision-master-modal", closeProvisionMasterModal],
             ["storage-format-modal", closeStorageFormatModal],
             ["storage-vg-modal", closeStorageVgModal],
@@ -17661,6 +17900,8 @@
                     closeEditIqnModal();
                 } else if (!dom["edit-master-initiator-modal"].hidden) {
                     closeEditMasterInitiatorModal();
+                } else if (!dom["edit-clone-initiator-modal"].hidden) {
+                    closeEditCloneInitiatorModal();
                 } else if (!dom["provision-master-modal"].hidden) {
                     closeProvisionMasterModal();
                 } else if (!dom["storage-format-modal"].hidden) {
@@ -17908,6 +18149,7 @@
                 refreshStatus,
                 loadStorageStatus,
                 switchTab,
+                openCloneServeModal: openAddCloneModal,
                 toggleStorageIoPause,
                 triggerForceUpdate,
                 confirmForceRefresh,

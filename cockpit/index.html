@@ -507,7 +507,7 @@
                   </div>
                   <div id="tour-initiators-row" class="form-row" hidden>
                     <label for="tour-initiators" class="form-label">Allowed Client Initiator IQN(s)</label>
-                    <input id="tour-initiators" type="text" class="form-control" placeholder="iqn.1991-05.com.microsoft:pc1">
+                    <input id="tour-initiators" type="text" class="form-control" placeholder="Auto per clone: iqn.1991-05.com.microsoft:pc1" data-tip="Leave blank to auto-assign each clone its own default initiator: iqn.1991-05.com.microsoft:pcN (matching lv_game_pcN).&#10;Type a comma-separated list to use the same initiator(s) for every clone instead.">
                   </div>
                   <div class="checkbox-row mt-sm">
                     <label class="check-label">
@@ -784,12 +784,22 @@
                 <div class="dash-subhead-row">
                   <span class="dash-subhead">PC Clones</span>
                   <div class="btn-row">
+                    <span id="dash-clones-pill" class="pill pill-neutral">-</span>
                     <button id="btn-dash-refresh-idle" type="button" class="btn btn-xs btn-secondary">Refresh Idle</button>
                     <button id="btn-dash-open-clones" type="button" class="btn btn-xs btn-ghost">Clones &rarr;</button>
                   </div>
                 </div>
                 <div id="dash-clones-bar" class="dash-stacked-bar" role="img" aria-label="PC clones status breakdown"></div>
                 <div id="dash-clones-legend" class="dash-stacked-legend"></div>
+              </div>
+
+              <div class="dash-iscsi-block">
+                <div class="dash-subhead-row">
+                  <span class="dash-subhead">iSCSI Serving</span>
+                  <span id="dash-iscsi-pill" class="pill pill-neutral">-</span>
+                </div>
+                <div id="dash-iscsi-detail" class="helper-text">-</div>
+                <div id="dash-iscsi-missing-list" class="dash-iscsi-missing-list"></div>
               </div>
 
               <dl class="kv-list dash-auto-kv">
@@ -1064,6 +1074,7 @@
               </h2>
             </div>
             <div class="btn-row">
+              <span id="clones-serving-pill" class="pill pill-neutral" data-tip="iSCSI Serving Status&#10;&#10;Shows how many existing PC clones are currently exposed as iSCSI targets.">-</span>
               <button
                 id="btn-clones-add"
                 type="button"
@@ -1090,6 +1101,7 @@
               </button>
             </div>
           </div>
+          <div id="clones-serving-notice" class="clones-serving-notice" hidden></div>
           <div class="table-wrap">
             <table class="data-table">
               <thead>
@@ -4546,9 +4558,9 @@
           <div id="add-clone-initiators-row" class="form-row" hidden>
             <label for="add-clone-initiators" class="form-label">
               Allowed Initiators
-              <span class="info-tip" tabindex="0" role="note" data-tip="Comma-separated list of client PC iSCSI Initiator IQNs allowed to log in.">?</span>
+              <span class="info-tip" tabindex="0" role="note" data-tip="Comma-separated list of client PC iSCSI Initiator IQNs allowed to log in.&#10;Defaults to the target IQN's number (target game-pc4 -> initiator iqn.1991-05.com.microsoft:pc4).">?</span>
             </label>
-            <input id="add-clone-initiators" type="text" class="form-control" placeholder="iqn.1991-05.com.microsoft:gaming-pc4">
+            <input id="add-clone-initiators" type="text" class="form-control" placeholder="iqn.1991-05.com.microsoft:pc4">
           </div>
         </div>
         <p id="add-clone-msg" class="validation-msg"></p>
@@ -4657,6 +4669,48 @@
       <div class="modal-footer">
         <button id="btn-edit-master-init-cancel" type="button" class="btn btn-ghost">Cancel</button>
         <button id="btn-edit-master-init-ok" type="button" class="btn btn-primary" data-tip="Save the updated iSCSI initiator ACL configuration for game_master.">Update</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Edit PC Clone iSCSI Initiator (ACL) Modal -->
+  <div id="edit-clone-initiator-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="edit-clone-init-title" hidden>
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="edit-clone-init-title">
+          Edit PC Clone iSCSI Initiator
+          <span class="info-tip" tabindex="0" role="note" data-tip="Controls which gaming PC is allowed to connect to this clone over iSCSI.&#10;Static ACL restricts access to the listed client initiator IQN(s); Demo mode allows any initiator on the LAN.">?</span>
+        </h3>
+      </div>
+      <div class="modal-body">
+        <p id="edit-clone-init-summary" class="helper-text"></p>
+        <div id="edit-clone-init-target-row" class="form-row" hidden>
+          <label for="edit-clone-init-target" class="form-label">iSCSI Target</label>
+          <select id="edit-clone-init-target" class="form-control"></select>
+        </div>
+        <div class="form-row">
+          <label for="edit-clone-init-acl-mode" class="form-label">Access Control (ACL Mode)</label>
+          <select id="edit-clone-init-acl-mode" class="form-control">
+            <option value="static">Static ACL (Only Listed Initiator IQNs)</option>
+            <option value="demo">Open / Demo Mode (Any Initiator)</option>
+          </select>
+        </div>
+        <div id="edit-clone-init-initiators-row" class="form-row">
+          <label for="edit-clone-init-initiators" class="form-label">
+            Allowed Initiator IQN(s)
+            <span class="info-tip" tabindex="0" role="note" data-tip="Comma-separated Windows iSCSI Initiator IQN(s) (found in Windows iSCSI Initiator Properties -> Configuration -> Initiator Name).&#10;Defaults to the target IQN's number, e.g. target game-pc1 -> initiator iqn.1991-05.com.microsoft:pc1">?</span>
+          </label>
+          <input id="edit-clone-init-initiators" type="text" class="form-control" placeholder="iqn.1991-05.com.microsoft:gaming-pc1">
+        </div>
+        <label class="check-label" data-tip="Drop any active iSCSI client session on this clone so the ACL update can be applied immediately.">
+          <input id="edit-clone-init-disconnect" type="checkbox">
+          <span>Disconnect active PC</span>
+        </label>
+        <p id="edit-clone-init-msg" class="validation-msg"></p>
+      </div>
+      <div class="modal-footer">
+        <button id="btn-edit-clone-init-cancel" type="button" class="btn btn-ghost">Cancel</button>
+        <button id="btn-edit-clone-init-ok" type="button" class="btn btn-primary" data-tip="Save the updated iSCSI initiator ACL configuration for this PC clone.">Update</button>
       </div>
     </div>
   </div>

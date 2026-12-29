@@ -110,10 +110,14 @@ class CloneServingStatus:
     state: str = CLONE_STATE_IDLE
     active_sessions: tuple[str, ...] = ()
     targets: tuple[str, ...] = ()
+    served: bool = False  # True when a serving backend/export is present
     lv_exists: bool = False
     lv_active: bool = False
     lv_open: bool = False
     lv_attr: str = ""
+    acl_mode: str = ""  # "static" | "demo" | "" (unknown / not served)
+    initiators: tuple[str, ...] = ()
+    serving_known: bool = False  # True when the serving backend could be inspected
 
     @property
     def is_idle(self) -> bool:
@@ -131,10 +135,14 @@ class CloneServingStatus:
             "state": self.state,
             "active_sessions": list(self.active_sessions),
             "targets": list(self.targets),
+            "served": self.served,
             "lv_exists": self.lv_exists,
             "lv_active": self.lv_active,
             "lv_open": self.lv_open,
             "lv_attr": self.lv_attr,
+            "acl_mode": self.acl_mode,
+            "initiators": list(self.initiators),
+            "serving_known": self.serving_known,
         }
 
 
@@ -734,11 +742,14 @@ def get_clone_serving_statuses(
     lio_targets: dict[str, list[str]] = {}
     lio_sessions: dict[str, list[str]] = {}
     used_configfs = False
+    inspection_known = False
+    effective_rtslib: Any | None = None
     if rtslib_mod is None and _import_rtslib is _ORIG_IMPORT_RTSLIB:
         cf_res = _inspect_lio_clones_configfs(vg, clones, configfs_root=configfs_root)
         if cf_res is not None:
             lio_sessions, lio_targets = cf_res
             used_configfs = True
+            inspection_known = True
 
     if not used_configfs:
         effective_rtslib = rtslib_mod if rtslib_mod is not None else _import_rtslib()
@@ -746,12 +757,16 @@ def get_clone_serving_statuses(
             lio_sessions, lio_targets = _inspect_lio_clones(
                 vg, clones, effective_rtslib, configfs_root=configfs_root
             )
+            inspection_known = True
+    else:
+        effective_rtslib = rtslib_mod if rtslib_mod is not None else _import_rtslib()
 
     for c in clones:
         if lio_targets.get(c):
             sessions = tuple(lio_sessions.get(c, ()))
             statuses[c].backend = "lio"
             statuses[c].targets = tuple(lio_targets[c])
+            statuses[c].served = any("/tpg" in str(t) for t in lio_targets[c])
             statuses[c].active_sessions = sessions
             statuses[c].state = CLONE_STATE_ACTIVE if sessions else CLONE_STATE_IDLE
 
@@ -759,14 +774,32 @@ def get_clone_serving_statuses(
     if unmatched:
         tgt_inspected = _inspect_tgt_clones(vg, unmatched)
         if tgt_inspected is not None:
+            inspection_known = True
             tgt_sessions, tgt_targets = tgt_inspected
             for c in unmatched:
                 if tgt_targets.get(c):
                     sessions = tuple(tgt_sessions.get(c, ()))
                     statuses[c].backend = "tgt"
                     statuses[c].targets = tuple(tgt_targets[c])
+                    statuses[c].served = True
                     statuses[c].active_sessions = sessions
                     statuses[c].state = CLONE_STATE_ACTIVE if sessions else CLONE_STATE_IDLE
+
+    for c in clones:
+        st = statuses[c]
+        st.serving_known = inspection_known
+        if not st.targets:
+            continue
+        try:
+            acl_mode, initiators = _inspect_lio_tpg_acl_config(
+                st.targets,
+                rtslib_mod=effective_rtslib,
+                configfs_root=configfs_root,
+            )
+        except Exception:
+            continue
+        st.acl_mode = acl_mode
+        st.initiators = tuple(initiators)
 
     return statuses
 
@@ -2382,6 +2415,47 @@ def suggest_backstore_name(clone_lv: str) -> str:
     return sanitized[:64] or "game_clone"
 
 
+DEFAULT_CLONE_INITIATOR_PREFIX = "iqn.1991-05.com.microsoft:pc"
+
+
+def clone_index_from_lv(clone_lv: str) -> int:
+    """Return the numeric PC index from a clone LV name (`lv_game_pc3` -> 3), or 0."""
+    match = re.match(r"^lv_game_pc(\d+)$", (clone_lv or "").strip(), re.IGNORECASE)
+    return int(match.group(1)) if match else 0
+
+
+def clone_index_from_target_iqn(target_iqn: str) -> int:
+    """Return the trailing number of an iSCSI target IQN (`...:game-pc3` -> 3), or 0."""
+    raw = (target_iqn or "").strip()
+    match = re.search(r"(?:iqn|eui|naa)\.[^\s/()]+", raw, re.IGNORECASE)
+    token = match.group(0) if match else raw
+    num = re.search(r"(\d+)$", token)
+    return int(num.group(1)) if num else 0
+
+
+def suggest_clone_initiator_iqn(
+    clone_lv: str,
+    configured_clones: Sequence[str] = (),
+    *,
+    target_iqn: str = "",
+) -> str:
+    """
+    Default per-clone client initiator IQN: `iqn.1991-05.com.microsoft:pc<N>`.
+
+    The number follows the served target IQN's trailing digits
+    (`...:game-pc3` -> `pc3`), then the clone's own `lv_game_pc<N>` index.
+    When neither has a number, assigns the next index after the highest
+    configured clone (1 when none exist).
+    """
+    idx = clone_index_from_target_iqn(target_iqn) or clone_index_from_lv(clone_lv)
+    if idx <= 0:
+        highest = 0
+        for c in configured_clones:
+            highest = max(highest, clone_index_from_lv(str(c)))
+        idx = highest + 1
+    return f"{DEFAULT_CLONE_INITIATOR_PREFIX}{idx}"
+
+
 def suggest_clone_iqn(
     clone_lv: str,
     existing_targets: Sequence[str] = (),
@@ -2535,7 +2609,8 @@ def provision_lio_clone_target(
         if str(item or "").strip()
     ]
     if norm_acl_mode == "static" and not norm_initiators:
-        raise ValueError("Static ACL mode requires at least one client initiator IQN.")
+        # Default the client initiator to match the target IQN's PC number.
+        norm_initiators = [suggest_clone_initiator_iqn(clone_lv, target_iqn=norm_iqn)]
     if not (1 <= int(portal_port) <= 65535):
         raise ValueError(f"Invalid iSCSI portal port: {portal_port}.")
     norm_portal_ip = (portal_ip or "0.0.0.0").strip()
@@ -3045,6 +3120,162 @@ def set_master_initiator_acls(
     raise ValueError(
         f"Master {vg}/{master_lv} has no live or saved LIO iSCSI target configured. Setup master iSCSI first."
     )
+
+
+def set_clone_initiator_acls(
+    vg: str,
+    clone_lv: str,
+    acl_mode: str,
+    logger: nc.RunLogger,
+    *,
+    initiator_iqns: Sequence[str] = (),
+    target_iqn: str = "",
+    disconnect_clients: bool = False,
+    rtslib_mod: Any | None = None,
+    configfs_root: Path = DEFAULT_CONFIGFS_ROOT,
+) -> dict[str, Any]:
+    """
+    Update the allowed iSCSI client initiator IQN(s) and ACL mode ('static' or 'demo')
+    for a served clone volume (`<vg>/<clone_lv>`).
+    """
+    norm_acl_mode = (acl_mode or "static").strip().lower()
+    if norm_acl_mode not in {"demo", "static"}:
+        raise ValueError(f"Unsupported ACL mode {acl_mode!r} (expected 'demo' or 'static').")
+
+    norm_initiators: list[str] = []
+    if norm_acl_mode == "static":
+        for item in initiator_iqns:
+            s = str(item or "").strip()
+            if not s:
+                continue
+            iqn = validate_iscsi_iqn(s, "Initiator IQN")
+            if iqn not in norm_initiators:
+                norm_initiators.append(iqn)
+
+    norm_target_iqn = (
+        validate_iscsi_iqn(target_iqn, "Target IQN") if (target_iqn or "").strip() else ""
+    )
+
+    effective_rtslib = rtslib_mod if rtslib_mod is not None else _import_rtslib()
+    if effective_rtslib is None or (rtslib_mod is None and not configfs_root.is_dir()):
+        raise RuntimeError(
+            "LIO iSCSI subsystem (rtslib_fb / configfs) is not available on this host."
+        )
+
+    backups, active_reasons = collect_lio_backups_for_lv(
+        vg,
+        clone_lv,
+        effective_rtslib,
+        configfs_root=configfs_root,
+    )
+    if not backups:
+        raise ValueError(
+            f"Clone {vg}/{clone_lv} is not served over LIO iSCSI yet. "
+            "Serve the clone first, then edit its initiator ACLs."
+        )
+
+    attached_by_iqn: dict[str, dict[int, list[int]]] = {}
+    for _so, _luns, spec in backups:
+        for ls in spec.luns:
+            if ls.fabric != "iscsi":
+                continue
+            w = ls.target_wwn.lower()
+            tpg_map = attached_by_iqn.setdefault(w, {})
+            lun_list = tpg_map.setdefault(int(ls.tpg_tag), [])
+            if int(ls.lun_index) not in lun_list:
+                lun_list.append(int(ls.lun_index))
+
+    attached_iqns = list(attached_by_iqn.keys())
+    if not attached_iqns:
+        raise ValueError(
+            f"Clone {vg}/{clone_lv} has an LIO backstore but is not attached to any iSCSI target."
+        )
+    if norm_target_iqn:
+        if norm_target_iqn not in attached_iqns:
+            raise ValueError(
+                f"Target {norm_target_iqn!r} is not attached to {vg}/{clone_lv} "
+                f"(attached: {', '.join(attached_iqns)})."
+            )
+        chosen_iqn = norm_target_iqn
+    elif len(attached_iqns) == 1:
+        chosen_iqn = attached_iqns[0]
+    else:
+        raise ValueError(
+            f"Clone {vg}/{clone_lv} is attached to multiple targets ({', '.join(attached_iqns)}); "
+            "specify --target-iqn."
+        )
+
+    if norm_acl_mode == "static" and not norm_initiators:
+        # Default the client initiator to match the target IQN's PC number.
+        norm_initiators = [suggest_clone_initiator_iqn(clone_lv, target_iqn=chosen_iqn)]
+
+    chosen_active = [
+        r for r in active_reasons if r.lower().startswith(f"{chosen_iqn}/")
+    ]
+    if chosen_active and not disconnect_clients:
+        raise nc.SafetyAbortError(
+            f"Clone {vg}/{clone_lv} has active iSCSI session(s) on {chosen_iqn}: "
+            f"{'; '.join(chosen_active)}. Disconnect the client first."
+        )
+
+    root = effective_rtslib.RTSRoot()
+    targets_by_wwn = {
+        str(getattr(t, "wwn", "")).lower(): t
+        for t in list(root.targets)
+        if getattr(t.fabric_module, "name", "") == "iscsi"
+    }
+    target_obj = targets_by_wwn.get(chosen_iqn)
+    if target_obj is None:
+        raise RuntimeError(f"LIO target {chosen_iqn!r} not found in RTSRoot.")
+
+    disconnect_cm: Any = (
+        CloneClientDisconnect(
+            vg,
+            clone_lv,
+            logger,
+            rtslib_mod=effective_rtslib,
+            configfs_root=configfs_root,
+        )
+        if (chosen_active and disconnect_clients)
+        else None
+    )
+    if disconnect_cm is not None:
+        disconnect_cm.__enter__()
+    try:
+        tpg_luns = attached_by_iqn[chosen_iqn]
+        for tpg in list(getattr(target_obj, "tpgs", [])):
+            tag = int(getattr(tpg, "tag", 1))
+            if tag in tpg_luns:
+                _apply_tpg_initiator_acls(
+                    effective_rtslib,
+                    tpg,
+                    norm_acl_mode,
+                    norm_initiators,
+                    lun_indices=tpg_luns[tag],
+                )
+        effective_rtslib.RTSRoot().save_to_file()
+    finally:
+        if disconnect_cm is not None:
+            disconnect_cm.__exit__(None, None, None)
+
+    acl_desc = (
+        f"static ({', '.join(norm_initiators)})"
+        if norm_acl_mode == "static"
+        else "demo (open to any initiator)"
+    )
+    logger.log(
+        f"[ISCSI] Updated clone LIO initiator ACLs for {vg}/{clone_lv} ({chosen_iqn}): {acl_desc}."
+    )
+    return {
+        "changed": True,
+        "backend": "lio",
+        "vg": vg,
+        "lv": clone_lv,
+        "target_iqn": chosen_iqn,
+        "acl_mode": norm_acl_mode,
+        "initiator_iqns": norm_initiators,
+        "detail": f"Updated iSCSI initiator ACLs for {clone_lv} ({chosen_iqn}) to {acl_desc}.",
+    }
 
 
 def deprovision_clone_target(

@@ -3789,6 +3789,61 @@ class TestCockpitApi(unittest.TestCase):
         self.assertEqual(out_fl["flushed_devices"], ["/dev/nvme0n1p2"])
         mock_zm.assert_called_once()
 
+    def test_set_clone_initiator_endpoint(self) -> None:
+        from unittest.mock import MagicMock
+
+        # Invalid initiator IQN must be rejected (static with no initiators now defaults)
+        rc_bad, err_bad = self._run_cli(
+            [
+                "--cockpit",
+                "set-clone-initiator",
+                "--clone",
+                "lv_game_pc1",
+                "--acl-mode",
+                "static",
+                "--initiators",
+                "not-an-iqn",
+            ]
+        )
+        self.assertEqual(rc_bad, 0)
+        self.assertFalse(err_bad["ok"])
+        self.assertEqual(err_bad["code"], "VALIDATION_ERROR")
+
+        fake_res = {
+            "changed": True,
+            "backend": "lio",
+            "vg": self.paths.vg,
+            "lv": "lv_game_pc1",
+            "target_iqn": "iqn.2026-01.lan.nas:game-pc1",
+            "acl_mode": "static",
+            "initiator_iqns": ["iqn.1991-05.com.microsoft:pc1"],
+            "detail": "Updated iSCSI initiator ACLs for lv_game_pc1.",
+        }
+        with (
+            patch.object(api, "require_privileged"),
+            patch.object(api, "query_systemd_units", return_value={}),
+            patch.object(api, "_check_busy_or_raise"),
+            patch.object(api.mm, "is_managed", return_value=False),
+            patch.object(api, "_acquire_exclusive_lock_or_raise", return_value=MagicMock()),
+            patch.object(cs, "set_clone_initiator_acls", return_value=fake_res) as mock_set_init,
+        ):
+            rc_ok, out_ok = self._run_cli(
+                [
+                    "set-clone-initiator",
+                    "--clone",
+                    "lv_game_pc1",
+                    "--acl-mode",
+                    "static",
+                    "--initiators",
+                    "iqn.1991-05.com.microsoft:pc1",
+                ]
+            )
+        self.assertEqual(rc_ok, 0)
+        self.assertTrue(out_ok["ok"])
+        self.assertEqual(out_ok["initiator_iqns"], ["iqn.1991-05.com.microsoft:pc1"])
+        mock_set_init.assert_called_once()
+        self.assertEqual(mock_set_init.call_args.args[1], "lv_game_pc1")
+
     def test_garena_endpoints_and_schedule(self) -> None:
         # 1. save-schedule --target garena (custom interval X=45 and daily times)
         recorded: list[list[str]] = []
