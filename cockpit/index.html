@@ -210,6 +210,18 @@
         HoYoPlay
       </button>
       <button
+        id="tab-garena"
+        class="tab-btn"
+        type="button"
+        role="tab"
+        aria-selected="false"
+        aria-controls="panel-garena"
+        data-tab="garena"
+        data-tip="Garena GPipe Manager (FC Online)&#10;&#10;Install, scan, update, verify (SHA-1), and repair EA Sports FC Online directly on Linux via Garena's native GPipe protocol without Windows or Wine, and configure automatic schedules."
+      >
+        Garena
+      </button>
+      <button
         id="tab-vm"
         class="tab-btn"
         type="button"
@@ -1302,6 +1314,244 @@
         </details>
       </section>
 
+      <!-- TAB 4.5: Garena (Native GPipe) -->
+      <section id="panel-garena" class="tab-panel" role="tabpanel" aria-labelledby="tab-garena" hidden>
+        <article class="card card-full">
+          <div class="card-body games-toolbar">
+            <div class="games-toolbar-left">
+              <span id="garena-master-badge" class="pill pill-neutral" data-tip="Master Drive Lock State&#10;&#10;QUIESCENT means nothing is using the master drive right now so Garena scans, installs, updates, and repairs can run safely.">-</span>
+              <span id="garena-iscsi-badge" class="pill pill-neutral" data-tip="Master iSCSI Share State&#10;&#10;Shows whether the master drive is currently shared directly over iSCSI.">-</span>
+              <label class="toggle-switch toggle-switch-sm" data-tip="Expose Master Over iSCSI&#10;&#10;Temporarily shares the master game drive directly over iSCSI so a Windows PC can connect. Turn OFF before running updates.">
+                <input id="garena-toggle-master-expose" type="checkbox">
+                <span class="toggle-slider" aria-hidden="true"></span>
+                <span>Expose Master</span>
+              </label>
+              <span class="muted" data-tip="Last NAS Scan&#10;&#10;When the NAS last inspected the FC Online folder on the master drive.">Scan: <strong id="garena-last-scanned">Never</strong></span>
+              <label class="check-label" data-tip="Auto-Refresh Idle PC Clones&#10;&#10;When checked, idle gaming PC clones are refreshed automatically after installing, updating, or repairing FC Online.">
+                <input id="garena-refresh-clones" type="checkbox" checked>
+                <span>Auto-refresh clones</span>
+              </label>
+            </div>
+            <div class="games-toolbar-right btn-row">
+              <button id="btn-garena-check-live" type="button" class="btn btn-secondary" data-tip="Check Live Build&#10;&#10;Queries Garena's version API for the latest FC Online build without mounting the master drive.">
+                Check Live
+              </button>
+              <button id="btn-garena-scan" type="button" class="btn btn-secondary" data-tip="Scan NAS for FC Online&#10;&#10;Mounts the master drive read-only, locates existing FC Online installations, checks your configured path, and calculates the exact update download size.">
+                Scan NAS
+              </button>
+              <button id="btn-garena-primary" type="button" class="btn btn-primary" data-tip="Install or Update FC Online&#10;&#10;Downloads and applies missing or updated FC Online files via Garena GPipe. If FC Online is not installed yet, installs it into the configured folder (default: 32837).">
+                Update FC Online
+              </button>
+            </div>
+          </div>
+          <div id="garena-status-notice" class="log-status-bar muted" hidden></div>
+        </article>
+
+        <!-- Live GPipe Progress Card (shown whenever a Garena job is running) -->
+        <article id="garena-live-progress-card" class="card card-full" hidden>
+          <div class="card-header">
+            <div>
+              <h2 id="garena-job-title">Garena GPipe Operation</h2>
+            </div>
+            <div class="pill-group">
+              <span id="garena-job-stage-pill" class="pill pill-info">Working</span>
+              <span id="garena-job-pct" class="pill pill-neutral">-</span>
+              <button id="btn-garena-job-cancel" type="button" class="btn btn-sm btn-danger">Cancel</button>
+            </div>
+          </div>
+          <div class="card-body">
+            <div class="job-progress-track">
+              <progress id="garena-job-progress" class="job-progress-bar" max="100" value="0"></progress>
+            </div>
+            <div class="garena-progress-meta">
+              <span id="garena-job-detail" class="muted">Starting...</span>
+              <span id="garena-job-io" class="muted"></span>
+            </div>
+            <p id="garena-job-file" class="helper-text mono" hidden></p>
+          </div>
+        </article>
+
+        <div class="cards-grid cards-grid-2">
+          <!-- Left Card: FC Online Status, Path, Scan & Actions -->
+          <article class="card">
+            <div class="card-header">
+              <div>
+                <h2>
+                  EA Sports FC Online (GPipe)
+                  <span class="info-tip" tabindex="0" role="note" data-tip="Native Linux Garena GPipe Client&#10;&#10;Downloads and updates FC Online directly from Garena's official CDN piece servers with SHA-1 verification and full Windows .gpipe metadata compatibility — no Windows VM or Wine required.">?</span>
+                </h2>
+              </div>
+              <div class="pill-group">
+                <span id="garena-mojito-badge" class="pill pill-info" hidden data-tip="Detected Windows launcher mojitodata/ symlink layout; updates preserve this layout safely.">mojitodata</span>
+                <span id="garena-status-badge" class="pill pill-neutral">Not Scanned</span>
+              </div>
+            </div>
+            <div class="card-body">
+              <dl class="kv-list">
+                <div class="kv-row">
+                  <dt>Title / AppID</dt>
+                  <dd>EA Sports FC Online <span class="muted">(App 32837 · Branch 179 · VN)</span></dd>
+                </div>
+                <div class="kv-row">
+                  <dt data-tip="Installed Version on NAS&#10;&#10;The local FC Online build detected in your selected folder on the master drive.">Installed Version</dt>
+                  <dd id="garena-local-version">Not scanned yet</dd>
+                </div>
+                <div class="kv-row">
+                  <dt data-tip="Latest Live Version&#10;&#10;The newest FC Online build published on Garena's live servers.">Latest Version</dt>
+                  <dd id="garena-remote-version">Loading...</dd>
+                </div>
+                <div class="kv-row">
+                  <dt data-tip="Estimated Download Size&#10;&#10;Exact amount of data that will be downloaded when you click Install or Update.">Download Size</dt>
+                  <dd id="garena-download-size">-</dd>
+                </div>
+                <div class="kv-row">
+                  <dt data-tip="File Diff Breakdown&#10;&#10;Counts of missing, modified/corrupted, up-to-date, and obsolete files from the latest scan or SHA-1 verification.">Files</dt>
+                  <dd id="garena-file-summary">-</dd>
+                </div>
+              </dl>
+
+              <div class="form-row">
+                <label for="garena-subdir-input" class="form-label">
+                  NAS Install Folder
+                  <span class="info-tip" tabindex="0" role="note" data-tip="Relative folder inside the root of the NAS master game drive.&#10;Default is '32837' (e.g. D:\32837 on gaming PCs).&#10;You can type a custom folder or click Scan NAS to detect an existing FC Online installation.">?</span>
+                </label>
+                <div class="inline-input-row">
+                  <input
+                    id="garena-subdir-input"
+                    type="text"
+                    class="form-control"
+                    value="32837"
+                    placeholder="32837 (root of NAS drive)"
+                  >
+                  <button id="btn-garena-save-path" type="button" class="btn btn-secondary" data-tip="Save Folder Path&#10;&#10;Saves NAS_GARENA_SUBDIR to .env for future scans and scheduled updates.">
+                    Save Path
+                  </button>
+                  <button id="btn-garena-scan-path" type="button" class="btn btn-secondary" data-tip="Scan This Path &amp; Detect Installs&#10;&#10;Mounts the master drive read-only, checks this folder against the latest live build, and detects any existing FC Online folders on the NAS.">
+                    Scan Path
+                  </button>
+                </div>
+                <p id="garena-path-msg" class="helper-text">
+                  Default root folder: <code>32837</code> on master drive.
+                </p>
+              </div>
+
+              <div id="garena-detected-wrap" class="form-row" hidden>
+                <span class="form-label">Detected FC Online Installations on NAS</span>
+                <div id="garena-detected-list" class="garena-detected-list"></div>
+              </div>
+
+              <div class="btn-row">
+                <button id="btn-garena-install-update" type="button" class="btn btn-primary" data-tip="Install or Update FC Online&#10;&#10;If not installed, installs FC Online into the specified NAS folder (default: 32837). If already installed, downloads only changed/missing files.">
+                  Update FC Online
+                </button>
+                <button id="btn-garena-verify" type="button" class="btn btn-secondary" data-tip="Verify Game Files (Deep SHA-1)&#10;&#10;Mounts the master drive read-only and computes full SHA-1 hashes of every FC Online file to detect corruption without modifying anything.">
+                  Verify (SHA-1)
+                </button>
+                <button id="btn-garena-repair" type="button" class="btn btn-secondary" data-tip="Verify &amp; Repair Game&#10;&#10;Runs a full SHA-1 verification pass and automatically re-downloads any missing or corrupted files, cleans obsolete files, and refreshes Garena metadata.">
+                  Repair Game
+                </button>
+              </div>
+            </div>
+          </article>
+
+          <!-- Right Card: Garena Update Schedule -->
+          <article class="card">
+            <div class="card-header">
+              <div>
+                <h2>
+                  Update Schedule
+                  <span class="info-tip" tabindex="0" role="note" data-tip="Automatic Garena GPipe Timer (nas-game-updater-garena.timer)&#10;&#10;Choose either a repeating interval every X minutes (any user-defined number of minutes) OR specific daily local time(s).&#10;Replaces the legacy Windows VM / Wine timer (disabled by default).">?</span>
+                </h2>
+              </div>
+              <div class="pill-group">
+                <span id="garena-sched-dirty-badge" class="pill pill-warn" hidden>Unsaved</span>
+                <span id="garena-sched-active-badge" class="pill pill-neutral">-</span>
+                <span id="garena-sched-enabled-badge" class="pill pill-neutral">-</span>
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="form-row">
+                <label for="garena-sched-mode" class="form-label">Schedule Mode</label>
+                <select id="garena-sched-mode" class="form-control">
+                  <option value="interval" selected>Every X minutes (custom interval)</option>
+                  <option value="daily">Specific time(s) of day</option>
+                </select>
+              </div>
+
+              <div id="garena-sched-interval-row" class="form-row">
+                <label for="garena-sched-interval" class="form-label">
+                  Run Every (Minutes)
+                  <span class="info-tip" tabindex="0" role="note" data-tip="Enter any positive number of minutes (1–10080), e.g. 15, 25, 30, 45, 90, or 180.">?</span>
+                </label>
+                <div class="inline-input-row">
+                  <input
+                    id="garena-sched-interval"
+                    type="number"
+                    min="1"
+                    max="10080"
+                    step="1"
+                    class="form-control"
+                    value="30"
+                  >
+                  <span class="muted">minutes</span>
+                </div>
+                <div class="watcher-presets" role="group" aria-label="Garena interval presets">
+                  <button type="button" class="btn btn-preset" data-garena-interval-preset="10">10m</button>
+                  <button type="button" class="btn btn-preset" data-garena-interval-preset="15">15m</button>
+                  <button type="button" class="btn btn-preset" data-garena-interval-preset="30">30m</button>
+                  <button type="button" class="btn btn-preset" data-garena-interval-preset="60">1h</button>
+                  <button type="button" class="btn btn-preset" data-garena-interval-preset="180">3h</button>
+                  <button type="button" class="btn btn-preset" data-garena-interval-preset="360">6h</button>
+                </div>
+              </div>
+
+              <div id="garena-sched-times-row" class="form-row" hidden>
+                <label for="garena-sched-times" class="form-label">
+                  Daily Update Time(s)
+                  <span class="info-tip" tabindex="0" role="note" data-tip="Comma-separated local times in 24-hour (e.g. 04:00 or 04:00,16:00) or 12-hour AM/PM format (e.g. 4AM,4PM).">?</span>
+                </label>
+                <input
+                  id="garena-sched-times"
+                  type="text"
+                  class="form-control"
+                  value="04:00"
+                  placeholder="e.g. 04:00 or 04:00,16:00"
+                >
+                <p id="garena-sched-tz-note" class="helper-text">Local TZ: -</p>
+              </div>
+
+              <p id="garena-sched-validation-msg" class="validation-msg"></p>
+              <div class="form-row">
+                <span class="form-label">Systemd Timer Directives</span>
+                <pre id="garena-sched-preview" class="code-preview">OnCalendar=*-*-* *:00/30:00</pre>
+              </div>
+
+              <dl class="kv-list">
+                <div class="kv-row">
+                  <dt>Next Run</dt>
+                  <dd id="garena-sched-next">-</dd>
+                </div>
+                <div class="kv-row">
+                  <dt>Last Run</dt>
+                  <dd id="garena-sched-last">-</dd>
+                </div>
+                <div class="kv-row">
+                  <dt>Result</dt>
+                  <dd id="garena-sched-result">-</dd>
+                </div>
+              </dl>
+
+              <div class="btn-row">
+                <button id="btn-garena-sched-save" type="button" class="btn btn-primary">Save</button>
+                <button id="btn-garena-sched-install" type="button" class="btn btn-secondary">Install Timer</button>
+                <button id="btn-garena-sched-toggle" type="button" class="btn btn-secondary">Disable</button>
+                <button id="btn-garena-sched-reset" type="button" class="btn btn-ghost">Reset</button>
+              </div>
+            </div>
+          </article>
+        </div>
+      </section>
+
       <!-- TAB 5: FC Online / Windows VM -->
       <section id="panel-vm" class="tab-panel" role="tabpanel" aria-labelledby="tab-vm" hidden>
         <article id="fco-wine-card" class="card card-full">
@@ -1674,9 +1924,13 @@
                     <input id="phase-steam" type="checkbox" checked>
                     <span>Steam</span>
                   </label>
-                  <label class="check-label" data-tip="Update FC Online via Wine or the Windows VM (tiny10) depending on FCO_BACKEND.">
-                    <input id="phase-fco" type="checkbox" checked>
-                    <span>FC Online (VM / Wine)</span>
+                  <label class="check-label" data-tip="Check and update FC Online natively on Linux via Garena GPipe (no Windows VM or Wine needed).">
+                    <input id="phase-garena" type="checkbox" checked>
+                    <span>Garena (FC Online)</span>
+                  </label>
+                  <label class="check-label" data-tip="Legacy FC Online update via Wine or the Windows VM (tiny10). Disabled by default when using native Garena GPipe.">
+                    <input id="phase-fco" type="checkbox">
+                    <span>FC Online (Legacy VM / Wine)</span>
                   </label>
                 </div>
               </fieldset>
@@ -1760,9 +2014,10 @@
               </h2>
               <select id="log-source-select" class="form-control form-control-sm" aria-label="Log source" data-tip="Choose which job, systemd service journal, or archived log file to display.">
                 <option value="active">Active Job</option>
-                <option value="journal:nas-game-updater-vm.service">VM Updater</option>
                 <option value="journal:nas-game-updater-steam.service">Steam Updater</option>
                 <option value="journal:nas-game-updater-hoyo.service">HoYo Updater</option>
+                <option value="journal:nas-game-updater-garena.service">Garena GPipe Updater</option>
+                <option value="journal:nas-game-updater-vm.service">Legacy VM / Wine Updater</option>
                 <option value="journal:nas-game-updater-manual.service">Manual Update</option>
                 <option value="journal:nas-game-manager-manual.service">Game Manager</option>
                 <option value="journal:nas-clone-refresh-manual.service">Clone Refresh</option>

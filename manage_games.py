@@ -22,10 +22,12 @@ import os
 from pathlib import Path
 import pwd
 import re
+import shutil
 import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -1078,6 +1080,32 @@ def hoyo_menu(cfg: uag.OrchestratorConfig, mnt: Path) -> bool:
             print("Unknown option.")
 
 
+def fco_gpipe_menu(cfg: uag.OrchestratorConfig, mnt: Path) -> bool:
+    """Launch the TUI-only Garena GPipe FC Online tester anchored at `mnt`.
+
+    Returns True if FC Online files on the mounted volume were modified.
+    """
+    tui_script = cfg.repo_dir / "fco" / "fco_gpipe_tui.py"
+    if not tui_script.is_file():
+        print(f"[ERROR] Missing FC Online GPipe TUI script: {tui_script}")
+        return False
+    cmd = [
+        cfg.python_bin,
+        str(tui_script),
+        "--tui",
+        "--browse-root",
+        str(mnt),
+        "--changed-exit-code",
+        str(uag.CHANGED_EXIT_CODE),
+    ]
+    rc = run_user_interactive(cmd, run_as_user=cfg.run_as_user)
+    if rc == uag.CHANGED_EXIT_CODE:
+        return True
+    if rc != 0:
+        print(f"[WARN] FC Online GPipe TUI exited with status {rc}.")
+    return False
+
+
 def interactive_main_menu(
     cfg: uag.OrchestratorConfig,
     mnt: Path,
@@ -1091,6 +1119,8 @@ def interactive_main_menu(
         changed |= steam_menu(cfg, mnt)
     elif initial_area == "hoyo":
         changed |= hoyo_menu(cfg, mnt)
+    elif initial_area == "fco":
+        changed |= fco_gpipe_menu(cfg, mnt)
 
     while True:
         pool_line = ""
@@ -1125,9 +1155,10 @@ def interactive_main_menu(
             f"  1) Steam Games     ({mnt / cfg.steam_subdir})\n"
             f"  2) HoYoPlay Games  ({mnt / cfg.hoyo_subdir})\n"
             "  3) Update All Steam + HoYo Games\n"
+            "  4) FC Online (GPipe Torrent/CDN TUI — Testing)\n"
             "  0) Exit & Safely Unmount Drive"
         )
-        choice = prompt_input("Select option [0-3]: ")
+        choice = prompt_input("Select option [0-4]: ")
 
         if choice in ("0", "q", "quit", "exit"):
             break
@@ -1141,6 +1172,8 @@ def interactive_main_menu(
             print(f"\nHoYo: {hoyo_res.status} ({hoyo_res.detail})")
             print(f"Steam: {steam_res.status} ({steam_res.detail})")
             changed = True
+        elif choice == "4":
+            changed |= fco_gpipe_menu(cfg, mnt)
         else:
             print("Unknown option.")
 
@@ -1229,6 +1262,11 @@ def build_arg_parser():
         help="Jump straight to the HoYoPlay management menu after mounting",
     )
     mode_group.add_argument(
+        "--fco",
+        action="store_true",
+        help="Jump straight to the FC Online GPipe TUI (testing) after mounting",
+    )
+    mode_group.add_argument(
         "--list-steam-branches",
         metavar="APPID",
         help="List available branches and build IDs for a Steam AppID (read-only, no mount needed)",
@@ -1262,6 +1300,17 @@ def build_arg_parser():
         "--uninstall-hoyo",
         metavar="BIZ_OR_ID",
         help="Non-interactively uninstall HoYo game(s) (comma-separated, e.g. nap_global,hkrpg_global)",
+    )
+    parser.add_argument(
+        "--garena-action",
+        choices=("install", "update", "verify", "repair"),
+        default=None,
+        help="Non-interactively install, update, verify (SHA-1), or repair FC Online via Garena GPipe",
+    )
+    parser.add_argument(
+        "--garena-subdir",
+        default=nc.resolve_default_garena_subdir(),
+        help=f"Relative FC Online folder on master drive (default: NAS_GARENA_SUBDIR or {nc.DEFAULT_GARENA_SUBDIR})",
     )
 
     parser.set_defaults(branch_explicit=False)
@@ -1347,6 +1396,72 @@ def _consume_beta_password_file(raw_path: str | None) -> str | None:
             path.unlink(missing_ok=True)
         except OSError:
             pass
+
+
+def run_garena_action_cli(
+    cfg: uag.OrchestratorConfig,
+    mnt: Path,
+    logger: nc.RunLogger,
+    *,
+    action: str,
+    subdir: str,
+) -> tuple[int, bool]:
+    """Run Garena GPipe install/update/verify/repair on mounted `mnt`. Returns `(exit_code, changed)`."""
+    script = cfg.repo_dir / "fco" / "fco_gpipe_tui.py"
+    if not script.is_file():
+        logger.log(f"[ERROR] Missing GPipe client script: {script}")
+        return 1, False
+
+    clean_subdir = nc.validate_relative_subdir(subdir, label="--garena-subdir")
+    target_dir = uag._resolve_case_insensitive_relpath(mnt, clean_subdir)
+    if action != "verify":
+        ensure_user_writable_dir(target_dir, cfg.run_as_user)
+
+    mode_flag = "--verify" if action == "verify" else ("--repair" if action == "repair" else "--sync")
+    logger.log(f"=== [Garena] Starting {action} in {target_dir} ===")
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="nas-garena-state-"))
+    tmp_state = tmp_dir / "garena_state.json"
+    try:
+        if os.geteuid() == 0 and cfg.run_as_user and cfg.run_as_user != "root":
+            try:
+                uid, gid, _ = nc.lookup_user_info(cfg.run_as_user)
+                os.chown(tmp_dir, uid, gid)
+            except (KeyError, OSError):
+                pass
+        cmd = [
+            cfg.python_bin,
+            str(script),
+            "--dir",
+            str(target_dir),
+            mode_flag,
+            "--progress-markers",
+            "--state-file",
+            str(tmp_state),
+            "--subdir",
+            clean_subdir,
+        ]
+        if action != "verify":
+            cmd.extend(["--changed-exit-code", str(uag.CHANGED_EXIT_CODE)])
+        rc = run_user_interactive(
+            cmd,
+            run_as_user=cfg.run_as_user,
+            extra_env={"PYTHONUNBUFFERED": "1"},
+        )
+        uag._persist_garena_state_from_temp(
+            tmp_state, getattr(cfg, "clone_state_dir", None), logger
+        )
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    if action == "verify":
+        # Exit 0 = clean, exit 10 = repair/update needed (both are successful verification runs)
+        if rc in (0, 10):
+            return 0, False
+        return rc, False
+    if rc == uag.CHANGED_EXIT_CODE:
+        return 0, True
+    return rc, False
 
 
 def _execute_selected_ops(
@@ -1883,15 +1998,24 @@ def run_manager(
 
     uninstall_steam_arg = getattr(args, "uninstall_steam", None)
     uninstall_hoyo_arg = getattr(args, "uninstall_hoyo", None)
+    garena_action = getattr(args, "garena_action", None)
+    garena_subdir_raw = getattr(args, "garena_subdir", None) or getattr(
+        cfg, "garena_subdir", nc.DEFAULT_GARENA_SUBDIR
+    )
     hoyo_regions = getattr(args, "hoyo_regions", None)
     process_queue = bool(getattr(args, "process_queue", False))
     has_non_interactive = bool(
-        args.install_steam or uninstall_steam_arg or args.install_hoyo or uninstall_hoyo_arg
+        args.install_steam
+        or uninstall_steam_arg
+        or args.install_hoyo
+        or uninstall_hoyo_arg
+        or garena_action
     )
     if process_queue and (
         has_non_interactive
         or getattr(args, "steam", False)
         or getattr(args, "hoyo", False)
+        or getattr(args, "fco", False)
         or getattr(args, "list_steam_branches", None)
     ):
         logger.log(
@@ -1901,6 +2025,7 @@ def run_manager(
     if has_non_interactive and (
         getattr(args, "steam", False)
         or getattr(args, "hoyo", False)
+        or getattr(args, "fco", False)
         or getattr(args, "list_steam_branches", None)
     ):
         logger.log(
@@ -1947,7 +2072,11 @@ def run_manager(
             if install_sighup and prev_sighup is not None:
                 signal.signal(signal.SIGHUP, prev_sighup)
     is_uninstall_only = bool(uninstall_steam_arg or uninstall_hoyo_arg) and not bool(
-        args.install_steam or args.install_hoyo
+        args.install_steam or args.install_hoyo or garena_action
+    )
+    is_read_only_garena = bool(
+        garena_action == "verify"
+        and not (args.install_steam or uninstall_steam_arg or args.install_hoyo or uninstall_hoyo_arg)
     )
 
     try:
@@ -1966,8 +2095,10 @@ def run_manager(
         try:
             nc.check_thinpool_headroom(cfg, logger)
         except nc.SafetyAbortError as exc:
-            if is_uninstall_only:
-                logger.log(f"[WARN] {exc} Proceeding because only uninstall(s) were requested.")
+            if is_uninstall_only or is_read_only_garena:
+                logger.log(
+                    f"[WARN] {exc} Proceeding because operation is read-only / uninstall-only."
+                )
             else:
                 raise
         vm_state = nc.get_incus_vm_state(cfg.vm_name, cfg.run_as_user)
@@ -2021,6 +2152,16 @@ def run_manager(
             logger.log("[ERROR] --uninstall-hoyo game ID(s) must not be empty.")
             return 1
 
+    normalized_garena_subdir: str | None = None
+    if garena_action:
+        try:
+            normalized_garena_subdir = nc.validate_relative_subdir(
+                str(garena_subdir_raw), label="--garena-subdir"
+            )
+        except ValueError as exc:
+            logger.log(f"[ERROR] {exc}")
+            return 1
+
     prev_sigterm = signal.getsignal(signal.SIGTERM)
     has_sighup = hasattr(signal, "SIGHUP")
     prev_sighup = signal.getsignal(signal.SIGHUP) if has_sighup else None
@@ -2045,6 +2186,8 @@ def run_manager(
         selected_ops.append(("install-steam", "steam", normalized_install_steam))
     if normalized_install_hoyo:
         selected_ops.append(("install-hoyo", "hoyo", normalized_install_hoyo))
+    if garena_action and normalized_garena_subdir:
+        selected_ops.append((f"garena-{garena_action}", "garena", normalized_garena_subdir))
 
     if len(selected_ops) == 1:
         prog_action, prog_type, prog_id = selected_ops[0]
@@ -2083,22 +2226,49 @@ def run_manager(
     try:
         with cs.MasterIscsiQuiesce(cfg, logger) as master_iscsi:
             try:
-                with uag.MasterVolumeMount(cfg, logger) as mnt:
+                mount_mgr = (
+                    uag.MasterVolumeMount(cfg, logger, read_only=True)
+                    if is_read_only_garena
+                    else uag.MasterVolumeMount(cfg, logger)
+                )
+                with mount_mgr as mnt:
                     if selected_ops:
-                        rc, changed = _execute_selected_ops(
-                            cfg,
-                            mnt,
-                            logger,
-                            selected_ops,
-                            explicit_install_branch=explicit_install_branch,
-                            validate=args.validate,
-                            beta_password=beta_password,
-                            steam_language=steam_language,
-                            audio_langs=args.audio,
-                            hoyo_regions=hoyo_regions,
-                        )
+                        non_garena_ops = [op for op in selected_ops if op[1] != "garena"]
+                        garena_ops = [op for op in selected_ops if op[1] == "garena"]
+                        if non_garena_ops:
+                            rc, changed = _execute_selected_ops(
+                                cfg,
+                                mnt,
+                                logger,
+                                non_garena_ops,
+                                explicit_install_branch=explicit_install_branch,
+                                validate=args.validate,
+                                beta_password=beta_password,
+                                steam_language=steam_language,
+                                audio_langs=args.audio,
+                                hoyo_regions=hoyo_regions,
+                            )
+                        for op_name, _op_type, op_subdir in garena_ops:
+                            g_act = op_name.removeprefix("garena-")
+                            g_rc, g_changed = run_garena_action_cli(
+                                cfg, mnt, logger, action=g_act, subdir=op_subdir
+                            )
+                            if g_changed:
+                                changed = True
+                            if g_rc != 0 and rc == 0:
+                                rc = g_rc
+                        if not changed and rc == 0 and hasattr(mount_mgr, "skip_fstrim_reason"):
+                            mount_mgr.skip_fstrim_reason = "no game files changed"
                     else:
-                        initial_area = "steam" if args.steam else ("hoyo" if args.hoyo else None)
+                        initial_area = (
+                            "steam"
+                            if args.steam
+                            else (
+                                "hoyo"
+                                if args.hoyo
+                                else ("fco" if getattr(args, "fco", False) else None)
+                            )
+                        )
                         changed = interactive_main_menu(cfg, mnt, logger, initial_area=initial_area)
                     if changed and rc == 0:
                         try:
@@ -2134,10 +2304,13 @@ def run_manager(
                 try:
                     import merge_clone_changes as mcc
 
+                    prefixes = [cfg.hoyo_subdir, cfg.steam_subdir]
+                    if normalized_garena_subdir:
+                        prefixes.append(normalized_garena_subdir)
                     mcc.bump_master_for_paths(
                         getattr(cfg, "clone_state_dir", None),
                         updated_by="manage_games",
-                        path_prefixes=(cfg.hoyo_subdir, cfg.steam_subdir),
+                        path_prefixes=tuple(prefixes),
                     )
                 except Exception as exc:
                     logger.log(f"[WARN] Could not bump master gen after manage_games: {exc}")
@@ -2226,6 +2399,7 @@ def main(argv: list[str] | None = None) -> int:
         mount_dir=Path(args.mount_dir),
         hoyo_subdir=args.hoyo_subdir,
         steam_subdir=args.steam_subdir,
+        garena_subdir=getattr(args, "garena_subdir", nc.resolve_default_garena_subdir()),
         vm_name=args.vm_name,
         run_as_user=args.run_as,
         steam_user=args.steam_user,

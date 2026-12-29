@@ -3789,6 +3789,183 @@ class TestCockpitApi(unittest.TestCase):
         self.assertEqual(out_fl["flushed_devices"], ["/dev/nvme0n1p2"])
         mock_zm.assert_called_once()
 
+    def test_garena_endpoints_and_schedule(self) -> None:
+        # 1. save-schedule --target garena (custom interval X=45 and daily times)
+        recorded: list[list[str]] = []
+
+        def fake_run(cmd: list[str], env=None, timeout=None):
+            recorded.append(list(cmd))
+            return _cp(0, stdout="ok")
+
+        with patch.object(nc, "run_capture", side_effect=fake_run):
+            rc_int, out_int = self._run_cli(
+                ["save-schedule", "--target", "garena", "--mode", "interval", "--interval", "45"]
+            )
+            rc_day, out_day = self._run_cli(
+                ["save-schedule", "--target", "garena", "--mode", "daily", "--times", "04:00,16:30"]
+            )
+        self.assertEqual(rc_int, 0)
+        self.assertTrue(out_int["ok"])
+        self.assertEqual(out_int["interval_min"], 45)
+        self.assertEqual(out_int["mode"], "interval")
+        self.assertIn("--garena-interval", recorded[0])
+        self.assertIn("45", recorded[0])
+
+        self.assertEqual(rc_day, 0)
+        self.assertTrue(out_day["ok"])
+        self.assertEqual(out_day["mode"], "daily")
+        self.assertEqual(out_day["times"], ["04:00", "16:30"])
+        self.assertIn("--garena-times", recorded[1])
+        self.assertIn("04:00,16:30", recorded[1])
+
+        # 2. garena-set-path validates and writes NAS_GARENA_SUBDIR to .env
+        dot_env = self.tmp_path / "test.env"
+        dot_env.write_text("NAS_RUN_AS_USER=nasuser\n", encoding="utf-8")
+
+        def _run_with_env(argv: list[str]) -> tuple[int, dict]:
+            buf = io.StringIO()
+            env_patch = {
+                "NAS_SCHEDULE_CONFIG": str(self.sched_cfg),
+                "NAS_WATCHER_CONFIG": str(self.watch_cfg),
+                "NAS_SYSTEMD_DIR": str(self.systemd_dir),
+                "NAS_LOCK_FILE": str(self.lock_file),
+                "NAS_LOG_DIR": str(self.log_dir),
+                "NAS_MOUNT_DIR": str(self.paths.mount_dir),
+                "NAS_CLONE_STATE_DIR": str(self.paths.clone_state_dir),
+                "NAS_MAINTENANCE_STATE_DIR": str(self.paths.maintenance_state_dir),
+                "NAS_RUN_AS_USER": "nasuser",
+                "NAS_ENV_FILE": str(dot_env),
+                "NAS_ALLOW_NONROOT_TEST": "1",
+            }
+            with patch.dict(os.environ, env_patch, clear=False):
+                with redirect_stdout(buf):
+                    rc_val = api.main(argv)
+            return rc_val, json.loads(buf.getvalue())
+
+        rc_bad, err_bad = _run_with_env(["--cockpit", "garena-set-path", "--subdir", "../escape"])
+        self.assertEqual(rc_bad, 0)
+        self.assertFalse(err_bad["ok"])
+        self.assertEqual(err_bad["code"], "VALIDATION_ERROR")
+
+        rc_set, out_set = _run_with_env(["garena-set-path", "--subdir", "Garena/32837"])
+        self.assertEqual(rc_set, 0)
+        self.assertTrue(out_set["ok"])
+        self.assertEqual(out_set["subdir"], "Garena/32837")
+        self.assertIn("NAS_GARENA_SUBDIR=Garena/32837", dot_env.read_text(encoding="utf-8"))
+
+        # 3. garena-status merges live remote build info with cached state
+        from fco import gpipe_client as gp
+
+        fake_remote = gp.RemoteBuildInfo(
+            app_id=32837,
+            branch_id=179,
+            country="VN",
+            language="en",
+            app_status=1,
+            build_id=6156,
+            build_name="FCOVN Live",
+            description="",
+            create_time=0,
+            update_time=0,
+            index_torrent_hash="a" * 40,
+            object_torrent_hash="b" * 40,
+            patch_torrent_hash="",
+            depots=(gp.DepotInfo(depot_id=70, index_hash="C" * 40, unit_id=122, size=1024000, priority=1),),
+            cdn_endpoints=(gp.CdnEndpoint(base_url="http://cdn.test/c0=", concurrency=4),),
+            p2p_seeds=(),
+        )
+        gp.write_state_file(
+            self.paths.clone_state_dir / gp.GARENA_STATE_FILENAME,
+            {
+                "subdir": "Garena/32837",
+                "installed": True,
+                "local_build_id": 6150,
+                "local_build_name": "Old Build",
+                "remote_build_id": 6150,
+                "remote_build_name": "Old Build",
+                "status_label": "UP TO DATE",
+                "download_bytes": 0,
+            },
+        )
+        with patch.object(gp.GPipeClient, "fetch_latest_build", return_value=fake_remote):
+            rc_st, out_st = _run_with_env(["garena-status"])
+        self.assertEqual(rc_st, 0)
+        self.assertTrue(out_st["ok"])
+        self.assertEqual(out_st["remote"]["build_id"], 6156)
+        self.assertEqual(out_st["state"]["status_label"], "UPDATE AVAILABLE")
+        self.assertTrue(out_st["state"]["download_size_stale"])
+
+        # 4. garena-action launches manage_games.py asynchronously with progress seed
+        recorded.clear()
+        with (
+            patch.object(api.shutil, "which", return_value="/usr/bin/systemd-run"),
+            patch.object(nc, "run_capture", side_effect=fake_run),
+        ):
+            rc_act, out_act = _run_with_env(
+                ["garena-action", "--action", "repair", "--subdir", "32837", "--refresh-clones"]
+            )
+        self.assertEqual(rc_act, 0)
+        self.assertTrue(out_act["ok"])
+        self.assertEqual(out_act["action"], "garena-repair")
+        self.assertEqual(out_act["subdir"], "32837")
+        run_cmd = next(c for c in recorded if c[0] == "systemd-run")
+        self.assertIn("--garena-action", run_cmd)
+        self.assertIn("repair", run_cmd)
+        self.assertIn("--garena-subdir", run_cmd)
+        self.assertIn("32837", run_cmd)
+        self.assertIn("--refresh-clones", run_cmd)
+
+        # 5. garena-scan mounts master RO, detects installs, and writes state file
+        fake_mnt = self.tmp_path / "fake_garena_mnt"
+        (fake_mnt / "32837" / ".gpipe").mkdir(parents=True)
+        fake_plan = gp.DiffPlan(
+            target_dir=fake_mnt / "32837",
+            remote=fake_remote,
+            local=gp.LocalInstallState(
+                target_dir=fake_mnt / "32837",
+                exists=True,
+                has_gpipe_meta=True,
+                local_build_id=6156,
+                local_build_name="FCOVN Live",
+            ),
+            depot_entries=[],
+            missing_files=[],
+            modified_files=[],
+            unchanged_files=[],
+            obsolete_files=[],
+        )
+
+        class _FakeQuiesce:
+            def __init__(self, *_a, **_kw):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *_a):
+                return False
+
+        class _FakeMount:
+            def __init__(self, *_a, **_kw):
+                pass
+            def __enter__(self):
+                return fake_mnt
+            def __exit__(self, *_a):
+                return False
+
+        with (
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(cs, "MasterIscsiQuiesce", _FakeQuiesce),
+            patch.object(api.uag, "MasterVolumeMount", _FakeMount),
+            patch.object(gp.GPipeClient, "build_diff_plan", return_value=(fake_plan, {})),
+            patch.object(gp.GPipeClient, "inspect_local_install", return_value=fake_plan.local),
+        ):
+            rc_scan, out_scan = _run_with_env(["garena-scan", "--subdir", "32837", "--save-path"])
+        self.assertEqual(rc_scan, 0)
+        self.assertTrue(out_scan["ok"])
+        self.assertEqual(out_scan["subdir"], "32837")
+        self.assertEqual(out_scan["state"]["status_label"], "UP TO DATE")
+        self.assertEqual(len(out_scan["detected_installs"]), 1)
+        self.assertEqual(out_scan["detected_installs"][0]["subdir"], "32837")
+
 
 if __name__ == "__main__":
     unittest.main()

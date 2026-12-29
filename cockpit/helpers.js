@@ -29,6 +29,7 @@
         "ai-advisor",
         "steam",
         "hoyo",
+        "garena",
         "vm",
         "updates",
         "settings",
@@ -333,6 +334,98 @@
             return `${mins} min`;
         }
         return `${mins / 60} h`;
+    }
+
+    const MIN_CUSTOM_INTERVAL_MIN = 1;
+    const MAX_CUSTOM_INTERVAL_MIN = 10080;
+
+    function parseCustomIntervalMinutes(raw) {
+        if (typeof raw === "boolean") {
+            throw new Error(
+                `Invalid interval '${String(raw)}'. Enter a positive integer (${MIN_CUSTOM_INTERVAL_MIN}..${MAX_CUSTOM_INTERVAL_MIN} min).`
+            );
+        }
+        let minutes;
+        if (typeof raw === "number") {
+            if (!Number.isInteger(raw)) {
+                throw new Error(
+                    `Invalid interval '${String(raw)}'. Enter a whole number of minutes.`
+                );
+            }
+            minutes = raw;
+        } else if (typeof raw === "string") {
+            const cleaned = raw.trim();
+            if (!cleaned) {
+                throw new Error(
+                    `Interval cannot be empty (${MIN_CUSTOM_INTERVAL_MIN}..${MAX_CUSTOM_INTERVAL_MIN} min).`
+                );
+            }
+            const m = INTERVAL_RE.exec(cleaned);
+            if (!m) {
+                throw new Error(
+                    `Invalid interval '${raw}' (expected minutes or hours like '25', '45m', or '2h').`
+                );
+            }
+            const num = Number.parseInt(m[1], 10);
+            const unit = (m[2] || "m").toLowerCase();
+            minutes = unit.startsWith("h") ? num * 60 : num;
+        } else {
+            throw new Error("Invalid interval value.");
+        }
+        if (minutes < MIN_CUSTOM_INTERVAL_MIN || minutes > MAX_CUSTOM_INTERVAL_MIN) {
+            throw new Error(
+                `Interval ${minutes} min is out of range (${MIN_CUSTOM_INTERVAL_MIN}..${MAX_CUSTOM_INTERVAL_MIN} min).`
+            );
+        }
+        return minutes;
+    }
+
+    function formatSystemdCustomIntervalLines(minutes) {
+        const mins = parseCustomIntervalMinutes(minutes);
+        if (ALLOWED_UPDATE_INTERVALS_MIN.includes(mins)) {
+            return [`OnCalendar=${formatSystemdIntervalCalendar(mins)}`];
+        }
+        return ["OnBootSec=2min", `OnUnitActiveSec=${mins}min`];
+    }
+
+    function formatCustomIntervalLabel(minutes) {
+        const mins = parseCustomIntervalMinutes(minutes);
+        if (mins < 60) {
+            return `${mins} min`;
+        }
+        const hours = Math.floor(mins / 60);
+        const rem = mins % 60;
+        if (rem === 0) {
+            return hours === 1 ? "1 h" : `${hours} h`;
+        }
+        return `${hours}h ${rem}m`;
+    }
+
+    function validateRelativeSubdir(raw) {
+        if (typeof raw !== "string") {
+            throw new Error("Folder path must be a string.");
+        }
+        const cleaned = raw.trim().replace(/\\/g, "/");
+        if (/[\x00\r\n]/.test(cleaned)) {
+            throw new Error("Folder path cannot contain control characters.");
+        }
+        if (cleaned.startsWith("/") || /^[A-Za-z]:/.test(cleaned)) {
+            throw new Error("Use a relative path inside the NAS drive (e.g. '32837').");
+        }
+        const parts = cleaned.split("/").filter((p) => p && p !== ".");
+        if (parts.length === 0) {
+            throw new Error("Folder path cannot be empty (default is '32837').");
+        }
+        for (const part of parts) {
+            if (part === ".." || part.startsWith("-")) {
+                throw new Error("Path traversal ('..') and leading '-' are not allowed.");
+            }
+        }
+        const norm = parts.join("/");
+        if (norm.length > 200) {
+            throw new Error("Folder path is too long (max 200 characters).");
+        }
+        return norm;
     }
 
     function validateWatcherTiming(input) {
@@ -1065,6 +1158,24 @@
             bytesText = `${formatBytes(doneSafe)} / ${formatBytes(bTotal)}`;
         }
 
+        const iDone = prog && prog.items_done;
+        const iTotal = prog && prog.items_total;
+        let itemsText = "";
+        if (typeof iTotal === "number" && Number.isFinite(iTotal) && iTotal > 0) {
+            const iDoneSafe = (typeof iDone === "number" && Number.isFinite(iDone) && iDone >= 0) ? iDone : 0;
+            itemsText = `${iDoneSafe.toLocaleString()} / ${iTotal.toLocaleString()} files`;
+        }
+
+        const rawSpeed = prog && prog.speed_bps;
+        const speedText = (typeof rawSpeed === "number" && Number.isFinite(rawSpeed) && rawSpeed > 0)
+            ? formatRate(rawSpeed)
+            : "";
+        const rawEta = prog && prog.eta_sec;
+        const etaText = (typeof rawEta === "number" && Number.isFinite(rawEta) && rawEta >= 0)
+            ? `ETA ${formatJobDurationCompact(rawEta)}`
+            : "";
+        const currentFile = String((prog && prog.current_file) || "");
+
         const nonNegativeNumber = (value) =>
             (typeof value === "number" && Number.isFinite(value) && value >= 0) ? value : null;
         const netRx = nonNegativeNumber(prog && prog.net_rx_bps);
@@ -1099,11 +1210,25 @@
                 title = targetId ? `HoYo ${targetId}` : "HoYoPlay Install";
             } else if (action === "uninstall-hoyo") {
                 title = targetId ? `Remove HoYo ${targetId}` : "HoYoPlay Uninstall";
+            } else if (action === "garena-install") {
+                title = "Installing: FC Online (Garena)";
+            } else if (action === "garena-update") {
+                title = "Updating: FC Online (Garena)";
+            } else if (action === "garena-verify") {
+                title = "Verifying: FC Online (Garena)";
+            } else if (action === "garena-repair") {
+                title = "Repairing: FC Online (Garena)";
             } else {
                 title = unit || "Job in progress";
             }
-        } else if (action === "install-steam" || action === "install-hoyo") {
+        } else if (action === "install-steam" || action === "install-hoyo" || action === "garena-install") {
             title = `${cancelling ? "Cancelling" : "Installing"}: ${targetName}`;
+        } else if (action === "garena-update") {
+            title = `${cancelling ? "Cancelling" : "Updating"}: ${targetName}`;
+        } else if (action === "garena-verify") {
+            title = `${cancelling ? "Cancelling" : "Verifying"}: ${targetName}`;
+        } else if (action === "garena-repair") {
+            title = `${cancelling ? "Cancelling" : "Repairing"}: ${targetName}`;
         } else if (action === "uninstall-steam" || action === "uninstall-hoyo") {
             title = `Removing: ${targetName}`;
         }
@@ -1115,6 +1240,15 @@
         }
         if (bytesText) {
             metaParts.push(bytesText);
+        }
+        if ((phase === "garena" || targetType === "garena") && itemsText) {
+            metaParts.push(itemsText);
+        }
+        if (speedText) {
+            metaParts.push(speedText);
+        }
+        if (etaText) {
+            metaParts.push(etaText);
         }
         if (elapsedText) {
             metaParts.push(elapsedText);
@@ -1139,6 +1273,10 @@
             percent,
             percentText,
             bytesText,
+            itemsText,
+            speedText,
+            etaText,
+            currentFile,
             elapsedText,
             message,
             metaText: metaParts.filter(Boolean).join(" · "),
@@ -3210,6 +3348,10 @@
         parseIntervalMinutes,
         formatSystemdIntervalCalendar,
         formatIntervalLabel,
+        parseCustomIntervalMinutes,
+        formatSystemdCustomIntervalLines,
+        formatCustomIntervalLabel,
+        validateRelativeSubdir,
         normalizeDurationUnit,
         convertDurationToSeconds,
         splitSecondsForUnitInput,

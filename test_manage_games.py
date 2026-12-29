@@ -1289,6 +1289,43 @@ class TestBatchManageGames(unittest.TestCase):
         self.assertEqual(by_id["q-c1"]["status"], "cancelled")
         self.assertEqual(by_id["q-c2"]["status"], "pending")
 
+    def test_interactive_menu_option_4_and_fco_flag_launch_gpipe_tui(self) -> None:
+        cfg = uag.OrchestratorConfig(
+            mount_dir=self.tmp_path / "mnt",
+            log_dir=self.tmp_path / "logs",
+            run_as_user="nasuser",
+        )
+        cfg.mount_dir.mkdir(parents=True, exist_ok=True)
+        captured: list[tuple[list[str], str]] = []
+
+        def _fake_run(cmd: list[str], run_as_user: str, extra_env=None) -> int:
+            captured.append((list(cmd), run_as_user))
+            return uag.CHANGED_EXIT_CODE
+
+        with (
+            patch.object(mg, "run_user_interactive", side_effect=_fake_run),
+            patch.object(mg.nc, "get_lv_info", return_value=None),
+            patch("builtins.input", side_effect=["4", "0"]),
+        ):
+            changed = mg.interactive_main_menu(cfg, cfg.mount_dir, self.logger)
+
+        self.assertTrue(changed)
+        self.assertEqual(len(captured), 1)
+        cmd, run_as = captured[0]
+        self.assertEqual(run_as, "nasuser")
+        self.assertTrue(cmd[1].endswith("fco/fco_gpipe_tui.py"))
+        self.assertIn("--tui", cmd)
+        self.assertIn("--browse-root", cmd)
+        self.assertIn(str(cfg.mount_dir), cmd)
+        self.assertIn(str(uag.CHANGED_EXIT_CODE), cmd)
+
+        # Verify --fco flag parses and cannot be mixed with --install-steam
+        args_fco = mg.build_arg_parser().parse_args(["--fco"])
+        self.assertTrue(args_fco.fco)
+        args_bad = mg.build_arg_parser().parse_args(["--fco", "--install-steam", "730"])
+        with patch.object(mg.os, "geteuid", return_value=0):
+            self.assertEqual(mg.run_manager(cfg, args_bad, self.logger), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -645,6 +645,60 @@ veth123: 1 1 0 0 0 0 0 0 1 1 0 0 0 0 0 0
                     nc.storage_lock_file_for_lock(None), Path(nc.DEFAULT_STORAGE_LOCK_FILE)
                 )
 
+    def test_garena_progress_markers_and_custom_schedule_helpers(self) -> None:
+        # Subdir validation
+        self.assertEqual(nc.validate_relative_subdir("32837"), "32837")
+        self.assertEqual(nc.validate_relative_subdir("Garena\\Games\\32837/"), "Garena/Games/32837")
+        for bad in ("", "/abs/path", "C:\\Games\\32837", "../escape", "-bad"):
+            with self.assertRaises(ValueError):
+                nc.validate_relative_subdir(bad)
+
+        # Custom interval minutes (any user-defined X in 1..10080)
+        self.assertEqual(nc.parse_custom_interval_minutes("25"), 25)
+        self.assertEqual(nc.parse_custom_interval_minutes("45m"), 45)
+        self.assertEqual(nc.parse_custom_interval_minutes("2h"), 120)
+        self.assertEqual(nc.format_systemd_custom_interval_lines(30), ["OnCalendar=*-*-* *:00/30:00"])
+        self.assertEqual(
+            nc.format_systemd_custom_interval_lines(45),
+            ["OnBootSec=2min", "OnUnitActiveSec=45min"],
+        )
+        self.assertEqual(nc.parse_garena_schedule_mode("daily"), "daily")
+        self.assertEqual(nc.parse_garena_schedule_mode("times"), "daily")
+        self.assertEqual(nc.parse_garena_schedule_mode("interval"), "interval")
+        with self.assertRaises(ValueError):
+            nc.parse_custom_interval_minutes(0)
+
+        # ProgressTracker parses [GARENA_PROGRESS] JSON markers
+        with tempfile.TemporaryDirectory() as tmp:
+            prog_path = Path(tmp) / "garena.progress.json"
+            tracker = nc.ProgressTracker(
+                prog_path,
+                action="garena-update",
+                target_type="garena",
+                target_id="32837",
+                target_name="FC Online (Garena)",
+                min_write_interval_sec=0.05,
+            )
+            tracker.start("Starting Garena update...")
+            tracker.feed_line(
+                '[Garena] [GARENA_PROGRESS] {"phase":"garena","stage":"downloading","percent":42.5,'
+                '"bytes_done":425000,"bytes_total":1000000,"items_done":12,"items_total":30,'
+                '"speed_bps":5000000,"eta_sec":115,"current_file":"data/test.big","message":"Downloading data/test.big"}'
+            )
+            data = nc.read_progress_file(prog_path)
+            assert data is not None
+            self.assertEqual(data["phase"], "garena")
+            self.assertEqual(data["stage"], "downloading")
+            self.assertEqual(data["percent"], 42.5)
+            self.assertEqual(data["bytes_done"], 425000)
+            self.assertEqual(data["bytes_total"], 1000000)
+            self.assertEqual(data["items_done"], 12)
+            self.assertEqual(data["items_total"], 30)
+            self.assertEqual(data["speed_bps"], 5000000)
+            self.assertEqual(data["eta_sec"], 115)
+            self.assertEqual(data["current_file"], "data/test.big")
+            tracker.finish("completed", message="Done")
+
 
 if __name__ == "__main__":
     unittest.main()

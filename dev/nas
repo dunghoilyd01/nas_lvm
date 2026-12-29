@@ -45,6 +45,7 @@ DEFAULT_TEST_MODULES=(
   steamcmd.test_steam_store
   hoyo_sophon.test_hoyo_nas_updater
   fco.test_fco_update
+  fco.test_gpipe_client
   wine.test_fco_update_wine
 )
 

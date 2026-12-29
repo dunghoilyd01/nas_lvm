@@ -1339,6 +1339,55 @@ test("OpenZFS custom mixed vdev validation and capacity estimation", () => {
     );
 });
 
+test("Garena helpers validate subdirs, custom X-minute intervals, tab routing, and progress model", () => {
+    assert.equal(H.resolveTabFromLocation(["garena"]), "garena");
+    assert.equal(H.validateRelativeSubdir("32837"), "32837");
+    assert.equal(H.validateRelativeSubdir("Garena\\Games\\32837/"), "Garena/Games/32837");
+    assert.throws(() => H.validateRelativeSubdir("/etc/passwd"), /relative/i);
+    assert.throws(() => H.validateRelativeSubdir("../32837"), /traversal/i);
+
+    assert.equal(H.parseCustomIntervalMinutes("25"), 25);
+    assert.equal(H.parseCustomIntervalMinutes("45m"), 45);
+    assert.equal(H.parseCustomIntervalMinutes("2h"), 120);
+    assert.deepEqual(H.formatSystemdCustomIntervalLines(30), ["OnCalendar=*-*-* *:00/30:00"]);
+    assert.deepEqual(H.formatSystemdCustomIntervalLines(45), [
+        "OnBootSec=2min",
+        "OnUnitActiveSec=45min",
+    ]);
+    assert.equal(H.formatCustomIntervalLabel(45), "45 min");
+    assert.equal(H.formatCustomIntervalLabel(90), "1h 30m");
+    assert.throws(() => H.parseCustomIntervalMinutes(0), /out of range/i);
+
+    const model = H.buildJobProgressModel(
+        { running: true, unit: "nas-game-manager-manual.service", kind: "manage" },
+        {
+            state: "running",
+            action: "garena-repair",
+            phase: "garena",
+            stage: "downloading",
+            target_type: "garena",
+            target_id: "32837",
+            target_name: "FC Online (Garena)",
+            percent: 50.5,
+            bytes_done: 500 * 1024 * 1024,
+            bytes_total: 1000 * 1024 * 1024,
+            items_done: 10,
+            items_total: 20,
+            speed_bps: 25 * 1024 * 1024,
+            eta_sec: 20,
+            current_file: "data/test.big",
+            message: "Downloading data/test.big",
+        }
+    );
+    assert.equal(model.title, "Repairing: FC Online (Garena)");
+    assert.equal(model.determinate, true);
+    assert.equal(model.percent, 50.5);
+    assert.equal(model.itemsText, "10 / 20 files");
+    assert.equal(model.currentFile, "data/test.big");
+    assert.match(model.metaText, /50\.5%/);
+    assert.match(model.metaText, /10 \/ 20 files/);
+});
+
 test("all H.* helper references in app.js and zfs_ui.js are exported by helpers.js", () => {
     const exported = new Set(Object.keys(H));
     for (const file of ["app.js", "zfs_ui.js"]) {

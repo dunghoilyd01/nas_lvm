@@ -13,6 +13,7 @@
         "nas-game-updater-vm.service",
         "nas-game-updater-steam.service",
         "nas-game-updater-hoyo.service",
+        "nas-game-updater-garena.service",
         "nas-game-updater-manual.service",
         "nas-game-manager-manual.service",
         "nas-clone-refresh-manual.service",
@@ -38,6 +39,7 @@
             vm: false,
             steam: false,
             hoyo: false,
+            garena: false,
             options: false,
         },
         scheduleFormTimes: ["04:00", "06:00", "08:00"],
@@ -45,7 +47,17 @@
             steam: 10,
             hoyo: 10,
         },
+        garenaSchedMode: "interval",
+        garenaSchedInterval: 30,
+        garenaSchedTimes: "04:00",
         scheduleFormAutoRefresh: true,
+        garenaRemote: null,
+        garenaRemoteLoading: false,
+        garenaRemoteLoaded: false,
+        garenaRemoteError: "",
+        garenaScanning: false,
+        garenaScanNotice: "",
+        garenaSubdirDirty: false,
 
         watcherDirty: false,
         watcherCardDirty: false,
@@ -212,8 +224,8 @@
             "banner-install-queue", "install-queue-summary", "btn-install-queue-start",
             "btn-install-queue-clear-finished", "btn-install-queue-clear-pending",
             "install-queue-list",
-            "tab-clones", "tab-steam", "tab-hoyo", "tab-vm", "tab-updates", "tab-settings",
-            "panel-clones", "panel-steam", "panel-hoyo", "panel-vm", "panel-updates", "panel-settings",
+            "tab-clones", "tab-steam", "tab-hoyo", "tab-garena", "tab-vm", "tab-updates", "tab-settings",
+            "panel-clones", "panel-steam", "panel-hoyo", "panel-garena", "panel-vm", "panel-updates", "panel-settings",
             "tab-clone-changes", "panel-clone-changes", "clone-changes-sections",
             "clone-changes-notice", "btn-clone-changes-reload",
             "tab-ai-advisor", "tab-ai-badge", "panel-ai-advisor",
@@ -292,6 +304,24 @@
             "hoyo-voice-fieldset", "hoyo-voice-ja-jp", "hoyo-voice-en-us",
             "hoyo-voice-zh-cn", "hoyo-voice-ko-kr",
             "btn-hoyo-modal-cancel", "btn-hoyo-modal-ok",
+            "garena-master-badge", "garena-iscsi-badge", "garena-toggle-master-expose",
+            "garena-last-scanned", "garena-refresh-clones",
+            "btn-garena-check-live", "btn-garena-scan", "btn-garena-primary", "garena-status-notice",
+            "garena-live-progress-card", "garena-job-title", "garena-job-stage-pill",
+            "garena-job-pct", "btn-garena-job-cancel", "garena-job-progress",
+            "garena-job-detail", "garena-job-io", "garena-job-file",
+            "garena-mojito-badge", "garena-status-badge",
+            "garena-local-version", "garena-remote-version", "garena-download-size", "garena-file-summary",
+            "garena-subdir-input", "btn-garena-save-path", "btn-garena-scan-path", "garena-path-msg",
+            "garena-detected-wrap", "garena-detected-list",
+            "btn-garena-install-update", "btn-garena-verify", "btn-garena-repair",
+            "garena-sched-dirty-badge", "garena-sched-active-badge", "garena-sched-enabled-badge",
+            "garena-sched-mode", "garena-sched-interval-row", "garena-sched-interval",
+            "garena-sched-times-row", "garena-sched-times", "garena-sched-tz-note",
+            "garena-sched-validation-msg", "garena-sched-preview",
+            "garena-sched-next", "garena-sched-last", "garena-sched-result",
+            "btn-garena-sched-save", "btn-garena-sched-install",
+            "btn-garena-sched-toggle", "btn-garena-sched-reset",
             "batch-games-modal", "batch-games-summary", "batch-games-steam-opts",
             "batch-games-steam-branch", "batch-games-steam-lang", "batch-games-steam-validate",
             "batch-games-hoyo-voices", "batch-hoyo-voice-ja-jp", "batch-hoyo-voice-en-us",
@@ -330,7 +360,7 @@
             "btn-watcher-card-apply", "watcher-card-validation-msg",
             "btn-watcher-card-primary", "btn-watcher-card-restart", "btn-watcher-card-settings",
             "btn-clones-force-refresh", "btn-clones-dry-refresh", "clones-tbody",
-            "phase-hoyo", "phase-steam", "phase-fco", "opt-clone-refresh-mode",
+            "phase-hoyo", "phase-steam", "phase-garena", "phase-fco", "opt-clone-refresh-mode",
             "opt-dry-run", "opt-no-fstrim", "btn-force-update-now", "btn-dry-run-update",
             "sched-sum-tbody", "sched-sum-autorefresh-badge", "btn-sched-sum-edit",
             "log-source-select", "log-file-wrap", "log-file-select",
@@ -734,6 +764,7 @@
             ["ai-advisor", dom["tab-ai-advisor"], dom["panel-ai-advisor"]],
             ["steam", dom["tab-steam"], dom["panel-steam"]],
             ["hoyo", dom["tab-hoyo"], dom["panel-hoyo"]],
+            ["garena", dom["tab-garena"], dom["panel-garena"]],
             ["vm", dom["tab-vm"], dom["panel-vm"]],
             ["updates", dom["tab-updates"], dom["panel-updates"]],
             ["settings", dom["tab-settings"], dom["panel-settings"]],
@@ -772,6 +803,8 @@
             onSteamTabActivated();
         } else if (resolved === "hoyo") {
             onHoyoTabActivated();
+        } else if (resolved === "garena") {
+            onGarenaTabActivated();
         } else if (resolved === "clone-changes") {
             onCloneChangesTabActivated();
         } else if (resolved === "ai-advisor") {
@@ -1194,16 +1227,21 @@
                             "error"
                         );
                     }
+                    if (state.activeTab === "garena") {
+                        loadGarenaLiveStatus({ quiet: true });
+                    }
                 }
                 state.prevManagerRunning = mgrRunning;
 
                 const updManual = data.units && data.units["nas-game-updater-manual.service"];
                 const updVm = data.units && data.units["nas-game-updater-vm.service"];
+                const updGarena = data.units && data.units["nas-game-updater-garena.service"];
                 const updLegacy = data.units && data.units["nas-game-updater.service"];
                 const activeStates = ["active", "activating", "deactivating"];
                 const updRunning = Boolean(
                     (updManual && activeStates.includes(updManual.active_state)) ||
                     (updVm && activeStates.includes(updVm.active_state)) ||
+                    (updGarena && activeStates.includes(updGarena.active_state)) ||
                     (updLegacy && activeStates.includes(updLegacy.active_state))
                 );
                 if (prevUpdRunning && !updRunning) {
@@ -1225,6 +1263,9 @@
                     if (state.activeTab === "vm") {
                         loadVmLog({ quiet: true });
                     }
+                    if (state.activeTab === "garena") {
+                        loadGarenaLiveStatus({ quiet: true });
+                    }
                 }
                 state.prevUpdaterRunning = updRunning;
 
@@ -1237,6 +1278,12 @@
                 }
                 if (!state.scheduleDirty.hoyo) {
                     syncIntervalScheduleFormFromStatus("hoyo");
+                }
+                if (!state.scheduleDirty.garena) {
+                    syncGarenaScheduleFormFromStatus();
+                }
+                if (!state.garenaSubdirDirty && data.garena && data.garena.subdir) {
+                    dom["garena-subdir-input"].value = data.garena.subdir;
                 }
                 if (!state.scheduleDirty.options) {
                     syncScheduleOptionsFromStatus();
@@ -1298,6 +1345,7 @@
             "ai-advisor": () => renderTabAiAdvisor(st),
             steam: () => renderTabSteam(st),
             hoyo: () => renderTabHoyo(st),
+            garena: () => renderTabGarena(st),
             vm: () => renderTabVm(st),
             updates: () => renderTabUpdates(st),
             settings: () => renderTabSettings(st),
@@ -3161,6 +3209,7 @@
         for (const cb of [
             dom["steam-refresh-clones"],
             dom["hoyo-refresh-clones"],
+            dom["garena-refresh-clones"],
             dom["vm-refresh-clones"],
         ]) {
             if (cb) {
@@ -3274,6 +3323,552 @@
         renderIntervalScheduleCard(st, "hoyo");
         renderHoyoGamesTable(canEdit, busy);
         syncBatchActionBars(canEdit, busy);
+    }
+
+    // -----------------------------------------------------------------------
+    // Tab 4.5: Garena GPipe (FC Online)
+    // -----------------------------------------------------------------------
+
+    function isGarenaJobModel(jobModel) {
+        if (!jobModel || !jobModel.active) {
+            return false;
+        }
+        const act = String(jobModel.action || "").toLowerCase();
+        return (
+            jobModel.phase === "garena" ||
+            jobModel.targetType === "garena" ||
+            act.startsWith("garena-") ||
+            jobModel.unit === "nas-game-updater-garena.service"
+        );
+    }
+
+    function formatGarenaBuildLabel(buildId, buildName) {
+        if (buildId === null || buildId === undefined || buildId === "") {
+            return "";
+        }
+        const namePart = buildName ? ` (${buildName})` : "";
+        return `build ${buildId}${namePart}`;
+    }
+
+    async function loadGarenaLiveStatus(options) {
+        const opts = options || {};
+        if (state.garenaRemoteLoading) {
+            return;
+        }
+        state.garenaRemoteLoading = true;
+        if (state.status) {
+            renderTabGarena(state.status);
+        }
+        try {
+            const payload = await runApi(["garena-status"], { requireAdmin: false });
+            state.garenaRemote = payload.remote || null;
+            state.garenaRemoteError = payload.remote_error || "";
+            state.garenaRemoteLoaded = true;
+            if (state.status && state.status.garena) {
+                if (payload.state) {
+                    state.status.garena.state = payload.state;
+                }
+                if (Array.isArray(payload.detected_installs)) {
+                    state.status.garena.detected_installs = payload.detected_installs;
+                }
+            }
+            if (!opts.quiet) {
+                if (payload.remote_error) {
+                    showToast(`Garena live version check warning: ${payload.remote_error}`, "warn");
+                } else if (payload.remote && payload.remote.build_id) {
+                    showToast(
+                        `Latest live FC Online: ${formatGarenaBuildLabel(payload.remote.build_id, payload.remote.build_name)}.`,
+                        "ok"
+                    );
+                }
+            }
+        } catch (err) {
+            state.garenaRemoteError = H.formatCockpitError(err);
+            if (!opts.quiet) {
+                showToast(`Failed to check Garena live version: ${state.garenaRemoteError}`, "error");
+            }
+        } finally {
+            state.garenaRemoteLoading = false;
+            if (state.status) {
+                renderTabGarena(state.status);
+            }
+        }
+    }
+
+    function onGarenaTabActivated() {
+        if (!state.garenaRemoteLoaded && !state.garenaRemoteLoading) {
+            loadGarenaLiveStatus({ quiet: true });
+        }
+    }
+
+    async function saveGarenaPath() {
+        const raw = dom["garena-subdir-input"].value;
+        let clean;
+        try {
+            clean = H.validateRelativeSubdir(raw);
+        } catch (err) {
+            dom["garena-path-msg"].textContent = err.message;
+            dom["garena-path-msg"].className = "validation-msg is-error";
+            showToast(err.message, "error");
+            return false;
+        }
+        const res = await runMutatingAction(
+            "Save Garena Path",
+            ["garena-set-path", "--subdir", clean],
+            (payload) => {
+                state.garenaSubdirDirty = false;
+                dom["garena-subdir-input"].value = payload.subdir || clean;
+                dom["garena-path-msg"].textContent = `Saved folder path: ${payload.subdir || clean}`;
+                dom["garena-path-msg"].className = "validation-msg is-ok";
+                showToast(payload.message || `Saved Garena folder '${clean}'.`, "ok");
+            }
+        );
+        return Boolean(res);
+    }
+
+    async function scanGarenaNas(options) {
+        const opts = options || {};
+        if (state.garenaScanning || state.busyAction) {
+            return;
+        }
+        const rawSubdir = opts.subdir !== undefined ? opts.subdir : dom["garena-subdir-input"].value;
+        let cleanSubdir;
+        try {
+            cleanSubdir = H.validateRelativeSubdir(rawSubdir || "32837");
+        } catch (err) {
+            dom["garena-path-msg"].textContent = err.message;
+            dom["garena-path-msg"].className = "validation-msg is-error";
+            showToast(err.message, "error");
+            return;
+        }
+        const args = ["garena-scan", "--subdir", cleanSubdir];
+        if (opts.savePath) {
+            args.push("--save-path");
+        }
+        state.garenaScanning = true;
+        state.garenaScanNotice = `Mounting master drive read-only and scanning '${cleanSubdir}'...`;
+        if (state.status) {
+            renderTabGarena(state.status);
+        }
+        try {
+            const payload = await runApi(args, { requireAdmin: true });
+            state.garenaScanNotice = "";
+            state.garenaSubdirDirty = false;
+            dom["garena-subdir-input"].value = payload.subdir || cleanSubdir;
+            if (payload.remote) {
+                state.garenaRemote = payload.remote;
+                state.garenaRemoteLoaded = true;
+                state.garenaRemoteError = "";
+            }
+            if (state.status) {
+                state.status.garena = Object.assign({}, state.status.garena || {}, {
+                    subdir: payload.subdir || cleanSubdir,
+                    state: payload.state || null,
+                    path_matches_state: true,
+                    detected_installs: payload.detected_installs || [],
+                });
+            }
+            const foundCount = Array.isArray(payload.detected_installs) ? payload.detected_installs.length : 0;
+            const dlBytes = payload.state ? Number(payload.state.download_bytes || 0) : 0;
+            const label = (payload.state && payload.state.status_label) || "Scanned";
+            const dlSuffix = dlBytes > 0 ? ` (${H.formatBytes(dlBytes)} to download)` : "";
+            showToast(
+                `Garena scan complete: ${label}${dlSuffix}. Detected ${foundCount} installation(s) on NAS.`,
+                "ok"
+            );
+            await refreshStatus({ quiet: true });
+        } catch (err) {
+            state.garenaScanNotice = `Scan failed: ${H.formatCockpitError(err)}`;
+            showToast(`Garena NAS scan failed: ${H.formatCockpitError(err)}`, "error");
+        } finally {
+            state.garenaScanning = false;
+            if (state.status) {
+                renderTabGarena(state.status);
+            }
+        }
+    }
+
+    function launchGarenaAction(action) {
+        const rawSubdir = dom["garena-subdir-input"].value || "32837";
+        let cleanSubdir;
+        try {
+            cleanSubdir = H.validateRelativeSubdir(rawSubdir);
+        } catch (err) {
+            dom["garena-path-msg"].textContent = err.message;
+            dom["garena-path-msg"].className = "validation-msg is-error";
+            showToast(err.message, "error");
+            return;
+        }
+        const st = state.status || {};
+        const gInfo = st.garena || {};
+        const gState = gInfo.state || null;
+        const effectiveAction =
+            action === "primary"
+                ? (gState && gState.installed ? "update" : "install")
+                : action;
+
+        const args = [
+            "garena-action",
+            "--action",
+            effectiveAction,
+            "--subdir",
+            cleanSubdir,
+            "--save-path",
+        ];
+        if (effectiveAction !== "verify") {
+            args.push(state.refreshClonesAfterOp ? "--refresh-clones" : "--no-refresh-clones");
+        }
+
+        const runNow = () => {
+            runMutatingAction(`Garena ${effectiveAction}`, args, (payload) => {
+                state.garenaSubdirDirty = false;
+                showToast(
+                    payload.message || `Started Garena ${effectiveAction} for '${cleanSubdir}'.`,
+                    "ok"
+                );
+            });
+        };
+
+        const titleMap = {
+            install: "Install FC Online (Garena GPipe)",
+            update: "Update FC Online (Garena GPipe)",
+            verify: "Verify FC Online Files (Deep SHA-1)",
+            repair: "Verify & Repair FC Online (Deep SHA-1)",
+        };
+        const dlBytes = gState && typeof gState.download_bytes === "number"
+            ? gState.download_bytes
+            : (state.garenaRemote && typeof state.garenaRemote.total_bytes === "number"
+                ? state.garenaRemote.total_bytes
+                : null);
+        const dlLine = dlBytes !== null ? `\nEstimated download: ${H.formatBytes(dlBytes)}` : "";
+        const bodyMap = {
+            install: `Download and install FC Online into '${cleanSubdir}' on the NAS master drive?${dlLine}\n\nProgress will stream live in the progress bar. Idle PC clones ${state.refreshClonesAfterOp ? "will" : "will NOT"} refresh afterward.`,
+            update: `Update FC Online in '${cleanSubdir}' on the NAS master drive (if not installed yet, installs into '${cleanSubdir}')?${dlLine}\n\nIdle PC clones ${state.refreshClonesAfterOp ? "will" : "will NOT"} refresh if files change.`,
+            verify: `Mount the master drive read-only and compute full SHA-1 hashes for every FC Online file in '${cleanSubdir}'?\n\nNo files will be modified during verification.`,
+            repair: `Compute full SHA-1 hashes for every FC Online file in '${cleanSubdir}' and automatically re-download any missing or corrupted files?\n\nIdle PC clones ${state.refreshClonesAfterOp ? "will" : "will NOT"} refresh if any files are repaired.`,
+        };
+        const okLabelMap = {
+            install: "Start Install",
+            update: "Start Update",
+            verify: "Start Verify",
+            repair: "Start Repair",
+        };
+        openConfirmModal(
+            titleMap[effectiveAction] || "Garena Action",
+            bodyMap[effectiveAction] || `Run '${effectiveAction}' on '${cleanSubdir}'?`,
+            okLabelMap[effectiveAction] || "Proceed",
+            runNow,
+            false
+        );
+    }
+
+    function syncGarenaScheduleFormFromStatus() {
+        if (!state.status || !state.status.schedule) {
+            return;
+        }
+        const info = getScheduleTargetInfo(state.status, "garena");
+        const mode = info.mode === "daily" ? "daily" : "interval";
+        const mins = Number.parseInt(String(info.interval_min || 30), 10) || 30;
+        const timesCsv = (Array.isArray(info.times) && info.times.length)
+            ? info.times.join(",")
+            : (info.times_csv || "04:00");
+        state.garenaSchedMode = mode;
+        state.garenaSchedInterval = mins;
+        state.garenaSchedTimes = timesCsv;
+        dom["garena-sched-mode"].value = mode;
+        dom["garena-sched-interval"].value = String(mins);
+        dom["garena-sched-times"].value = timesCsv;
+        validateGarenaScheduleEditor();
+    }
+
+    function validateGarenaScheduleEditor() {
+        const mode = dom["garena-sched-mode"].value === "daily" ? "daily" : "interval";
+        dom["garena-sched-interval-row"].hidden = mode !== "interval";
+        dom["garena-sched-times-row"].hidden = mode !== "daily";
+
+        const msgEl = dom["garena-sched-validation-msg"];
+        const prevEl = dom["garena-sched-preview"];
+        if (mode === "daily") {
+            const raw = dom["garena-sched-times"].value.trim();
+            try {
+                const parsed = H.parseScheduleTimes(raw);
+                const onCal = H.formatSystemdOnCalendar(parsed);
+                msgEl.textContent = `Daily local times: ${parsed.join(", ")}`;
+                msgEl.className = "validation-msg is-ok";
+                prevEl.textContent = onCal.map((x) => `OnCalendar=${x}`).join("\n");
+                return { ok: true, mode: "daily", times: parsed };
+            } catch (err) {
+                msgEl.textContent = err.message;
+                msgEl.className = "validation-msg is-error";
+                prevEl.textContent = "-";
+                return { ok: false, mode: "daily" };
+            }
+        }
+        const rawInt = dom["garena-sched-interval"].value.trim();
+        try {
+            const mins = H.parseCustomIntervalMinutes(rawInt);
+            const lines = H.formatSystemdCustomIntervalLines(mins);
+            msgEl.textContent = `Repeats every ${H.formatCustomIntervalLabel(mins)} (${mins} min)`;
+            msgEl.className = "validation-msg is-ok";
+            prevEl.textContent = lines.join("\n");
+            for (const btn of document.querySelectorAll("[data-garena-interval-preset]")) {
+                const pv = Number(btn.getAttribute("data-garena-interval-preset"));
+                btn.classList.toggle("is-active", pv === mins);
+            }
+            return { ok: true, mode: "interval", intervalMin: mins };
+        } catch (err) {
+            msgEl.textContent = err.message;
+            msgEl.className = "validation-msg is-error";
+            prevEl.textContent = "-";
+            for (const btn of document.querySelectorAll("[data-garena-interval-preset]")) {
+                btn.classList.remove("is-active");
+            }
+            return { ok: false, mode: "interval" };
+        }
+    }
+
+    function renderGarenaScheduleCard(st) {
+        const canEdit = hasAdminAccess();
+        const info = getScheduleTargetInfo(st, "garena");
+        const timerUnit = (st.units && st.units[info.timer_unit]) || {};
+        const svcUnit = (st.units && st.units[info.service_unit]) || {};
+        const nowMs = st.generated_at_epoch_ms || Date.now();
+
+        dom["garena-sched-tz-note"].textContent = `Local TZ: ${st.system.timezone}`;
+        dom["garena-sched-dirty-badge"].hidden = !state.scheduleDirty.garena;
+        renderTimerPills(
+            dom["garena-sched-active-badge"],
+            dom["garena-sched-enabled-badge"],
+            timerUnit
+        );
+        dom["garena-sched-next"].textContent = timerUnit.next_elapse_iso
+            ? `${timerUnit.next_elapse_iso} (${H.formatRelativeTime(timerUnit.next_elapse_epoch_ms, nowMs)})`
+            : "-";
+        dom["garena-sched-last"].textContent = timerUnit.last_trigger_iso
+            ? `${timerUnit.last_trigger_iso} (${H.formatRelativeTime(timerUnit.last_trigger_epoch_ms, nowMs)})`
+            : "-";
+        dom["garena-sched-result"].textContent = formatServiceResultText(svcUnit);
+
+        const check = validateGarenaScheduleEditor();
+        dom["garena-sched-mode"].disabled = !canEdit || state.busyAction;
+        dom["garena-sched-interval"].disabled = !canEdit || state.busyAction;
+        dom["garena-sched-times"].disabled = !canEdit || state.busyAction;
+        for (const btn of document.querySelectorAll("[data-garena-interval-preset]")) {
+            btn.disabled = !canEdit || state.busyAction;
+        }
+        dom["btn-garena-sched-save"].disabled = !canEdit || state.busyAction || !check.ok;
+        dom["btn-garena-sched-install"].hidden = Boolean(timerUnit.installed);
+        dom["btn-garena-sched-install"].disabled = !canEdit || state.busyAction || !check.ok;
+        const toggleBtn = dom["btn-garena-sched-toggle"];
+        toggleBtn.hidden = !timerUnit.installed;
+        toggleBtn.textContent = timerUnit.enabled ? "Disable" : "Enable";
+        toggleBtn.dataset.action = timerUnit.enabled ? "disable" : "enable";
+        toggleBtn.disabled = !canEdit || state.busyAction;
+        dom["btn-garena-sched-reset"].disabled = !state.scheduleDirty.garena || state.busyAction;
+    }
+
+    function renderTabGarena(st) {
+        if (!st) {
+            return;
+        }
+        const canEdit = hasAdminAccess();
+        const master = st.master || {};
+        const jobBusy = isJobRunning();
+        const busy = state.busyAction || jobBusy || state.garenaScanning;
+        const gInfo = st.garena || {};
+        const gState = gInfo.state || null;
+        const remote = state.garenaRemote || (
+            gState && gState.remote_build_id
+                ? {
+                    build_id: gState.remote_build_id,
+                    build_name: gState.remote_build_name || "",
+                    total_bytes: gState.total_build_bytes || 0,
+                }
+                : null
+        );
+        const mutatingDisabled = !canEdit || busy || !master.quiescent;
+
+        setPill(
+            dom["garena-master-badge"],
+            master.quiescent ? "Master: QUIESCENT" : "Master: BUSY",
+            master.quiescent ? "ok" : "warn"
+        );
+        dom["garena-last-scanned"].textContent = (gState && gState.checked_at_iso) || "Never";
+        dom["garena-refresh-clones"].checked = state.refreshClonesAfterOp;
+        dom["garena-refresh-clones"].disabled = !canEdit || busy;
+
+        // Status notice bar
+        let notice = state.garenaScanNotice || "";
+        if (!notice && state.garenaRemoteError) {
+            notice = `Live version check warning: ${state.garenaRemoteError}`;
+        } else if (!notice && !master.quiescent) {
+            notice = master.detail || "Master drive is busy — stop VM or disconnect iSCSI before scanning/updating.";
+        }
+        dom["garena-status-notice"].textContent = notice;
+        dom["garena-status-notice"].hidden = !notice;
+
+        // Live progress card (mirrors GPipe download/verify progress)
+        const jobModel = H.buildJobProgressModel(st.active_job, st.job_progress);
+        const showGarenaProgress = isGarenaJobModel(jobModel);
+        dom["garena-live-progress-card"].hidden = !showGarenaProgress;
+        if (showGarenaProgress) {
+            dom["garena-job-title"].textContent = jobModel.title || "Garena GPipe";
+            setPill(
+                dom["garena-job-stage-pill"],
+                jobModel.stageLabel || "Working",
+                jobModel.cancelling ? "warn" : "info"
+            );
+            applyJobProgressBar(
+                dom["garena-job-progress"],
+                dom["garena-job-pct"],
+                jobModel
+            );
+            dom["garena-job-detail"].textContent = jobModel.metaText || "Working...";
+            dom["garena-job-io"].textContent = jobModel.ioText || "";
+            if (jobModel.currentFile) {
+                dom["garena-job-file"].textContent = `Current file: ${jobModel.currentFile}`;
+                dom["garena-job-file"].hidden = false;
+            } else {
+                dom["garena-job-file"].hidden = true;
+            }
+            dom["btn-garena-job-cancel"].disabled = !canEdit || !jobModel.cancellable || state.cancelInFlight;
+            dom["btn-garena-job-cancel"].textContent = (jobModel.cancelling || state.cancelInFlight)
+                ? "Cancelling..."
+                : "Cancel";
+        }
+
+        // Compute status pill, version rows, and download estimate
+        const liveBuildId = remote && remote.build_id !== undefined ? remote.build_id : null;
+        const liveBuildName = (remote && remote.build_name) || "";
+        const liveTotalBytes = remote && typeof remote.total_bytes === "number" ? remote.total_bytes : 0;
+
+        let statusText = "Not Scanned";
+        let statusVariant = "neutral";
+        let localVerText = "Not scanned yet (click Scan NAS)";
+        let downloadText = liveTotalBytes > 0
+            ? `${H.formatBytes(liveTotalBytes)} (Full build size — click Scan NAS for exact diff)`
+            : "-";
+        let filesText = "Click Scan NAS to inspect installed files.";
+        let primaryLabel = "Install / Update FC Online";
+
+        if (gState) {
+            const installed = Boolean(gState.installed);
+            const hasNewRemote =
+                installed &&
+                liveBuildId !== null &&
+                gState.local_build_id !== null &&
+                gState.local_build_id !== undefined &&
+                Number(gState.local_build_id) !== Number(liveBuildId);
+            const remoteChangedSinceScan =
+                liveBuildId !== null &&
+                gState.remote_build_id !== null &&
+                Number(gState.remote_build_id) !== Number(liveBuildId);
+
+            if (!installed) {
+                statusText = "Not Installed";
+                statusVariant = "info";
+                localVerText = "Not installed";
+                const dlB = Number(gState.download_bytes || liveTotalBytes || 0);
+                downloadText = dlB > 0
+                    ? `${H.formatBytes(dlB)} (Fresh install to '${gInfo.subdir || "32837"}')`
+                    : "-";
+                primaryLabel = "Install FC Online";
+            } else if (hasNewRemote || gState.status_label === "UPDATE AVAILABLE") {
+                statusText = "Update Available";
+                statusVariant = "warn";
+                localVerText = formatGarenaBuildLabel(gState.local_build_id, gState.local_build_name) || "Installed";
+                if (remoteChangedSinceScan || gState.download_size_stale) {
+                    downloadText = "New live build detected — click Scan NAS for exact patch size";
+                } else {
+                    const dlB = Number(gState.download_bytes || 0);
+                    const changedFiles = Number(gState.missing_count || 0) + Number(gState.modified_count || 0);
+                    downloadText = `${H.formatBytes(dlB)} (${changedFiles.toLocaleString()} file${changedFiles === 1 ? "" : "s"})`;
+                }
+                primaryLabel = "Update FC Online";
+            } else if (gState.needs_action || gState.status_label === "REPAIR / SYNC NEEDED") {
+                statusText = "Repair / Sync Needed";
+                statusVariant = "warn";
+                localVerText = formatGarenaBuildLabel(gState.local_build_id, gState.local_build_name) || "Installed (incomplete)";
+                const dlB = Number(gState.download_bytes || 0);
+                const changedFiles = Number(gState.missing_count || 0) + Number(gState.modified_count || 0);
+                downloadText = `${H.formatBytes(dlB)} (${changedFiles.toLocaleString()} file${changedFiles === 1 ? "" : "s"})`;
+                primaryLabel = "Update / Repair FC Online";
+            } else {
+                statusText = "Up to Date";
+                statusVariant = "ok";
+                localVerText = formatGarenaBuildLabel(gState.local_build_id, gState.local_build_name) || "Up to date";
+                downloadText = "0 B (Up to date)";
+                primaryLabel = "Update / Sync";
+            }
+
+            const verifyTag = gState.deep_verified ? " · SHA-1 verified" : "";
+            filesText =
+                `Missing: ${Number(gState.missing_count || 0).toLocaleString()} · ` +
+                `Modified: ${Number(gState.modified_count || 0).toLocaleString()} · ` +
+                `Unchanged: ${Number(gState.unchanged_count || 0).toLocaleString()} · ` +
+                `Obsolete: ${Number(gState.obsolete_count || 0).toLocaleString()}${verifyTag}`;
+        }
+
+        setPill(dom["garena-status-badge"], statusText, statusVariant);
+        dom["garena-mojito-badge"].hidden = !(gState && gState.has_mojitodata);
+        dom["garena-local-version"].textContent = localVerText;
+        if (state.garenaRemoteLoading && !remote) {
+            dom["garena-remote-version"].textContent = "Checking Garena API...";
+        } else if (liveBuildId !== null) {
+            const sizePart = liveTotalBytes > 0 ? ` — ${H.formatBytes(liveTotalBytes)}` : "";
+            dom["garena-remote-version"].textContent = `${formatGarenaBuildLabel(liveBuildId, liveBuildName)}${sizePart}`;
+        } else {
+            dom["garena-remote-version"].textContent = state.garenaRemoteError
+                ? `Unavailable (${state.garenaRemoteError})`
+                : "Click Check Live";
+        }
+        dom["garena-download-size"].textContent = downloadText;
+        dom["garena-file-summary"].textContent = filesText;
+
+        // Detected installations chips
+        const detected = Array.isArray(gInfo.detected_installs) ? gInfo.detected_installs : [];
+        if (detected.length > 0) {
+            dom["garena-detected-wrap"].hidden = false;
+            const currentSub = String(gInfo.subdir || "32837").toLowerCase();
+            const chips = detected.map((item) => {
+                const sub = String(item.subdir || "");
+                const btn = document.createElement("button");
+                btn.type = "button";
+                const isCurrent = sub.toLowerCase() === currentSub;
+                btn.className = `btn btn-sm ${isCurrent ? "btn-primary" : "btn-secondary"} garena-detected-chip`;
+                const bLabel = item.local_build_id ? `build ${item.local_build_id}` : "detected";
+                btn.textContent = `${sub} (${bLabel})${isCurrent ? " ✓" : ""}`;
+                btn.disabled = mutatingDisabled;
+                btn.dataset.tip = `Select & Scan '${sub}'\n\nSaves '${sub}' as your FC Online folder and scans it against the latest live build.`;
+                btn.addEventListener("click", () => {
+                    dom["garena-subdir-input"].value = sub;
+                    scanGarenaNas({ subdir: sub, savePath: true });
+                });
+                return btn;
+            });
+            dom["garena-detected-list"].replaceChildren(...chips);
+        } else {
+            dom["garena-detected-wrap"].hidden = true;
+            dom["garena-detected-list"].replaceChildren();
+        }
+
+        // Buttons & inputs
+        dom["btn-garena-check-live"].disabled = state.garenaRemoteLoading;
+        dom["btn-garena-check-live"].textContent = state.garenaRemoteLoading ? "Checking..." : "Check Live";
+        dom["btn-garena-scan"].disabled = mutatingDisabled;
+        dom["btn-garena-scan"].textContent = state.garenaScanning ? "Scanning..." : "Scan NAS";
+        dom["btn-garena-scan-path"].disabled = mutatingDisabled;
+        dom["btn-garena-save-path"].disabled = !canEdit || state.busyAction;
+        dom["garena-subdir-input"].disabled = !canEdit || state.busyAction;
+
+        dom["btn-garena-primary"].textContent = primaryLabel;
+        dom["btn-garena-primary"].disabled = mutatingDisabled;
+        dom["btn-garena-install-update"].textContent = primaryLabel;
+        dom["btn-garena-install-update"].disabled = mutatingDisabled;
+        dom["btn-garena-verify"].disabled = mutatingDisabled;
+        dom["btn-garena-repair"].disabled = mutatingDisabled;
+
+        renderGarenaScheduleCard(st);
     }
 
     function renderVmGamesTable(st, canEdit, busy) {
@@ -3990,6 +4585,7 @@
         setPill(dom["master-iscsi-badge"], badgeText, badgeVariant);
         setPill(dom["steam-iscsi-badge"], `iSCSI: ${badgeText}`, badgeVariant);
         setPill(dom["hoyo-iscsi-badge"], `iSCSI: ${badgeText}`, badgeVariant);
+        setPill(dom["garena-iscsi-badge"], `iSCSI: ${badgeText}`, badgeVariant);
         setPill(dom["vm-iscsi-badge"], badgeText, badgeVariant);
 
         const aclMode = String(iscsi.acl_mode || "").toLowerCase();
@@ -4073,6 +4669,7 @@
             dom["toggle-master-expose"],
             dom["steam-toggle-master-expose"],
             dom["hoyo-toggle-master-expose"],
+            dom["garena-toggle-master-expose"],
             dom["vm-toggle-master-expose"],
         ]) {
             toggleEl.checked = exposed;
@@ -6644,6 +7241,19 @@
                 clone_refresh: "follow",
             };
         }
+        if (target === "garena") {
+            return {
+                mode: "interval",
+                interval_min: 30,
+                times: ["04:00"],
+                times_csv: "04:00",
+                timer_unit: "nas-game-updater-garena.timer",
+                service_unit: "nas-game-updater-garena.service",
+                timer_installed: false,
+                service_installed: false,
+                clone_refresh: "if_changed",
+            };
+        }
         return {
             mode: "interval",
             interval_min: 10,
@@ -6792,18 +7402,25 @@
     function buildScheduleSummaryRows(st) {
         const nowMs = st.generated_at_epoch_ms || Date.now();
         const defs = [
-            { target: "vm", label: "VM (FC Online)" },
             { target: "steam", label: "SteamLibrary" },
             { target: "hoyo", label: "HoYoPlay" },
+            { target: "garena", label: "Garena (FC Online)" },
+            { target: "vm", label: "Legacy VM / Wine (FCO)" },
         ];
         return defs.map(({ target, label }) => {
             const info = getScheduleTargetInfo(st, target);
             const timerUnit = (st.units && st.units[info.timer_unit]) || {};
             const svcUnit = (st.units && st.units[info.service_unit]) || {};
-            const schedText =
-                info.mode === "interval"
+            let schedText;
+            if (target === "garena") {
+                schedText = info.mode === "daily"
+                    ? `Daily: ${(info.times || []).join(", ") || "-"}`
+                    : `Every ${H.formatCustomIntervalLabel(info.interval_min || 30)}`;
+            } else {
+                schedText = info.mode === "interval"
                     ? `Every ${H.formatIntervalLabel(info.interval_min || 10)}`
                     : (info.times || []).join(", ") || "-";
+            }
             const nextText = timerUnit.next_elapse_iso
                 ? `${timerUnit.next_elapse_iso} (${H.formatRelativeTime(timerUnit.next_elapse_epoch_ms, nowMs)})`
                 : "-";
@@ -7290,6 +7907,9 @@
         if (dom["phase-steam"].checked) {
             phases.push("steam");
         }
+        if (dom["phase-garena"] && dom["phase-garena"].checked) {
+            phases.push("garena");
+        }
         if (dom["phase-fco"].checked) {
             phases.push("fco");
         }
@@ -7301,19 +7921,22 @@
 
     function buildForceUpdateArgs(opts) {
         const args = ["force-update"];
-        const allThree =
-            opts.phases.length === 3 &&
+        const allFour =
+            opts.phases.length === 4 &&
             opts.phases.includes("hoyo") &&
             opts.phases.includes("steam") &&
+            opts.phases.includes("garena") &&
             opts.phases.includes("fco");
 
-        if (!allThree) {
+        if (!allFour) {
             args.push("--only", opts.phases.join(","));
         }
         if (opts.cloneMode === "refresh") {
             args.push("--refresh-clones");
         } else if (opts.cloneMode === "skip") {
             args.push("--no-refresh-clones");
+        } else if (!allFour && state.status && state.status.schedule && state.status.schedule.auto_refresh_clones) {
+            args.push("--refresh-clones");
         }
         if (opts.dryRun) {
             args.push("--dry-run");
@@ -7326,7 +7949,7 @@
 
     function triggerForceUpdate(opts) {
         if (!opts.phases.length) {
-            showToast("Select at least one update phase (HoYoPlay, SteamLibrary, or FC Online).", "warn");
+            showToast("Select at least one update phase (HoYoPlay, SteamLibrary, Garena, or Legacy VM/Wine).", "warn");
             return;
         }
         const args = buildForceUpdateArgs(opts);
@@ -7437,6 +8060,21 @@
                     return;
                 }
             }
+        } else if (target === "garena") {
+            args.push("--target", "garena");
+            if (action === "save" || action === "install" || action === "enable") {
+                const check = validateGarenaScheduleEditor();
+                if (!check.ok) {
+                    showToast(dom["garena-sched-validation-msg"].textContent || "Invalid Garena schedule.", "error");
+                    return;
+                }
+                args.push("--mode", check.mode);
+                if (check.mode === "daily") {
+                    args.push("--times", check.times.join(","));
+                } else {
+                    args.push("--interval", String(check.intervalMin));
+                }
+            }
         }
 
         const targetLabel =
@@ -7446,7 +8084,9 @@
                     ? "SteamLibrary"
                     : target === "hoyo"
                         ? "HoYoPlay"
-                        : "Schedule";
+                        : target === "garena"
+                            ? "Garena GPipe"
+                            : "Schedule";
 
         const execute = () =>
             runMutatingAction(`${targetLabel} Schedule (${action})`, args, () => {
@@ -15001,6 +15641,7 @@
             dom["tab-ai-advisor"],
             dom["tab-steam"],
             dom["tab-hoyo"],
+            dom["tab-garena"],
             dom["tab-vm"],
             dom["tab-updates"],
             dom["tab-settings"],
@@ -15114,6 +15755,7 @@
             dom["toggle-master-expose"],
             dom["steam-toggle-master-expose"],
             dom["hoyo-toggle-master-expose"],
+            dom["garena-toggle-master-expose"],
             dom["vm-toggle-master-expose"],
         ]) {
             toggleEl.addEventListener("change", () => {
@@ -15129,6 +15771,7 @@
         for (const cb of [
             dom["steam-refresh-clones"],
             dom["hoyo-refresh-clones"],
+            dom["garena-refresh-clones"],
             dom["vm-refresh-clones"],
         ]) {
             cb.addEventListener("change", () => {
@@ -15679,7 +16322,7 @@
         });
         dom["btn-hdr-force-update"].addEventListener("click", () => {
             triggerForceUpdate({
-                phases: ["hoyo", "steam", "fco"],
+                phases: ["hoyo", "steam", "garena"],
                 dryRun: false,
                 noFstrim: false,
                 cloneMode: "follow",
@@ -15927,6 +16570,94 @@
                 }
             });
         }
+
+        // Garena GPipe tab controls
+        dom["btn-garena-check-live"].addEventListener("click", () => {
+            loadGarenaLiveStatus({ quiet: false });
+        });
+        dom["btn-garena-scan"].addEventListener("click", () => {
+            scanGarenaNas({ savePath: false });
+        });
+        dom["btn-garena-scan-path"].addEventListener("click", () => {
+            scanGarenaNas({ savePath: true });
+        });
+        dom["btn-garena-save-path"].addEventListener("click", () => {
+            saveGarenaPath();
+        });
+        dom["garena-subdir-input"].addEventListener("input", () => {
+            state.garenaSubdirDirty = true;
+            try {
+                const norm = H.validateRelativeSubdir(dom["garena-subdir-input"].value);
+                dom["garena-path-msg"].textContent = `Target folder on NAS master drive: ${norm}`;
+                dom["garena-path-msg"].className = "helper-text";
+            } catch (err) {
+                dom["garena-path-msg"].textContent = err.message;
+                dom["garena-path-msg"].className = "validation-msg is-error";
+            }
+        });
+        dom["btn-garena-primary"].addEventListener("click", () => {
+            launchGarenaAction("primary");
+        });
+        dom["btn-garena-install-update"].addEventListener("click", () => {
+            launchGarenaAction("primary");
+        });
+        dom["btn-garena-verify"].addEventListener("click", () => {
+            launchGarenaAction("verify");
+        });
+        dom["btn-garena-repair"].addEventListener("click", () => {
+            launchGarenaAction("repair");
+        });
+        dom["btn-garena-job-cancel"].addEventListener("click", () => {
+            const st = state.status || {};
+            confirmCancelActiveJob(H.buildJobProgressModel(st.active_job, st.job_progress));
+        });
+
+        // Garena schedule controls
+        dom["garena-sched-mode"].addEventListener("change", () => {
+            state.garenaSchedMode = dom["garena-sched-mode"].value;
+            state.scheduleDirty.garena = true;
+            if (state.status) {
+                renderGarenaScheduleCard(state.status);
+            }
+        });
+        dom["garena-sched-interval"].addEventListener("input", () => {
+            state.scheduleDirty.garena = true;
+            if (state.status) {
+                renderGarenaScheduleCard(state.status);
+            }
+        });
+        dom["garena-sched-times"].addEventListener("input", () => {
+            state.scheduleDirty.garena = true;
+            if (state.status) {
+                renderGarenaScheduleCard(state.status);
+            }
+        });
+        for (const presetBtn of document.querySelectorAll("[data-garena-interval-preset]")) {
+            presetBtn.addEventListener("click", () => {
+                dom["garena-sched-mode"].value = "interval";
+                dom["garena-sched-interval"].value = presetBtn.getAttribute("data-garena-interval-preset") || "30";
+                state.scheduleDirty.garena = true;
+                if (state.status) {
+                    renderGarenaScheduleCard(state.status);
+                }
+            });
+        }
+        dom["btn-garena-sched-save"].addEventListener("click", () => {
+            handleSaveSchedule("garena", "save");
+        });
+        dom["btn-garena-sched-install"].addEventListener("click", () => {
+            handleSaveSchedule("garena", "install");
+        });
+        dom["btn-garena-sched-toggle"].addEventListener("click", () => {
+            handleSaveSchedule("garena", dom["btn-garena-sched-toggle"].dataset.action || "enable");
+        });
+        dom["btn-garena-sched-reset"].addEventListener("click", () => {
+            state.scheduleDirty.garena = false;
+            syncGarenaScheduleFormFromStatus();
+            if (state.status) {
+                renderGarenaScheduleCard(state.status);
+            }
+        });
 
         // VM schedule controls
         dom["btn-sched-add-time"].addEventListener("click", () => {

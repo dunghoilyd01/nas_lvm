@@ -86,6 +86,7 @@ DEFAULT_CLONES = ("lv_game_pc1", "lv_game_pc2", "lv_game_pc3")
 DEFAULT_MOUNT_DIR = "/mnt/game_master"
 DEFAULT_HOYO_SUBDIR = "hoyo"
 DEFAULT_STEAM_SUBDIR = "SteamLibrary"
+DEFAULT_GARENA_SUBDIR = "32837"
 DEFAULT_VM_NAME = "tiny10"
 DEFAULT_FCO_BACKEND = "vm"
 SUPPORTED_FCO_BACKENDS = ("vm", "wine")
@@ -106,6 +107,12 @@ DEFAULT_LOG_RETENTION = 30
 DEFAULT_UPDATE_TIMES = ("04:00", "06:00", "08:00")
 ALLOWED_UPDATE_INTERVALS_MIN = (5, 10, 15, 20, 30, 60, 120, 180, 240, 360, 480, 720, 1440)
 DEFAULT_UPDATE_INTERVAL_MIN = 10
+DEFAULT_GARENA_SCHEDULE_MODE = "interval"
+DEFAULT_GARENA_UPDATE_TIMES = ("04:00",)
+DEFAULT_GARENA_INTERVAL_MIN = 30
+MIN_CUSTOM_INTERVAL_MIN = 1
+MAX_CUSTOM_INTERVAL_MIN = 10080
+SUPPORTED_GARENA_SCHEDULE_MODES = ("interval", "daily")
 DEFAULT_DISCONNECT_DEBOUNCE_SEC = 5.0
 DEFAULT_PROGRESS_MONITOR_INTERVAL_SEC = 1.0
 PROGRESS_MONITOR_ENV = "NAS_PROGRESS_MONITOR"
@@ -873,6 +880,7 @@ _STEAM_PROGRESS_RE = re.compile(
 _CLONE_PROGRESS_RE = re.compile(
     r"^\[PROGRESS\]\s+clones\s+(\d+)/(\d+)\s+lv=(\S+)$"
 )
+_GARENA_PROGRESS_PREFIX = "[GARENA_PROGRESS]"
 _PCT_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
 _BYTE_PAIR_RE = re.compile(
     r"(\d+(?:\.\d+)?)\s*(B|KB|KiB|MB|MiB|GB|GiB|TB|TiB)\s*/\s*"
@@ -914,7 +922,13 @@ def _strip_log_prefix(line: str) -> tuple[str, str]:
             stripped = stripped[m_ts.end() :].strip()
             continue
         matched_tool = False
-        for prefix, phase in (("[HoYo]", "hoyo"), ("[Steam]", "steam"), ("[FCO]", "fco"), ("[CLONE]", "clones")):
+        for prefix, phase in (
+            ("[HoYo]", "hoyo"),
+            ("[Steam]", "steam"),
+            ("[Garena]", "garena"),
+            ("[FCO]", "fco"),
+            ("[CLONE]", "clones"),
+        ):
             if stripped.startswith(prefix):
                 if not hint_phase:
                     hint_phase = phase
@@ -1209,6 +1223,56 @@ class ProgressTracker:
             self.data["phase"] = hint_phase
 
         # 1) Explicit structured progress markers
+        if text.startswith(_GARENA_PROGRESS_PREFIX):
+            raw_json = text[len(_GARENA_PROGRESS_PREFIX) :].strip()
+            try:
+                gp_data = json.loads(raw_json)
+            except json.JSONDecodeError:
+                gp_data = None
+            if isinstance(gp_data, dict):
+                prev_stage = self.data.get("stage")
+                new_stage = str(gp_data.get("stage") or "downloading").strip().lower()
+                self.data["phase"] = "garena"
+                self.data["target_type"] = self.data.get("target_type") or "garena"
+                self.data["target_id"] = self.data.get("target_id") or "32837"
+                if not self.data.get("target_name"):
+                    self.data["target_name"] = "FC Online (Garena)"
+                self.data["stage"] = new_stage
+                pct = gp_data.get("percent")
+                if isinstance(pct, (int, float)) and math.isfinite(float(pct)):
+                    self.data["percent"] = round(max(0.0, min(100.0, float(pct))), 1)
+                elif new_stage in ("checking", "preparing", "cleaning", "finalizing"):
+                    self.data["percent"] = None
+                b_done = gp_data.get("bytes_done")
+                b_total = gp_data.get("bytes_total")
+                if isinstance(b_total, int) and b_total > 0:
+                    self.data["bytes_total"] = b_total
+                    self.data["bytes_done"] = max(0, int(b_done or 0))
+                elif new_stage in ("checking", "preparing"):
+                    self.data["bytes_done"] = None
+                    self.data["bytes_total"] = None
+                i_done = gp_data.get("items_done")
+                i_total = gp_data.get("items_total")
+                if isinstance(i_total, int) and i_total > 0:
+                    self.data["items_total"] = i_total
+                    self.data["items_done"] = max(0, int(i_done or 0))
+                spd = gp_data.get("speed_bps")
+                self.data["speed_bps"] = int(spd) if isinstance(spd, (int, float)) and spd > 0 else None
+                eta = gp_data.get("eta_sec")
+                self.data["eta_sec"] = int(eta) if isinstance(eta, (int, float)) and eta >= 0 else None
+                cur_file = str(gp_data.get("current_file") or "")
+                self.data["current_file"] = cur_file
+                msg = str(gp_data.get("message") or "").strip()
+                if msg:
+                    self.data["message"] = msg[:180]
+                significant = (
+                    new_stage != prev_stage
+                    or new_stage in ("done", "failed", "cancelled")
+                    or (isinstance(self.data.get("percent"), (int, float)) and self.data["percent"] >= 100.0)
+                )
+                self._maybe_write(significant=significant)
+                return
+
         m_hoyo = _HOYO_PROGRESS_RE.match(text)
         if m_hoyo:
             idx, total, pkg, biz, name = (
@@ -1384,6 +1448,8 @@ class ProgressTracker:
             milestone = ("hoyo", "checking", "Checking HoYoPlay updates...", None)
         elif "=== [phase 1b] updating steam" in low:
             milestone = ("steam", "checking", "Checking SteamLibrary updates...", None)
+        elif "=== [phase 1d] updating garena" in low or "=== [garena]" in low:
+            milestone = ("garena", "checking", "Checking Garena FC Online updates...", None)
         elif "=== [phase 2] updating fc online" in low:
             milestone = ("fco", "booting_vm", "Starting Windows VM for FC Online...", 5.0)
         elif "=== [phase 1c] updating fc online via wine" in low:
@@ -1690,6 +1756,39 @@ def resolve_default_hoyo_subdir(*, env_file: Path | None = None) -> str:
 
 def resolve_default_steam_subdir(*, env_file: Path | None = None) -> str:
     return resolve_env_value("NAS_STEAM_SUBDIR", DEFAULT_STEAM_SUBDIR, env_file=env_file)
+
+
+def validate_relative_subdir(raw: str, *, label: str = "folder path") -> str:
+    """Validate and normalize a safe relative folder path inside the master volume."""
+    if not isinstance(raw, str):
+        raise ValueError(f"Invalid {label}: must be a string.")
+    cleaned = raw.strip().replace("\\", "/")
+    if any(ch in cleaned for ch in ("\x00", "\r", "\n")):
+        raise ValueError(f"Invalid {label}: control characters are not allowed.")
+    if cleaned.startswith("/") or (len(cleaned) >= 2 and cleaned[1] == ":"):
+        raise ValueError(
+            f"Invalid {label} {raw!r}: must be a relative path inside the NAS game drive (e.g. '32837')."
+        )
+    parts = [p for p in cleaned.split("/") if p and p != "."]
+    if not parts:
+        raise ValueError(f"Invalid {label}: folder path cannot be empty.")
+    for part in parts:
+        if part == ".." or part.startswith("-"):
+            raise ValueError(
+                f"Invalid {label} {raw!r}: path traversal ('..') and leading '-' are not allowed."
+            )
+    normalized = "/".join(parts)
+    if len(normalized) > 200:
+        raise ValueError(f"Invalid {label}: path is too long (max 200 characters).")
+    return normalized
+
+
+def resolve_default_garena_subdir(*, env_file: Path | None = None) -> str:
+    raw = resolve_env_value("NAS_GARENA_SUBDIR", DEFAULT_GARENA_SUBDIR, env_file=env_file)
+    try:
+        return validate_relative_subdir(raw, label="NAS_GARENA_SUBDIR")
+    except ValueError:
+        return DEFAULT_GARENA_SUBDIR
 
 
 _ENV_KEY_VALID_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -2792,6 +2891,77 @@ def format_cron_interval(minutes: int) -> str:
     return f"0 */{hours} * * *"
 
 
+def parse_garena_schedule_mode(raw: str | None) -> str:
+    """Normalize Garena schedule mode into `'interval'` or `'daily'`."""
+    val = (raw or "").strip().lower()
+    if not val:
+        return DEFAULT_GARENA_SCHEDULE_MODE
+    if val in ("interval", "every", "minutes", "periodic"):
+        return "interval"
+    if val in ("daily", "times", "time", "clock"):
+        return "daily"
+    raise ValueError(
+        f"Invalid Garena schedule mode {raw!r} (expected 'interval' or 'daily')."
+    )
+
+
+def parse_custom_interval_minutes(raw: str | int) -> int:
+    """Parse any user-defined positive interval (1..10080 min, e.g. '25', '45m', '2h')."""
+    if isinstance(raw, bool):
+        raise ValueError(
+            f"Invalid interval {raw!r}. Enter a positive number of minutes ({MIN_CUSTOM_INTERVAL_MIN}..{MAX_CUSTOM_INTERVAL_MIN})."
+        )
+    if isinstance(raw, int):
+        minutes = raw
+    elif isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            raise ValueError(
+                f"Invalid interval {raw!r}. Enter a positive number of minutes ({MIN_CUSTOM_INTERVAL_MIN}..{MAX_CUSTOM_INTERVAL_MIN})."
+            )
+        m = _INTERVAL_RE.match(cleaned)
+        if not m:
+            raise ValueError(
+                f"Invalid interval {raw!r}. Expected minutes or hours like '15', '45m', or '2h'."
+            )
+        num = int(m.group(1))
+        unit = (m.group(2) or "m").lower()
+        minutes = num * 60 if unit.startswith("h") else num
+    else:
+        raise ValueError(
+            f"Invalid interval {raw!r}. Enter a positive number of minutes ({MIN_CUSTOM_INTERVAL_MIN}..{MAX_CUSTOM_INTERVAL_MIN})."
+        )
+
+    if minutes < MIN_CUSTOM_INTERVAL_MIN or minutes > MAX_CUSTOM_INTERVAL_MIN:
+        raise ValueError(
+            f"Interval {minutes} minute(s) out of range "
+            f"(allowed: {MIN_CUSTOM_INTERVAL_MIN}..{MAX_CUSTOM_INTERVAL_MIN} minutes)."
+        )
+    return minutes
+
+
+def format_systemd_custom_interval_lines(minutes: int) -> list[str]:
+    """Return systemd `[Timer]` schedule directives for any user-defined interval in minutes."""
+    mins = parse_custom_interval_minutes(minutes)
+    if mins in ALLOWED_UPDATE_INTERVALS_MIN:
+        return [f"OnCalendar={format_systemd_interval_calendar(mins)}"]
+    return ["OnBootSec=2min", f"OnUnitActiveSec={mins}min"]
+
+
+def format_cron_custom_interval(minutes: int) -> str:
+    """Format a user-defined interval in minutes into a 5-field cron expression (best-effort)."""
+    mins = parse_custom_interval_minutes(minutes)
+    if mins in ALLOWED_UPDATE_INTERVALS_MIN:
+        return format_cron_interval(mins)
+    if mins < 60:
+        return f"*/{mins} * * * *"
+    if mins % 1440 == 0:
+        days = max(1, mins // 1440)
+        return "0 0 * * *" if days == 1 else f"0 0 */{days} * *"
+    hours = max(1, min(23, round(mins / 60)))
+    return f"0 */{hours} * * *"
+
+
 def _build_cli_parser():
     import argparse
 
@@ -2830,6 +3000,26 @@ def _build_cli_parser():
         help="Print 5-field cron expression for an interval",
     )
     group.add_argument(
+        "--normalize-custom-interval",
+        metavar="INTERVAL",
+        help="Validate and print any user-defined interval (1..10080 minutes)",
+    )
+    group.add_argument(
+        "--systemd-custom-interval",
+        metavar="INTERVAL",
+        help="Print systemd [Timer] directive lines for a user-defined interval",
+    )
+    group.add_argument(
+        "--cron-custom-interval",
+        metavar="INTERVAL",
+        help="Print 5-field cron expression for a user-defined interval",
+    )
+    group.add_argument(
+        "--normalize-garena-mode",
+        metavar="MODE",
+        help="Validate and print Garena schedule mode ('interval' or 'daily')",
+    )
+    group.add_argument(
         "--default-run-as",
         action="store_true",
         help="Print resolved non-root user (from NAS_RUN_AS_USER / .env / auto-detection)",
@@ -2864,6 +3054,21 @@ def main(argv: list[str] | None = None) -> int:
         elif args.cron_interval is not None:
             mins = parse_interval_minutes(args.cron_interval)
             print(format_cron_interval(mins))
+        elif args.normalize_custom_interval is not None:
+            print(parse_custom_interval_minutes(args.normalize_custom_interval))
+        elif args.systemd_custom_interval is not None:
+            for line in format_systemd_custom_interval_lines(
+                parse_custom_interval_minutes(args.systemd_custom_interval)
+            ):
+                print(line)
+        elif args.cron_custom_interval is not None:
+            print(
+                format_cron_custom_interval(
+                    parse_custom_interval_minutes(args.cron_custom_interval)
+                )
+            )
+        elif args.normalize_garena_mode is not None:
+            print(parse_garena_schedule_mode(args.normalize_garena_mode))
         elif args.default_run_as:
             print(resolve_default_run_as())
         elif args.get_env is not None:

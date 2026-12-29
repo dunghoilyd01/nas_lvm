@@ -908,25 +908,34 @@ class TestUpdateAllGames(unittest.TestCase):
         self.assertIn("VM_UPDATE_TIMES=04:00,06:00,08:00", res_sd.stdout)
         self.assertIn("STEAM_UPDATE_INTERVAL_MIN=10", res_sd.stdout)
         self.assertIn("HOYO_UPDATE_INTERVAL_MIN=10", res_sd.stdout)
+        self.assertIn("GARENA_SCHEDULE_MODE=interval", res_sd.stdout)
+        self.assertIn("GARENA_UPDATE_TIMES=04:00", res_sd.stdout)
+        self.assertIn("GARENA_UPDATE_INTERVAL_MIN=30", res_sd.stdout)
         self.assertIn("AUTO_REFRESH_CLONES=true", res_sd.stdout)
         self.assertIn(f"EnvironmentFile=-{repo_dir}/.env", res_sd.stdout)
         self.assertIn("EnvironmentFile=-/etc/default/nas-game-updater", res_sd.stdout)
-        for target in ("vm", "steam", "hoyo"):
+        for target in ("vm", "steam", "hoyo", "garena"):
             self.assertIn(f"nas-game-updater-{target}.service", res_sd.stdout)
             self.assertIn(f"nas-game-updater-{target}.timer", res_sd.stdout)
+        self.assertNotIn("$'\\n'", res_sd.stdout)
         self.assertIn("OnCalendar=*-*-* 04,06,08:00:00", res_sd.stdout)
         self.assertIn("OnCalendar=*-*-* *:00/10:00", res_sd.stdout)
+        self.assertIn("OnCalendar=*-*-* *:00/30:00", res_sd.stdout)
         self.assertIn("Persistent=false", res_sd.stdout)
         self.assertIn(
-            "--skip-hoyo --skip-steam --lock-wait 14400 --log-prefix vm-update --run-as nasuser",
+            "--skip-hoyo --skip-steam --skip-garena --lock-wait 14400 --log-prefix vm-update --run-as nasuser",
             res_sd.stdout,
         )
         self.assertIn(
-            "--skip-hoyo --skip-fco --refresh-clones-if-changed --lock-wait 14400 --log-prefix steam-update --run-as nasuser",
+            "--skip-hoyo --skip-fco --skip-garena --refresh-clones-if-changed --lock-wait 14400 --log-prefix steam-update --run-as nasuser",
             res_sd.stdout,
         )
         self.assertIn(
-            "--skip-steam --skip-fco --refresh-clones-if-changed --lock-wait 14400 --log-prefix hoyo-update --run-as nasuser",
+            "--skip-steam --skip-fco --skip-garena --refresh-clones-if-changed --lock-wait 14400 --log-prefix hoyo-update --run-as nasuser",
+            res_sd.stdout,
+        )
+        self.assertIn(
+            "--skip-hoyo --skip-steam --skip-fco --refresh-clones-if-changed --lock-wait 14400 --log-prefix garena-update --run-as nasuser",
             res_sd.stdout,
         )
 
@@ -1532,6 +1541,126 @@ class TestUpdateAllGames(unittest.TestCase):
         mock_chown.assert_called_once()
         mock_chmod.assert_called_once()
         self.assertEqual(mock_chmod.call_args.args[1], 0o755)
+
+    def test_garena_schedule_custom_interval_daily_and_vm_disabled_by_default(self) -> None:
+        installer = Path(__file__).resolve().parent / "install_schedule.sh"
+        dot_env = self.tmp_path / "garena.env"
+        dot_env.write_text("NAS_RUN_AS_USER=nasuser\n", encoding="utf-8")
+        base_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k
+            not in {
+                "AUTO_REFRESH_CLONES",
+                "CONFIG_PATH",
+                "SYSTEMD_DIR",
+                "LOCK_WAIT_SEC",
+                "VM_UPDATE_TIMES",
+                "UPDATE_TIMES",
+                "STEAM_UPDATE_INTERVAL_MIN",
+                "HOYO_UPDATE_INTERVAL_MIN",
+                "GARENA_SCHEDULE_MODE",
+                "GARENA_UPDATE_TIMES",
+                "GARENA_UPDATE_INTERVAL_MIN",
+                "RUN_AS_USER",
+                "NAS_RUN_AS_USER",
+                "NAS_ENV_FILE",
+            }
+        }
+        base_env["NAS_ENV_FILE"] = str(dot_env)
+
+        # Custom user-defined X=45 minutes uses monotonic OnUnitActiveSec=45min
+        res_45 = subprocess.run(
+            ["bash", str(installer), "--print", "--targets", "garena", "--garena-interval", "45"],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("GARENA_SCHEDULE_MODE=interval", res_45.stdout)
+        self.assertIn("GARENA_UPDATE_INTERVAL_MIN=45", res_45.stdout)
+        self.assertIn("OnBootSec=2min", res_45.stdout)
+        self.assertIn("OnUnitActiveSec=45min", res_45.stdout)
+        self.assertNotIn("$'\\n'", res_45.stdout)
+
+        # Daily mode at specific time(s)
+        res_daily = subprocess.run(
+            ["bash", str(installer), "--print", "--targets", "garena", "--garena-times", "04:00,16:30"],
+            env=base_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("GARENA_SCHEDULE_MODE=daily", res_daily.stdout)
+        self.assertIn("GARENA_UPDATE_TIMES=04:00,16:30", res_daily.stdout)
+        self.assertIn("OnCalendar=*-*-* 04:00:00", res_daily.stdout)
+        self.assertIn("OnCalendar=*-*-* 16:30:00", res_daily.stdout)
+
+        # Default install disables legacy VM timer and enables steam, hoyo, garena
+        cfg_path = self.tmp_path / "default_g" / "nas-game-updater"
+        systemd_dir = self.tmp_path / "systemd_g"
+        bin_dir = self.tmp_path / "mock_bin_g"
+        bin_dir.mkdir()
+        sys_log = self.tmp_path / "systemctl_g.log"
+        fake_systemctl = bin_dir / "systemctl"
+        fake_systemctl.write_text(
+            f"#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> {str(sys_log)!r}\nexit 0\n",
+            encoding="utf-8",
+        )
+        fake_systemctl.chmod(0o755)
+        mock_env = {
+            **base_env,
+            "CONFIG_PATH": str(cfg_path),
+            "SYSTEMD_DIR": str(systemd_dir),
+            "PATH": f"{bin_dir}:{base_env.get('PATH', '')}",
+        }
+        subprocess.run(["bash", str(installer)], env=mock_env, capture_output=True, text=True, check=True)
+        calls = sys_log.read_text(encoding="utf-8")
+        self.assertIn("disable --now nas-game-updater-vm.timer", calls)
+        self.assertIn("enable --now nas-game-updater-garena.timer", calls)
+        self.assertIn("enable --now nas-game-updater-steam.timer", calls)
+        self.assertIn("enable --now nas-game-updater-hoyo.timer", calls)
+        self.assertTrue((systemd_dir / "nas-game-updater-garena.timer").is_file())
+
+    def test_run_garena_update_skips_uninstalled_and_updates_installed(self) -> None:
+        repo = self.tmp_path / "repo_g"
+        (repo / "fco").mkdir(parents=True)
+        (repo / "fco" / "fco_gpipe_tui.py").write_text("", encoding="utf-8")
+        mnt = self.tmp_path / "mnt_g"
+        mnt.mkdir()
+        cfg = uag.OrchestratorConfig(
+            repo_dir=repo,
+            mount_dir=mnt,
+            garena_subdir="32837",
+            run_as_user="nasuser",
+            run_hoyo=False,
+            run_steam=False,
+            run_garena=True,
+            run_fco=False,
+            run_clones=False,
+        )
+
+        # Not installed -> SKIPPED
+        res_skip = uag.run_garena_update(cfg, mnt, self.logger)
+        self.assertEqual(res_skip.status, "SKIPPED")
+
+        # Installed -> invokes fco_gpipe_tui.py --sync --progress-markers
+        (mnt / "32837" / ".gpipe").mkdir(parents=True)
+        seen_cmds: list[list[str]] = []
+
+        def fake_stream(cmd, _logger, prefix="", env=None, term_grace_sec=None):
+            seen_cmds.append(list(cmd))
+            return uag.CHANGED_EXIT_CODE
+
+        with (
+            patch.object(nc, "build_user_command", side_effect=lambda cmd, run_as_user, extra_env=None: (cmd, {})),
+            patch.object(nc, "run_streaming", side_effect=fake_stream),
+        ):
+            res_upd = uag.run_garena_update(cfg, mnt, self.logger)
+        self.assertEqual(res_upd.status, "UPDATED")
+        self.assertEqual(len(seen_cmds), 1)
+        self.assertIn("--sync", seen_cmds[0])
+        self.assertIn("--progress-markers", seen_cmds[0])
 
 
 if __name__ == "__main__":

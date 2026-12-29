@@ -39,6 +39,7 @@ import shutil
 import signal
 import stat
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -64,6 +65,7 @@ DEFAULT_CLONES = nc.DEFAULT_CLONES
 DEFAULT_MOUNT_DIR = nc.DEFAULT_MOUNT_DIR
 DEFAULT_HOYO_SUBDIR = nc.DEFAULT_HOYO_SUBDIR
 DEFAULT_STEAM_SUBDIR = nc.DEFAULT_STEAM_SUBDIR
+DEFAULT_GARENA_SUBDIR = nc.DEFAULT_GARENA_SUBDIR
 DEFAULT_VM_NAME = nc.DEFAULT_VM_NAME
 DEFAULT_RUN_AS = nc.DEFAULT_RUN_AS
 DEFAULT_LOCK_FILE = nc.DEFAULT_LOCK_FILE
@@ -87,6 +89,7 @@ class OrchestratorConfig:
     mount_dir: Path = Path(DEFAULT_MOUNT_DIR)
     hoyo_subdir: str = DEFAULT_HOYO_SUBDIR
     steam_subdir: str = DEFAULT_STEAM_SUBDIR
+    garena_subdir: str = field(default_factory=nc.resolve_default_garena_subdir)
     vm_name: str = DEFAULT_VM_NAME
     run_as_user: str = field(default_factory=nc.resolve_default_run_as)
     steam_user: str = field(
@@ -99,6 +102,7 @@ class OrchestratorConfig:
     max_pool_meta_pct: float = DEFAULT_MAX_POOL_META_PCT
     run_hoyo: bool = True
     run_steam: bool = True
+    run_garena: bool = False
     run_fco: bool = True
     run_clones: bool = True
     clones_only_if_changed: bool = False
@@ -777,6 +781,111 @@ def run_steam_update(cfg: OrchestratorConfig, mount_dir: Path, logger: nc.RunLog
     return nc.StepResult("Steam", "FAILED", f"Exit code {rc} ({steam_dir})")
 
 
+def _resolve_case_insensitive_relpath(mount_dir: Path, rel_subdir: str) -> Path:
+    """Resolve a multi-segment relative path case-insensitively under `mount_dir`."""
+    cur = mount_dir
+    for part in rel_subdir.replace("\\", "/").split("/"):
+        if not part or part == ".":
+            continue
+        cur = resolve_case_insensitive_subdir(cur, part)
+    return cur
+
+
+def _has_existing_garena_install(target_dir: Path) -> bool:
+    if not target_dir.is_dir():
+        return False
+    if (target_dir / ".gpipe").is_dir():
+        return True
+    for marker in ("fczf.exe", "launch_fco.exe", "fclauncher.exe", "launcher_update.bat"):
+        if (target_dir / marker).exists() or (target_dir / marker).is_symlink():
+            return True
+        if (target_dir / "mojitodata" / marker).exists():
+            return True
+    return False
+
+
+def _persist_garena_state_from_temp(
+    temp_state_path: Path,
+    state_dir: Path | None,
+    logger: nc.RunLogger,
+) -> None:
+    """Copy a subprocess-written state JSON into `<state_dir>/garena_state.json` as root."""
+    if not temp_state_path.is_file():
+        return
+    try:
+        from fco import gpipe_client as gp
+
+        data = gp.read_state_file(temp_state_path)
+        if not data:
+            return
+        base = state_dir or Path(str(mcc.DEFAULT_STATE_DIR))
+        gp.write_state_file(base / gp.GARENA_STATE_FILENAME, data)
+    except Exception as exc:
+        logger.log(f"[WARN] Could not persist Garena status state: {exc}")
+
+
+def run_garena_update(
+    cfg: OrchestratorConfig,
+    mount_dir: Path,
+    logger: nc.RunLogger,
+    *,
+    allow_install: bool = False,
+) -> nc.StepResult:
+    updater = cfg.repo_dir / "fco" / "fco_gpipe_tui.py"
+    if not updater.is_file():
+        return nc.StepResult("Garena", "FAILED", f"Missing GPipe updater script: {updater}")
+
+    subdir = nc.validate_relative_subdir(cfg.garena_subdir, label="garena_subdir")
+    garena_dir = _resolve_case_insensitive_relpath(mount_dir, subdir)
+    if not allow_install and not _has_existing_garena_install(garena_dir):
+        logger.log(
+            f"[Garena] FC Online is not installed yet at {garena_dir}; skipping scheduled update "
+            "(install or configure the path in Cockpit -> Garena tab first)."
+        )
+        return nc.StepResult("Garena", "SKIPPED", f"Not installed at {garena_dir}")
+
+    logger.log(f"=== [Phase 1d] Updating Garena FC Online (GPipe) in {garena_dir} ===")
+    tmp_dir = Path(tempfile.mkdtemp(prefix="nas-garena-state-"))
+    tmp_state = tmp_dir / "garena_state.json"
+    try:
+        if os.geteuid() == 0 and cfg.run_as_user and cfg.run_as_user != "root":
+            try:
+                uid, gid, _ = nc.lookup_user_info(cfg.run_as_user)
+                os.chown(tmp_dir, uid, gid)
+            except (KeyError, OSError):
+                pass
+        cmd, env = nc.build_user_command(
+            [
+                cfg.python_bin,
+                str(updater),
+                "--dir",
+                str(garena_dir),
+                "--sync",
+                "--progress-markers",
+                "--changed-exit-code",
+                str(CHANGED_EXIT_CODE),
+                "--state-file",
+                str(tmp_state),
+                "--subdir",
+                subdir,
+            ],
+            run_as_user=cfg.run_as_user,
+            extra_env={"PYTHONUNBUFFERED": "1"},
+        )
+        rc = nc.run_streaming(cmd, logger, prefix="[Garena]", env=env, term_grace_sec=20.0)
+        _persist_garena_state_from_temp(
+            tmp_state, getattr(cfg, "clone_state_dir", None), logger
+        )
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    if rc == CHANGED_EXIT_CODE:
+        return nc.StepResult("Garena", "UPDATED", str(garena_dir))
+    if rc == 0:
+        return nc.StepResult("Garena", "OK", str(garena_dir))
+    return nc.StepResult("Garena", "FAILED", f"Exit code {rc} ({garena_dir})")
+
+
 def _prepare_fco_status_file(status_path: Path, run_as_user: str, logger: nc.RunLogger) -> None:
     """
     Reset and pre-create QEMU's COM1 serial log as `root:<run_as_gid>` (mode 0640)
@@ -932,7 +1041,7 @@ def run_fco_update(cfg: OrchestratorConfig, logger: nc.RunLogger) -> nc.StepResu
 def parse_only_phases(raw: str | None) -> set[str] | None:
     if not raw:
         return None
-    valid = {"hoyo", "steam", "fco", "clones"}
+    valid = {"hoyo", "steam", "garena", "fco", "clones"}
     chosen = {p.strip().lower() for p in raw.split(",") if p.strip()}
     unknown = chosen - valid
     if unknown:
@@ -1032,6 +1141,11 @@ def build_arg_parser():
         help=f"SteamLibrary folder inside master LV (default: NAS_STEAM_SUBDIR or {DEFAULT_STEAM_SUBDIR})",
     )
     parser.add_argument(
+        "--garena-subdir",
+        default=nc.resolve_default_garena_subdir(),
+        help=f"Garena FC Online folder inside master LV (default: NAS_GARENA_SUBDIR or {DEFAULT_GARENA_SUBDIR})",
+    )
+    parser.add_argument(
         "--vm-name",
         default=nc.resolve_default_vm_name(),
         help=f"Incus Windows updater VM name for FCO (default: NAS_VM_NAME or {DEFAULT_VM_NAME})",
@@ -1054,11 +1168,12 @@ def build_arg_parser():
     )
     parser.add_argument(
         "--only",
-        help="Run only comma-separated subset of phases: hoyo,steam,fco,clones",
+        help="Run only comma-separated subset of phases: hoyo,steam,garena,fco,clones",
     )
     parser.add_argument("--skip-hoyo", action="store_true", help="Skip HoYoPlay updates")
     parser.add_argument("--skip-steam", action="store_true", help="Skip SteamLibrary updates")
-    parser.add_argument("--skip-fco", action="store_true", help="Skip FC Online VM update")
+    parser.add_argument("--skip-garena", action="store_true", help="Skip Garena GPipe FC Online updates")
+    parser.add_argument("--skip-fco", action="store_true", help="Skip legacy FC Online VM/Wine update")
     clone_group = parser.add_mutually_exclusive_group()
     clone_group.add_argument(
         "--refresh-clones",
@@ -1166,7 +1281,9 @@ def detect_systemd_unit() -> str:
 def orchestrate(cfg: OrchestratorConfig, logger: nc.RunLogger) -> int:
     """Execute the serialized game update workflow and delegate idle-clone refresh."""
     start_ts = time.monotonic()
-    is_refresh_only = bool(cfg.run_clones and not (cfg.run_hoyo or cfg.run_steam or cfg.run_fco))
+    is_refresh_only = bool(
+        cfg.run_clones and not (cfg.run_hoyo or cfg.run_steam or cfg.run_garena or cfg.run_fco)
+    )
     tracker = getattr(logger, "_progress_tracker", None)
     owns_tracker = tracker is None and not cfg.dry_run
     if owns_tracker:
@@ -1225,7 +1342,7 @@ def _orchestrate_inner(cfg: OrchestratorConfig, logger: nc.RunLogger, start_ts: 
 
     # Global pre-flight checks
     try:
-        if not cfg.dry_run and (cfg.run_hoyo or cfg.run_steam or cfg.run_fco):
+        if not cfg.dry_run and (cfg.run_hoyo or cfg.run_steam or cfg.run_garena or cfg.run_fco):
             import maintenance_mount as mm
 
             if mm.is_managed(
@@ -1253,7 +1370,7 @@ def _orchestrate_inner(cfg: OrchestratorConfig, logger: nc.RunLogger, start_ts: 
     clone_results: list[nc.StepResult] = []
     had_fatal_error = False
 
-    any_phase = cfg.run_hoyo or cfg.run_steam or cfg.run_fco or cfg.run_clones
+    any_phase = cfg.run_hoyo or cfg.run_steam or cfg.run_garena or cfg.run_fco or cfg.run_clones
     if not any_phase:
         logger.log("[INFO] All phases are disabled; skipping master quiesce and update work.")
     else:
@@ -1261,7 +1378,7 @@ def _orchestrate_inner(cfg: OrchestratorConfig, logger: nc.RunLogger, start_ts: 
             with cs.MasterIscsiQuiesce(cfg, logger) as master_iscsi:
                 is_zfs = nc.is_zfs_backend(getattr(cfg, "storage_backend", None))
                 pre_snap_taken = False
-                if is_zfs and (cfg.run_hoyo or cfg.run_steam or cfg.run_fco):
+                if is_zfs and (cfg.run_hoyo or cfg.run_steam or cfg.run_garena or cfg.run_fco):
                     import zfs_backend as zb
 
                     master_ds = zb.zvol_dataset_name(cfg.vg, cfg.master_lv)
@@ -1273,8 +1390,8 @@ def _orchestrate_inner(cfg: OrchestratorConfig, logger: nc.RunLogger, start_ts: 
                 run_fco_in_mount = cfg.run_fco and cfg.fco_backend == "wine"
                 run_fco_in_vm = cfg.run_fco and cfg.fco_backend != "wine"
 
-                # Phase 1: Host-mounted updates (HoYo + Steam + optional Wine FCO in one mount cycle)
-                need_host_mount = cfg.run_hoyo or cfg.run_steam or run_fco_in_mount
+                # Phase 1: Host-mounted updates (HoYo + Steam + Garena GPipe + optional Wine FCO in one mount cycle)
+                need_host_mount = cfg.run_hoyo or cfg.run_steam or cfg.run_garena or run_fco_in_mount
                 if need_host_mount:
                     if cfg.dry_run:
                         if cfg.run_hoyo:
@@ -1289,6 +1406,11 @@ def _orchestrate_inner(cfg: OrchestratorConfig, logger: nc.RunLogger, start_ts: 
                                 f"(steam-user={cfg.steam_user})"
                             )
                             update_results.append(nc.StepResult("Steam", "DRY_RUN", cfg.steam_subdir))
+                        if cfg.run_garena:
+                            logger.log(
+                                f"[DRY-RUN] Would update Garena FC Online (GPipe) in {cfg.mount_dir / cfg.garena_subdir}"
+                            )
+                            update_results.append(nc.StepResult("Garena", "DRY_RUN", cfg.garena_subdir))
                         if run_fco_in_mount:
                             logger.log(
                                 f"[DRY-RUN] Would update FC Online via Wine ({cfg.repo_dir / 'wine' / 'fco_update_wine.py'}) in {cfg.mount_dir}"
@@ -1322,6 +1444,18 @@ def _orchestrate_inner(cfg: OrchestratorConfig, logger: nc.RunLogger, start_ts: 
                                             )
                                         except Exception as exc:
                                             logger.log(f"[WARN] Could not bump master gen for Steam: {exc}")
+                                if cfg.run_garena:
+                                    garena_res = run_garena_update(cfg, mnt, logger)
+                                    update_results.append(garena_res)
+                                    if garena_res.status == "UPDATED":
+                                        try:
+                                            mcc.bump_master_for_paths(
+                                                getattr(cfg, "clone_state_dir", None),
+                                                updated_by="updater:garena",
+                                                path_prefixes=(cfg.garena_subdir,),
+                                            )
+                                        except Exception as exc:
+                                            logger.log(f"[WARN] Could not bump master gen for Garena: {exc}")
                                 if run_fco_in_mount:
                                     fco_wine_res = run_fco_wine_update(cfg, mnt, logger)
                                     update_results.append(fco_wine_res)
@@ -1549,6 +1683,7 @@ def main(argv: list[str] | None = None) -> int:
         mount_dir=Path(args.mount_dir),
         hoyo_subdir=args.hoyo_subdir,
         steam_subdir=args.steam_subdir,
+        garena_subdir=args.garena_subdir,
         vm_name=args.vm_name,
         run_as_user=args.run_as,
         steam_user=args.steam_user,
@@ -1558,6 +1693,7 @@ def main(argv: list[str] | None = None) -> int:
         max_pool_meta_pct=args.max_pool_meta_pct,
         run_hoyo=phase_enabled("hoyo", args.skip_hoyo),
         run_steam=phase_enabled("steam", args.skip_steam),
+        run_garena=phase_enabled("garena", args.skip_garena),
         run_fco=phase_enabled("fco", args.skip_fco),
         run_clones=run_clones,
         clones_only_if_changed=args.refresh_clones_if_changed,

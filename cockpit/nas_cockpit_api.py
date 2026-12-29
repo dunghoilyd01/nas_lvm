@@ -43,6 +43,7 @@ import nas_common as nc
 
 aia: Any = nc.LazyModuleProxy("ai_advisor")
 cs: Any = nc.LazyModuleProxy("clone_serving")
+gpipe: Any = nc.LazyModuleProxy("fco.gpipe_client")
 _hoyo_api: Any = nc.LazyModuleProxy("hoyo_nas.api")
 _hoyo_engine: Any = nc.LazyModuleProxy("hoyo_nas.engine")
 hoyo_scanner: Any = nc.LazyModuleProxy("hoyo_nas.scanner")
@@ -71,7 +72,7 @@ def __getattr__(name: str) -> Any:
         return _hoyo_engine.HoyoNasEngine
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-SCHEDULE_TARGETS = ("vm", "steam", "hoyo")
+SCHEDULE_TARGETS = ("vm", "steam", "hoyo", "garena")
 TARGET_TIMER_UNITS = {t: f"nas-game-updater-{t}.timer" for t in SCHEDULE_TARGETS}
 TARGET_SERVICE_UNITS = {t: f"nas-game-updater-{t}.service" for t in SCHEDULE_TARGETS}
 LEGACY_TIMER_UNIT = "nas-game-updater.timer"
@@ -820,6 +821,7 @@ def detect_active_job(
         (TARGET_SERVICE_UNITS["vm"], "update"),
         (TARGET_SERVICE_UNITS["steam"], "update"),
         (TARGET_SERVICE_UNITS["hoyo"], "update"),
+        (TARGET_SERVICE_UNITS["garena"], "update"),
         (LEGACY_SERVICE_UNIT, "update"),
     )
     for unit_name, kind in candidates:
@@ -967,6 +969,42 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
             hoyo_interval_min = nc.DEFAULT_UPDATE_INTERVAL_MIN
     else:
         hoyo_interval_min = nc.DEFAULT_UPDATE_INTERVAL_MIN
+
+    raw_garena_mode = sched_env.get("GARENA_SCHEDULE_MODE", "")
+    if raw_garena_mode:
+        try:
+            garena_schedule_mode = nc.parse_garena_schedule_mode(raw_garena_mode)
+        except ValueError as exc:
+            config_warnings.append(
+                f"Invalid GARENA_SCHEDULE_MODE in {paths.schedule_config}: {exc}"
+            )
+            garena_schedule_mode = nc.DEFAULT_GARENA_SCHEDULE_MODE
+    else:
+        garena_schedule_mode = nc.DEFAULT_GARENA_SCHEDULE_MODE
+
+    raw_garena_times = sched_env.get("GARENA_UPDATE_TIMES", "")
+    if raw_garena_times:
+        try:
+            garena_times = nc.parse_schedule_times(raw_garena_times)
+        except ValueError as exc:
+            config_warnings.append(
+                f"Invalid GARENA_UPDATE_TIMES in {paths.schedule_config}: {exc}"
+            )
+            garena_times = nc.DEFAULT_GARENA_UPDATE_TIMES
+    else:
+        garena_times = nc.DEFAULT_GARENA_UPDATE_TIMES
+
+    raw_garena_interval = sched_env.get("GARENA_UPDATE_INTERVAL_MIN", "")
+    if raw_garena_interval:
+        try:
+            garena_interval_min = nc.parse_custom_interval_minutes(raw_garena_interval)
+        except ValueError as exc:
+            config_warnings.append(
+                f"Invalid GARENA_UPDATE_INTERVAL_MIN in {paths.schedule_config}: {exc}"
+            )
+            garena_interval_min = nc.DEFAULT_GARENA_INTERVAL_MIN
+    else:
+        garena_interval_min = nc.DEFAULT_GARENA_INTERVAL_MIN
 
     raw_auto_refresh = sched_env.get("AUTO_REFRESH_CLONES")
     try:
@@ -1319,6 +1357,24 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
     steam_svc_unit = units[TARGET_SERVICE_UNITS["steam"]]
     hoyo_timer_unit = units[TARGET_TIMER_UNITS["hoyo"]]
     hoyo_svc_unit = units[TARGET_SERVICE_UNITS["hoyo"]]
+    garena_timer_unit = units[TARGET_TIMER_UNITS["garena"]]
+    garena_svc_unit = units[TARGET_SERVICE_UNITS["garena"]]
+
+    garena_systemd_lines = (
+        [f"OnCalendar={expr}" for expr in nc.format_systemd_on_calendar(garena_times)]
+        if garena_schedule_mode == "daily"
+        else nc.format_systemd_custom_interval_lines(garena_interval_min)
+    )
+    garena_on_calendar = (
+        nc.format_systemd_on_calendar(garena_times)
+        if garena_schedule_mode == "daily"
+        else garena_systemd_lines
+    )
+    garena_cron = (
+        nc.format_cron_schedules(garena_times)
+        if garena_schedule_mode == "daily"
+        else [nc.format_cron_custom_interval(garena_interval_min)]
+    )
 
     schedule_targets = {
         "vm": {
@@ -1355,6 +1411,20 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
             "service_installed": bool(hoyo_svc_unit["installed"]),
             "clone_refresh": "if_changed",
         },
+        "garena": {
+            "mode": garena_schedule_mode,
+            "times": list(garena_times),
+            "times_csv": ",".join(garena_times),
+            "interval_min": garena_interval_min,
+            "systemd_lines": garena_systemd_lines,
+            "on_calendar": garena_on_calendar,
+            "cron": garena_cron,
+            "timer_unit": TARGET_TIMER_UNITS["garena"],
+            "service_unit": TARGET_SERVICE_UNITS["garena"],
+            "timer_installed": bool(garena_timer_unit["installed"]),
+            "service_installed": bool(garena_svc_unit["installed"]),
+            "clone_refresh": "if_changed",
+        },
     }
 
     return {
@@ -1381,6 +1451,7 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
             ),
             "hoyo_subdir": nc.resolve_default_hoyo_subdir(env_file=paths.env_file),
             "steam_subdir": nc.resolve_default_steam_subdir(env_file=paths.env_file),
+            "garena_subdir": nc.resolve_default_garena_subdir(env_file=paths.env_file),
             "storage_backend": paths.storage_backend,
             "zfs_pool": paths.zfs_pool or (zb.pool_from_dataset(paths.vg) if is_zfs else ""),
             "zfs_parent_dataset": paths.zfs_parent_dataset,
@@ -1415,6 +1486,7 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
             "games": discover_vm_games(paths, fco_logs),
         },
         "fco": _collect_fco_status(paths),
+        "garena": _collect_garena_cached_status(paths),
         "lock": {
             "path": str(paths.lock_file),
             "busy": lock_busy,
@@ -1606,13 +1678,27 @@ def cmd_save_schedule(paths: ApiPaths, args: argparse.Namespace) -> dict[str, An
     action = args.action
     target: str | None = getattr(args, "target", None)
     raw_interval = getattr(args, "interval", None)
+    raw_mode = getattr(args, "mode", None)
+
+    norm_mode: str | None = None
+    if raw_mode is not None:
+        if target != "garena":
+            raise ApiError(
+                "VALIDATION_ERROR",
+                "--mode is only valid for --target garena.",
+                exit_code=2,
+            )
+        try:
+            norm_mode = nc.parse_garena_schedule_mode(raw_mode)
+        except ValueError as exc:
+            raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
 
     norm_times: str | None = None
     if args.times is not None:
         if target in ("steam", "hoyo"):
             raise ApiError(
                 "VALIDATION_ERROR",
-                f"--times is only valid for --target vm (got --target {target}).",
+                f"--times is only valid for --target vm or --target garena (got --target {target}).",
                 exit_code=2,
             )
         try:
@@ -1624,14 +1710,17 @@ def cmd_save_schedule(paths: ApiPaths, args: argparse.Namespace) -> dict[str, An
 
     norm_interval: int | None = None
     if raw_interval is not None:
-        if target not in ("steam", "hoyo"):
+        if target not in ("steam", "hoyo", "garena"):
             raise ApiError(
                 "VALIDATION_ERROR",
-                "--interval requires --target steam or --target hoyo.",
+                "--interval requires --target steam, --target hoyo, or --target garena.",
                 exit_code=2,
             )
         try:
-            norm_interval = nc.parse_interval_minutes(raw_interval)
+            if target == "garena":
+                norm_interval = nc.parse_custom_interval_minutes(raw_interval)
+            else:
+                norm_interval = nc.parse_interval_minutes(raw_interval)
         except ValueError as exc:
             raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
 
@@ -1647,20 +1736,21 @@ def cmd_save_schedule(paths: ApiPaths, args: argparse.Namespace) -> dict[str, An
 
     if (
         action == "save"
+        and norm_mode is None
         and norm_times is None
         and norm_interval is None
         and auto_refresh_str is None
     ):
         raise ApiError(
             "VALIDATION_ERROR",
-            "Specify --times, --interval, and/or --auto-refresh-clones when saving schedule.",
+            "Specify --mode, --times, --interval, and/or --auto-refresh-clones when saving schedule.",
             exit_code=2,
         )
 
     if action in ("enable", "disable") and target is None:
         raise ApiError(
             "VALIDATION_ERROR",
-            f"--action {action} requires --target (vm, steam, or hoyo).",
+            f"--action {action} requires --target (vm, steam, hoyo, or garena).",
             exit_code=2,
         )
 
@@ -1682,10 +1772,18 @@ def cmd_save_schedule(paths: ApiPaths, args: argparse.Namespace) -> dict[str, An
 
     def _setter_args() -> list[str]:
         extra: list[str] = []
-        if norm_times is not None:
-            extra.extend(["--vm-times", norm_times])
-        if norm_interval is not None and target in ("steam", "hoyo"):
-            extra.extend([f"--{target}-interval", str(norm_interval)])
+        if target == "garena":
+            if norm_mode is not None:
+                extra.extend(["--garena-mode", norm_mode])
+            if norm_times is not None:
+                extra.extend(["--garena-times", norm_times])
+            if norm_interval is not None:
+                extra.extend(["--garena-interval", str(norm_interval)])
+        else:
+            if norm_times is not None:
+                extra.extend(["--vm-times", norm_times])
+            if norm_interval is not None and target in ("steam", "hoyo"):
+                extra.extend([f"--{target}-interval", str(norm_interval)])
         if auto_refresh_str is not None:
             extra.extend(["--auto-refresh-clones", auto_refresh_str])
         return extra
@@ -1745,6 +1843,7 @@ def cmd_save_schedule(paths: ApiPaths, args: argparse.Namespace) -> dict[str, An
         "ok": True,
         "action": action,
         "target": target,
+        "mode": norm_mode,
         "times": norm_times.split(",") if norm_times else None,
         "interval_min": norm_interval,
         "auto_refresh_clones": (
@@ -1904,12 +2003,12 @@ def cmd_save_watcher(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any
 def _parse_only_phases_safe(raw: str | None) -> list[str] | None:
     if raw is None:
         return None
-    valid = ("hoyo", "steam", "fco", "clones")
+    valid = ("hoyo", "steam", "garena", "fco", "clones")
     chosen = [p.strip().lower() for p in raw.split(",") if p.strip()]
     if not chosen:
         raise ApiError(
             "VALIDATION_ERROR",
-            "--only requires at least one phase (hoyo, steam, fco, clones).",
+            "--only requires at least one phase (hoyo, steam, garena, fco, clones).",
             exit_code=2,
         )
     unknown = sorted(set(chosen) - set(valid))
@@ -3898,6 +3997,295 @@ def cmd_uninstall_steam(paths: ApiPaths, args: argparse.Namespace) -> dict[str, 
             "target_id": appids_csv,
             "target_name": game_name or (f"Steam App {appids_csv}" if len(appids) == 1 else f"{len(appids)} Steam games"),
             "message": f"Removing {game_name or f'AppID {appids_csv}'}...",
+        },
+    )
+
+
+def _garena_state_path(paths: ApiPaths) -> Path:
+    return paths.clone_state_dir / gpipe.GARENA_STATE_FILENAME
+
+
+def _collect_garena_cached_status(paths: ApiPaths) -> dict[str, Any]:
+    subdir = nc.resolve_default_garena_subdir(env_file=paths.env_file)
+    state_path = _garena_state_path(paths)
+    cached = gpipe.read_state_file(state_path)
+    detected_installs = (
+        list(cached.get("detected_installs") or [])
+        if isinstance(cached, dict)
+        else []
+    )
+    cached_subdir = str(cached.get("subdir") or "").strip() if isinstance(cached, dict) else ""
+    path_matches = bool(
+        isinstance(cached, dict)
+        and (not cached_subdir or cached_subdir.lower() == subdir.lower())
+    )
+    return {
+        "subdir": subdir,
+        "default_subdir": nc.DEFAULT_GARENA_SUBDIR,
+        "app_id": gpipe.DEFAULT_APP_ID,
+        "branch_id": gpipe.DEFAULT_BRANCH_ID,
+        "country": gpipe.DEFAULT_COUNTRY,
+        "app_name": gpipe.DEFAULT_APP_NAME,
+        "state_file": str(state_path),
+        "state": cached if path_matches else None,
+        "path_matches_state": path_matches,
+        "detected_installs": detected_installs,
+    }
+
+
+def _persist_garena_subdir(paths: ApiPaths, raw_subdir: str) -> str:
+    try:
+        clean = nc.validate_relative_subdir(raw_subdir, label="subdir")
+    except ValueError as exc:
+        raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+    if paths.env_file is None:
+        raise ApiError(
+            "ENV_FILE_DISABLED",
+            "Cannot save NAS_GARENA_SUBDIR when NAS_ENV_FILE is disabled.",
+        )
+    nc.upsert_env_file(
+        paths.env_file,
+        {"NAS_GARENA_SUBDIR": clean},
+        owner_user=paths.run_as_user or None,
+    )
+    return clean
+
+
+def cmd_garena_status(paths: ApiPaths) -> dict[str, Any]:
+    """Fetch live remote FC Online build info from Garena API and merge with cached NAS state."""
+    cached_info = _collect_garena_cached_status(paths)
+    state = dict(cached_info["state"]) if isinstance(cached_info.get("state"), dict) else None
+    remote_payload: dict[str, Any] | None = None
+    remote_error = ""
+
+    try:
+        client = gpipe.GPipeClient()
+        remote = client.fetch_latest_build()
+        remote_total_bytes = sum(int(d.size) for d in remote.depots)
+        remote_payload = {
+            "app_id": remote.app_id,
+            "branch_id": remote.branch_id,
+            "country": remote.country,
+            "build_id": remote.build_id,
+            "build_name": remote.build_name,
+            "description": remote.description,
+            "total_bytes": remote_total_bytes,
+            "cdn_endpoints": [
+                {"base_url": ep.base_url, "concurrency": ep.concurrency}
+                for ep in remote.cdn_endpoints
+            ],
+            "lz4_backend": client.lz4_backend_name,
+            "fetched_at_iso": datetime.now().astimezone().isoformat(timespec="seconds"),
+        }
+        if state is not None:
+            prev_remote_id = state.get("remote_build_id")
+            local_build_id = state.get("local_build_id")
+            state["remote_build_id"] = remote.build_id
+            state["remote_build_name"] = remote.build_name
+            if not state.get("total_build_bytes"):
+                state["total_build_bytes"] = remote_total_bytes
+            if not state.get("installed"):
+                state["status_label"] = "NOT INSTALLED"
+                state["download_bytes"] = remote_total_bytes
+                state["needs_action"] = True
+            elif local_build_id is not None and int(local_build_id) != int(remote.build_id):
+                state["status_label"] = "UPDATE AVAILABLE"
+                state["needs_action"] = True
+                if prev_remote_id != remote.build_id:
+                    state["download_size_stale"] = True
+    except Exception as exc:
+        remote_error = str(exc)
+
+    return {
+        "ok": True,
+        **cached_info,
+        "state": state,
+        "remote": remote_payload,
+        "remote_error": remote_error,
+    }
+
+
+def cmd_garena_set_path(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    require_privileged("save Garena install folder path")
+    clean = _persist_garena_subdir(paths, args.subdir)
+    return {
+        "ok": True,
+        "subdir": clean,
+        "env_file": str(paths.env_file),
+        "message": f"Saved Garena FC Online folder path '{clean}' to {paths.env_file}.",
+    }
+
+
+def cmd_garena_scan(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    require_privileged("scan NAS master volume for Garena FC Online")
+    raw_subdir = getattr(args, "subdir", None)
+    if raw_subdir:
+        try:
+            subdir = nc.validate_relative_subdir(raw_subdir, label="subdir")
+        except ValueError as exc:
+            raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+    else:
+        subdir = nc.resolve_default_garena_subdir(env_file=paths.env_file)
+
+    units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+    _check_busy_or_raise(paths, units)
+    _maintenance_guard(paths, "scan NAS master volume for Garena FC Online")
+
+    lock = nc.ExclusiveLock(paths.lock_file)
+    if not lock.acquire():
+        raise ApiError(
+            "LOCK_BUSY",
+            f"Updater lock {lock.active_path or paths.lock_file} is currently busy.",
+            "Wait for the running operation to finish.",
+        )
+
+    try:
+        vm_state = nc.get_incus_vm_state(paths.vm_name, paths.run_as_user)
+        if not nc.is_vm_quiescent_state(vm_state):
+            raise ApiError(
+                "MASTER_BUSY",
+                f"VM '{paths.vm_name}' is in state '{vm_state}' (expected 'STOPPED' or not present).",
+                "Stop tiny10 before scanning the master volume.",
+            )
+
+        clones = _configured_clones(paths)
+        cfg = uag.OrchestratorConfig(
+            repo_dir=paths.repo_dir,
+            vg=paths.vg,
+            master_lv=paths.master_lv,
+            thinpool_lv=paths.thinpool_lv,
+            clones=clones,
+            mount_dir=paths.mount_dir,
+            vm_name=paths.vm_name,
+            run_as_user=paths.run_as_user,
+            lock_file=paths.lock_file,
+            log_dir=paths.log_dir,
+            run_fstrim=False,
+            storage_backend=paths.storage_backend,
+        )
+        silent_logger = _NullLogger(paths.log_dir)
+        client = gpipe.GPipeClient()
+        detected_installs: list[dict[str, Any]] = []
+
+        try:
+            with cs.MasterIscsiQuiesce(cfg, silent_logger):
+                with uag.MasterVolumeMount(cfg, silent_logger, read_only=True) as mnt:
+                    found_dirs = gpipe.detect_existing_fco_dirs(mnt, max_depth=3)
+                    for cand in found_dirs:
+                        try:
+                            rel = cand.relative_to(mnt).as_posix()
+                        except ValueError:
+                            continue
+                        if not rel or rel == ".":
+                            continue
+                        loc = client.inspect_local_install(cand)
+                        detected_installs.append(
+                            {
+                                "subdir": rel,
+                                "local_build_id": loc.local_build_id,
+                                "local_build_name": loc.local_build_name,
+                                "has_mojitodata": loc.has_mojitodata,
+                                "is_installed": bool(loc.is_installed or loc.local_build_id is not None),
+                            }
+                        )
+
+                    target_dir = uag._resolve_case_insensitive_relpath(mnt, subdir)
+                    plan, _raw_depots = client.build_diff_plan(target_dir, deep_verify=False)
+                    state = gpipe.build_state_dict(
+                        plan,
+                        subdir=subdir,
+                        post_sync=False,
+                        deep_verified=False,
+                        detected_installs=detected_installs,
+                        action="scan",
+                    )
+        except nc.SafetyAbortError as exc:
+            raise ApiError("MASTER_BUSY", str(exc)) from exc
+        except ApiError:
+            raise
+        except Exception as exc:
+            raise ApiError("SCAN_FAILED", f"Failed to scan Garena FC Online on master volume: {exc}") from exc
+
+        if getattr(args, "save_path", False) and paths.env_file is not None:
+            _persist_garena_subdir(paths, subdir)
+
+        gpipe.write_state_file(_garena_state_path(paths), state)
+        remote_total_bytes = int(state.get("total_build_bytes") or 0)
+        return {
+            "ok": True,
+            "subdir": subdir,
+            "state": state,
+            "detected_installs": detected_installs,
+            "remote": {
+                "app_id": state["app_id"],
+                "branch_id": state["branch_id"],
+                "country": state["country"],
+                "build_id": state["remote_build_id"],
+                "build_name": state["remote_build_name"],
+                "total_bytes": remote_total_bytes,
+                "fetched_at_iso": state["checked_at_iso"],
+            },
+            "message": f"Scanned '{subdir}': {state['status_label']}.",
+        }
+    finally:
+        lock.release()
+
+
+def cmd_garena_action(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    action = str(args.action).strip().lower()
+    if action not in ("install", "update", "verify", "repair"):
+        raise ApiError(
+            "VALIDATION_ERROR",
+            f"Unsupported Garena action: {action!r} (expected install, update, verify, or repair).",
+            exit_code=2,
+        )
+
+    raw_subdir = getattr(args, "subdir", None)
+    if raw_subdir:
+        try:
+            subdir = nc.validate_relative_subdir(raw_subdir, label="subdir")
+        except ValueError as exc:
+            raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+    else:
+        subdir = nc.resolve_default_garena_subdir(env_file=paths.env_file)
+
+    if getattr(args, "save_path", False) and paths.env_file is not None:
+        require_privileged(f"save Garena path and {action} FC Online")
+        _persist_garena_subdir(paths, subdir)
+
+    refresh_clones = bool(args.refresh_clones is True) and action != "verify"
+    refresh_flag = "--refresh-clones" if refresh_clones else "--no-refresh-clones"
+    extra = [
+        "--garena-action",
+        action,
+        "--garena-subdir",
+        subdir,
+        refresh_flag,
+    ]
+    verb_map = {
+        "install": "Installing",
+        "update": "Updating",
+        "verify": "Verifying",
+        "repair": "Repairing",
+    }
+    verb = verb_map[action]
+    return _launch_manage_games(
+        paths,
+        extra,
+        f"NAS Game Manager (Garena FC Online: {action} {subdir})",
+        {
+            "action": f"garena-{action}",
+            "garena_action": action,
+            "subdir": subdir,
+            "refresh_clones": refresh_clones,
+        },
+        action_label=f"{action} Garena FC Online",
+        progress_seed={
+            "action": f"garena-{action}",
+            "target_type": "garena",
+            "target_id": subdir,
+            "target_name": "FC Online (Garena)",
+            "message": f"{verb} FC Online in '{subdir}'...",
         },
     )
 
@@ -9423,13 +9811,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--target",
         choices=SCHEDULE_TARGETS,
         default=None,
-        help="Schedule target (vm, steam, hoyo)",
+        help="Schedule target (vm, steam, hoyo, garena)",
     )
-    p_sched.add_argument("--times", default=None, help="Comma-separated local VM update times")
+    p_sched.add_argument(
+        "--mode",
+        choices=("interval", "daily"),
+        default=None,
+        help="Schedule mode for garena target ('interval' or 'daily')",
+    )
+    p_sched.add_argument("--times", default=None, help="Comma-separated local update times (vm or garena daily)")
     p_sched.add_argument(
         "--interval",
         default=None,
-        help="Check interval for steam or hoyo (e.g. 10, 15m, 1h)",
+        help="Check interval for steam, hoyo, or garena (garena accepts any integer 1..10080 minutes)",
     )
     p_sched.add_argument(
         "--auto-refresh-clones",
@@ -9456,7 +9850,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
 
     p_update = subparsers.add_parser("force-update", help="Launch an immediate asynchronous game update run")
-    p_update.add_argument("--only", default=None, help="Comma-separated phases: hoyo,steam,fco,clones")
+    p_update.add_argument("--only", default=None, help="Comma-separated phases: hoyo,steam,garena,fco,clones")
     refresh_grp = p_update.add_mutually_exclusive_group()
     refresh_grp.add_argument(
         "--refresh-clones",
@@ -9714,6 +10108,37 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_uninst_hoyo.add_argument("--regions", default="OSREL", help="Comma-separated HoYo regions (default: OSREL)")
     p_uninst_hoyo.add_argument("--name", default="", help="Optional display name for progress banner")
     _add_refresh_toggle(p_uninst_hoyo)
+
+    subparsers.add_parser(
+        "garena-status",
+        help="Fetch live Garena FC Online build version merged with cached NAS state (no mount needed)",
+    )
+    p_gar_path = subparsers.add_parser(
+        "garena-set-path",
+        help="Save relative Garena FC Online install folder (NAS_GARENA_SUBDIR) to .env",
+    )
+    p_gar_path.add_argument("--subdir", required=True, help="Relative folder on master drive (e.g. 32837)")
+
+    p_gar_scan = subparsers.add_parser(
+        "garena-scan",
+        help="Read-only scan of NAS master volume for existing FC Online installs and exact update diff",
+    )
+    p_gar_scan.add_argument("--subdir", default=None, help="Optional relative folder to check on master drive")
+    p_gar_scan.add_argument("--save-path", action="store_true", help="Also save --subdir to .env")
+
+    p_gar_act = subparsers.add_parser(
+        "garena-action",
+        help="Asynchronously install, update, verify (SHA-1), or repair FC Online via GPipe",
+    )
+    p_gar_act.add_argument(
+        "--action",
+        required=True,
+        choices=("install", "update", "verify", "repair"),
+        help="Operation to run on FC Online",
+    )
+    p_gar_act.add_argument("--subdir", default=None, help="Relative folder on master drive (default: NAS_GARENA_SUBDIR or 32837)")
+    p_gar_act.add_argument("--save-path", action="store_true", help="Also save --subdir to .env")
+    _add_refresh_toggle(p_gar_act)
 
     p_batch = subparsers.add_parser("batch-games", help="Run batch Steam and/or HoYoPlay install/uninstall in one mount session")
     p_batch.add_argument("--install-steam", default="", help="Comma-separated Steam AppIDs to install")
@@ -10620,6 +11045,14 @@ def dispatch(args: argparse.Namespace, paths: ApiPaths) -> dict[str, Any]:
         return cmd_install_hoyo(paths, args)
     if cmd == "uninstall-hoyo":
         return cmd_uninstall_hoyo(paths, args)
+    if cmd == "garena-status":
+        return cmd_garena_status(paths)
+    if cmd == "garena-set-path":
+        return cmd_garena_set_path(paths, args)
+    if cmd == "garena-scan":
+        return cmd_garena_scan(paths, args)
+    if cmd == "garena-action":
+        return cmd_garena_action(paths, args)
     if cmd == "batch-games":
         return cmd_batch_games(paths, args)
     if cmd == "queue-add":
