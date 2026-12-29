@@ -892,22 +892,34 @@ def _maintenance_guard(paths: ApiPaths, action_label: str) -> None:
         )
 
 
-def _safe_get_lv_info(vg: str, lv: str, warnings: list[str]) -> nc.LvInfo | None:
+def _safe_get_lv_info(
+    vg: str,
+    lv: str,
+    warnings: list[str],
+    *,
+    backend: str | None = None,
+) -> nc.LvInfo | None:
     try:
-        return nc.get_lv_info(vg, lv)
+        return nc.query_lv_info(vg, lv, backend=backend)
     except (OSError, subprocess.TimeoutExpired) as exc:
-        warnings.append(f"Unable to query LVM LV {vg}/{lv}: {exc}")
+        kind = "ZFS ZVOL" if nc.is_zfs_backend(backend) else "LVM LV"
+        warnings.append(f"Unable to query {kind} {vg}/{lv}: {exc}")
         return None
 
 
 def _safe_get_lvs_info(
-    vg: str, lvs: Sequence[str], warnings: list[str]
+    vg: str,
+    lvs: Sequence[str],
+    warnings: list[str],
+    *,
+    backend: str | None = None,
 ) -> dict[str, nc.LvInfo | None]:
     try:
-        return nc.get_lvs_info(vg, lvs)
+        return nc.get_lvs_info(vg, lvs, backend=backend)
     except (OSError, subprocess.TimeoutExpired) as exc:
         joined = ", ".join(f"{vg}/{lv}" for lv in lvs)
-        warnings.append(f"Unable to query LVM LVs ({joined}): {exc}")
+        kind = "ZFS ZVOLs" if nc.is_zfs_backend(backend) else "LVM LVs"
+        warnings.append(f"Unable to query {kind} ({joined}): {exc}")
         return {lv: None for lv in lvs}
 
 
@@ -1143,7 +1155,9 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
 
     is_zfs = nc.is_zfs_backend(paths.storage_backend)
     lvs_to_query = (paths.master_lv, *clones) if is_zfs else (paths.thinpool_lv, paths.master_lv, *clones)
-    all_lvs = _safe_get_lvs_info(paths.vg, lvs_to_query, config_warnings)
+    all_lvs = _safe_get_lvs_info(
+        paths.vg, lvs_to_query, config_warnings, backend=paths.storage_backend
+    )
     thinpool_info = None if is_zfs else all_lvs.get(paths.thinpool_lv)
     master_info = all_lvs.get(paths.master_lv)
     vm_state = nc.get_incus_vm_state(paths.vm_name, paths.run_as_user)
@@ -6627,10 +6641,14 @@ def _sync_configured_clones_list(
         )
 
     script = paths.repo_dir / "install_watcher.sh"
-    if script.is_file() and (
-        paths.watcher_config.is_file()
-        or (paths.systemd_dir / WATCHER_SERVICE_UNIT).is_file()
-        or paths.env_file is None
+    if (
+        csv_val
+        and script.is_file()
+        and (
+            paths.watcher_config.is_file()
+            or (paths.systemd_dir / WATCHER_SERVICE_UNIT).is_file()
+            or paths.env_file is None
+        )
     ):
         env = nc.build_base_env(
             {
@@ -6674,7 +6692,9 @@ def cmd_storage_status(
     cur_clones = _configured_clones(paths)
     existing_targets: list[str] = []
     try:
-        statuses = cs.get_clone_serving_statuses(paths.vg, cur_clones)
+        statuses = cs.get_clone_serving_statuses(
+            paths.vg, cur_clones, backend=paths.storage_backend
+        )
         for st in statuses.values():
             existing_targets.extend(st.targets)
     except Exception:
@@ -7824,15 +7844,23 @@ def cmd_storage_setup_staging(paths: ApiPaths, args: argparse.Namespace) -> dict
 def cmd_add_clone(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
     (clone_lv,) = validate_clone_names(args.clone)
     cur_clones = _configured_clones(paths)
+    replace_clones = bool(getattr(args, "replace_clones", False))
     create_lv = not bool(args.no_create_lv)
     serve_iscsi = not bool(args.no_serve_iscsi)
     in_configured_clones = clone_lv in cur_clones
-    precheck_lv = nc.get_lv_info(paths.vg, clone_lv)
-    if in_configured_clones and precheck_lv is not None:
+    try:
+        precheck_lv = nc.query_lv_info(
+            paths.vg, clone_lv, backend=paths.storage_backend
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        precheck_lv = None
+    if not replace_clones and in_configured_clones and precheck_lv is not None:
         already_served = False
         if serve_iscsi:
             try:
-                cur_st = cs.get_clone_serving_statuses(paths.vg, [clone_lv]).get(clone_lv)
+                cur_st = cs.get_clone_serving_statuses(
+                    paths.vg, (clone_lv,), backend=paths.storage_backend
+                ).get(clone_lv)
                 already_served = bool(cur_st and (cur_st.targets or cur_st.backend in {"lio", "tgt"}))
             except Exception:
                 already_served = False
@@ -7849,8 +7877,6 @@ def cmd_add_clone(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
             exit_code=2,
         )
 
-    create_lv = not bool(args.no_create_lv)
-    serve_iscsi = not bool(args.no_serve_iscsi)
     acl_mode = (args.acl_mode or "demo").strip().lower()
     if acl_mode not in {"demo", "static"}:
         raise ApiError("VALIDATION_ERROR", f"Invalid ACL mode: {args.acl_mode!r}", exit_code=2)
@@ -7862,7 +7888,9 @@ def cmd_add_clone(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
         if not target_iqn:
             existing_targets: list[str] = []
             try:
-                statuses = cs.get_clone_serving_statuses(paths.vg, cur_clones)
+                statuses = cs.get_clone_serving_statuses(
+                    paths.vg, cur_clones, backend=paths.storage_backend
+                )
                 for st in statuses.values():
                     existing_targets.extend(st.targets)
             except Exception:
@@ -7885,11 +7913,16 @@ def cmd_add_clone(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
     created_snapshot = False
     provision_info: dict[str, Any] | None = None
     try:
-        existing_lv = nc.get_lv_info(paths.vg, clone_lv)
+        existing_lv = nc.query_lv_info(
+            paths.vg, clone_lv, backend=paths.storage_backend
+        )
         if existing_lv is None and not create_lv:
+            vol_kind = (
+                "ZFS ZVOL" if nc.is_zfs_backend(paths.storage_backend) else "Logical Volume"
+            )
             raise ApiError(
                 "LV_NOT_FOUND",
-                f"Logical Volume {paths.vg}/{clone_lv} does not exist (omit --no-create-lv to create a snapshot).",
+                f"{vol_kind} {paths.vg}/{clone_lv} does not exist (omit --no-create-lv to create a clone).",
             )
 
         if existing_lv is None and create_lv:
@@ -7956,7 +7989,10 @@ def cmd_add_clone(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
                         nc.run_capture(["lvremove", "-y", f"{paths.vg}/{clone_lv}"], timeout=30)
                 raise
 
-        next_clones = cur_clones if clone_lv in cur_clones else (*cur_clones, clone_lv)
+        if replace_clones:
+            next_clones = (clone_lv,)
+        else:
+            next_clones = cur_clones if clone_lv in cur_clones else (*cur_clones, clone_lv)
         sync_info = _sync_configured_clones_list(paths, next_clones)
     except nc.SafetyAbortError as exc:
         raise ApiError("SAFETY_ABORT", str(exc)) from exc
@@ -8020,7 +8056,9 @@ def cmd_remove_clone(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any
         )
 
         if delete_lv:
-            lv_info = nc.get_lv_info(paths.vg, clone_lv)
+            lv_info = nc.query_lv_info(
+                paths.vg, clone_lv, backend=paths.storage_backend
+            )
             if lv_info is not None:
                 if lv_info.is_open:
                     raise nc.SafetyAbortError(
@@ -8060,6 +8098,7 @@ def cmd_remove_clone(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any
         logger.close()
         lock.release()
 
+    vol_desc = "ZFS ZVOL" if nc.is_zfs_backend(paths.storage_backend) else "snapshot LV"
     return {
         "ok": True,
         "clone": clone_lv,
@@ -8070,7 +8109,7 @@ def cmd_remove_clone(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any
         **sync_info,
         "message": (
             f"Removed clone {paths.vg}/{clone_lv}"
-            + (" (snapshot LV deleted)." if lv_removed else " (snapshot LV kept).")
+            + (f" ({vol_desc} deleted)." if lv_removed else f" ({vol_desc} kept).")
         ),
     }
 
@@ -8155,7 +8194,9 @@ def cmd_provision_master_iscsi(paths: ApiPaths, args: argparse.Namespace) -> dic
     if not target_iqn:
         existing_targets: list[str] = []
         try:
-            statuses = cs.get_clone_serving_statuses(paths.vg, _configured_clones(paths))
+            statuses = cs.get_clone_serving_statuses(
+                paths.vg, _configured_clones(paths), backend=paths.storage_backend
+            )
             for st in statuses.values():
                 existing_targets.extend(st.targets)
         except Exception:
@@ -10700,6 +10741,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_add_clone.add_argument("--initiators", default="", help="Comma-separated initiator IQNs when --acl-mode static")
     p_add_clone.add_argument("--no-create-lv", action="store_true")
     p_add_clone.add_argument("--no-serve-iscsi", action="store_true")
+    p_add_clone.add_argument(
+        "--replace-clones",
+        action="store_true",
+        help="Replace configured NAS_CLONES/WATCH_CLONES list with this clone (used by initial guided setup)",
+    )
     p_add_clone.add_argument("--snapshot", default="", help="Optional ZFS source snapshot name")
     p_add_clone.add_argument("--volmode", default="dev", help="ZFS clone volmode (default: dev)")
     p_add_clone.add_argument("--sync", default="disabled", help="ZFS clone sync mode (default: disabled)")

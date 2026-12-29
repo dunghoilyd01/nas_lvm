@@ -2421,6 +2421,7 @@ class TestCockpitApi(unittest.TestCase):
         mock_lvs.assert_called_once_with(
             "vg_raid0",
             ("thinpool_game", "lv_game_master", "lv_game_pc1", "lv_game_pc2"),
+            backend="lvm",
         )
         # inspect_lv_holders is called exactly once because cmd_status prefetches & reuses holders.
         mock_holders.assert_called_once_with("vg_raid0", "lv_game_master")
@@ -4076,6 +4077,93 @@ class TestCockpitApi(unittest.TestCase):
         self.assertTrue(captured)
         self.assertIn("--fco-backend", captured[0])
         self.assertIn("wine", captured[0])
+
+    def test_zfs_add_clone_replace_clones_and_remove_clone_uses_zfs_backend(self) -> None:
+        env_file = self.tmp_path / "zfs_clones.env"
+        env_file.write_text(
+            "NAS_STORAGE_BACKEND=zfs\nNAS_ZFS_POOL=zpool_games\nNAS_MASTER_LV=lv_game_master\n",
+            encoding="utf-8",
+        )
+        seen_backends: list[str | None] = []
+        destroyed_cmds: list[list[str]] = []
+
+        def _fake_get_lv_info(vg: str, lv: str, *, backend: str | None = None):
+            seen_backends.append(backend)
+            if lv == "lv_game_master":
+                return nc.LvInfo(vg, lv, "Vwi-a-z---", "", vg)
+            if lv == "pc_living" and len(seen_backends) >= 3:
+                return nc.LvInfo(vg, lv, "Vwi-a-z---", "lv_game_master", vg)
+            return None
+
+        def _fake_run_capture(cmd: list[str], **_kw):
+            destroyed_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        def _run_zfs(argv: list[str]) -> tuple[int, dict]:
+            buf = io.StringIO()
+            env_patch = {
+                "NAS_SCHEDULE_CONFIG": str(self.sched_cfg),
+                "NAS_WATCHER_CONFIG": str(self.watch_cfg),
+                "NAS_SYSTEMD_DIR": str(self.systemd_dir),
+                "NAS_LOCK_FILE": str(self.lock_file),
+                "NAS_LOG_DIR": str(self.log_dir),
+                "NAS_MOUNT_DIR": str(self.paths.mount_dir),
+                "NAS_CLONE_STATE_DIR": str(self.paths.clone_state_dir),
+                "NAS_MAINTENANCE_STATE_DIR": str(self.paths.maintenance_state_dir),
+                "NAS_RUN_AS_USER": "nasuser",
+                "NAS_ENV_FILE": str(env_file),
+                "NAS_ALLOW_NONROOT_TEST": "1",
+            }
+            with patch.dict(os.environ, env_patch, clear=False):
+                with redirect_stdout(buf):
+                    rc_val = api.main(argv)
+            return rc_val, json.loads(buf.getvalue())
+
+        with (
+            patch.object(nc, "get_lv_info", side_effect=_fake_get_lv_info),
+            patch.object(nc, "check_thinpool_headroom", return_value=None),
+            patch.object(
+                cs,
+                "MasterIscsiQuiesce",
+                return_value=unittest.mock.MagicMock(
+                    __enter__=unittest.mock.MagicMock(),
+                    __exit__=unittest.mock.MagicMock(return_value=False),
+                ),
+            ),
+            patch.object(cs, "verify_master_quiescent", return_value=None),
+            patch.object(cs, "get_clone_serving_statuses", return_value={}),
+            patch.object(api.rc_mod, "recreate_thin_snapshot") as mock_recreate,
+            patch.object(
+                cs,
+                "provision_lio_clone_target",
+                return_value={"target_iqn": "iqn.2026-01.lan.nas:pc-living", "backend": "lio"},
+            ),
+            patch.object(
+                cs,
+                "deprovision_clone_target",
+                return_value={"removed_backstores": ["block/pc_living"], "removed_targets": ["iqn.2026-01.lan.nas:pc-living"]},
+            ),
+            patch.object(nc, "run_capture", side_effect=_fake_run_capture),
+            patch.object(nc, "udev_settle", return_value=None),
+            patch.object(api, "query_systemd_units", return_value={u: api._default_unit_dict(u) for u in api.ALL_STATUS_UNITS}),
+        ):
+            rc_add, out_add = _run_zfs(["add-clone", "--clone", "pc_living", "--replace-clones"])
+            self.assertEqual(rc_add, 0)
+            self.assertTrue(out_add["ok"])
+            self.assertEqual(out_add["clones"], ["pc_living"])
+            self.assertIn("NAS_CLONES=pc_living", env_file.read_text(encoding="utf-8"))
+            self.assertEqual(mock_recreate.call_args.kwargs.get("storage_backend"), "zfs")
+
+            rc_rm, out_rm = _run_zfs(["remove-clone", "--clone", "pc_living"])
+            self.assertEqual(rc_rm, 0)
+            self.assertTrue(out_rm["ok"])
+            self.assertTrue(out_rm["lv_removed"])
+            self.assertIn("ZFS ZVOL deleted", out_rm["message"])
+            self.assertTrue(
+                any(cmd[:2] == ["zfs", "destroy"] for cmd in destroyed_cmds),
+                f"Expected zfs destroy command, got {destroyed_cmds}",
+            )
+            self.assertTrue(all(b == "zfs" for b in seen_backends), f"Expected backend='zfs', got {seen_backends}")
 
 
 if __name__ == "__main__":

@@ -716,15 +716,18 @@ def get_clone_serving_statuses(
     configfs_root: Path = DEFAULT_CONFIGFS_ROOT,
     *,
     lv_infos: Mapping[str, nc.LvInfo | None] | None = None,
+    backend: str | None = None,
 ) -> dict[str, CloneServingStatus]:
     """
-    Discover serving backend, target attachment(s), LVM state, and session
+    Discover serving backend, target attachment(s), LVM/ZFS state, and session
     state (`IDLE` by default, `ACTIVE` when a client session is connected)
     for every configured clone.
     """
     statuses: dict[str, CloneServingStatus] = {}
     resolved_lv_infos = (
-        lv_infos if lv_infos is not None else nc.get_lvs_info(vg, clones)
+        lv_infos
+        if lv_infos is not None
+        else nc.get_lvs_info(vg, clones, backend=backend)
     )
     for c in clones:
         lv_info = resolved_lv_infos.get(c)
@@ -1016,7 +1019,11 @@ def verify_master_quiescent(
         desc = ", ".join(f"{d}->{m}" for d, m in resolved_kids)
         raise nc.SafetyAbortError(f"Master LV {cfg.master_dev_path} still has mounts: {desc}")
     resolved_lv_info = (
-        lv_info if lv_info_provided else nc.get_lv_info(cfg.vg, cfg.master_lv)
+        lv_info
+        if lv_info_provided
+        else nc.query_lv_info(
+            cfg.vg, cfg.master_lv, backend=getattr(cfg, "storage_backend", None)
+        )
     )
     if resolved_lv_info is None:
         raise nc.SafetyAbortError(f"Master LV {cfg.vg}/{cfg.master_lv} not found.")
@@ -1508,9 +1515,12 @@ class MasterIscsiQuiesce:
             raise
 
         nc.udev_settle()
-        # Wait briefly for kernel DM open_count to drop to 0 after LIO closes the block device
+        # Wait briefly for kernel DM/ZVOL open_count to drop to 0 after LIO closes the block device
+        master_backend = getattr(self.cfg, "storage_backend", None)
         for _ in range(20):
-            lv_info = nc.get_lv_info(self.cfg.vg, self.cfg.master_lv)
+            lv_info = nc.query_lv_info(
+                self.cfg.vg, self.cfg.master_lv, backend=master_backend
+            )
             if lv_info is None or not lv_info.is_open:
                 break
             time.sleep(0.25)
@@ -1552,14 +1562,19 @@ class MasterIscsiQuiesce:
                 return
 
             # Wait briefly for any transient post-umount / post-QEMU close before re-opening in LIO
+            master_backend = getattr(self.cfg, "storage_backend", None)
             for _ in range(8):
-                lv_info = nc.get_lv_info(self.cfg.vg, self.cfg.master_lv)
+                lv_info = nc.query_lv_info(
+                    self.cfg.vg, self.cfg.master_lv, backend=master_backend
+                )
                 if lv_info is None or not lv_info.is_open:
                     break
                 nc.udev_settle()
                 time.sleep(0.25)
 
-            lv_info = nc.get_lv_info(self.cfg.vg, self.cfg.master_lv)
+            lv_info = nc.query_lv_info(
+                self.cfg.vg, self.cfg.master_lv, backend=master_backend
+            )
             if lv_info is None:
                 msg = f"Master LV {self.cfg.vg}/{self.cfg.master_lv} not found; skipping LIO re-attach."
                 self.logger.log(f"[ERROR] {msg}")
@@ -1644,6 +1659,7 @@ class CloneServingQuiesce:
         configfs_root: Path = DEFAULT_CONFIGFS_ROOT,
         dry_run: bool = False,
         defer_lio_save: bool = False,
+        storage_backend: str | None = None,
     ) -> None:
         self.vg = vg
         self.clone_lv = clone_lv
@@ -1652,6 +1668,7 @@ class CloneServingQuiesce:
         self.configfs_root = configfs_root
         self.dry_run = dry_run
         self.defer_lio_save = defer_lio_save
+        self.storage_backend = storage_backend
 
         self.backend: str = "standalone"
         self.skipped_reason: str | None = None
@@ -1671,7 +1688,9 @@ class CloneServingQuiesce:
             return
         specs = list(self._lio_detached)
         self._lio_detached.clear()
-        if nc.get_lv_info(self.vg, self.clone_lv) is None:
+        if nc.query_lv_info(
+            self.vg, self.clone_lv, backend=self.storage_backend
+        ) is None:
             return
         for spec in specs:
             try:
@@ -1689,7 +1708,9 @@ class CloneServingQuiesce:
             return
         specs = list(self._tgt_detached)
         self._tgt_detached.clear()
-        if nc.get_lv_info(self.vg, self.clone_lv) is None:
+        if nc.query_lv_info(
+            self.vg, self.clone_lv, backend=self.storage_backend
+        ) is None:
             return
         for spec in specs:
             backing_dev = normalize_clone_backing_dev(spec.backing_store, self.vg, self.clone_lv)
@@ -1851,9 +1872,11 @@ class CloneServingQuiesce:
                         raise
                     return self
 
-        # 3. Standalone LVM
+        # 3. Standalone LVM/ZFS
         self.backend = "standalone"
-        lv_info = nc.get_lv_info(self.vg, self.clone_lv)
+        lv_info = nc.query_lv_info(
+            self.vg, self.clone_lv, backend=self.storage_backend
+        )
         if lv_info is not None and lv_info.is_open:
             self.logger.log(
                 f"[CLONE] SKIP {self.vg}/{self.clone_lv}: LV is open (attr={lv_info.attr}) by an "
@@ -2270,8 +2293,9 @@ def unexpose_master_lio(
         raise
 
     nc.udev_settle()
+    master_backend = getattr(cfg, "storage_backend", None)
     for _ in range(20):
-        lv_info = nc.get_lv_info(cfg.vg, cfg.master_lv)
+        lv_info = nc.query_lv_info(cfg.vg, cfg.master_lv, backend=master_backend)
         if lv_info is None or not lv_info.is_open:
             break
         time.sleep(0.25)

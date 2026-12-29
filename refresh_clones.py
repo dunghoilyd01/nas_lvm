@@ -173,6 +173,7 @@ def refresh_single_clone(
         configfs_root=configfs_root,
         dry_run=is_dry_run,
         defer_lio_save=defer_lio_save,
+        storage_backend=backend,
     )
 
     disconnect_cm: Any = nullcontext()
@@ -385,8 +386,8 @@ def refresh_all_clones(
             mcc.clear_hold(clone_lv, state_base)
             mcc.clear_report(clone_lv, state_base)
             try:
-                clone_info = nc.get_lv_info(cfg.vg, clone_lv)
-                master_info = nc.get_lv_info(cfg.vg, cfg.master_lv)
+                clone_info = nc.query_lv_info(cfg.vg, clone_lv, backend=backend)
+                master_info = nc.query_lv_info(cfg.vg, cfg.master_lv, backend=backend)
                 mcc.record_clone_lineage(
                     clone_lv,
                     clone_lv_uuid=(clone_info.lv_uuid if clone_info else ""),

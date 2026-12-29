@@ -2246,6 +2246,18 @@ def get_lv_info(vg: str, lv: str, *, backend: str | None = None) -> LvInfo | Non
 _DEFAULT_GET_LV_INFO = get_lv_info
 
 
+def query_lv_info(
+    vg: str,
+    lv: str,
+    *,
+    backend: str | None = None,
+) -> LvInfo | None:
+    """Backend-aware wrapper around `get_lv_info` compatible with 2-arg test mocks."""
+    if backend is None or (get_lv_info is not _DEFAULT_GET_LV_INFO and not is_zfs_backend(backend)):
+        return get_lv_info(vg, lv)
+    return get_lv_info(vg, lv, backend=backend)
+
+
 def get_lvs_info(
     vg: str,
     lvs: Sequence[str],
@@ -2263,9 +2275,7 @@ def get_lvs_info(
     if not unique_lvs:
         return {}
     if get_lv_info is not _DEFAULT_GET_LV_INFO or len(unique_lvs) == 1:
-        if backend is None:
-            return {lv: get_lv_info(vg, lv) for lv in unique_lvs}
-        return {lv: get_lv_info(vg, lv, backend=backend) for lv in unique_lvs}
+        return {lv: query_lv_info(vg, lv, backend=backend) for lv in unique_lvs}
 
     if is_zfs_backend(backend):
         import zfs_backend as zb
