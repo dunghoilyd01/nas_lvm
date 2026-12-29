@@ -543,11 +543,18 @@ class HoyoNasEngine:
         staging_dir = game_dir.parent / f"{game_dir.name}.staging"
         old_dir = game_dir.parent / f"{game_dir.name}.old"
         shutil.rmtree(staging_dir, ignore_errors=True)
-        cp_res = subprocess.run(
-            ["cp", "-a", "--reflink=always", str(game_dir), str(staging_dir)],
-            capture_output=True,
-            text=True,
-        )
+        try:
+            cp_res = subprocess.run(
+                ["cp", "-a", "--reflink=always", str(game_dir), str(staging_dir)],
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            log_cb(f"CoW reflink staging failed ({exc}); updating game directory in-place.")
+            work_fn(game_dir)
+            return
         if cp_res.returncode != 0:
             shutil.rmtree(staging_dir, ignore_errors=True)
             log_cb("Filesystem does not support CoW reflinks; updating game directory in-place.")

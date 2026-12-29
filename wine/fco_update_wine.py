@@ -911,7 +911,19 @@ def _mirror_dir(
         for exc in excludes:
             cmd.extend(["--exclude", exc])
         cmd.extend([f"{src}/", f"{dst}/"])
-        res = subprocess.run(cmd, capture_output=True, text=True, errors="replace", check=False)
+        try:
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=600,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            if logger:
+                logger.log("[!] rsync timed out after 600s.")
+            return False
         if res.returncode != 0:
             if logger:
                 err = (res.stderr or res.stdout).strip()
@@ -1302,22 +1314,28 @@ class VirtualDisplaySession:
         if self.vnc_bind in ("127.0.0.1", "localhost", "::1"):
             vnc_cmd.extend(["-localhost", "-nopw"])
         else:
-            self.vnc_password = secrets.token_urlsafe(10)
-            fd, pw_tmp = tempfile.mkstemp(prefix=".fco_vnc_pw_", dir="/tmp")
-            os.close(fd)
-            pw_path = Path(pw_tmp)
-            os.chmod(pw_path, 0o600)
-            res = subprocess.run(
-                [x11vnc_bin, "-storepasswd", self.vnc_password, str(pw_path)],
-                capture_output=True,
-                check=False,
-            )
-            if res.returncode == 0:
+            # Classic VNC auth uses up to 8 characters; write to a 0600 temp file
+            # and pass via -passwdfile so the secret never appears in process argv.
+            self.vnc_password = secrets.token_urlsafe(6)[:8]
+            pw_path: Path | None = None
+            try:
+                fd, pw_tmp = tempfile.mkstemp(prefix=".fco_vnc_pw_", dir="/tmp")
+                pw_path = Path(pw_tmp)
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError:
+                    os.chmod(pw_path, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as pw_fp:
+                    pw_fp.write(f"{self.vnc_password}\n")
                 self._vnc_passwd_file = pw_path
-                vnc_cmd.extend(["-listen", self.vnc_bind, "-rfbauth", str(pw_path)])
-            else:
-                pw_path.unlink(missing_ok=True)
-                self._log("[!] Could not store VNC password; restricting x11vnc to localhost.")
+                vnc_cmd.extend(["-listen", self.vnc_bind, "-passwdfile", str(pw_path)])
+            except OSError as exc:
+                if pw_path is not None:
+                    pw_path.unlink(missing_ok=True)
+                self._log(
+                    f"[!] Could not write VNC password file ({exc}); restricting x11vnc to localhost."
+                )
+                self.vnc_password = ""
                 self.vnc_bind = "127.0.0.1"
                 vnc_cmd.extend(["-localhost", "-nopw"])
 
@@ -1645,48 +1663,54 @@ def capture_display_image(display: str, width: int = SCREEN_WIDTH, height: int =
     # 2) ImageMagick `import`
     import_bin = shutil.which("import")
     if import_bin:
-        res = subprocess.run(
-            [import_bin, "-window", "root", "png:-"],
-            env=env,
-            capture_output=True,
-            timeout=10,
-            check=False,
-        )
-        if res.returncode == 0 and res.stdout:
-            return Image.open(io.BytesIO(res.stdout)).convert("RGB")
+        try:
+            res = subprocess.run(
+                [import_bin, "-window", "root", "png:-"],
+                env=env,
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout:
+                return Image.open(io.BytesIO(res.stdout)).convert("RGB")
+        except (OSError, subprocess.TimeoutExpired):
+            pass
 
     # 3) ffmpeg x11grab single frame (available whenever ffmpeg is installed)
     ffmpeg_bin = shutil.which("ffmpeg")
     if ffmpeg_bin:
-        res = subprocess.run(
-            [
-                ffmpeg_bin,
-                "-nostdin",
-                "-loglevel",
-                "error",
-                "-f",
-                "x11grab",
-                "-draw_mouse",
-                "0",
-                "-video_size",
-                f"{width}x{height}",
-                "-i",
-                f"{display}.0",
-                "-vframes",
-                "1",
-                "-f",
-                "image2pipe",
-                "-vcodec",
-                "png",
-                "-",
-            ],
-            env=env,
-            capture_output=True,
-            timeout=10,
-            check=False,
-        )
-        if res.returncode == 0 and res.stdout:
-            return Image.open(io.BytesIO(res.stdout)).convert("RGB")
+        try:
+            res = subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-nostdin",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "x11grab",
+                    "-draw_mouse",
+                    "0",
+                    "-video_size",
+                    f"{width}x{height}",
+                    "-i",
+                    f"{display}.0",
+                    "-vframes",
+                    "1",
+                    "-f",
+                    "image2pipe",
+                    "-vcodec",
+                    "png",
+                    "-",
+                ],
+                env=env,
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout:
+                return Image.open(io.BytesIO(res.stdout)).convert("RGB")
+        except (OSError, subprocess.TimeoutExpired):
+            pass
 
     # 4) scrot fallback
     scrot_bin = shutil.which("scrot")
@@ -1704,6 +1728,8 @@ def capture_display_image(display: str, width: int = SCREEN_WIDTH, height: int =
             if res.returncode == 0 and tmp_png.is_file():
                 with Image.open(tmp_png) as img:
                     return img.convert("RGB")
+        except (OSError, subprocess.TimeoutExpired):
+            pass
         finally:
             tmp_png.unlink(missing_ok=True)
 
@@ -1722,13 +1748,16 @@ def _ocr_image_tsv(image) -> tuple[str, list[dict[str, Any]]]:
     scaled = gray.resize((gray.width * 2, gray.height * 2))
     buf = io.BytesIO()
     scaled.save(buf, format="PNG")
-    res = subprocess.run(
-        [tesseract_bin, "stdin", "stdout", "--psm", "6", "tsv"],
-        input=buf.getvalue(),
-        capture_output=True,
-        timeout=15,
-        check=False,
-    )
+    try:
+        res = subprocess.run(
+            [tesseract_bin, "stdin", "stdout", "--psm", "6", "tsv"],
+            input=buf.getvalue(),
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "", []
     if res.returncode != 0 or not res.stdout:
         return "", []
 

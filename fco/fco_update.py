@@ -922,9 +922,14 @@ def ensure_fsfilesystem_metadata_limit(
     # Stop gxxsvc.exe on Windows if running so FSFileSytem.dll is not locked during replacement
     if sys.platform == "win32":
         try:
-            subprocess.run(["taskkill", "/F", "/IM", "gxxsvc.exe"], capture_output=True, shell=False)
+            subprocess.run(
+                ["taskkill", "/F", "/IM", "gxxsvc.exe"],
+                capture_output=True,
+                timeout=15,
+                shell=False,
+            )
             time.sleep(1)
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             pass
 
     backup_path = dll_path + ".orig"
@@ -1024,8 +1029,13 @@ def launch_gxxupdate() -> subprocess.Popen:
     """Locate the latest gxxupdate.exe build, configure DLL paths, and launch it."""
     # Terminate any lingering instance (gxxupdate enforces single-instance execution)
     try:
-        subprocess.run(["taskkill", "/F", "/IM", "gxxupdate.exe"], capture_output=True, shell=False)
-    except OSError:
+        subprocess.run(
+            ["taskkill", "/F", "/IM", "gxxupdate.exe"],
+            capture_output=True,
+            timeout=15,
+            shell=False,
+        )
+    except (OSError, subprocess.SubprocessError):
         pass
     time.sleep(1)
 
@@ -1082,8 +1092,13 @@ def terminate_updater(proc: subprocess.Popen | None) -> None:
         except OSError:
             pass
     try:
-        subprocess.run(["taskkill", "/F", "/IM", "gxxupdate.exe"], capture_output=True, shell=False)
-    except OSError:
+        subprocess.run(
+            ["taskkill", "/F", "/IM", "gxxupdate.exe"],
+            capture_output=True,
+            timeout=15,
+            shell=False,
+        )
+    except (OSError, subprocess.SubprocessError):
         pass
 
 
@@ -1109,24 +1124,29 @@ def sync_garena_metadata() -> None:
 
     print(f"[*] Syncing Garena metadata '{GARENA_PDATA_SRC}' -> '{GAME_PDATA_SYNC_DIR}'...")
     # /R:2 /W:2 prevents Robocopy from hanging if gxxsvc.exe holds a lock on a log file
-    result = subprocess.run(
-        [
-            "robocopy",
-            GARENA_PDATA_SRC,
-            GAME_PDATA_SYNC_DIR,
-            "/MIR",
-            "/R:2",
-            "/W:2",
-            "/NFL",
-            "/NDL",
-            "/NJH",
-            "/NJS",
-        ],
-        capture_output=True,
-        text=True,
-        errors="replace",
-        shell=False,
-    )
+    try:
+        result = subprocess.run(
+            [
+                "robocopy",
+                GARENA_PDATA_SRC,
+                GAME_PDATA_SYNC_DIR,
+                "/MIR",
+                "/R:2",
+                "/W:2",
+                "/NFL",
+                "/NDL",
+                "/NJH",
+                "/NJS",
+            ],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=300,
+            shell=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"[!] Warning: Robocopy metadata sync failed ({exc}).")
+        return
     for out_stream in (result.stdout, result.stderr):
         if out_stream:
             for line in out_stream.splitlines():
@@ -1304,7 +1324,14 @@ def main() -> int:
                         print(f"Shutting down in {remaining:2d}s...", end="\r", flush=True)
                         time.sleep(1)
                     print("\n[*] Initiating clean Windows shutdown to flush NTFS volumes...")
-                    subprocess.run(["shutdown", "/s", "/t", "2", "/f"], shell=False)
+                    try:
+                        subprocess.run(
+                            ["shutdown", "/s", "/t", "2", "/f"],
+                            timeout=15,
+                            shell=False,
+                        )
+                    except (OSError, subprocess.SubprocessError) as exc:
+                        print(f"[!] Warning: Windows shutdown command failed ({exc}).")
                 except KeyboardInterrupt:
                     print("\n[*] Auto-shutdown canceled for manual VM maintenance.")
         finally:

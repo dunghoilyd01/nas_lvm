@@ -6534,7 +6534,18 @@ def manage_ai_schedule(
         if run_cmd_fn is not None:
             rc, out, err = run_cmd_fn(cmd)
         else:
-            res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            try:
+                res = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise AiAdvisorError(
+                    f"Command {' '.join(cmd)!r} timed out after 60s."
+                ) from exc
             rc, out, err = res.returncode, res.stdout or "", res.stderr or ""
         if rc != 0:
             detail = (err or out or f"exit {rc}").strip()

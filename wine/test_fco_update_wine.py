@@ -992,6 +992,101 @@ class TestFcoWineHelpers(unittest.TestCase):
         log_txt = status_log.read_text(encoding="utf-8")
         self.assertIn("STATUS=ERROR_UPDATER_FAILED", log_txt)
 
+    def test_vnc_lan_uses_passwdfile_without_argv_password_leak(self) -> None:
+        vdir = self.root / "videos_lan"
+        live_jpg = self.root / "live_lan.jpg"
+        sess_json = self.root / "session_lan.json"
+        spawned: list[list[str]] = []
+        pw_files_seen: list[tuple[Path, int, str]] = []
+
+        class FakeProc:
+            def __init__(self, cmd: list[str]) -> None:
+                self.cmd = cmd
+                self.pid = 77777
+                self._rc: int | None = None
+
+            def poll(self):
+                return self._rc
+
+            def terminate(self):
+                self._rc = 0
+
+            def wait(self, timeout=None):
+                return 0
+
+            def kill(self):
+                self._rc = -9
+
+        def fake_popen(cmd, **_kwargs):
+            cmd_list = list(cmd)
+            spawned.append(cmd_list)
+            if "-passwdfile" in cmd_list:
+                p = Path(cmd_list[cmd_list.index("-passwdfile") + 1])
+                mode = p.stat().st_mode & 0o777
+                pw_files_seen.append((p, mode, p.read_text(encoding="utf-8").strip()))
+            return FakeProc(cmd_list)
+
+        sock_exists_calls = {"n": 0}
+        orig_exists = Path.exists
+
+        def fake_exists(path_obj: Path) -> bool:
+            s = str(path_obj)
+            if s.startswith("/tmp/.X"):
+                if s.endswith("-lock"):
+                    return False
+                sock_exists_calls["n"] += 1
+                return sock_exists_calls["n"] >= 2
+            return orig_exists(path_obj)
+
+        def fake_which(name: str):
+            return {"Xvfb": "/usr/bin/Xvfb", "openbox": "/usr/bin/openbox", "x11vnc": "/usr/bin/x11vnc"}.get(name)
+
+        with (
+            patch.object(fcow.shutil, "which", side_effect=fake_which),
+            patch.object(fcow.subprocess, "Popen", side_effect=fake_popen),
+            patch.object(fcow.subprocess, "run") as mock_run,
+            patch.object(Path, "exists", fake_exists),
+            patch.object(fcow.time, "sleep"),
+        ):
+            with fcow.VirtualDisplaySession(
+                preferred_display=118,
+                vnc_port=5998,
+                vnc_bind="0.0.0.0",
+                vnc_viewonly=False,
+                novnc_port=0,
+                record_video=False,
+                video_dir=vdir,
+                live_frame_path=live_jpg,
+                session_file=sess_json,
+                mode="setup",
+            ) as vdisp:
+                self.assertTrue(vdisp.vnc_password)
+                self.assertLessEqual(len(vdisp.vnc_password), 8)
+                self.assertEqual(len(pw_files_seen), 1)
+                pw_path, pw_mode, pw_content = pw_files_seen[0]
+                self.assertEqual(pw_mode, 0o600)
+                self.assertEqual(pw_content, vdisp.vnc_password)
+                # Ensure password NEVER appears in any spawned command argv or subprocess.run call
+                for cmd in spawned:
+                    self.assertNotIn(vdisp.vnc_password, " ".join(cmd))
+                mock_run.assert_not_called()
+
+            # Password file is removed on session exit
+            self.assertFalse(pw_files_seen[0][0].exists())
+
+    def test_capture_display_image_handles_subprocess_timeout_cleanly(self) -> None:
+        with (
+            patch.object(fcow.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}" if name in {"import", "ffmpeg", "scrot"} else None),
+            patch.object(
+                fcow.subprocess,
+                "run",
+                side_effect=subprocess.TimeoutExpired(cmd=["import"], timeout=10),
+            ),
+            patch.dict("sys.modules", {"mss": None}),
+        ):
+            res = fcow.capture_display_image(":99")
+            self.assertIsNone(res)
+
 
 if __name__ == "__main__":
     unittest.main()

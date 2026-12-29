@@ -589,6 +589,35 @@ class TestGPipeEndToEnd(unittest.TestCase):
             with self.assertRaises(gp.GPipeCancelled):
                 client.sync_game(target, cancel_event=ev)
 
+    def test_symlink_escape_rejected_on_write_and_delete(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            outside = root / "outside"
+            outside.mkdir()
+            victim = outside / "secret.txt"
+            victim.write_text("KEEP_ME", encoding="utf-8")
+
+            target = root / "game"
+            target.mkdir()
+
+            # 1) Direct symlink file inside target_dir pointing outside
+            bad_file = target / "evil.bin"
+            os.symlink(victim, bad_file)
+            with self.assertRaises(gp.GPipeError):
+                gp._ensure_safe_target_file(target, bad_file, action="overwrite")
+
+            # 2) Symlinked subdirectory escaping target_dir
+            os.symlink(outside, target / "escaped_dir")
+            escaped_child = target / "escaped_dir" / "secret.txt"
+            with self.assertRaises(gp.GPipeError):
+                gp._ensure_safe_target_file(target, escaped_child, action="delete")
+
+            # 3) Normal file inside target_dir passes
+            good_dir = target / "data"
+            good_dir.mkdir()
+            gp._ensure_safe_target_file(target, good_dir / "ok.big", action="overwrite")
+            self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP_ME")
+
 
 # ==============================================================================
 # TUI Folder Browser & CLI Mode Tests

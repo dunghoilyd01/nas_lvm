@@ -688,6 +688,20 @@ def _is_mojitodata_symlink(path: Path) -> bool:
     return "/mojitodata/" in norm_target or norm_target.startswith("mojitodata/")
 
 
+def _ensure_safe_target_file(target_dir: Path, dest: Path, *, action: str = "write") -> None:
+    """Verify `dest` is not a symlink and its resolved parent stays inside `target_dir`."""
+    if dest.is_symlink():
+        raise GPipeError(f"Refusing to {action} symlinked game file: {dest}")
+    root_resolved = target_dir.resolve()
+    parent_resolved = dest.parent.resolve()
+    try:
+        parent_resolved.relative_to(root_resolved)
+    except ValueError as exc:
+        raise GPipeError(
+            f"Refusing to {action} file outside target directory ({target_dir}): {dest}"
+        ) from exc
+
+
 def resolve_game_file_path(target_dir: Path, rel_path: str) -> Path:
     """Resolve `rel_path` under `target_dir`, transparently handling `mojitodata/` layouts.
 
@@ -1825,7 +1839,9 @@ class GPipeClient:
                         return piece_idx, raw_p
                     return piece_idx, decompress_lz4_piece(raw_p, exp_raw)
 
-                with ThreadPoolExecutor(max_workers=workers) as executor:
+                executor = ThreadPoolExecutor(max_workers=workers)
+                aborted = False
+                try:
                     for span, group in work_items:
                         if cancel_event is not None and cancel_event.is_set():
                             raise GPipeCancelled("Download cancelled by user")
@@ -1834,6 +1850,7 @@ class GPipeClient:
                         _emit_progress(primary.rel_path, force=True)
 
                         tmp_file = tmp_dir / f"{span.sha1}.{os.getpid()}.part"
+                        extra_tmps: list[Path] = []
                         sha1_hasher = hashlib.sha1()
                         plen = obj_meta.piece_length
                         file_start = span.offset
@@ -1851,8 +1868,6 @@ class GPipeClient:
                             with tmp_file.open("wb") as out_fp:
                                 while write_p <= span.end_piece:
                                     if cancel_event is not None and cancel_event.is_set():
-                                        for fut in inflight:
-                                            fut.cancel()
                                         raise GPipeCancelled("Download cancelled by user")
 
                                     while next_p <= span.end_piece and len(inflight) < max_inflight:
@@ -1864,6 +1879,10 @@ class GPipeClient:
                                         next_p += 1
 
                                     if write_p not in ready:
+                                        if not inflight:
+                                            raise GPipeError(
+                                                f"Internal download state error waiting for piece {write_p} of {primary.rel_path}"
+                                            )
                                         done_futs, _ = wait(
                                             inflight.keys(),
                                             timeout=0.25,
@@ -1911,11 +1930,14 @@ class GPipeClient:
                             # Atomically place primary destination; copy for any duplicate-SHA1 aliases
                             primary_dest = resolve_game_file_path(target_dir, primary.rel_path)
                             primary_dest.parent.mkdir(parents=True, exist_ok=True)
+                            _ensure_safe_target_file(target_dir, primary_dest, action="overwrite")
                             os.replace(tmp_file, primary_dest)
                             for extra_entry in group[1:]:
                                 extra_dest = resolve_game_file_path(target_dir, extra_entry.rel_path)
                                 extra_dest.parent.mkdir(parents=True, exist_ok=True)
-                                extra_tmp = extra_dest.with_name(f".{extra_dest.name}.tmp")
+                                _ensure_safe_target_file(target_dir, extra_dest, action="overwrite")
+                                extra_tmp = extra_dest.with_name(f".{extra_dest.name}.{os.getpid()}.tmp")
+                                extra_tmps.append(extra_tmp)
                                 shutil.copy2(primary_dest, extra_tmp)
                                 os.replace(extra_tmp, extra_dest)
 
@@ -1928,9 +1950,17 @@ class GPipeClient:
                                     f"[{downloaded_count}/{total_dl_files}] OK {primary.rel_path} "
                                     f"({format_bytes(primary.size)})"
                                 )
-                        except Exception:
+                        except BaseException:
+                            aborted = True
+                            for fut in inflight:
+                                fut.cancel()
+                            pool.close()
                             tmp_file.unlink(missing_ok=True)
+                            for etmp in extra_tmps:
+                                etmp.unlink(missing_ok=True)
                             raise
+                finally:
+                    executor.shutdown(wait=not aborted, cancel_futures=aborted)
 
         # Step 5: Remove obsolete files (skip during partial test mode)
         deleted_count = 0
@@ -1950,9 +1980,10 @@ class GPipeClient:
                 disk_path = resolve_game_file_path(target_dir, rel)
                 try:
                     if disk_path.is_file() and not disk_path.is_symlink():
+                        _ensure_safe_target_file(target_dir, disk_path, action="delete")
                         disk_path.unlink()
                         deleted_count += 1
-                except OSError as exc:
+                except (OSError, GPipeError) as exc:
                     _log(f"[WARN] Could not delete obsolete file {rel}: {exc}")
 
         # Step 6: Persist Garena `.gpipe/` metadata (skip during partial test mode)
