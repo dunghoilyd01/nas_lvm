@@ -30,7 +30,7 @@
           </button>
         </div>
         <div class="header-meta">
-          <span class="meta-item" data-tip="Server Timezone&#10;&#10;The NAS host's local timezone. All daily schedule times (like Windows VM update hours) and log timestamps use this timezone.">TZ: <strong id="hdr-timezone">-</strong></span>
+          <span class="meta-item" data-tip="Server Timezone&#10;&#10;The NAS host's local timezone. All daily update schedules and log timestamps use this timezone.">TZ: <strong id="hdr-timezone">-</strong></span>
           <span class="meta-item" data-tip="Last Status Sync&#10;&#10;The most recent time this dashboard received fresh clone, storage, schedule, and job status data from the NAS.">Updated: <strong id="hdr-last-updated">-</strong></span>
         </div>
       </div>
@@ -48,7 +48,7 @@
           id="btn-hdr-force-refresh"
           type="button"
           class="btn btn-secondary"
-          data-tip="Refresh All Idle PC Clones&#10;&#10;Immediately resets every disconnected PC's thin clone back to a clean snapshot of the latest master game drive.&#10;PCs that are currently powered on and connected over iSCSI will NOT be touched."
+          data-tip="Refresh All Idle PC Clones&#10;&#10;Immediately resets every disconnected PC's copy-on-write clone back to a clean snapshot of the latest master game drive.&#10;PCs that are currently powered on and connected over iSCSI will NOT be touched."
         >
           Refresh Clones
         </button>
@@ -56,7 +56,7 @@
           id="btn-hdr-reload"
           type="button"
           class="btn btn-ghost"
-          data-tip="Reload Dashboard Data&#10;&#10;Fetches fresh live status from the NAS right now, including active iSCSI sessions, thin-pool usage, running jobs, and systemd timers."
+          data-tip="Reload Dashboard Data&#10;&#10;Fetches fresh live status from the NAS right now, including active iSCSI sessions, storage pool usage, running jobs, and systemd timers."
         >
           Reload
         </button>
@@ -458,7 +458,7 @@
                   </label>
                   <div class="cards-grid cards-grid-3">
                     <div class="form-row">
-                      <label for="tour-master-name" class="form-label">Master Name</label>
+                      <label for="tour-master-name" class="form-label" id="tour-master-name-label">Master Volume Name</label>
                       <input id="tour-master-name" type="text" class="form-control" value="lv_game_master">
                     </div>
                     <div class="form-row">
@@ -473,7 +473,7 @@
                   <div class="checkbox-row mt-sm">
                     <label class="check-label">
                       <input id="tour-enable-staging" type="checkbox" checked>
-                      <span>Create fast Steam Staging (<code>/mnt/steam-staging</code>)</span>
+                      <span id="tour-staging-label">Create fast Steam Staging (<code>/mnt/steam-staging</code>)</span>
                     </label>
                     <label id="tour-enable-cache-row" class="check-label" hidden>
                       <input id="tour-enable-cache" type="checkbox" checked>
@@ -508,6 +508,7 @@
                   <div id="tour-initiators-row" class="form-row" hidden>
                     <label for="tour-initiators" class="form-label">Allowed Client Initiator IQN(s)</label>
                     <input id="tour-initiators" type="text" class="form-control" placeholder="Auto per clone: iqn.1991-05.com.microsoft:pc1" data-tip="Leave blank to auto-assign each clone its own default initiator: iqn.1991-05.com.microsoft:pcN (matching lv_game_pcN).&#10;Type a comma-separated list to use the same initiator(s) for every clone instead.">
+                    <p id="tour-initiators-preview" class="helper-text tour-initiators-preview" hidden></p>
                   </div>
                   <div class="checkbox-row mt-sm">
                     <label class="check-label">
@@ -546,7 +547,7 @@
                 <span id="dash-tour-done-summary">Master volume, PC clones, and iSCSI targets are provisioned and ready for installing games.</span>
               </div>
               <div id="dash-tour-iqns-wrap" class="form-row">
-                <span class="form-label">Ready PC Clone iSCSI Targets (Portal: <code id="dash-tour-portal-addr">-:3260</code>)</span>
+                <span class="form-label">Provisioned iSCSI Targets (Portal: <code id="dash-tour-portal-addr">-:3260</code>)</span>
                 <div id="dash-tour-iqns-list" class="tour-iqns-list"></div>
                 <p class="helper-text">On each Windows PC: run <code>powercfg /h off</code> in Admin CMD, connect its IQN in iSCSI Initiator (<code>iscsicpl</code>), assign drive <code>E:</code>, then run <code>client/setup-windows-client.ps1</code>.</p>
               </div>
@@ -850,7 +851,7 @@
                   <dd id="master-zfs-props" class="zfs-prop-pills">-</dd>
                 </div>
                 <div class="kv-row">
-                  <dt data-tip="Status of the Windows VM used to update games that require a Windows launcher.">VM</dt>
+                  <dt data-tip="Status of the optional Windows VM (used for manual maintenance, NTFS chkdsk recovery, or legacy Windows launcher updates).">Windows VM</dt>
                   <dd><span id="master-vm-badge" class="pill pill-neutral">-</span></dd>
                 </div>
                 <div class="kv-row">
@@ -2591,7 +2592,7 @@
                   <input id="opt-dry-run" type="checkbox">
                   <span>Dry run</span>
                 </label>
-                <label class="check-label" data-tip="Skip running fstrim before unmounting the master drive. Speeds up unmounting slightly, but freed thin-pool blocks won't be reclaimed immediately.">
+                <label class="check-label" data-tip="Skip running fstrim before unmounting the master drive. Speeds up unmounting slightly, but freed pool blocks won't be reclaimed immediately.">
                   <input id="opt-no-fstrim" type="checkbox">
                   <span>Skip fstrim</span>
                 </label>
@@ -2612,7 +2613,7 @@
             <div class="card-header">
               <h2>
                 Schedules
-                <span class="info-tip" tabindex="0" role="note" data-tip="At-a-glance status of all automatic update timers (Steam, HoYoPlay, Windows VM, and AI).">?</span>
+                <span class="info-tip" tabindex="0" role="note" data-tip="At-a-glance status of all automatic update timers (Steam, HoYoPlay, Garena GPipe, AI, and optional legacy Windows VM).">?</span>
               </h2>
               <span id="sched-sum-autorefresh-badge" class="pill pill-neutral" data-tip="Shows whether scheduled updates automatically refresh idle PC clones after updating.">-</span>
             </div>
@@ -2840,7 +2841,7 @@
               <div class="form-row">
                 <label for="watch-clones-input" class="form-label">
                   Watched Clones
-                  <span class="info-tip" tabindex="0" role="note" data-tip="WATCH_CLONES: Comma-separated list of thin clone LV names monitored by the watcher (for example: lv_game_pc1,lv_game_pc2,lv_game_pc3).">?</span>
+                  <span class="info-tip" tabindex="0" role="note" data-tip="WATCH_CLONES: Comma-separated list of PC clone volume names (ZFS ZVOLs or LVM thin LVs) monitored by the watcher (for example: lv_game_pc1,lv_game_pc2,lv_game_pc3).">?</span>
                 </label>
                 <input id="watch-clones-input" type="text" class="form-control" value="lv_game_pc1,lv_game_pc2,lv_game_pc3">
               </div>
@@ -2878,7 +2879,7 @@
         </div>
 
         <details class="card card-full card-collapsible">
-          <summary class="card-collapsible-summary" data-tip="System Configuration Paths&#10;&#10;Expand to inspect the read-only file paths, systemd config files, log directories, and LVM volume names currently loaded by the NAS updater.">
+          <summary class="card-collapsible-summary" data-tip="System Configuration Paths&#10;&#10;Expand to inspect the read-only file paths, systemd config files, log directories, and storage pool/volume names currently loaded by the NAS updater.">
             <span class="card-collapsible-title">
               <h2>
                 System Paths
@@ -2994,17 +2995,17 @@
         </details>
 
         <!-- Card 1: Mount Points & NAS Code Paths -->
-        <details class="card card-full card-collapsible">
-          <summary class="card-collapsible-summary" data-tip="Core NAS Paths (.env)&#10;&#10;Expand to edit the LVM Volume Group, Thin Pool, Master LV, host mount paths, game subfolders, and Windows VM name stored in .env.">
+        <details id="storage-paths-card" class="card card-full card-collapsible">
+          <summary class="card-collapsible-summary" data-tip="Core NAS Paths (.env)&#10;&#10;Expand to edit the storage backend (OpenZFS or LVM), pool/volume names, host mount paths, game subfolders, and Windows VM name stored in .env.">
             <span class="card-collapsible-title">
               <h2>
                 Paths (<code>.env</code>)
-                <span class="info-tip" tabindex="0" role="note" data-tip="Shared Environment Configuration (.env)&#10;&#10;Core LVM volume names, host mount directories, Steam/HoYo subfolder names, and updater VM name read by all NAS scripts and systemd timers.">?</span>
+                <span class="info-tip" tabindex="0" role="note" data-tip="Shared Environment Configuration (.env)&#10;&#10;Core storage backend, pool/volume names, host mount directories, Steam/HoYo subfolder names, and Windows VM name read by all NAS scripts and systemd timers.">?</span>
               </h2>
             </span>
             <span class="card-collapsible-meta">
               <span id="storage-paths-dirty-badge" class="pill pill-warn" hidden>Unsaved</span>
-              <span class="muted">VG, Thin Pool, Mounts &amp; VM</span>
+              <span class="muted">Backend, Pool/VG, Mounts &amp; VM</span>
             </span>
           </summary>
           <div class="card-body">
@@ -3108,8 +3109,8 @@
               </div>
               <div class="form-row">
                 <label for="storage-cfg-vm-name" class="form-label">
-                  Updater VM
-                  <span class="info-tip" tabindex="0" role="note" data-tip="NAS_VM_NAME&#10;&#10;Name of the Incus Windows VM used for Windows-only game updates (default: tiny10).">?</span>
+                  Windows VM
+                  <span class="info-tip" tabindex="0" role="note" data-tip="NAS_VM_NAME&#10;&#10;Name of the Incus Windows VM used for manual maintenance, NTFS chkdsk recovery, or optional legacy updates (default: tiny10).">?</span>
                 </label>
                 <input id="storage-cfg-vm-name" type="text" class="form-control" placeholder="tiny10">
               </div>
@@ -3130,20 +3131,20 @@
           </div>
         </details>
 
-        <!-- Card 1.5: Real-Time LVM Volume Group Disk Activity -->
+        <!-- Card 1.5: Real-Time Storage Backing Disk Activity -->
         <article class="card card-full">
           <div class="card-header">
             <div>
               <h2>
                 Disk I/O
-                <span class="info-tip" tabindex="0" role="note" data-tip="Live read speed, write speed, IOPS, and busy utilization for every physical drive backing your LVM Volume Groups (including member drives inside MD RAID arrays).">?</span>
+                <span class="info-tip" tabindex="0" role="note" data-tip="Live read speed, write speed, IOPS, and busy utilization for every physical drive backing your OpenZFS pools or LVM Volume Groups (including member drives inside MD RAID arrays).">?</span>
                 <span id="storage-io-live-badge" class="pill pill-neutral pill-ml">Idle</span>
               </h2>
             </div>
             <div class="btn-row">
-              <label for="storage-io-vg-select" class="sr-only">Filter Volume Group</label>
-              <select id="storage-io-vg-select" class="form-control form-control-sm" data-tip="Show live I/O for disks in all Volume Groups or filter to one specific VG.">
-                <option value="">All VGs</option>
+              <label for="storage-io-vg-select" class="sr-only">Filter Storage Pool or Volume Group</label>
+              <select id="storage-io-vg-select" class="form-control form-control-sm" data-tip="Show live I/O for all pools/VGs or filter to one specific ZFS pool or LVM Volume Group.">
+                <option value="">All Pools / VGs</option>
               </select>
               <button id="btn-storage-io-toggle" type="button" class="btn btn-secondary btn-sm" data-tip="Pause or resume the real-time disk activity stream.">
                 Pause
@@ -4580,9 +4581,9 @@
       </div>
       <div class="modal-body">
         <p id="remove-clone-summary"></p>
-        <label class="check-label" data-tip="Also delete the underlying LVM thin snapshot LV. Uncheck if you only want to stop serving iSCSI while keeping the volume.">
+        <label class="check-label" data-tip="Also delete the underlying clone volume (OpenZFS ZVOL or LVM thin snapshot LV). Uncheck if you only want to stop serving iSCSI while keeping the volume.">
           <input id="remove-clone-delete-lv" type="checkbox" checked>
-          <span>Delete LV</span>
+          <span id="remove-clone-delete-lv-label">Delete clone volume</span>
         </label>
         <label class="check-label" data-tip="Remove saved clone-change scan reports and hold flags for this clone.">
           <input id="remove-clone-clean-state" type="checkbox" checked>
@@ -4700,7 +4701,7 @@
             Allowed Initiator IQN(s)
             <span class="info-tip" tabindex="0" role="note" data-tip="Comma-separated Windows iSCSI Initiator IQN(s) (found in Windows iSCSI Initiator Properties -> Configuration -> Initiator Name).&#10;Defaults to the target IQN's number, e.g. target game-pc1 -> initiator iqn.1991-05.com.microsoft:pc1">?</span>
           </label>
-          <input id="edit-clone-init-initiators" type="text" class="form-control" placeholder="iqn.1991-05.com.microsoft:gaming-pc1">
+          <input id="edit-clone-init-initiators" type="text" class="form-control" placeholder="iqn.1991-05.com.microsoft:pc1">
         </div>
         <label class="check-label" data-tip="Drop any active iSCSI client session on this clone so the ACL update can be applied immediately.">
           <input id="edit-clone-init-disconnect" type="checkbox">
