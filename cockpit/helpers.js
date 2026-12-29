@@ -3530,10 +3530,16 @@
         const hasMaster = Boolean(master.exists);
         const masterIscsiReady = Boolean(mIscsi.exposed || mIscsi.has_saved_backup);
         const existingClones = clones.filter((c) => Boolean(c && c.lv_exists));
+        const unprovClones = (storage && storage.clone_defaults && Array.isArray(storage.clone_defaults.unprovisioned_clones))
+            ? storage.clone_defaults.unprovisioned_clones
+            : [];
         const servedClones = existingClones.filter(
             (c) => (Array.isArray(c.targets) && c.targets.length > 0) || c.backend === "lio" || c.backend === "tgt"
         );
-        const clonesReady = existingClones.length > 0 && servedClones.length === existingClones.length;
+        const clonesReady =
+            clones.length > 0 &&
+            unprovClones.length === 0 &&
+            existingClones.length === clones.length;
 
         const stagingPath = pathsInfo.steam_download_staging || (status.system && status.system.steam_download_staging) || "";
         const stagingMount = (pathsInfo.mounts && pathsInfo.mounts.staging) || {};
@@ -3568,9 +3574,11 @@
                 done: clonesReady,
                 required: true,
                 detail: clonesReady
-                    ? `${servedClones.length} clone${servedClones.length === 1 ? "" : "s"} serving`
+                    ? servedClones.length > 0
+                        ? `${servedClones.length} clone${servedClones.length === 1 ? "" : "s"} serving`
+                        : `${existingClones.length} clone${existingClones.length === 1 ? "" : "s"} provisioned`
                     : existingClones.length > 0
-                        ? `${servedClones.length}/${existingClones.length} serving`
+                        ? `${existingClones.length}/${clones.length} clone(s) provisioned`
                         : "No PC clones yet",
             },
             {

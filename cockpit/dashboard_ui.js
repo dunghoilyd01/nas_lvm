@@ -111,7 +111,7 @@
                 : readiness.configured
                   ? "Re-run Setup Tour"
                   : "Start Guided Setup Tour";
-            openBtn.className = readiness.configured ? "btn btn-secondary" : "btn btn-primary";
+            openBtn.className = readiness.configured ? "btn btn-sm btn-secondary" : "btn btn-primary";
         }
 
         // Auto-open the guided setup tour once on fresh/unconfigured NAS hosts

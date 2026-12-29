@@ -1494,6 +1494,24 @@ test("UI revamp helpers: backend visibility, schedule filtering, setup readiness
     );
     assert.equal(ready.configured, true);
     assert.equal(ready.percent, 100);
+
+    // Read-only Cockpit mode (non-root) cannot enumerate LIO targets, so backend='standalone' with lv_exists=true
+    const readyReadOnly = H.computeSetupReadiness(
+        {
+            storage_backend: "zfs",
+            master: { exists: true, vg: "zpool_games", lv: "lv_game_master", iscsi: { has_saved_backup: true } },
+            clones: [
+                { clone_lv: "lv_game_pc1", lv_exists: true, targets: [], backend: "standalone" },
+                { clone_lv: "lv_game_pc2", lv_exists: true, targets: [], backend: "standalone" },
+            ],
+            system: { steam_download_staging: "/mnt/steam-staging" },
+            units: { "nas-clone-watcher.service": { installed: true, running: true } },
+            schedule: { targets: { garena: { timer_installed: true } } },
+        },
+        null
+    );
+    assert.equal(readyReadOnly.configured, true);
+    assert.equal(readyReadOnly.requiredDone, 3);
 });
 
 test("all H.* helper references in app.js, zfs_ui.js, and dashboard_ui.js are exported by helpers.js", () => {
