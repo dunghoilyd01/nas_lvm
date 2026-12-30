@@ -83,7 +83,6 @@ DEFAULT_ZFS_PARENT_DATASET = ""
 DEFAULT_MASTER_LV = "lv_game_master"
 DEFAULT_THINPOOL_LV = "thinpool_game"
 DEFAULT_CLONES = ("lv_game_pc1", "lv_game_pc2", "lv_game_pc3")
-EMPTY_CLONES_SENTINEL = "none"
 DEFAULT_MOUNT_DIR = "/mnt/game_master"
 DEFAULT_HOYO_SUBDIR = "hoyo"
 DEFAULT_STEAM_SUBDIR = "SteamLibrary"
@@ -1715,8 +1714,6 @@ def resolve_default_clones(*, env_file: Path | None = None) -> tuple[str, ...]:
         aliases=("WATCH_CLONES", "CLONES"),
     )
     if raw:
-        if raw.strip().lower() == EMPTY_CLONES_SENTINEL:
-            return ()
         deduped: list[str] = []
         seen: set[str] = set()
         for item in raw.split(","):
@@ -2026,7 +2023,6 @@ _USER_ENV_PASSTHROUGH_KEYS: tuple[str, ...] = (
     "FCO_WINE_LIVE_FRAME",
     "FCO_WINE_SESSION_FILE",
     "FCO_WINE_STATUS_LOG",
-    "SOPHON_DOWNLOADER_BIN",
 )
 
 
@@ -2537,14 +2533,9 @@ def find_loop_holders(
     vg: str,
     lv: str,
     sys_block_root: Path = Path("/sys/block"),
-    backend: str | None = None,
 ) -> list[tuple[str, str]]:
     """Return [(/dev/loopN, backing_file)] for loop devices backed by `<vg>/<lv>`."""
-    target_ids = (
-        clone_dev_identities(vg, lv)
-        if backend is None
-        else clone_dev_identities(vg, lv, backend=backend)
-    )
+    target_ids = clone_dev_identities(vg, lv)
     found: list[tuple[str, str]] = []
     seen_loops: set[str] = set()
 

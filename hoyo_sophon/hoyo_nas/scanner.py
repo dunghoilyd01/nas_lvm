@@ -232,18 +232,7 @@ def write_game_meta(
     }
     _atomic_write_bytes(meta_path, (json.dumps(payload, indent=2) + "\n").encode("utf-8"))
 
-    # Sync Audio_*_pkg_version marker files to match normalized_langs
-    selected_set = set(normalized_langs)
-    try:
-        for child in game_dir.iterdir():
-            code = MARKER_TO_AUDIO_CODE.get(child.name.lower())
-            if code and code not in selected_set and not child.is_symlink() and child.is_file():
-                try:
-                    child.unlink()
-                except OSError:
-                    pass
-    except OSError:
-        pass
+    # Also ensure Audio_*_pkg_version marker files exist for selected voice packs
     for lang in normalized_langs:
         marker = AUDIO_CODE_TO_MARKER.get(lang)
         if marker:
@@ -263,16 +252,10 @@ def write_game_meta(
         if rel_scan and is_persistent_record_file and ".." not in Path(rel_scan).parts:
             rec_path = game_dir / rel_scan
             game_resolved = game_dir.resolve()
-            try:
-                parent_resolved = rec_path.parent.resolve()
-            except OSError:
-                parent_resolved = None
             if (
                 not rec_path.is_dir()
                 and not rec_path.is_symlink()
-                and _is_within_dir(game_resolved, rec_path)
-                and parent_resolved is not None
-                and (parent_resolved == game_resolved or _is_within_dir(game_resolved, rec_path.parent))
+                and _is_within_dir(game_resolved, rec_path.parent)
             ):
                 rec_lines = [AUDIO_CODE_TO_RECORD_LINE.get(lang, lang) for lang in normalized_langs]
                 try:
@@ -300,15 +283,17 @@ def detect_audio_packs(game_dir: Path, catalog_entry: RemoteGameCatalogEntry | N
     if catalog_entry is not None and not catalog_entry.supports_voice_packs:
         return []
 
-    # 1. Explicit NAS metadata file is authoritative when audio_langs is a list (including [])
+    found: set[str] = set()
+
+    # 1. Explicit NAS metadata file
     meta = read_game_meta(game_dir)
     meta_langs = meta.get("audio_langs")
     if isinstance(meta_langs, list):
-        return normalize_audio_langs(
-            lang for lang in meta_langs if isinstance(lang, str) and lang.strip()
-        )
-
-    found: set[str] = set()
+        for lang in meta_langs:
+            if isinstance(lang, str) and lang.strip():
+                norm = normalize_audio_lang(lang)
+                if norm:
+                    found.add(norm)
 
     # 2. Root Audio_*_pkg_version marker files
     try:
@@ -468,7 +453,7 @@ def refresh_armed_marker(games_root: Path) -> None:
         try:
             tmp_path.write_text("\n".join(sorted(ready_biz)) + "\n", encoding="utf-8")
             os.replace(tmp_path, armed_path)
-        except BaseException:
+        except Exception:
             tmp_path.unlink(missing_ok=True)
             raise
     elif armed_path.exists():
@@ -546,45 +531,23 @@ def _match_dir_to_catalog(
 ) -> RemoteGameCatalogEntry | None:
     by_biz = {c.biz.lower(): c for c in catalog}
     by_id = {c.game_id: c for c in catalog}
-    catalog_regions = {c.region.upper() for c in catalog if c.region}
 
-    # 1. Explicit metadata match — never fall through to .exe/folder heuristics
-    #    if explicit identity/region is present but absent from the active catalog
-    #    (e.g. a CNREL game scanned under --regions OSREL).
-    meta_region = str(meta.get("region") or "").strip().upper()
-    if meta_region and meta_region not in catalog_regions:
-        return None
-
+    # 1. Explicit metadata match
     meta_biz = str(meta.get("biz") or "").strip().lower()
-    if meta_biz:
-        return by_biz.get(meta_biz)
-
-    meta_game_id = str(meta.get("game_id") or "").strip()
-    if meta_game_id:
-        return by_id.get(meta_game_id)
+    if meta_biz in by_biz:
+        return by_biz[meta_biz]
+    if meta.get("game_id") in by_id:
+        return by_id[meta["game_id"]]
 
     general = ini_sections.get("general") or ini_sections.get("") or {}
     ini_biz = (general.get("game_biz") or general.get("biz") or "").strip().lower()
-    if ini_biz:
-        return by_biz.get(ini_biz)
-
-    # Region hints from config.ini cps/channel (only restrict on unambiguous markers)
-    cps = general.get("cps", "").lower()
-    channel = general.get("channel", "").strip()
-    cn_hint = "bilibili" in cps or channel == "14"
-    os_hint = any(tok in cps for tok in ("hoyoverse", "cognosphere", "epicgames"))
-
-    def _passes_region_hint(entry: RemoteGameCatalogEntry) -> bool:
-        if cn_hint:
-            return entry.region.upper() == "CNREL" or "cn" in entry.biz.lower()
-        if os_hint:
-            return entry.region.upper() == "OSREL"
-        return True
+    if ini_biz in by_biz:
+        return by_biz[ini_biz]
 
     # 2. Match by executable filename inside game_dir
     exe_matches: list[RemoteGameCatalogEntry] = []
     for entry in catalog:
-        if entry.exe_file_name and _has_exe_file(game_dir, entry.exe_file_name) and _passes_region_hint(entry):
+        if entry.exe_file_name and _has_exe_file(game_dir, entry.exe_file_name):
             exe_matches.append(entry)
 
     folder_lower = game_dir.name.lower()
@@ -596,6 +559,17 @@ def _match_dir_to_catalog(
         dir_matches = [m for m in exe_matches if m.default_install_dir.lower() == folder_lower]
         if len(dir_matches) == 1:
             return dir_matches[0]
+        # Next check cps/channel hints from config.ini
+        cps = general.get("cps", "").lower()
+        channel = general.get("channel", "")
+        if "bilibili" in cps or channel == "14":
+            for m in exe_matches:
+                if m.region == "CNREL" or "cn" in m.biz.lower():
+                    return m
+        if any(tok in cps for tok in ("hoyoverse", "cognosphere", "epicgames")):
+            for m in exe_matches:
+                if m.region == "OSREL":
+                    return m
         # Prefer OSREL if present, else first
         for m in exe_matches:
             if m.region == "OSREL":
@@ -604,7 +578,7 @@ def _match_dir_to_catalog(
 
     # 3. Match by folder name == default_install_dir
     for entry in catalog:
-        if entry.default_install_dir.lower() == folder_lower and _passes_region_hint(entry):
+        if entry.default_install_dir.lower() == folder_lower:
             return entry
 
     return None
@@ -619,10 +593,7 @@ def scan_installed_games(
     has_meta_match: dict[str, bool] = {}
     for cand in _candidate_game_dirs(games_root):
         cfg_path = cand / "config.ini"
-        try:
-            ini_data = parse_ini_simple(cfg_path) if cfg_path.is_file() else {}
-        except OSError:
-            ini_data = {}
+        ini_data = parse_ini_simple(cfg_path) if cfg_path.is_file() else {}
         meta = read_game_meta(cand)
 
         matched = _match_dir_to_catalog(cand, ini_data, meta, catalog)
@@ -639,14 +610,7 @@ def scan_installed_games(
             continue
 
         # Prefer explicit metadata-backed matches over heuristic matches if duplicates exist
-        meta_biz = str(meta.get("biz") or "").strip().lower()
-        meta_game_id = str(meta.get("game_id") or "").strip()
-        ini_biz = (general.get("game_biz") or general.get("biz") or "").strip().lower()
-        explicit = (
-            (bool(meta_biz) and meta_biz == matched.biz.lower())
-            or (bool(meta_game_id) and meta_game_id == matched.game_id)
-            or (bool(ini_biz) and ini_biz == matched.biz.lower())
-        )
+        explicit = bool(meta.get("biz") or meta.get("game_id"))
         if matched.biz in installed and has_meta_match.get(matched.biz) and not explicit:
             continue
 
@@ -695,7 +659,7 @@ def write_incomplete_game_meta(
     try:
         tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
         os.replace(tmp_path, meta_path)
-    except BaseException:
+    except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
 
@@ -709,10 +673,7 @@ def find_incomplete_game_dirs(games_root: Path) -> list[tuple[Path, dict[str, An
             continue
         status = str(meta.get("install_status") or "").strip().lower()
         cfg_path = cand / "config.ini"
-        try:
-            ini_data = parse_ini_simple(cfg_path) if cfg_path.is_file() else {}
-        except OSError:
-            ini_data = {}
+        ini_data = parse_ini_simple(cfg_path) if cfg_path.is_file() else {}
         general = ini_data.get("general") or ini_data.get("") or {}
         local_ver = general.get("game_version") or str(meta.get("game_version") or "")
         if status in ("incomplete", "installing") or not local_ver:

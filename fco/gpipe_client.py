@@ -676,89 +676,6 @@ def is_excluded_path(rel_path: str, exclusions: tuple[str, ...]) -> bool:
     return False
 
 
-def _resolve_ci_segment(
-    parent_dir: Path,
-    name: str,
-    *,
-    require_dir: bool | None = None,
-) -> Path:
-    """Resolve `name` under `parent_dir` case-insensitively when exact-case does not exist."""
-    exact = parent_dir / name
-    try:
-        exact_exists = exact.exists() or exact.is_symlink()
-    except OSError:
-        exact_exists = False
-    if exact_exists:
-        if require_dir is True and exact.is_dir():
-            return exact
-        if require_dir is False and (exact.is_file() or exact.is_symlink()):
-            return exact
-        if require_dir is None:
-            return exact
-
-    if not parent_dir.is_dir():
-        return exact
-
-    target_lower = name.lower()
-    try:
-        with os.scandir(parent_dir) as it:
-            matches = sorted(
-                (entry for entry in it if entry.name.lower() == target_lower),
-                key=lambda e: e.name,
-            )
-    except OSError:
-        return exact
-
-    for entry in matches:
-        cand = Path(entry.path)
-        if require_dir is True and not cand.is_dir():
-            continue
-        if require_dir is False and not (cand.is_file() or cand.is_symlink()):
-            continue
-        return cand
-    return exact
-
-
-def _resolve_ci_path(base_dir: Path, parts: tuple[str, ...] | list[str]) -> Path:
-    """Traverse `parts` under `base_dir`, reusing existing directory and leaf case on disk."""
-    cur = base_dir
-    for seg in parts[:-1]:
-        cur = _resolve_ci_segment(cur, seg, require_dir=True)
-    if parts:
-        cur = _resolve_ci_segment(cur, parts[-1], require_dir=None)
-    return cur
-
-
-def _resolve_ci_rel(base_dir: Path, rel: Path | str, *, is_dir: bool = False) -> Path:
-    """Resolve a relative `Path` under `base_dir` case-insensitively segment by segment."""
-    parts = Path(rel).parts
-    cur = base_dir
-    for seg in parts[:-1]:
-        cur = _resolve_ci_segment(cur, seg, require_dir=True)
-    if parts:
-        cur = _resolve_ci_segment(cur, parts[-1], require_dir=(True if is_dir else None))
-    return cur
-
-
-def _cleanup_case_siblings(target_dir: Path, dest: Path) -> None:
-    """Remove duplicate case-variant sibling regular files in `dest.parent`."""
-    parent = dest.parent
-    if not parent.is_dir():
-        return
-    target_lower = dest.name.lower()
-    try:
-        with os.scandir(parent) as it:
-            for entry in it:
-                if entry.name == dest.name or entry.name.lower() != target_lower:
-                    continue
-                cand = Path(entry.path)
-                if cand.is_file() and not cand.is_symlink():
-                    _ensure_safe_target_file(target_dir, cand, action="delete")
-                    cand.unlink(missing_ok=True)
-    except OSError:
-        pass
-
-
 def _is_mojitodata_symlink(path: Path) -> bool:
     """Detect a Windows NTFS symlink (e.g. `E:\\...\\mojitodata\\data`) or POSIX symlink into mojitodata."""
     try:
@@ -805,15 +722,14 @@ def resolve_game_file_path(target_dir: Path, rel_path: str) -> Path:
     """
     parts = rel_path.split("/")
     top_name = parts[0]
-    top_path = _resolve_ci_segment(target_dir, top_name)
-    direct_path = _resolve_ci_path(target_dir, parts)
-    mojitodata_dir = _resolve_ci_segment(target_dir, "mojitodata", require_dir=True)
+    top_path = target_dir / top_name
+    direct_path = target_dir.joinpath(*parts)
+    mojitodata_dir = target_dir / "mojitodata"
 
     if mojitodata_dir.is_dir():
         if _is_mojitodata_symlink(top_path):
-            return _resolve_ci_path(mojitodata_dir, parts)
-        mojito_top = _resolve_ci_segment(mojitodata_dir, top_name)
-        mojito_resolved = _resolve_ci_path(mojitodata_dir, parts)
+            return mojitodata_dir.joinpath(*parts)
+        mojito_top = mojitodata_dir / top_name
         # If the top-level item has been relocated into mojitodata/ (as a real dir or file)
         # and the direct path is not a regular file at top-level, route into mojitodata/.
         if mojito_top.exists() and not mojito_top.is_symlink():
@@ -823,12 +739,12 @@ def resolve_game_file_path(target_dir: Path, rel_path: str) -> Path:
                     or top_path.is_symlink()
                     or not direct_path.exists()
                 ):
-                    return mojito_resolved
+                    return mojitodata_dir.joinpath(*parts)
             else:
                 if mojito_top.is_file() and (
                     not direct_path.is_file() or direct_path.is_symlink()
                 ):
-                    return mojito_resolved
+                    return mojitodata_dir.joinpath(*parts)
 
     return direct_path
 
@@ -884,14 +800,12 @@ def detect_existing_fco_dirs(search_root: Path, max_depth: int = 3) -> list[Path
     seen: set[Path] = set()
 
     def _looks_like_fco(d: Path) -> bool:
-        if _resolve_ci_segment(d, ".gpipe", require_dir=True).is_dir():
+        if (d / ".gpipe").is_dir():
             return True
-        mojito_dir = _resolve_ci_segment(d, "mojitodata", require_dir=True)
         for marker in ("fczf.exe", "launch_fco.exe", "fclauncher.exe", "launcher_update.bat"):
-            cand = _resolve_ci_segment(d, marker)
-            if cand.exists() or cand.is_symlink():
+            if (d / marker).exists() or (d / marker).is_symlink():
                 return True
-            if mojito_dir.is_dir() and _resolve_ci_segment(mojito_dir, marker).exists():
+            if (d / "mojitodata" / marker).exists():
                 return True
         return False
 
@@ -973,102 +887,93 @@ def parse_app_version_response(
     language: str = DEFAULT_LANGUAGE,
 ) -> RemoteBuildInfo:
     """Parse JSON returned by `https://game.garena.com/api/app_version_ex_get`."""
-    try:
-        if not isinstance(payload, dict):
-            raise GPipeError(
-                f"Garena API payload must be a JSON object, got {type(payload).__name__}"
-            )
-        if payload.get("result") != "success":
-            raise GPipeError(
-                f"Garena API returned non-success result: {payload.get('result')!r}"
-            )
-        reply = payload.get("reply") or {}
-        app_versions = reply.get("app_versions") or []
-        if not app_versions:
-            raise GPipeError("Garena API reply contained no app_versions entries")
-
-        entry = None
-        for av in app_versions:
-            if int(av.get("app_id", 0)) == int(app_id):
-                entry = av
-                break
-        if entry is None:
-            entry = app_versions[0]
-
-        latest = entry.get("latest_build") or {}
-        if not latest:
-            raise GPipeError("Garena API reply missing latest_build")
-
-        depots: list[DepotInfo] = []
-        for d in latest.get("depot_index_hashes") or []:
-            exclusions: tuple[str, ...] = ()
-            props: tuple[dict[str, str], ...] = ()
-            raw_cfg = d.get("depot_config")
-            if isinstance(raw_cfg, str) and raw_cfg.strip():
-                try:
-                    cfg_obj = json.loads(raw_cfg)
-                    if isinstance(cfg_obj, dict):
-                        ex_list = cfg_obj.get("file_exclusion") or []
-                        exclusions = tuple(str(x) for x in ex_list if str(x).strip())
-                        fp_list = cfg_obj.get("file_properties") or []
-                        props = tuple(x for x in fp_list if isinstance(x, dict))
-                except json.JSONDecodeError:
-                    pass
-            depots.append(
-                DepotInfo(
-                    depot_id=int(d["depot_id"]),
-                    index_hash=str(d["index_hash"]).strip().upper(),
-                    unit_id=int(d.get("unit_id", 0)),
-                    size=int(d.get("size", 0)),
-                    priority=int(d.get("priority", 1)),
-                    file_exclusions=exclusions,
-                    file_properties=props,
-                )
-            )
-        if not depots:
-            raise GPipeError("Garena API latest_build contains no depot_index_hashes")
-
-        cdns, p2p = parse_file_server_list(entry.get("file_server_list") or [])
-        if not cdns:
-            raise GPipeError("Garena API returned no HTTP CDN endpoints in file_server_list")
-
-        launch_cfgs = latest.get("launch_configs") or []
-        clean_old = True
-        executable = ""
-        unit_id = depots[0].unit_id
-        launch_cfg_dict: dict[str, Any] = {}
-        if launch_cfgs and isinstance(launch_cfgs[0], dict):
-            launch_cfg_dict = dict(launch_cfgs[0])
-            clean_old = bool(launch_cfg_dict.get("clean_old_files", True))
-            executable = str(launch_cfg_dict.get("executable") or "")
-            unit_id = int(launch_cfg_dict.get("unit_id", unit_id))
-
-        return RemoteBuildInfo(
-            app_id=int(entry.get("app_id", app_id)),
-            branch_id=int(branch_id),
-            country=country,
-            language=language,
-            app_status=int(entry.get("app_status", 0)),
-            build_id=int(latest["build_id"]),
-            build_name=str(latest.get("build_name") or ""),
-            description=str(latest.get("description") or ""),
-            create_time=int(latest.get("create_time", 0)),
-            update_time=int(latest.get("update_time", 0)),
-            index_torrent_hash=str(latest["index_torrent_hash"]).strip().lower(),
-            object_torrent_hash=str(latest["object_torrent_hash"]).strip().lower(),
-            patch_torrent_hash=str(entry.get("patch_torrent_hash") or "").strip().lower(),
-            depots=tuple(depots),
-            cdn_endpoints=cdns,
-            p2p_seeds=p2p,
-            clean_old_files=clean_old,
-            executable=executable,
-            unit_id=unit_id,
-            launch_config=launch_cfg_dict,
+    if payload.get("result") != "success":
+        raise GPipeError(
+            f"Garena API returned non-success result: {payload.get('result')!r}"
         )
-    except GPipeError:
-        raise
-    except (KeyError, ValueError, TypeError, IndexError, AttributeError) as exc:
-        raise GPipeError(f"Malformed Garena app_version response: {exc}") from exc
+    reply = payload.get("reply") or {}
+    app_versions = reply.get("app_versions") or []
+    if not app_versions:
+        raise GPipeError("Garena API reply contained no app_versions entries")
+
+    entry = None
+    for av in app_versions:
+        if int(av.get("app_id", 0)) == int(app_id):
+            entry = av
+            break
+    if entry is None:
+        entry = app_versions[0]
+
+    latest = entry.get("latest_build") or {}
+    if not latest:
+        raise GPipeError("Garena API reply missing latest_build")
+
+    depots: list[DepotInfo] = []
+    for d in latest.get("depot_index_hashes") or []:
+        exclusions: tuple[str, ...] = ()
+        props: tuple[dict[str, str], ...] = ()
+        raw_cfg = d.get("depot_config")
+        if isinstance(raw_cfg, str) and raw_cfg.strip():
+            try:
+                cfg_obj = json.loads(raw_cfg)
+                if isinstance(cfg_obj, dict):
+                    ex_list = cfg_obj.get("file_exclusion") or []
+                    exclusions = tuple(str(x) for x in ex_list if str(x).strip())
+                    fp_list = cfg_obj.get("file_properties") or []
+                    props = tuple(x for x in fp_list if isinstance(x, dict))
+            except json.JSONDecodeError:
+                pass
+        depots.append(
+            DepotInfo(
+                depot_id=int(d["depot_id"]),
+                index_hash=str(d["index_hash"]).strip().upper(),
+                unit_id=int(d.get("unit_id", 0)),
+                size=int(d.get("size", 0)),
+                priority=int(d.get("priority", 1)),
+                file_exclusions=exclusions,
+                file_properties=props,
+            )
+        )
+    if not depots:
+        raise GPipeError("Garena API latest_build contains no depot_index_hashes")
+
+    cdns, p2p = parse_file_server_list(entry.get("file_server_list") or [])
+    if not cdns:
+        raise GPipeError("Garena API returned no HTTP CDN endpoints in file_server_list")
+
+    launch_cfgs = latest.get("launch_configs") or []
+    clean_old = True
+    executable = ""
+    unit_id = depots[0].unit_id
+    launch_cfg_dict: dict[str, Any] = {}
+    if launch_cfgs and isinstance(launch_cfgs[0], dict):
+        launch_cfg_dict = dict(launch_cfgs[0])
+        clean_old = bool(launch_cfg_dict.get("clean_old_files", True))
+        executable = str(launch_cfg_dict.get("executable") or "")
+        unit_id = int(launch_cfg_dict.get("unit_id", unit_id))
+
+    return RemoteBuildInfo(
+        app_id=int(entry.get("app_id", app_id)),
+        branch_id=int(branch_id),
+        country=country,
+        language=language,
+        app_status=int(entry.get("app_status", 0)),
+        build_id=int(latest["build_id"]),
+        build_name=str(latest.get("build_name") or ""),
+        description=str(latest.get("description") or ""),
+        create_time=int(latest.get("create_time", 0)),
+        update_time=int(latest.get("update_time", 0)),
+        index_torrent_hash=str(latest["index_torrent_hash"]).strip().lower(),
+        object_torrent_hash=str(latest["object_torrent_hash"]).strip().lower(),
+        patch_torrent_hash=str(entry.get("patch_torrent_hash") or "").strip().lower(),
+        depots=tuple(depots),
+        cdn_endpoints=cdns,
+        p2p_seeds=p2p,
+        clean_old_files=clean_old,
+        executable=executable,
+        unit_id=unit_id,
+        launch_config=launch_cfg_dict,
+    )
 
 
 def parse_depot_index_bytes(raw: bytes) -> list[DepotFileEntry]:
@@ -1124,67 +1029,60 @@ def parse_torrent_metadata(info_hash: str, raw_meta: bytes) -> TorrentMetadata:
             f"Metadata SHA-1 mismatch for {expected_hash}: got {actual_hash}"
         )
 
-    try:
-        decoded = bdecode(raw_meta)
-        if not isinstance(decoded, dict):
-            raise GPipeError("GPipe metadata root must be a bencoded dict")
+    decoded = bdecode(raw_meta)
+    if not isinstance(decoded, dict):
+        raise GPipeError("GPipe metadata root must be a bencoded dict")
 
-        piece_length = int(decoded[b"piece length"])
-        if piece_length <= 0:
-            raise GPipeError(f"Invalid piece length: {piece_length}")
+    piece_length = int(decoded[b"piece length"])
+    if piece_length <= 0:
+        raise GPipeError(f"Invalid piece length: {piece_length}")
 
-        piecesl_raw = decoded.get(b"piecesl")
-        if not isinstance(piecesl_raw, bytes) or (len(piecesl_raw) % 4) != 0:
-            raise GPipeError("GPipe metadata missing valid 'piecesl' uint32 array")
-        num_pieces = len(piecesl_raw) // 4
-        piecesl = struct.unpack(f"<{num_pieces}I", piecesl_raw)
+    piecesl_raw = decoded.get(b"piecesl")
+    if not isinstance(piecesl_raw, bytes) or (len(piecesl_raw) % 4) != 0:
+        raise GPipeError("GPipe metadata missing valid 'piecesl' uint32 array")
+    num_pieces = len(piecesl_raw) // 4
+    piecesl = struct.unpack(f"<{num_pieces}I", piecesl_raw)
 
-        files_raw = decoded.get(b"files")
-        if not isinstance(files_raw, list):
-            raise GPipeError("GPipe metadata missing 'files' list")
+    files_raw = decoded.get(b"files")
+    if not isinstance(files_raw, list):
+        raise GPipeError("GPipe metadata missing 'files' list")
 
-        files_by_name: dict[str, ObjectFileSpan] = {}
-        files_ordered: list[ObjectFileSpan] = []
-        offset = 0
-        for item in files_raw:
-            if not isinstance(item, dict):
-                continue
-            length = int(item[b"length"])
-            path_parts = item.get(b"path") or []
-            name = path_parts[-1].decode("utf-8", errors="replace") if path_parts else ""
-            if length > 0:
-                start_piece = offset // piece_length
-                end_piece = (offset + length - 1) // piece_length
-            else:
-                start_piece = offset // piece_length
-                end_piece = start_piece
-            span = ObjectFileSpan(
-                sha1=name.upper() if len(name) == 40 else name,
-                offset=offset,
-                length=length,
-                start_piece=start_piece,
-                end_piece=end_piece,
-            )
-            files_ordered.append(span)
-            if name:
-                files_by_name[name] = span
-                files_by_name[name.upper()] = span
-            offset += length
-
-        return TorrentMetadata(
-            info_hash=expected_hash,
-            piece_length=piece_length,
-            piece_compressed_lengths=piecesl,
-            total_length=offset,
-            files_by_name=files_by_name,
-            files_ordered=files_ordered,
+    files_by_name: dict[str, ObjectFileSpan] = {}
+    files_ordered: list[ObjectFileSpan] = []
+    offset = 0
+    for item in files_raw:
+        if not isinstance(item, dict):
+            continue
+        length = int(item[b"length"])
+        path_parts = item.get(b"path") or []
+        name = path_parts[-1].decode("utf-8", errors="replace") if path_parts else ""
+        if length > 0:
+            start_piece = offset // piece_length
+            end_piece = (offset + length - 1) // piece_length
+        else:
+            start_piece = offset // piece_length
+            end_piece = start_piece
+        span = ObjectFileSpan(
+            sha1=name.upper() if len(name) == 40 else name,
+            offset=offset,
+            length=length,
+            start_piece=start_piece,
+            end_piece=end_piece,
         )
-    except GPipeError:
-        raise
-    except (KeyError, ValueError, TypeError, IndexError, AttributeError) as exc:
-        raise GPipeError(
-            f"Malformed GPipe torrent metadata for {expected_hash}: {exc}"
-        ) from exc
+        files_ordered.append(span)
+        if name:
+            files_by_name[name] = span
+            files_by_name[name.upper()] = span
+        offset += length
+
+    return TorrentMetadata(
+        info_hash=expected_hash,
+        piece_length=piece_length,
+        piece_compressed_lengths=piecesl,
+        total_length=offset,
+        files_by_name=files_by_name,
+        files_ordered=files_ordered,
+    )
 
 
 # ==============================================================================
@@ -1372,7 +1270,7 @@ class GPipeClient:
         try:
             with urllib.request.urlopen(req, timeout=self.http_timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
-        except (urllib.error.URLError, OSError, TimeoutError, http.client.HTTPException) as exc:
+        except (urllib.error.URLError, OSError, TimeoutError) as exc:
             raise GPipeError(f"Failed to contact Garena version API ({url}): {exc}") from exc
 
         try:
@@ -1488,17 +1386,16 @@ class GPipeClient:
     def inspect_local_install(self, target_dir: Path) -> LocalInstallState:
         """Read existing Garena `.gpipe/` metadata and detect installed game files."""
         exists = target_dir.is_dir()
-        mojitodata_dir = _resolve_ci_segment(target_dir, "mojitodata", require_dir=True) if exists else None
         state = LocalInstallState(
             target_dir=target_dir,
             exists=exists,
             has_gpipe_meta=False,
-            has_mojitodata=bool(mojitodata_dir and mojitodata_dir.is_dir()),
+            has_mojitodata=(target_dir / "mojitodata").is_dir() if exists else False,
         )
         if not exists:
             return state
 
-        appinfo_path = _resolve_ci_rel(target_dir, GPIPE_APPINFO_REL)
+        appinfo_path = target_dir / GPIPE_APPINFO_REL
         if appinfo_path.is_file() and not appinfo_path.is_symlink():
             try:
                 raw_json = read_gpipe_file(appinfo_path).decode("utf-8", errors="replace")
@@ -1516,16 +1413,13 @@ class GPipeClient:
             except Exception:
                 pass
 
-        index_dir = _resolve_ci_rel(target_dir, GPIPE_INDEX_REL_DIR, is_dir=True)
+        index_dir = target_dir / GPIPE_INDEX_REL_DIR
         if index_dir.is_dir():
-            for cand in sorted(index_dir.iterdir(), key=lambda p: p.name.lower()):
-                name_lower = cand.name.lower()
-                if not (name_lower.startswith("depot_") and name_lower.endswith(".txt")):
-                    continue
+            for cand in sorted(index_dir.glob("depot_*.*.txt")):
                 if not cand.is_file() or cand.is_symlink():
                     continue
                 parts = cand.stem.split(".")
-                if len(parts) == 2 and parts[0].lower().startswith("depot_"):
+                if len(parts) == 2 and parts[0].startswith("depot_"):
                     did_str = parts[0][len("depot_") :]
                     dhash = parts[1].upper()
                     if did_str.isdigit() and len(dhash) == 40:
@@ -1542,7 +1436,7 @@ class GPipeClient:
         try:
             count = 0
             for item in target_dir.iterdir():
-                if item.name.lower() in PROTECTED_TOP_NAMES:
+                if item.name in PROTECTED_TOP_NAMES:
                     continue
                 count += 1
             state.detected_game_files = count
@@ -1566,7 +1460,7 @@ class GPipeClient:
         if remote is None:
             remote = self.fetch_latest_build()
 
-        cache_dir = _resolve_ci_rel(target_dir, GPIPE_CACHE_REL_DIR, is_dir=True) if target_dir.is_dir() else None
+        cache_dir = (target_dir / GPIPE_CACHE_REL_DIR) if target_dir.is_dir() else None
         if progress_cb:
             progress_cb(
                 ProgressSnapshot(
@@ -1627,7 +1521,6 @@ class GPipeClient:
                 )
             )
 
-        active_disk_paths: set[Path] = set()
         for idx, entry in enumerate(depot_entries, start=1):
             if cancel_event is not None and cancel_event.is_set():
                 raise GPipeCancelled("Cancelled during local scan")
@@ -1635,7 +1528,6 @@ class GPipeClient:
                 _report_scan(idx, entry.rel_path, force=(idx == 1 or idx == total_entries))
 
             disk_path = resolve_game_file_path(target_dir, entry.rel_path)
-            active_disk_paths.add(disk_path)
             if not disk_path.is_file():
                 missing.append(entry)
                 scanned_bytes += entry.size
@@ -1692,36 +1584,14 @@ class GPipeClient:
             # (or non-excluded files when local_index_files is available) so we never wipe
             # user/extra folders if someone accidentally points at a shared parent folder.
             if local.local_index_files:
-                seen_obsolete: set[str] = set()
-                mojitodata_dir = _resolve_ci_segment(target_dir, "mojitodata", require_dir=True)
                 for prev_key, prev_entry in sorted(local.local_index_files.items()):
+                    if prev_key in expected_lower:
+                        continue
                     if is_excluded_path(prev_entry.rel_path, exclusions):
                         continue
-                    if prev_key not in expected_lower:
-                        disk_path = resolve_game_file_path(target_dir, prev_entry.rel_path)
-                        if (
-                            disk_path.is_file()
-                            and not disk_path.is_symlink()
-                            and disk_path not in active_disk_paths
-                            and prev_entry.rel_path not in seen_obsolete
-                        ):
-                            seen_obsolete.add(prev_entry.rel_path)
-                            obsolete.append(prev_entry.rel_path)
-                    else:
-                        prev_parts = prev_entry.rel_path.split("/")
-                        cands = [target_dir.joinpath(*prev_parts)]
-                        if mojitodata_dir.is_dir():
-                            cands.append(mojitodata_dir.joinpath(*prev_parts))
-                        for cand in cands:
-                            if (
-                                cand not in active_disk_paths
-                                and cand.is_file()
-                                and not cand.is_symlink()
-                                and prev_entry.rel_path not in seen_obsolete
-                            ):
-                                seen_obsolete.add(prev_entry.rel_path)
-                                obsolete.append(prev_entry.rel_path)
-                                break
+                    disk_path = resolve_game_file_path(target_dir, prev_entry.rel_path)
+                    if disk_path.is_file():
+                        obsolete.append(prev_entry.rel_path)
 
         plan = DiffPlan(
             target_dir=target_dir,
@@ -1763,8 +1633,8 @@ class GPipeClient:
                 log_cb(msg)
 
         target_dir.mkdir(parents=True, exist_ok=True)
-        cache_dir = _resolve_ci_rel(target_dir, GPIPE_CACHE_REL_DIR, is_dir=True)
-        tmp_dir = _resolve_ci_rel(target_dir, GPIPE_TMP_REL_DIR, is_dir=True)
+        cache_dir = target_dir / GPIPE_CACHE_REL_DIR
+        tmp_dir = target_dir / GPIPE_TMP_REL_DIR
         cache_dir.mkdir(parents=True, exist_ok=True)
         tmp_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1892,9 +1762,7 @@ class GPipeClient:
             # Handle zero-byte files immediately
             for zentry in zero_byte_entries:
                 dest = resolve_game_file_path(target_dir, zentry.rel_path)
-                _ensure_safe_target_file(target_dir, dest, action="overwrite")
                 _atomic_write_bytes(dest, b"")
-                _cleanup_case_siblings(target_dir, dest)
                 downloaded_count += 1
 
             # Sort work items by torrent byte offset so adjacent small files share cached boundary pieces!
@@ -2064,7 +1932,6 @@ class GPipeClient:
                             primary_dest.parent.mkdir(parents=True, exist_ok=True)
                             _ensure_safe_target_file(target_dir, primary_dest, action="overwrite")
                             os.replace(tmp_file, primary_dest)
-                            _cleanup_case_siblings(target_dir, primary_dest)
                             for extra_entry in group[1:]:
                                 extra_dest = resolve_game_file_path(target_dir, extra_entry.rel_path)
                                 extra_dest.parent.mkdir(parents=True, exist_ok=True)
@@ -2073,7 +1940,6 @@ class GPipeClient:
                                 extra_tmps.append(extra_tmp)
                                 shutil.copy2(primary_dest, extra_tmp)
                                 os.replace(extra_tmp, extra_dest)
-                                _cleanup_case_siblings(target_dir, extra_dest)
 
                             with stats_lock:
                                 files_done_ref[0] += len(group)
@@ -2110,34 +1976,10 @@ class GPipeClient:
                         files_total=total_dl_files,
                     )
                 )
-            expected_lower = {e.rel_path.lower() for e in plan.depot_entries}
-            active_disk_paths = {
-                resolve_game_file_path(target_dir, e.rel_path)
-                for e in plan.depot_entries
-            }
-            mojitodata_dir = _resolve_ci_segment(target_dir, "mojitodata", require_dir=True)
             for rel in plan.obsolete_files:
-                if rel.lower() in expected_lower:
-                    parts = rel.split("/")
-                    cands = [target_dir.joinpath(*parts)]
-                    if mojitodata_dir.is_dir():
-                        cands.append(mojitodata_dir.joinpath(*parts))
-                    disk_path = next(
-                        (
-                            c
-                            for c in cands
-                            if c not in active_disk_paths and c.is_file() and not c.is_symlink()
-                        ),
-                        cands[0],
-                    )
-                else:
-                    disk_path = resolve_game_file_path(target_dir, rel)
+                disk_path = resolve_game_file_path(target_dir, rel)
                 try:
-                    if (
-                        disk_path not in active_disk_paths
-                        and disk_path.is_file()
-                        and not disk_path.is_symlink()
-                    ):
+                    if disk_path.is_file() and not disk_path.is_symlink():
                         _ensure_safe_target_file(target_dir, disk_path, action="delete")
                         disk_path.unlink()
                         deleted_count += 1
@@ -2199,7 +2041,7 @@ class GPipeClient:
         depot_entries: list[DepotFileEntry],
     ) -> None:
         """Write Windows-Garena-compatible `.gpipe/index/`, `.gpipe/manifest/.manifest`, and `.gpipe/appinfo.gpipe`."""
-        index_dir = _resolve_ci_rel(target_dir, GPIPE_INDEX_REL_DIR, is_dir=True)
+        index_dir = target_dir / GPIPE_INDEX_REL_DIR
         index_dir.mkdir(parents=True, exist_ok=True)
 
         # Remove old depot_<id>.*.txt files for updated depots and write new ones (lowercase hash filename matches Windows Garena)
@@ -2210,21 +2052,13 @@ class GPipeClient:
             if not primary_depot_tag:
                 primary_depot_tag = f"depot_{depot.depot_id}.{depot.index_hash.upper()}"
             index_lines.append(f"{depot.depot_id}.{depot.index_hash.upper()}.")
-            depot_prefix = f"depot_{depot.depot_id}."
-            for old in index_dir.iterdir():
-                old_lower = old.name.lower()
-                if (
-                    old_lower.startswith(depot_prefix)
-                    and old_lower.endswith(".txt")
-                    and old_lower != new_name.lower()
-                    and old.is_file()
-                    and not old.is_symlink()
-                ):
+            for old in index_dir.glob(f"depot_{depot.depot_id}.*.txt"):
+                if old.name.lower() != new_name.lower() and old.is_file() and not old.is_symlink():
                     old.unlink(missing_ok=True)
             depot_bytes = raw_depots.get(depot.depot_id)
             if depot_bytes is not None:
                 write_gpipe_file(
-                    _resolve_ci_segment(index_dir, new_name),
+                    index_dir / new_name,
                     depot_bytes,
                     encrypt=self.encrypt_gpipe_meta,
                 )
@@ -2233,7 +2067,7 @@ class GPipeClient:
         if index_lines:
             dot_index_bytes = ("\r\n".join(index_lines) + "\r\n").encode("utf-16le")
             write_gpipe_file(
-                _resolve_ci_segment(index_dir, ".index"),
+                index_dir / ".index",
                 dot_index_bytes,
                 encrypt=self.encrypt_gpipe_meta,
             )
@@ -2246,7 +2080,7 @@ class GPipeClient:
         ]
         manifest_bytes = ("\r\n".join(manifest_lines) + "\r\n").encode("utf-16le")
         write_gpipe_file(
-            _resolve_ci_rel(target_dir, GPIPE_MANIFEST_REL),
+            target_dir / GPIPE_MANIFEST_REL,
             manifest_bytes,
             encrypt=self.encrypt_gpipe_meta,
         )
@@ -2267,7 +2101,7 @@ class GPipeClient:
 
         # Preserve existing appinfo fields (e.g. language/type) when updating an existing install
         existing_app: dict[str, Any] = {}
-        appinfo_path = _resolve_ci_rel(target_dir, GPIPE_APPINFO_REL)
+        appinfo_path = target_dir / GPIPE_APPINFO_REL
         if appinfo_path.is_file() and not appinfo_path.is_symlink():
             try:
                 prev = json.loads(read_gpipe_file(appinfo_path).decode("utf-8", errors="replace"))
@@ -2382,9 +2216,7 @@ def build_state_dict(
         obsolete_count = 0
         download_bytes = 0
         needs_action = False
-        has_mojitodata = local.has_mojitodata or _resolve_ci_segment(
-            plan.target_dir, "mojitodata", require_dir=True
-        ).is_dir()
+        has_mojitodata = local.has_mojitodata or (plan.target_dir / "mojitodata").is_dir()
     else:
         installed = bool(local.is_installed or plan.unchanged_files)
         local_build_id = local.local_build_id

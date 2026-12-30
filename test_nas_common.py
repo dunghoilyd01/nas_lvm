@@ -713,52 +713,6 @@ veth123: 1 1 0 0 0 0 0 0 1 1 0 0 0 0 0 0
                 env_path.write_text("NAS_ALLOW_LEGACY_VM_UPDATE=notabool\n", encoding="utf-8")
                 self.assertFalse(nc.resolve_default_allow_legacy_vm_update(env_file=env_path))
 
-    def test_resolve_default_clones_empty_sentinel(self) -> None:
-        self.assertEqual(nc.EMPTY_CLONES_SENTINEL, "none")
-        with tempfile.TemporaryDirectory() as tmp:
-            env_path = Path(tmp) / ".env"
-            env_path.write_text("", encoding="utf-8")
-            with patch.dict(os.environ, {}, clear=False):
-                for key in ("NAS_CLONES", "WATCH_CLONES", "CLONES"):
-                    os.environ.pop(key, None)
-
-                self.assertEqual(nc.resolve_default_clones(env_file=env_path), nc.DEFAULT_CLONES)
-
-                env_path.write_text("NAS_CLONES=none\n", encoding="utf-8")
-                self.assertEqual(nc.resolve_default_clones(env_file=env_path), ())
-                self.assertEqual(nc.resolve_default_clones_csv(env_file=env_path), "")
-
-                env_path.write_text("NAS_CLONES= NONE \n", encoding="utf-8")
-                self.assertEqual(nc.resolve_default_clones(env_file=env_path), ())
-
-                env_path.write_text("NAS_CLONES=lv_a, lv_b, lv_a\n", encoding="utf-8")
-                self.assertEqual(
-                    nc.resolve_default_clones(env_file=env_path), ("lv_a", "lv_b")
-                )
-
-            with patch.dict(os.environ, {"NAS_CLONES": "none"}, clear=False):
-                self.assertEqual(nc.resolve_default_clones(env_file=env_path), ())
-
-    def test_find_loop_holders_forwards_backend(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            missing = Path(tmp) / "missing_sys_block"
-            with patch.object(nc, "clone_dev_identities", return_value=set()) as cdi:
-                nc.find_loop_holders("zpool_games", "lv_game_pc1", sys_block_root=missing, backend="zfs")
-                nc.find_loop_holders("zpool_games", "lv_game_pc1", missing, "zfs")
-        self.assertEqual(cdi.call_count, 2)
-        for call in cdi.call_args_list:
-            self.assertEqual(call.kwargs.get("backend"), "zfs")
-
-    def test_build_user_command_forwards_sophon_downloader_bin(self) -> None:
-        self.assertIn("SOPHON_DOWNLOADER_BIN", nc._USER_ENV_PASSTHROUGH_KEYS)
-        with (
-            patch.object(nc.os, "geteuid", return_value=0),
-            patch.object(nc, "lookup_user_info", return_value=(1000, 1000, "/home/nasuser")),
-            patch.dict(os.environ, {"SOPHON_DOWNLOADER_BIN": "/opt/sophon/hoyo"}, clear=False),
-        ):
-            wrapped, _ = nc.build_user_command(["echo", "ok"], "nasuser")
-        self.assertIn("SOPHON_DOWNLOADER_BIN=/opt/sophon/hoyo", wrapped)
-
 
 if __name__ == "__main__":
     unittest.main()

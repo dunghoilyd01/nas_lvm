@@ -932,7 +932,6 @@ def is_clone_clean_since_refresh(
     master_lv: str | None = None,
     thinpool_lv: str | None = None,
     base: Path | str | None = None,
-    storage_backend: str | None = None,
 ) -> bool:
     """
     True when `clone_lv` is provably untouched since its last snapshot refresh,
@@ -944,7 +943,7 @@ def is_clone_clean_since_refresh(
         if not lineage["clean_since_refresh"]:
             return False
         if vg:
-            lv_info = nc.query_lv_info(vg, clone_lv, backend=storage_backend)
+            lv_info = nc.get_lv_info(vg, clone_lv)
             if lv_info is None:
                 return False
             if lineage["clone_lv_uuid"] and lv_info.lv_uuid and lineage["clone_lv_uuid"] != lv_info.lv_uuid:
@@ -952,7 +951,7 @@ def is_clone_clean_since_refresh(
         return True
     # ZFS O(1) fast path: `written == 0` proves the clone has zero writes since its
     # origin snapshot even if master_gen has moved ahead.
-    if vg and nc.is_zfs_backend(storage_backend):
+    if vg and nc.is_zfs_backend():
         import zfs_backend as zb
 
         written = zb.query_zvol_written_bytes(vg, clone_lv)
@@ -963,8 +962,8 @@ def is_clone_clean_since_refresh(
     if vg and master_lv and thinpool_lv:
         m_state = get_master_state(root)
         if m_state["master_gen"] == 0:
-            m_info = nc.query_lv_info(vg, master_lv, backend=storage_backend)
-            c_info = nc.query_lv_info(vg, clone_lv, backend=storage_backend)
+            m_info = nc.get_lv_info(vg, master_lv)
+            c_info = nc.get_lv_info(vg, clone_lv)
             if m_info and c_info and m_info.thin_id is not None and c_info.thin_id is not None:
                 delta = nc.query_thin_delta_changed_blocks(vg, thinpool_lv, m_info.thin_id, c_info.thin_id)
                 return delta == 0
@@ -2347,8 +2346,7 @@ def _scan_clone_impl(
     allow_overwrite: bool = False,
 ) -> dict[str, Any]:
     """Scan `<clone>` read-only and return a persisted change report."""
-    cfg_backend = getattr(cfg, "storage_backend", None)
-    lv_info = nc.query_lv_info(cfg.vg, clone_lv, backend=cfg_backend)
+    lv_info = nc.get_lv_info(cfg.vg, clone_lv)
     if lv_info is None:
         raise CloneChangesError(f"Clone LV {cfg.vg}/{clone_lv} does not exist.")
     if not lv_info.is_active:
@@ -2410,7 +2408,6 @@ def _scan_clone_impl(
                 rtslib_mod=rtslib_mod,
                 dry_run=cfg.dry_run,
                 defer_lio_save=master_iscsi.has_detached,
-                storage_backend=cfg_backend,
             ) as lease:
                 if lease.skipped_reason is not None:
                     raise CloneChangesError(
@@ -2449,7 +2446,7 @@ def _scan_clone_impl(
     changed_records.sort(key=lambda item: item["path"])
     report["files"] = changed_records
     report["scanned_at"] = _now()
-    after_info = nc.query_lv_info(cfg.vg, clone_lv, backend=cfg_backend)
+    after_info = nc.get_lv_info(cfg.vg, clone_lv)
     report["data_percent_after"] = after_info.data_percent if after_info else None
     save_report(clone_lv, report, cfg.state_dir_path)
     if protection_enabled(clone_lv, cfg.state_dir_path):
@@ -3040,7 +3037,6 @@ def merge_selection(
                 logger,
                 rtslib_mod=rtslib_mod,
                 defer_lio_save=master_iscsi.has_detached,
-                storage_backend=getattr(cfg, "storage_backend", None),
             ) as lease:
                 if lease.skipped_reason is not None:
                     raise CloneChangesError(
@@ -3226,8 +3222,7 @@ def ai_triage_clone(
             "reason": vm_sched_block,
         }
 
-    cfg_backend = getattr(cfg, "storage_backend", None)
-    lv_info = nc.query_lv_info(cfg.vg, clone_lv, backend=cfg_backend)
+    lv_info = nc.get_lv_info(cfg.vg, clone_lv)
     if lv_info is None or not lv_info.is_active:
         raise CloneChangesError(f"Clone LV {cfg.vg}/{clone_lv} is missing or inactive.")
 
@@ -3244,7 +3239,7 @@ def ai_triage_clone(
             clone_base_gen = int(lineage["base_gen"])
 
     # Tier 0 (ZFS): O(1) `written == 0` fast exit works even if master_gen moved ahead!
-    if not cfg.dry_run and nc.is_zfs_backend(cfg_backend):
+    if not cfg.dry_run and nc.is_zfs_backend(getattr(cfg, "storage_backend", None)):
         written_b = lv_info.written_bytes
         if written_b is None:
             import zfs_backend as zb
@@ -3273,7 +3268,7 @@ def ai_triage_clone(
         and clone_base_gen == int(master_state["master_gen"])
         and lv_info.thin_id is not None
     ):
-        master_info = nc.query_lv_info(cfg.vg, cfg.master_lv, backend=cfg_backend)
+        master_info = nc.get_lv_info(cfg.vg, cfg.master_lv)
         if master_info is not None and master_info.thin_id is not None:
             changed_blocks = nc.query_thin_delta_changed_blocks(
                 cfg.vg,
@@ -3353,7 +3348,6 @@ def ai_triage_clone(
                     rtslib_mod=rtslib_mod,
                     dry_run=cfg.dry_run,
                     defer_lio_save=master_iscsi.has_detached,
-                    storage_backend=cfg_backend,
                 ) as lease:
                     if lease.skipped_reason is not None:
                         raise CloneChangesError(
@@ -3657,8 +3651,7 @@ def auto_merge_clone(
         result.setdefault("skipped_scopes", [])
         return result
 
-    cfg_backend = getattr(cfg, "storage_backend", None)
-    lv_info = nc.query_lv_info(cfg.vg, clone_lv, backend=cfg_backend)
+    lv_info = nc.get_lv_info(cfg.vg, clone_lv)
     if lv_info is None:
         raise CloneChangesError(f"Clone LV {cfg.vg}/{clone_lv} does not exist.")
     if not lv_info.is_active:
@@ -3691,7 +3684,7 @@ def auto_merge_clone(
     exclude_globs = tuple(str(g).casefold() for g in (smart_opts.get("exclude_globs") or ()))
 
     # Tier 0 (ZFS): O(1) `written == 0` fast exit works even if master_gen moved ahead!
-    if nc.is_zfs_backend(cfg_backend):
+    if nc.is_zfs_backend(getattr(cfg, "storage_backend", None)):
         written_b = lv_info.written_bytes
         if written_b is None:
             import zfs_backend as zb
@@ -3730,7 +3723,7 @@ def auto_merge_clone(
         and clone_base_gen == int(master_state["master_gen"])
         and lv_info.thin_id is not None
     ):
-        master_info = nc.query_lv_info(cfg.vg, cfg.master_lv, backend=cfg_backend)
+        master_info = nc.get_lv_info(cfg.vg, cfg.master_lv)
         if master_info is not None and master_info.thin_id is not None:
             changed_blocks = nc.query_thin_delta_changed_blocks(
                 cfg.vg,
@@ -3837,7 +3830,6 @@ def auto_merge_clone(
                     rtslib_mod=rtslib_mod,
                     dry_run=cfg.dry_run,
                     defer_lio_save=master_iscsi.has_detached,
-                    storage_backend=cfg_backend,
                 ) as lease:
                     if lease.skipped_reason is not None:
                         raise CloneChangesError(
@@ -4081,10 +4073,10 @@ def auto_merge_clone(
                                     ai_eval_inputs.append(extra_rec)
                                     # Extra records default to skipped unless AI ON explicitly approves them
                                     extra_copy = dict(extra_rec)
-                                    if extra_copy.get("status") != "blocked":
-                                        extra_copy["status"] = "skipped"
-                                        extra_copy["reason"] = "AI advisory scan (outside static whitelist)"
+                                    extra_copy["status"] = "skipped"
+                                    extra_copy["reason"] = "AI advisory scan (outside static whitelist)"
                                     changed_records.append(extra_copy)
+                            ai_extra_records.clear()
 
                             if ai_mode == "advisory":
                                 if ai_eval_inputs:
@@ -4148,28 +4140,10 @@ def auto_merge_clone(
                                         # first-winner generation, incomplete downloads, and
                                         # scope-level binary blockers) before admitting AI ON paths.
                                         client_local_compiled = _compiled_client_local_paths(cfg.state_dir_path)
-                                        ai_merge_scopes: set[str] = set()
-                                        for r in changed_records:
-                                            rp = str(r.get("path") or "")
-                                            if rp in ai_merge_set:
-                                                ai_merge_scopes.add(
-                                                    str(r.get("scope") or resolve_game_scope(rp)[1])
-                                                )
                                         extra_by_scope: dict[str, list[dict[str, Any]]] = {}
-                                        seen_extra_paths: set[str] = set()
                                         for er in ai_extra_records:
-                                            ep = str(er.get("path") or "")
-                                            if ep:
-                                                seen_extra_paths.add(ep)
-                                            esc = str(er.get("scope") or resolve_game_scope(ep)[1])
+                                            esc = str(er.get("scope") or resolve_game_scope(str(er.get("path") or ""))[1])
                                             extra_by_scope.setdefault(esc, []).append(er)
-                                        for er in ai_eval_inputs:
-                                            ep = str(er.get("path") or "")
-                                            if ep and ep in seen_extra_paths:
-                                                continue
-                                            esc = str(er.get("scope") or resolve_game_scope(ep)[1])
-                                            if esc in ai_merge_scopes:
-                                                extra_by_scope.setdefault(esc, []).append(er)
 
                                         blocked_ai_scopes: set[str] = set()
                                         for esc, erecs in extra_by_scope.items():
@@ -4259,12 +4233,11 @@ def auto_merge_clone(
                                                 approved_paths = filtered_after_ai
                             if ai_mode != "advisory" and ai_awaiting_scopes:
                                 aia.mark_games_first_play_reviewed(ai_awaiting_scopes, cfg.state_dir_path)
-                            ai_extra_records.clear()
 
                         report["files"] = changed_records
                         report["skipped_scopes"] = skipped_scopes
                         report["scanned_at"] = _now()
-                        after_info = nc.query_lv_info(cfg.vg, clone_lv, backend=cfg_backend)
+                        after_info = nc.get_lv_info(cfg.vg, clone_lv)
                         report["data_percent_after"] = (
                             after_info.data_percent if after_info else None
                         )
@@ -4454,12 +4427,6 @@ def auto_merge_clone(
 
 def _build_config(args: Any) -> CloneChangeConfig:
     raw_maint_dir = getattr(args, "maintenance_state_dir", None)
-    raw_backend = getattr(args, "storage_backend", None)
-    storage_backend = (
-        nc.normalize_storage_backend(raw_backend)
-        if raw_backend
-        else nc.resolve_default_storage_backend()
-    )
     return CloneChangeConfig(
         vg=args.vg,
         master_lv=args.master_lv,
@@ -4478,7 +4445,6 @@ def _build_config(args: Any) -> CloneChangeConfig:
         scan_work_dir=Path(getattr(args, "scan_work_dir", "/run/nas-clone-scan")),
         merge_work_dir=Path(getattr(args, "merge_work_dir", "/run/nas-clone-merge")),
         maintenance_state_dir=Path(raw_maint_dir) if raw_maint_dir else None,
-        storage_backend=storage_backend,
     )
 
 
@@ -4542,15 +4508,6 @@ def build_arg_parser():
             "Scan thin-clone changes, manage the review hold, and merge "
             "selected game assets back into lv_game_master safely."
         )
-    )
-    parser.add_argument(
-        "--storage-backend",
-        choices=("lvm", "zfs"),
-        default=None,
-        help=(
-            "Storage backend: lvm or zfs "
-            f"(default: NAS_STORAGE_BACKEND or {nc.DEFAULT_STORAGE_BACKEND})"
-        ),
     )
     parser.add_argument("--vg", default=nc.resolve_default_vg())
     parser.add_argument("--master-lv", default=nc.resolve_default_master_lv())

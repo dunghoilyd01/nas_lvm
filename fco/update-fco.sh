@@ -15,32 +15,6 @@
 
 set -euo pipefail
 
-CHANGED_EXIT_CODE="${CHANGED_EXIT_CODE:-0}"
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --changed-exit-code)
-      if [[ $# -lt 2 ]]; then
-        echo "ERROR: --changed-exit-code requires a value." >&2
-        exit 2
-      fi
-      CHANGED_EXIT_CODE="$2"
-      shift 2
-      ;;
-    --changed-exit-code=*)
-      CHANGED_EXIT_CODE="${1#--changed-exit-code=}"
-      shift
-      ;;
-    *)
-      echo "ERROR: Unknown argument '$1'." >&2
-      exit 2
-      ;;
-  esac
-done
-if [[ ! "$CHANGED_EXIT_CODE" =~ ^[0-9]+$ ]] || (( CHANGED_EXIT_CODE == 1 || CHANGED_EXIT_CODE > 125 )); then
-  echo "ERROR: Invalid CHANGED_EXIT_CODE '${CHANGED_EXIT_CODE}' (expected 0 or 2..125)." >&2
-  exit 2
-fi
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 VM_NAME="${VM_NAME:-tiny10}"
 if [[ ! "$VM_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]]; then
@@ -123,8 +97,7 @@ flush_vm_com_log() {
 
   if (( file_size > VM_LOG_OFFSET )); then
     local chunk combined ends_nl=0
-    local byte_count=$((file_size - VM_LOG_OFFSET))
-    chunk="$(tail -c +"$((VM_LOG_OFFSET + 1))" "$STATUS_FILE" 2>/dev/null | head -c "$byte_count" | sanitize_com_stream || true; printf x)"
+    chunk="$(tail -c +"$((VM_LOG_OFFSET + 1))" "$STATUS_FILE" 2>/dev/null | sanitize_com_stream || true; printf x)"
     chunk="${chunk%x}"
     VM_LOG_OFFSET=$file_size
     if [[ -n "$chunk" ]]; then
@@ -394,15 +367,8 @@ if [[ -L "$STATUS_FILE" ]]; then
   exit 1
 fi
 log "Starting Windows Updater VM '$VM_NAME'..."
+run_logged incus start "$VM_NAME"
 VM_STARTED_BY_US=1
-if ! run_logged incus start "$VM_NAME"; then
-  if [[ "$(get_incus_vm_state)" == "STOPPED" ]]; then
-    VM_STARTED_BY_US=0
-  else
-    stop_vm_safely "failed_start"
-  fi
-  exit 1
-fi
 
 # 2. Wait for the VM to shut down cleanly while streaming COM1 logs
 STATE="RUNNING"
@@ -448,4 +414,3 @@ if [[ ! "$VM_STATUS_LINE" =~ ^STATUS=UPDATED[[:space:]]*$ ]]; then
 fi
 
 log "New FC Online update applied successfully!"
-exit "$CHANGED_EXIT_CODE"

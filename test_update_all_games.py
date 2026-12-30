@@ -956,22 +956,12 @@ class TestUpdateAllGames(unittest.TestCase):
             text=True,
             check=True,
         )
-        self.assertNotIn("--log-prefix vm-update", res_cron.stdout)
+        self.assertIn("0 4,6,8 * * *", res_cron.stdout)
         self.assertIn("*/10 * * * *", res_cron.stdout)
-
-        res_cron_vm = subprocess.run(
-            ["bash", str(installer), "--cron", "--enable-vm", "--print"],
-            env=base_env,
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        self.assertIn("0 4,6,8 * * *", res_cron_vm.stdout)
-        self.assertIn("*/10 * * * *", res_cron_vm.stdout)
-        self.assertIn("AUTO_REFRESH_CLONES=true", res_cron_vm.stdout)
-        self.assertIn("--log-prefix vm-update", res_cron_vm.stdout)
-        self.assertIn("--log-prefix steam-update", res_cron_vm.stdout)
-        self.assertIn("--log-prefix hoyo-update", res_cron_vm.stdout)
+        self.assertIn("AUTO_REFRESH_CLONES=true", res_cron.stdout)
+        self.assertIn("--log-prefix vm-update", res_cron.stdout)
+        self.assertIn("--log-prefix steam-update", res_cron.stdout)
+        self.assertIn("--log-prefix hoyo-update", res_cron.stdout)
 
         # Install-time custom VM times + Steam/HoYo intervals
         res_custom_sd = subprocess.run(
@@ -1004,10 +994,9 @@ class TestUpdateAllGames(unittest.TestCase):
                 "bash",
                 str(installer),
                 "--cron",
-                "--enable-vm",
                 "--print",
                 "--times",
-                "02:00,5:30,09:00",
+                "02:00,05:30,09:00",
                 "--steam-interval",
                 "30m",
                 "--hoyo-interval",
@@ -1290,16 +1279,16 @@ class TestUpdateAllGames(unittest.TestCase):
         self.assertIn("every 20 minute(s)", res_show.stdout)
         self.assertIn("every 60 minute(s)", res_show.stdout)
 
-        # Cron install + post-install --cron --targets vm --set-times preserves AUTO_REFRESH_CLONES=false
+        # Cron install + post-install --cron --set-times preserves AUTO_REFRESH_CLONES=false
         subprocess.run(
-            ["bash", str(installer), "--cron", "--enable-vm", "--disable-clone-refresh"],
+            ["bash", str(installer), "--cron", "--disable-clone-refresh"],
             env=mock_env,
             capture_output=True,
             text=True,
             check=True,
         )
         subprocess.run(
-            ["bash", str(installer), "--cron", "--targets", "vm", "--set-times", "02:30,05:30"],
+            ["bash", str(installer), "--cron", "--set-times", "02:30,05:30"],
             env=mock_env,
             capture_output=True,
             text=True,
@@ -1672,166 +1661,6 @@ class TestUpdateAllGames(unittest.TestCase):
         self.assertEqual(len(seen_cmds), 1)
         self.assertIn("--sync", seen_cmds[0])
         self.assertIn("--progress-markers", seen_cmds[0])
-
-    def test_fco_vm_changed_exit_code_contract_and_no_bump_on_noop(self) -> None:
-        repo = self.tmp_path / "repo_fco_contract"
-        (repo / "fco").mkdir(parents=True)
-        (repo / "fco" / "update-fco.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
-
-        seen_extra_envs: list[dict[str, str]] = []
-
-        def fake_build(cmd, run_as_user, extra_env=None):
-            seen_extra_envs.append(dict(extra_env or {}))
-            return cmd, {}
-
-        cfg = uag.OrchestratorConfig(
-            repo_dir=repo,
-            mount_dir=self.tmp_path / "mnt_fco",
-            log_dir=self.tmp_path / "logs",
-            vg="zpool_games",
-            storage_backend="zfs",
-            fco_backend="vm",
-            run_as_user="nasuser",
-            run_hoyo=False,
-            run_steam=False,
-            run_garena=False,
-            run_fco=True,
-            run_clones=True,
-            clones_only_if_changed=True,
-        )
-
-        import zfs_backend as zb
-
-        # 1) rc=0 (no update) -> OK, NO master gen bump, NO @gen snapshot, NO clone refresh
-        fake_pool = {
-            "name": "zpool_games",
-            "cap_percent": 20.0,
-            "alloc_bytes": 2 * 10**11,
-            "free_bytes": 10**12,
-            "health": "ONLINE",
-        }
-        with (
-            patch.object(uag.os, "geteuid", return_value=0),
-            patch.object(zb, "query_pool_headroom", return_value=fake_pool),
-            patch.object(zb, "create_pre_mutation_snapshot"),
-            patch.object(zb, "shrink_arc_before_vm_start", return_value={"shrunk": False}),
-            patch.object(zb, "ensure_master_generation_snapshot") as mock_snap_noop,
-            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
-            patch.object(uag.cs, "MasterIscsiQuiesce", return_value=unittest.mock.MagicMock(__enter__=unittest.mock.MagicMock(), __exit__=unittest.mock.MagicMock(return_value=False))),
-            patch.object(uag.cs, "verify_master_quiescent"),
-            patch.object(uag.wr, "recover_swapped_links_if_needed"),
-            patch.object(uag, "_prepare_fco_status_file"),
-            patch.object(nc, "build_user_command", side_effect=fake_build),
-            patch.object(nc, "run_streaming", return_value=0),
-            patch.object(nc, "udev_settle"),
-            patch.object(uag.mcc, "bump_master_generation") as mock_bump_noop,
-            patch.object(rc_mod, "refresh_all_clones") as mock_refresh_noop,
-        ):
-            rc_noop = uag._orchestrate_inner(cfg, self.logger, 0.0)
-        self.assertEqual(rc_noop, 0)
-        self.assertEqual(seen_extra_envs[-1].get("CHANGED_EXIT_CODE"), str(uag.CHANGED_EXIT_CODE))
-        mock_bump_noop.assert_not_called()
-        mock_snap_noop.assert_not_called()
-        mock_refresh_noop.assert_not_called()
-
-        # 2) rc=20 (UPDATED) -> UPDATED, bumps master gen, takes @gen snapshot, refreshes clones
-        with (
-            patch.object(uag.os, "geteuid", return_value=0),
-            patch.object(zb, "query_pool_headroom", return_value=fake_pool),
-            patch.object(zb, "create_pre_mutation_snapshot"),
-            patch.object(zb, "shrink_arc_before_vm_start", return_value={"shrunk": False}),
-            patch.object(zb, "ensure_master_generation_snapshot") as mock_snap_upd,
-            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
-            patch.object(uag.cs, "MasterIscsiQuiesce", return_value=unittest.mock.MagicMock(__enter__=unittest.mock.MagicMock(), __exit__=unittest.mock.MagicMock(return_value=False))),
-            patch.object(uag.cs, "verify_master_quiescent"),
-            patch.object(uag.wr, "recover_swapped_links_if_needed"),
-            patch.object(uag, "_prepare_fco_status_file"),
-            patch.object(nc, "build_user_command", side_effect=fake_build),
-            patch.object(nc, "run_streaming", return_value=uag.CHANGED_EXIT_CODE),
-            patch.object(nc, "udev_settle"),
-            patch.object(uag.mcc, "bump_master_generation", return_value={"master_gen": 7}) as mock_bump_upd,
-            patch.object(uag.mcc, "get_master_state", return_value={"master_gen": 7}),
-            patch.object(rc_mod, "refresh_all_clones", return_value=[nc.StepResult("lv_game_pc1", "OK", "ok")]) as mock_refresh_upd,
-        ):
-            rc_upd = uag._orchestrate_inner(cfg, self.logger, 0.0)
-        self.assertEqual(rc_upd, 0)
-        mock_bump_upd.assert_called_once()
-        mock_snap_upd.assert_called_once()
-        self.assertEqual(mock_snap_upd.call_args.kwargs.get("generation"), 7)
-        mock_refresh_upd.assert_called_once()
-
-    def test_master_mount_uses_zfs_backend_for_lv_info_and_holders(self) -> None:
-        cfg = uag.OrchestratorConfig(
-            vg="zpool_games",
-            master_lv="lv_game_master",
-            mount_dir=self.tmp_path / "mnt_zfs",
-            storage_backend="zfs",
-        )
-        open_zvol = nc.LvInfo("zpool_games", "lv_game_master", "Vwi-aotz--", "", "zpool_games")
-        closed_zvol = nc.LvInfo("zpool_games", "lv_game_master", "Vwi-a-tz--", "", "zpool_games")
-        lv_calls: list[str | None] = []
-        holder_calls: list[tuple[str, str, str | None]] = []
-
-        def fake_get_lv_info(vg: str, lv: str, *, backend: str | None = None):
-            lv_calls.append(backend)
-            return open_zvol if len(lv_calls) == 1 else closed_zvol
-
-        def fake_inspect_holders(vg: str, lv: str, *, backend: str | None = None):
-            holder_calls.append((vg, lv, backend))
-            return nc.OpenLvHolders(dm_holders=[("lv_game_master1", "dm-0")])
-
-        with (
-            patch.object(nc, "is_mountpoint", return_value=False),
-            patch.object(nc, "get_lv_info", side_effect=fake_get_lv_info),
-            patch.object(nc, "find_mounted_children", return_value=[]),
-            patch.object(cs, "inspect_lv_holders", side_effect=fake_inspect_holders),
-            patch.object(uag, "_are_stale_kpartx_maps", return_value=True),
-            patch.object(uag, "detach_kpartx_maps", return_value=(True, "")),
-            patch.object(uag.MasterVolumeMount, "_expose_ntfs_device", return_value="/dev/zvol/zpool_games/lv_game_master-part2"),
-            patch.object(nc, "lookup_user_info", return_value=(1000, 1000, "/home/nasuser")),
-            patch.object(uag, "detect_ntfs_driver", return_value=("ntfs3", "")),
-            patch.object(nc, "run_capture", return_value=_cp(0)),
-            patch.object(uag.MasterVolumeMount, "_teardown"),
-        ):
-            with uag.MasterVolumeMount(cfg, self.logger):
-                pass
-
-        self.assertEqual(lv_calls, ["zfs", "zfs"])
-        self.assertEqual(holder_calls, [("zpool_games", "lv_game_master", "zfs")])
-
-        # Also verifies TypeError fallback when inspect_lv_holders mock lacks backend kwarg
-        fallback_calls: list[tuple[str, str]] = []
-
-        def legacy_inspect(vg: str, lv: str):
-            fallback_calls.append((vg, lv))
-            return nc.OpenLvHolders(lio_backstores=[("iblock_0/master", "/dev/zvol/zpool_games/lv_game_master")])
-
-        with (
-            patch.object(nc, "is_mountpoint", return_value=False),
-            patch.object(nc, "get_lv_info", return_value=open_zvol),
-            patch.object(nc, "find_mounted_children", return_value=[]),
-            patch.object(cs, "inspect_lv_holders", side_effect=legacy_inspect),
-            patch.object(uag, "_are_stale_kpartx_maps", return_value=False),
-        ):
-            with self.assertRaises(nc.SafetyAbortError):
-                with uag.MasterVolumeMount(cfg, self.logger):
-                    pass
-        self.assertEqual(fallback_calls, [("zpool_games", "lv_game_master")])
-
-    def test_orchestrator_config_resolves_default_subdirs_dynamically(self) -> None:
-        with patch.dict(
-            os.environ,
-            {
-                "NAS_HOYO_SUBDIR": "CustomHoyo",
-                "NAS_STEAM_SUBDIR": "CustomSteam",
-                "NAS_GARENA_SUBDIR": "CustomGarena",
-            },
-            clear=False,
-        ):
-            cfg = uag.OrchestratorConfig()
-        self.assertEqual(cfg.hoyo_subdir, "CustomHoyo")
-        self.assertEqual(cfg.steam_subdir, "CustomSteam")
-        self.assertEqual(cfg.garena_subdir, "CustomGarena")
 
 
 if __name__ == "__main__":

@@ -34,19 +34,18 @@ def _decompress_gzip_bounded(raw_bytes: bytes, max_bytes: int = MAX_HTTP_DECOMPR
     return out + tail
 
 
-_NTFS_ILLEGAL_DIR_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
-
-
 def sanitize_install_dir_name(raw_dir: str, fallback: str) -> str:
     """Ensure a catalog-supplied installation directory name is a safe single relative folder name."""
     candidate = str(raw_dir or "").strip()
     if (
         not candidate
-        or candidate.startswith(".")
-        or candidate.endswith(".")
-        or _NTFS_ILLEGAL_DIR_RE.search(candidate)
+        or "/" in candidate
+        or "\\" in candidate
+        or ":" in candidate
+        or candidate in (".", "..")
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in candidate)
     ):
-        cleaned_fb = _NTFS_ILLEGAL_DIR_RE.sub("_", str(fallback or "HoYoGame")).strip(". ")
+        cleaned_fb = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', "_", str(fallback or "HoYoGame")).strip(". ")
         return cleaned_fb or "HoYoGame"
     return candidate
 
@@ -317,20 +316,16 @@ class HoyoApiClient:
 
     @staticmethod
     def _parse_branch(raw: dict[str, Any] | None, fallback_branch: str) -> BranchInfo | None:
-        if not isinstance(raw, dict) or not raw.get("tag"):
+        if not raw or not raw.get("tag"):
             return None
         tag = str(raw["tag"]).strip()
         if not SAFE_HOYO_TAG_RE.fullmatch(tag):
             return None
-        raw_diff_tags = raw.get("diff_tags")
-        diff_tags: list[str] = []
-        if isinstance(raw_diff_tags, list):
-            for t in raw_diff_tags:
-                if t is None:
-                    continue
-                t_str = str(t).strip()
-                if t_str and SAFE_HOYO_TAG_RE.fullmatch(t_str):
-                    diff_tags.append(t_str)
+        diff_tags = [
+            str(t).strip()
+            for t in (raw.get("diff_tags") or [])
+            if SAFE_HOYO_TAG_RE.fullmatch(str(t).strip())
+        ]
         return BranchInfo(
             branch=str(raw.get("branch") or fallback_branch),
             package_id=str(raw.get("package_id") or ""),
@@ -345,18 +340,8 @@ class HoyoApiClient:
         language: str = "en-us",
     ) -> list[RemoteGameCatalogEntry]:
         """Fetch all HoYoPlay games, launch configs, and live/predownload branches."""
-        raw_regions = regions if regions is not None else ["OSREL"]
-        target_regions = list(
-            dict.fromkeys(
-                str(r).strip().upper()
-                for r in raw_regions
-                if r is not None and str(r).strip()
-            )
-        )
-        if not target_regions:
-            target_regions = ["OSREL"]
+        target_regions = regions or ["OSREL"]
         entries: list[RemoteGameCatalogEntry] = []
-        seen_biz: set[str] = set()
 
         for reg_code in target_regions:
             endpoint = REGIONS.get(reg_code.upper())
@@ -382,8 +367,6 @@ class HoyoApiClient:
                 try:
                     cfg_data = fut_configs.result()
                     for cfg in cfg_data.get("launch_configs") or []:
-                        if not isinstance(cfg, dict):
-                            continue
                         game_obj = cfg.get("game") if isinstance(cfg.get("game"), dict) else {}
                         gid = str(game_obj.get("id") or cfg.get("game_id") or "")
                         if gid:
@@ -393,16 +376,12 @@ class HoyoApiClient:
 
             branches_by_id: dict[str, dict[str, Any]] = {}
             for b in branches_data.get("game_branches") or []:
-                if not isinstance(b, dict):
-                    continue
                 game_obj = b.get("game") if isinstance(b.get("game"), dict) else {}
                 gid = str(game_obj.get("id") or b.get("game_id") or "")
                 if gid:
                     branches_by_id[gid] = b
 
             for g in games_data.get("games") or []:
-                if not isinstance(g, dict):
-                    continue
                 gid = str(g.get("id") or "").strip()
                 biz = str(g.get("biz") or "").strip()
                 if not gid or not biz:
@@ -410,16 +389,10 @@ class HoyoApiClient:
                 if not SAFE_HOYO_ID_RE.fullmatch(gid) or not SAFE_HOYO_ID_RE.fullmatch(biz):
                     continue
 
-                biz_key = biz.lower()
-                if biz_key in seen_biz:
-                    continue
-
-                display_raw = g.get("display")
-                display = display_raw if isinstance(display_raw, dict) else {}
+                display = g.get("display") or {}
                 name = str(display.get("name") or g.get("name") or biz)
 
-                cfg_raw = configs_by_id.get(gid)
-                cfg = cfg_raw if isinstance(cfg_raw, dict) else {}
+                cfg = configs_by_id.get(gid) or {}
                 defaults = KNOWN_GAME_DEFAULTS.get(biz) or {}
 
                 exe_name = str(cfg.get("exe_file_name") or defaults.get("exe") or "")
@@ -431,8 +404,7 @@ class HoyoApiClient:
                 default_dir = sanitize_install_dir_name(raw_default_dir, f"{biz}_game")
                 audio_scan_dir = str(cfg.get("audio_pkg_scan_dir") or "")
 
-                b_raw_val = branches_by_id.get(gid)
-                b_raw = b_raw_val if isinstance(b_raw_val, dict) else {}
+                b_raw = branches_by_id.get(gid) or {}
                 main_b = self._parse_branch(b_raw.get("main"), "main")
                 pre_b = self._parse_branch(b_raw.get("pre_download"), "predownload")
 
@@ -440,7 +412,6 @@ class HoyoApiClient:
                 if main_b is None:
                     continue
 
-                seen_biz.add(biz_key)
                 entries.append(
                     RemoteGameCatalogEntry(
                         region=endpoint.code,
@@ -496,32 +467,12 @@ class HoyoApiClient:
 
     @staticmethod
     def _parse_manifests(data: dict[str, Any]) -> list[SophonCategoryManifest]:
-        if not isinstance(data, dict):
-            return []
-        manifests_raw = data.get("manifests")
-        if not isinstance(manifests_raw, list):
-            return []
-
-        def _safe_nonneg_int(val: Any, field_name: str) -> int:
-            if val is None or val == "":
-                return 0
-            try:
-                return max(0, int(val))
-            except (TypeError, ValueError) as exc:
-                raise HoyoApiError(
-                    f"Invalid integer for Sophon manifest '{field_name}': {val!r}"
-                ) from exc
-
         result: list[SophonCategoryManifest] = []
-        for m in manifests_raw:
-            if not isinstance(m, dict):
-                continue
-            manifest_obj = m.get("manifest") if isinstance(m.get("manifest"), dict) else {}
-            manifest_dl = (
-                m.get("manifest_download") if isinstance(m.get("manifest_download"), dict) else {}
-            )
-            chunk_dl = m.get("chunk_download") if isinstance(m.get("chunk_download"), dict) else {}
-            stats = m.get("stats") if isinstance(m.get("stats"), dict) else {}
+        for m in data.get("manifests") or []:
+            manifest_obj = m.get("manifest") or {}
+            manifest_dl = m.get("manifest_download") or {}
+            chunk_dl = m.get("chunk_download") or {}
+            stats = m.get("stats") or {}
             result.append(
                 SophonCategoryManifest(
                     category_id=str(m.get("category_id") or ""),
@@ -531,10 +482,8 @@ class HoyoApiClient:
                     manifest_checksum=str(manifest_obj.get("checksum") or ""),
                     manifest_url_prefix=str(manifest_dl.get("url_prefix") or ""),
                     chunk_url_prefix=str(chunk_dl.get("url_prefix") or ""),
-                    compressed_size=_safe_nonneg_int(stats.get("compressed_size"), "compressed_size"),
-                    uncompressed_size=_safe_nonneg_int(
-                        stats.get("uncompressed_size"), "uncompressed_size"
-                    ),
+                    compressed_size=int(stats.get("compressed_size") or 0),
+                    uncompressed_size=int(stats.get("uncompressed_size") or 0),
                 )
             )
         return result

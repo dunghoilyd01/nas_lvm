@@ -7,8 +7,8 @@ depend() {
 }
 
 start() {
-    ebegin "Mounting /media/nas_games"
-    /usr/local/sbin/nas-games-mount
+    ebegin "Mounting /media/nas_games in background"
+    start-stop-daemon --start --background --quiet --exec /usr/local/sbin/nas-games-mount
     eend $?
 }
 

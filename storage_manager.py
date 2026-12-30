@@ -4189,7 +4189,7 @@ def manage_volume_group(
                 allow_lvm_lv=False,
                 allow_md_array=True,
                 disks=disk_list,
-                md_arrays=md_list,
+                md_arrays=md_arrays,
             )
             child_parts = [
                 str(p["name"])
@@ -4915,29 +4915,31 @@ def create_lvm_volume(
                 else:
                     commands.extend([format_cmd(seed_cmd), format_cmd(extend_cmd)])
         nc.udev_settle()
-
-        if format_scheme:
-            fresh_lv = {
-                "vg_name": norm_vg,
-                "lv_name": norm_lv,
-                "dev_path": dev_path,
-                "role": norm_kind,
-                "is_open": False,
-            }
-            partition_and_format_device(
-                dev_path,
-                scheme=format_scheme,
-                label=norm_label,
-                init_game_dirs=init_game_dirs,
-                run_as_user=run_as_user,
-                dry_run=False,
-                disks=[],
-                lvs=[fresh_lv],
-            )
     except BaseException:
-        for created_name in reversed(executed_lvs):
-            nc.run_capture(["lvremove", "-y", f"{norm_vg}/{created_name}"], timeout=30)
+        # Clean up partial multi-step RAID thinpool or seed-and-extend creation if a later step fails
+        if len(create_cmds) > 1 or used_fragmentation_fallback:
+            for created_name in reversed(executed_lvs):
+                nc.run_capture(["lvremove", "-y", f"{norm_vg}/{created_name}"], timeout=30)
         raise
+
+    if format_scheme:
+        fresh_lv = {
+            "vg_name": norm_vg,
+            "lv_name": norm_lv,
+            "dev_path": dev_path,
+            "role": norm_kind,
+            "is_open": False,
+        }
+        partition_and_format_device(
+            dev_path,
+            scheme=format_scheme,
+            label=norm_label,
+            init_game_dirs=init_game_dirs,
+            run_as_user=run_as_user,
+            dry_run=False,
+            disks=[],
+            lvs=[fresh_lv],
+        )
 
     return {
         "dry_run": False,
@@ -5411,17 +5413,6 @@ def setup_steam_staging_volume(
         }
     if norm_kind == "existing_mount":
         target_path = validate_mount_path(existing_path or mount_point, "STEAM_DOWNLOAD_STAGING")
-        if eff_env:
-            master_mnt = Path(nc.resolve_default_mount_dir(env_file=eff_env))
-            if (
-                target_path == master_mnt
-                or master_mnt in target_path.parents
-                or target_path in master_mnt.parents
-            ):
-                raise StorageError(
-                    "VALIDATION_ERROR",
-                    f"STEAM_DOWNLOAD_STAGING ({target_path}) must be outside NAS_MOUNT_DIR ({master_mnt}).",
-                )
         info = inspect_mount_path(str(target_path), fstab_path=fstab_path)
         if not dry_run:
             if not info.get("exists") and not info.get("is_mountpoint"):
@@ -5827,7 +5818,7 @@ def setup_raid_lvm_stack(
     # Restrict primary RAID & extra VG LVs to slow/data PVs so SSD cache/staging PVs aren't accidentally mixed into HDD RAID stripes.
     data_pv_filter = selected_devs if selected_devs else ()
     created_lvs_in_stack: list[str] = []
-    mounted_in_stack: list[tuple[str, bool]] = []
+    mounted_in_stack: list[str] = []
     created_extras_summary: list[dict[str, Any]] = []
     cache_result: dict[str, Any] | None = None
     staging_result: dict[str, Any] | None = None
@@ -5988,7 +5979,7 @@ def setup_raid_lvm_stack(
                 )
                 commands.extend(mnt_res["commands"])
                 if not dry_run:
-                    mounted_in_stack.append((ex["mount_point"], bool(ex["persist_fstab"])))
+                    mounted_in_stack.append(ex["mount_point"])
             created_extras_summary.append(
                 {
                     "lv_name": ex["lv_name"],
@@ -6084,16 +6075,11 @@ def setup_raid_lvm_stack(
                 if st_kind == "vg_lv" and (validated_staging.get("vg_name") or norm_vg) == norm_vg:
                     created_lvs_in_stack.append(validated_staging["lv_name"])
                 if st_kind in {"vg_lv", "partition"}:
-                    mounted_in_stack.append(
-                        (validated_staging["mount_point"], bool(validated_staging["persist_fstab"]))
-                    )
+                    mounted_in_stack.append(validated_staging["mount_point"])
     except BaseException:
         if not dry_run:
-            eff_fstab = Path(fstab_path) if fstab_path is not None else Path("/etc/fstab")
-            for mp, persist_fstab in reversed(mounted_in_stack):
+            for mp in reversed(mounted_in_stack):
                 nc.run_capture(["umount", mp], timeout=30)
-                if persist_fstab:
-                    _remove_fstab_entry(eff_fstab, mp)
             for created_name in reversed(created_lvs_in_stack):
                 nc.run_capture(["lvremove", "-y", f"{norm_vg}/{created_name}"], timeout=60)
         raise

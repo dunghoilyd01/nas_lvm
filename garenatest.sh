@@ -43,8 +43,7 @@ WINEPATH_LIST="$(
 # 4. Launch gxxupdate.exe via umu-run (provides Steam Linux Runtime libs: FreeType + GnuTLS)
 cd "$VER_DIR_LINUX"
 PROTONPATH="$PROTON_DIR" \
-GAMEID="umu-0" \
-PROTONFIXES_DISABLE=1 \
+GAMEID=0 \
 WINEPATH="$WINEPATH_LIST" \
 WINEDEBUG="fixme-all,err+all" \
   "$UMU_RUN" "$EXE_LINUX" \

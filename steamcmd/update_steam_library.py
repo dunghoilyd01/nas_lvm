@@ -19,7 +19,6 @@ from datetime import datetime, timezone
 import errno
 import fcntl
 import gzip
-import http.client
 import json
 import os
 from pathlib import Path
@@ -616,12 +615,8 @@ def resolve_steamapps_dir(library_path: Path, create_if_missing: bool = False) -
 
 def parse_manifest_file(acf_path: Path) -> InstalledApp | None:
     """Read and parse a single appmanifest_<appid>.acf file."""
-    try:
-        raw = acf_path.read_text(encoding="utf-8", errors="replace")
-        data = parse_vdf(raw)
-    except (OSError, ValueError) as exc:
-        print(f"[WARN] Skipping unreadable/corrupted manifest {acf_path}: {exc}", file=sys.stderr)
-        return None
+    raw = acf_path.read_text(encoding="utf-8", errors="replace")
+    data = parse_vdf(raw)
     app_state = get_ci(data, "AppState")
     if not isinstance(app_state, dict):
         print(f"[WARN] Skipping malformed manifest (missing AppState): {acf_path}", file=sys.stderr)
@@ -974,7 +969,7 @@ def _parse_loginusers_ranking(loginusers_path: Path) -> dict[str, tuple[int, int
         return {}
     try:
         parsed = parse_vdf(loginusers_path.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, ValueError):
+    except OSError:
         return {}
     users = get_ci(parsed, "users")
     if not isinstance(users, dict):
@@ -1047,7 +1042,7 @@ def detect_cached_steam_user(
         if config_vdf.is_file():
             try:
                 parsed = parse_vdf(config_vdf.read_text(encoding="utf-8", errors="replace"))
-            except (OSError, ValueError):
+            except OSError:
                 parsed = {}
             store = get_ci(parsed, "InstallConfigStore")
             software = get_ci(store, "Software")
@@ -1074,7 +1069,7 @@ def detect_cached_steam_user(
                     loginusers_path.read_text(encoding="utf-8", errors="replace")
                 )
                 users = get_ci(parsed_lu, "users")
-            except (OSError, ValueError):
+            except OSError:
                 users = None
             if isinstance(users, dict):
                 best_name: str | None = None
@@ -1140,7 +1135,6 @@ def _validate_steam_user_token(steam_user: str) -> str:
 STEAMCMD_LOGIN_ERROR_MARKERS = (
     "Invalid Password",
     "Steam Guard code",
-    "Enter the current code from your Steam Guard",
     "Two-factor code",
     "Cached credentials not found",
     "Login Failure",
@@ -1149,16 +1143,7 @@ STEAMCMD_LOGIN_ERROR_MARKERS = (
     "FAILED (Rate Limit Exceeded)",
     "FAILED (Account Logon Denied)",
     "FAILED (Two-factor code mismatch)",
-    "FAILED (No Connection)",
-    "FAILED (Service Unavailable)",
-    "FAILED (Timeout)",
-    "Not logged on",
 )
-_STEAMCMD_LOGIN_FAILED_RE = re.compile(
-    r"Logging in user\b[^\r\n]*\bFAILED(?:\s*\([^)\r\n]+\))?",
-    re.IGNORECASE,
-)
-_STEAMCMD_NOT_LOGGED_ON_RE = re.compile(r"\bnot logged on\b", re.IGNORECASE)
 
 
 def _detect_login_error(cleaned_output: str) -> str | None:
@@ -1168,11 +1153,6 @@ def _detect_login_error(cleaned_output: str) -> str | None:
     for marker in STEAMCMD_LOGIN_ERROR_MARKERS:
         if marker in prefix:
             return marker
-    m_failed = _STEAMCMD_LOGIN_FAILED_RE.search(prefix)
-    if m_failed:
-        return m_failed.group(0).strip()
-    if _STEAMCMD_NOT_LOGGED_ON_RE.search(prefix):
-        return "Not logged on"
     return None
 
 
@@ -1503,7 +1483,6 @@ def extract_dlc_depots_from_appinfo(
     app_node: dict[str, Any],
     branch: str,
     platform: str,
-    language: str | None = "english",
 ) -> dict[str, frozenset[str]]:
     """Extract {dlc_appid: frozenset(depot_ids)} matching target platform from parent appinfo."""
     depots = get_ci(app_node, "depots")
@@ -1511,9 +1490,6 @@ def extract_dlc_depots_from_appinfo(
         return {}
 
     target_os = platform.strip().lower()
-    target_lang = None if language is None else language.strip().lower()
-    if target_lang == "*":
-        target_lang = None
     by_dlc: dict[str, set[str]] = {}
     for depot_key, depot_val in depots.items():
         depot_id = str(depot_key).strip()
@@ -1534,7 +1510,7 @@ def extract_dlc_depots_from_appinfo(
             if osarch and osarch not in ("64", "32"):
                 continue
             lang = str(get_ci(cfg, "language", "") or "").strip().lower()
-            if target_lang and lang and lang != target_lang:
+            if lang and lang != "english":
                 continue
             if str(get_ci(cfg, "lowviolence", "") or "").strip() == "1":
                 continue
@@ -1695,9 +1671,7 @@ def parse_remote_appinfo(
     oslist_raw = str(get_ci(common, "oslist", "") or "").strip().lower()
     oslist = tuple(tok.strip() for tok in oslist_raw.split(",") if tok.strip())
 
-    dlc_depots_by_dlc = extract_dlc_depots_from_appinfo(
-        app_node, branch, platform, language=None
-    )
+    dlc_depots_by_dlc = extract_dlc_depots_from_appinfo(app_node, branch, platform)
     baselangs, depot_langs, has_untagged, platform_depots = extract_platform_depots_from_appinfo(
         app_node, platform
     )
@@ -1854,16 +1828,7 @@ def fetch_appinfo_via_webapi(
             if enc == "gzip" or raw_bytes[:2] == b"\x1f\x8b":
                 raw_bytes = _decompress_gzip_bounded(raw_bytes)
             payload = json.loads(raw_bytes.decode("utf-8", errors="replace"))
-    except (
-        urllib.error.URLError,
-        http.client.HTTPException,
-        TimeoutError,
-        json.JSONDecodeError,
-        OSError,
-        EOFError,
-        ValueError,
-        zlib.error,
-    ):
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError, EOFError, ValueError, zlib.error):
         return None
 
     if not isinstance(payload, dict):
@@ -2062,10 +2027,6 @@ def _resolve_target_language(
     existing_lang = app.language.strip().lower()
     if existing_lang and existing_lang in available_by_lower:
         return available_by_lower[existing_lang]
-    installed_langs = _installed_base_depot_languages(info, app.installed_depots)
-    for installed_lang in installed_langs:
-        if installed_lang in available_by_lower:
-            return available_by_lower[installed_lang]
     if "english" in available_by_lower:
         return available_by_lower["english"]
     return available[0].lower()
@@ -2711,33 +2672,31 @@ class DownloadStaging:
 
         for name in self.MANAGED_NAMES:
             link_path = self.steamapps_dir / name
-            existing_path = _find_child_ci(self.steamapps_dir, name)
             target = root / name
             try:
                 target.mkdir(parents=True, exist_ok=True)
             except OSError as exc:
                 raise RuntimeError(f"Cannot create staging directory {target}: {exc}") from exc
 
-            if existing_path is not None and existing_path.is_symlink():
-                current = self._link_target(existing_path)
+            if link_path.is_symlink():
+                current = self._link_target(link_path)
                 if current != target:
                     raise RuntimeError(
-                        f"Refusing to replace existing symlink {existing_path} -> {current}; "
+                        f"Refusing to replace existing symlink {link_path} -> {current}; "
                         f"expected {target}. Remove it manually or update {DOWNLOAD_STAGING_ENV}."
                     )
-                link_path = existing_path
-            elif existing_path is not None and existing_path.is_dir():
-                moved = self._migrate_existing(existing_path, target)
+            elif link_path.is_dir():
+                moved = self._migrate_existing(link_path, target)
                 if moved:
                     print(
                         f"[INFO] Migrated {moved} existing staging entr"
-                        f"{'y' if moved == 1 else 'ies'}: {existing_path} -> {target}"
+                        f"{'y' if moved == 1 else 'ies'}: {link_path} -> {target}"
                     )
-                existing_path.rmdir()
+                link_path.rmdir()
                 os.symlink(str(target), str(link_path))
                 print(f"[INFO] Linked {link_path} -> {target}")
-            elif existing_path is not None:
-                raise RuntimeError(f"Refusing to replace non-directory download path: {existing_path}")
+            elif link_path.exists():
+                raise RuntimeError(f"Refusing to replace non-directory download path: {link_path}")
             else:
                 os.symlink(str(target), str(link_path))
                 print(f"[INFO] Linked {link_path} -> {target}")
@@ -2885,22 +2844,17 @@ class DownloadStaging:
                 except OSError as exc:
                     print(f"[WARN] Could not remove {link_path}: {exc}", file=sys.stderr)
                     continue
-            existing_after = _find_child_ci(self.steamapps_dir, name)
-            if existing_after is not None and not existing_after.is_dir():
+            elif link_path.exists() and not link_path.is_dir():
                 print(
-                    f"[WARN] Leaving {existing_after}: it is no longer a directory.",
+                    f"[WARN] Leaving {link_path}: it is no longer a directory.",
                     file=sys.stderr,
                 )
                 continue
 
-            if existing_after is None:
-                try:
-                    link_path.mkdir(parents=True, exist_ok=True)
-                except OSError as exc:
-                    print(
-                        f"[WARN] Could not recreate {link_path}: {exc}",
-                        file=sys.stderr,
-                    )
+            try:
+                link_path.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                print(f"[WARN] Could not recreate {link_path}: {exc}", file=sys.stderr)
 
         if not leftovers:
             try:
@@ -3055,85 +3009,6 @@ def _find_vdf_section_braces(
     return None
 
 
-def _scan_vdf_kv_pairs(text: str) -> list[tuple[int, int, str, int, int]]:
-    """Return (key_start, key_end, key_text, val_start, val_end) for top-level VDF key-value pairs."""
-    pairs: list[tuple[int, int, str, int, int]] = []
-    n = len(text)
-    i = 0
-
-    def _skip_ws_and_comments(pos: int) -> int:
-        while pos < n:
-            ch = text[pos]
-            if ch in " \t\r\n":
-                pos += 1
-            elif ch == "/" and pos + 1 < n and text[pos + 1] == "/":
-                nl = text.find("\n", pos + 2)
-                pos = n if nl == -1 else nl + 1
-            else:
-                break
-        return pos
-
-    def _read_quoted(pos: int) -> tuple[str, int] | None:
-        if pos >= n or text[pos] != '"':
-            return None
-        j = pos + 1
-        chars: list[str] = []
-        while j < n:
-            ch = text[j]
-            if ch == "\\" and j + 1 < n:
-                chars.append(text[j + 1])
-                j += 2
-            elif ch == '"':
-                return "".join(chars), j + 1
-            else:
-                chars.append(ch)
-                j += 1
-        return None
-
-    while i < n:
-        i = _skip_ws_and_comments(i)
-        if i >= n:
-            break
-        if text[i] != '"':
-            i += 1
-            continue
-        k_start = i
-        k_res = _read_quoted(i)
-        if k_res is None:
-            break
-        k_text, k_end = k_res
-        j = _skip_ws_and_comments(k_end)
-        if j >= n:
-            break
-        if text[j] == '"':
-            v_start = j
-            v_res = _read_quoted(j)
-            if v_res is None:
-                break
-            _, v_end = v_res
-            pairs.append((k_start, k_end, k_text, v_start, v_end))
-            i = v_end
-        elif text[j] == "{":
-            depth = 1
-            j += 1
-            while j < n and depth > 0:
-                if text[j] == '"':
-                    q_res = _read_quoted(j)
-                    j = n if q_res is None else q_res[1]
-                elif text[j] == "{":
-                    depth += 1
-                    j += 1
-                elif text[j] == "}":
-                    depth -= 1
-                    j += 1
-                else:
-                    j += 1
-            i = j
-        else:
-            i = j
-    return pairs
-
-
 def patch_manifest_user_config(acf_path: Path, updates: dict[str, str | None]) -> bool:
     """
     Surgically update key-value entries inside `AppState -> UserConfig` of an
@@ -3162,33 +3037,18 @@ def patch_manifest_user_config(acf_path: Path, updates: dict[str, str | None]) -
 
         new_inner = inner
         for key, val in updates.items():
-            key_lower = key.lower()
-            matches = [p for p in _scan_vdf_kv_pairs(new_inner) if p[2].lower() == key_lower]
-            if matches:
+            key_re = re.compile(
+                rf'^([ \t]*)"({re.escape(key)})"([ \t]+)"[^"]*"([ \t]*(?:\r?\n)?)',
+                re.IGNORECASE | re.MULTILINE,
+            )
+            if key_re.search(new_inner):
                 if val:
-                    for _ks, _ke, _kt, vs, ve in reversed(matches):
-                        new_inner = new_inner[:vs] + f'"{val}"' + new_inner[ve:]
+                    new_inner = key_re.sub(
+                        lambda m, v=val: f'{m.group(1)}"{m.group(2)}"{m.group(3)}"{v}"{m.group(4)}',
+                        new_inner,
+                    )
                 else:
-                    for ks, _ke, _kt, _vs, ve in reversed(matches):
-                        line_start = new_inner.rfind("\n", 0, ks) + 1
-                        line_end_nl = new_inner.find("\n", ve)
-                        line_end = len(new_inner) if line_end_nl == -1 else line_end_nl + 1
-                        after_on_line = new_inner[
-                            ve : (len(new_inner) if line_end_nl == -1 else line_end_nl)
-                        ]
-                        if (
-                            new_inner[line_start:ks].strip(" \t") == ""
-                            and after_on_line.strip(" \t\r") == ""
-                        ):
-                            del_start, del_end = line_start, line_end
-                        else:
-                            del_start, del_end = ks, ve
-                            while del_start > line_start and new_inner[del_start - 1] in " \t":
-                                del_start -= 1
-                            if del_start == ks:
-                                while del_end < len(new_inner) and new_inner[del_end] in " \t":
-                                    del_end += 1
-                        new_inner = new_inner[:del_start] + new_inner[del_end:]
+                    new_inner = key_re.sub("", new_inner)
             elif val:
                 last_nl = new_inner.rfind("\n")
                 if last_nl != -1 and new_inner[last_nl + 1 :].strip() == "":
@@ -3362,11 +3222,6 @@ def _resolve_post_update_manifest(steamapps_dir: Path, item: CheckResult) -> Pat
         if orig != canonical and orig.is_file():
             try:
                 if canonical.stat().st_mtime_ns >= orig.stat().st_mtime_ns:
-                    if (
-                        orig.parent == canonical.parent
-                        and orig.name.lower() == canonical.name.lower()
-                    ):
-                        orig.unlink(missing_ok=True)
                     return canonical
             except OSError:
                 return canonical
@@ -3549,56 +3404,6 @@ def _is_post_update_build_ok(item: CheckResult, refreshed_buildid: str) -> bool:
     return False
 
 
-_APP_ERROR_RE = re.compile(
-    r"(?:^|[\s>])(?:(?:error|failed)\s*!\s*(?:failed\s+to\s+(?:install|update)\s+app|app)|failed\s+to\s+(?:install|update)\s+app)\s+['\"]?(\d+)['\"]?\b",
-    re.IGNORECASE,
-)
-_APP_SUCCESS_RE = re.compile(
-    r"(?:^|[\s>])Success!\s+App\s+['\"]?(\d+)['\"]?\b",
-    re.IGNORECASE,
-)
-
-
-@dataclass
-class _SteamCmdPassOutcome:
-    ret: int
-    login_err: str | None
-    app_errors: dict[str, list[str]]
-    app_successes: set[str]
-    output_lines: list[str]
-
-
-def _parse_steamcmd_pass_outcome(ret: int, cleaned_output: str) -> _SteamCmdPassOutcome:
-    """Extract exit code, login failure, per-app errors, and per-app success confirmations."""
-    output_lines = cleaned_output.splitlines()
-    app_errors: dict[str, list[str]] = {}
-    app_successes: set[str] = set()
-    for ln in output_lines:
-        m_err = _APP_ERROR_RE.search(ln)
-        if m_err:
-            app_errors.setdefault(m_err.group(1), []).append(ln.strip())
-        m_ok = _APP_SUCCESS_RE.search(ln)
-        if m_ok:
-            app_successes.add(m_ok.group(1))
-    return _SteamCmdPassOutcome(
-        ret=ret,
-        login_err=_detect_login_error(cleaned_output),
-        app_errors=app_errors,
-        app_successes=app_successes,
-        output_lines=output_lines,
-    )
-
-
-def _line_reports_no_subscription(line: str, appid: str) -> bool:
-    return bool(
-        re.search(
-            rf"\bapp\s+['\"]?{re.escape(appid)}['\"]?\b.*\bno subscription\b",
-            line,
-            re.IGNORECASE,
-        )
-    )
-
-
 def update_outdated_apps(
     steamcmd_bin: Path,
     steamcmd_root: Path,
@@ -3623,10 +3428,8 @@ def update_outdated_apps(
         )
 
     library_root = steamapps_dir.parent
-    canonical_libfolder = library_root / "libraryfolder.vdf"
-    canonical_libfolders = steamapps_dir / "libraryfolders.vdf"
-    libfolder_vdf = _find_child_ci(library_root, "libraryfolder.vdf") or canonical_libfolder
-    libfolders_vdf = _find_child_ci(steamapps_dir, "libraryfolders.vdf") or canonical_libfolders
+    libfolder_vdf = library_root / "libraryfolder.vdf"
+    libfolders_vdf = steamapps_dir / "libraryfolders.vdf"
 
     orig_libfolder = snapshot_optional_file(libfolder_vdf)
     orig_libfolders = snapshot_optional_file(libfolders_vdf)
@@ -3642,19 +3445,6 @@ def update_outdated_apps(
         if refreshed.installed_depots or refreshed.size_on_disk > 0:
             return False
         return not _installdir_has_files(steamapps_dir, refreshed)
-
-    def _item_needs_validate_flag(entry: CheckResult, use_validate: bool) -> bool:
-        repair_empty_manifest = (
-            entry.had_manifest_before
-            and _item_missing_expected_content(entry, entry.app)
-        )
-        target_lang = (entry.app.target_language or "").strip().lower()
-        language_switch = bool(
-            entry.had_manifest_before
-            and target_lang
-            and (entry.app.language or "").strip().lower() != target_lang
-        )
-        return bool(use_validate or repair_empty_manifest or language_switch)
 
     def _build_session_script(items: list[CheckResult], use_validate: bool) -> list[str]:
         safe_user = _validate_steam_user_token(steam_user)
@@ -3675,13 +3465,23 @@ def update_outdated_apps(
         if needs_license_dump:
             script.append("licenses_print")
         for entry in items:
+            repair_empty_manifest = (
+                entry.had_manifest_before
+                and _item_missing_expected_content(entry, entry.app)
+            )
+            target_lang = (entry.app.target_language or "").strip().lower()
+            language_switch = bool(
+                entry.had_manifest_before
+                and target_lang
+                and (entry.app.language or "").strip().lower() != target_lang
+            )
             script.extend(
                 _build_item_runscript_lines(
                     entry,
                     steam_user,
                     # SteamCMD often reports "already up to date" and keeps the
                     # old language depot unless validate is passed.
-                    validate=_item_needs_validate_flag(entry, use_validate),
+                    validate=bool(use_validate or repair_empty_manifest or language_switch),
                 )
             )
         # Dump licenses again after the per-app `app_license_request` commands so
@@ -3700,30 +3500,10 @@ def update_outdated_apps(
     output_lines: list[str] = []
     login_err: str | None = None
     license_states: dict[str, str] = {}
-    license_requests: dict[str, str] = {}
     license_blocked_appids: set[str] = set()
     explicit_language_blocked: dict[str, tuple[str, tuple[str, ...]]] = {}
-    pre_run_state: dict[str, tuple[bool, str, str, str, str, bool, bool]] = {}
-    pre_pass_manifest_bytes: dict[str, bytes | None] = {}
-    item_last_pass: dict[str, tuple[_SteamCmdPassOutcome, bool]] = {}
     redact_patterns: list[str] = []
     for item in outdated:
-        pre_missing_dlcs = bool(
-            item.requested_dlcs
-            and (
-                not item.had_manifest_before
-                or _missing_requested_dlcs(item.app, item.requested_dlcs)
-            )
-        )
-        pre_run_state[item.app.appid] = (
-            bool(item.had_manifest_before or item.app.manifest_path.is_file()),
-            item.app.local_buildid,
-            item.app.state_flags,
-            item.app.installed_branch or item.app.branch,
-            (item.app.language or "").strip().lower(),
-            _item_missing_expected_content(item, item.app),
-            pre_missing_dlcs,
-        )
         if item.app.beta_password:
             pwd = item.app.beta_password
             redact_patterns.append(f"-betapassword {pwd}")
@@ -3772,11 +3552,6 @@ def update_outdated_apps(
                     if changing_lang:
                         pre_patched_prev_lang[item.app.appid] = item.app.language or None
 
-        for item in outdated:
-            pre_pass_manifest_bytes[item.app.appid] = snapshot_optional_file(
-                _resolve_post_update_manifest(steamapps_dir, item)
-            )
-
         lines = _build_session_script(outdated, use_validate=validate)
         if outdated:
             first_item = outdated[0]
@@ -3785,7 +3560,7 @@ def update_outdated_apps(
                 flush=True,
             )
         print(f"\n[INFO] Updating {len(outdated)} game(s) via SteamCMD (target platform: {platform})...\n")
-        pass1_ret, raw_output = run_steamcmd_pty(
+        _, raw_output = run_steamcmd_pty(
             steamcmd_bin=steamcmd_bin,
             runscript_lines=lines,
             stream_output=True,
@@ -3796,14 +3571,8 @@ def update_outdated_apps(
         )
 
         cleaned_out = strip_ansi(raw_output)
-        pass1_outcome = _parse_steamcmd_pass_outcome(pass1_ret, cleaned_out)
-        output_lines = list(pass1_outcome.output_lines)
-        login_err = pass1_outcome.login_err
-        for item in outdated:
-            item_last_pass[item.app.appid] = (
-                pass1_outcome,
-                _item_needs_validate_flag(item, validate),
-            )
+        output_lines = cleaned_out.splitlines()
+        login_err = _detect_login_error(cleaned_out)
         license_states = _extract_app_license_states(cleaned_out)
         license_requests = _extract_license_request_results(cleaned_out)
         owned_depots = _extract_licensed_depots(cleaned_out)
@@ -3828,7 +3597,7 @@ def update_outdated_apps(
                 app_no_license = (
                     license_states.get(item.app.appid, "").lower() == "no license"
                     or any(
-                        _line_reports_no_subscription(ln, item.app.appid)
+                        f"App '{item.app.appid}'" in ln and "No subscription" in ln
                         for ln in output_lines
                     )
                 )
@@ -3900,7 +3669,7 @@ def update_outdated_apps(
                     for d in missing_dlcs
                     if license_states.get(d.appid, "").lower() != "no license"
                     and not any(
-                        _line_reports_no_subscription(ln, d.appid)
+                        f"App '{d.appid}'" in ln and "No subscription" in ln
                         for ln in output_lines
                     )
                 ]
@@ -3945,12 +3714,8 @@ def update_outdated_apps(
                     f"\n[INFO] SteamCMD did not download the expected depots for "
                     f"{retry_desc}; retrying with a licensed language and/or 'validate'...\n"
                 )
-                for it in retry_with_validate:
-                    pre_pass_manifest_bytes[it.app.appid] = snapshot_optional_file(
-                        _resolve_post_update_manifest(steamapps_dir, it)
-                    )
                 retry_lines = _build_session_script(retry_with_validate, use_validate=True)
-                retry_ret, retry_raw = run_steamcmd_pty(
+                _, retry_raw = run_steamcmd_pty(
                     steamcmd_bin=steamcmd_bin,
                     runscript_lines=retry_lines,
                     stream_output=True,
@@ -3960,12 +3725,10 @@ def update_outdated_apps(
                     compact_progress=True,
                 )
                 retry_cleaned = strip_ansi(retry_raw)
-                pass2_outcome = _parse_steamcmd_pass_outcome(retry_ret, retry_cleaned)
-                output_lines.extend(pass2_outcome.output_lines)
-                for it in retry_with_validate:
-                    item_last_pass[it.app.appid] = (pass2_outcome, True)
-                if pass2_outcome.login_err:
-                    login_err = pass2_outcome.login_err
+                output_lines.extend(retry_cleaned.splitlines())
+                retry_login_err = _detect_login_error(retry_cleaned)
+                if retry_login_err:
+                    login_err = retry_login_err
                 license_states.update(_extract_app_license_states(retry_cleaned))
                 license_requests.update(_extract_license_request_results(retry_cleaned))
         steamcmd_finished_normally = True
@@ -3980,19 +3743,7 @@ def update_outdated_apps(
                     pass
         # Preserve Windows libraryfolder(s).vdf so Linux paths never leak onto NTFS LUN
         restore_optional_file(libfolder_vdf, orig_libfolder)
-        if (
-            libfolder_vdf != canonical_libfolder
-            and canonical_libfolder.is_file()
-            and not canonical_libfolder.is_symlink()
-        ):
-            canonical_libfolder.unlink(missing_ok=True)
         restore_optional_file(libfolders_vdf, orig_libfolders)
-        if (
-            libfolders_vdf != canonical_libfolders
-            and canonical_libfolders.is_file()
-            and not canonical_libfolders.is_symlink()
-        ):
-            canonical_libfolders.unlink(missing_ok=True)
 
         for item in outdated:
             if not item.app.had_platform_override and platform.lower() == "windows":
@@ -4045,72 +3796,7 @@ def update_outdated_apps(
             else []
         )
 
-        last_outcome, used_validate = item_last_pass[item.app.appid]
-        pass_login_err = last_outcome.login_err
-        app_err_lines = last_outcome.app_errors.get(item.app.appid, [])
-        app_succeeded_msg = item.app.appid in last_outcome.app_successes
-        nonzero_without_success = last_outcome.ret != 0 and not app_succeeded_msg
-
-        (
-            pre_had,
-            pre_buildid,
-            pre_flags,
-            pre_branch,
-            pre_lang,
-            pre_missing_content,
-            pre_missing_dlcs,
-        ) = pre_run_state[item.app.appid]
-        post_bytes = snapshot_optional_file(manifest_path)
-        manifest_updated_by_steamcmd = post_bytes != pre_pass_manifest_bytes.get(item.app.appid)
-        branch_change_requested = pre_branch.lower() != item.app.branch.lower()
-        lang_change_requested = bool(target_lang and pre_lang != target_lang)
-        expected_change_occurred = (
-            (not pre_had)
-            or (pre_buildid != refreshed.local_buildid)
-            or (not is_clean_installed_state(pre_flags) and is_clean_installed_state(refreshed.state_flags))
-            or (pre_missing_content and not content_missing)
-            or (pre_missing_dlcs and not missing_dlcs)
-            or ((branch_change_requested or lang_change_requested) and manifest_updated_by_steamcmd)
-        )
-        needs_explicit_confirm = bool(
-            used_validate
-            or (item.remote_buildid is not None and pre_buildid == item.remote_buildid)
-        )
-        unconfirmed_same_build_or_validate = (
-            needs_explicit_confirm
-            and not app_succeeded_msg
-            and not expected_change_occurred
-        )
-        steamcmd_ok = (
-            not pass_login_err
-            and not app_err_lines
-            and not nonzero_without_success
-            and not unconfirmed_same_build_or_validate
-        )
-
-        def _revert_item_pre_patches() -> None:
-            nonlocal reverted_any
-            if item.app.appid in pre_patched_appids and missing_dlcs:
-                _revert_failed_dlc_user_config(manifest_path, item.app, missing_dlcs)
-                reverted_any = True
-            if item.app.appid in pre_patched_cleared_beta:
-                try:
-                    patch_manifest_user_config(
-                        manifest_path, {"BetaKey": pre_patched_cleared_beta[item.app.appid]}
-                    )
-                    reverted_any = True
-                except (OSError, ValueError):
-                    pass
-            if item.app.appid in pre_patched_prev_lang:
-                try:
-                    patch_manifest_user_config(
-                        manifest_path, {"language": pre_patched_prev_lang[item.app.appid]}
-                    )
-                    reverted_any = True
-                except (OSError, ValueError):
-                    pass
-
-        if steamcmd_ok and base_ok and not missing_dlcs:
+        if base_ok and not missing_dlcs:
             lic_state = license_states.get(item.app.appid, "")
             if (
                 license_requests.get(item.app.appid) == "success"
@@ -4130,35 +3816,26 @@ def update_outdated_apps(
                 )
             succeeded.append(item)
         elif base_ok and missing_dlcs:
-            _revert_item_pre_patches()
+            if item.app.appid in pre_patched_appids:
+                _revert_failed_dlc_user_config(manifest_path, item.app, missing_dlcs)
+                reverted_any = True
             dlc_errors: list[str] = []
             for dlc in missing_dlcs:
                 dlc_label = f"{dlc.appid} ({dlc.name})" if dlc.name else dlc.appid
                 dlc_lic = license_states.get(dlc.appid, "")
-                dlc_err_lines = last_outcome.app_errors.get(dlc.appid, [])
-                if pass_login_err or login_err:
-                    dlc_errors.append(
-                        f"DLC {dlc_label} not installed [Login failed: {pass_login_err or login_err}]"
-                    )
+                if login_err:
+                    dlc_errors.append(f"DLC {dlc_label} not installed [Login failed: {login_err}]")
                 elif dlc_lic.lower() == "no license":
                     dlc_errors.append(
                         f"DLC {dlc_label} not installed [No license on '{steam_user}' — "
                         "paid/restricted DLC not owned by this Steam account]"
                     )
                 elif any(
-                    _line_reports_no_subscription(line, dlc.appid)
-                    for line in last_outcome.output_lines
+                    f"App '{dlc.appid}'" in line and "No subscription" in line
+                    for line in output_lines
                 ):
                     dlc_errors.append(
                         f"DLC {dlc_label} not installed [No subscription on '{steam_user}']"
-                    )
-                elif dlc_err_lines:
-                    dlc_errors.append(
-                        f"DLC {dlc_label} not installed [{dlc_err_lines[-1]}]"
-                    )
-                elif nonzero_without_success:
-                    dlc_errors.append(
-                        f"DLC {dlc_label} not installed [SteamCMD exited with code {last_outcome.ret}]"
                     )
                 else:
                     dlc_errors.append(
@@ -4167,7 +3844,25 @@ def update_outdated_apps(
                     )
             failed.append((item, "; ".join(dlc_errors)))
         else:
-            _revert_item_pre_patches()
+            if item.app.appid in pre_patched_appids and missing_dlcs:
+                _revert_failed_dlc_user_config(manifest_path, item.app, missing_dlcs)
+                reverted_any = True
+            if item.app.appid in pre_patched_cleared_beta:
+                try:
+                    patch_manifest_user_config(
+                        manifest_path, {"BetaKey": pre_patched_cleared_beta[item.app.appid]}
+                    )
+                    reverted_any = True
+                except (OSError, ValueError):
+                    pass
+            if item.app.appid in pre_patched_prev_lang:
+                try:
+                    patch_manifest_user_config(
+                        manifest_path, {"language": pre_patched_prev_lang[item.app.appid]}
+                    )
+                    reverted_any = True
+                except (OSError, ValueError):
+                    pass
             # Never leave a brand-new empty 0-byte manifest behind after a failed fresh install.
             removed_empty_stub = False
             if (
@@ -4203,9 +3898,8 @@ def update_outdated_apps(
                     f" (selected {target_lang})"
                 )
             lic_state = license_states.get(item.app.appid, "")
-            effective_login_err = pass_login_err or login_err
-            if effective_login_err:
-                detail += f" [Login failed: {effective_login_err}]"
+            if login_err:
+                detail += f" [Login failed: {login_err}]"
             elif lic_state.lower() == "no license":
                 req_state = license_requests.get(item.app.appid, "")
                 req_note = (
@@ -4220,16 +3914,10 @@ def update_outdated_apps(
                     f"(skip with --exclude-appids {item.app.appid})]"
                 )
             elif any(
-                _line_reports_no_subscription(line, item.app.appid)
-                for line in last_outcome.output_lines
+                f"App '{item.app.appid}'" in line and "No subscription" in line
+                for line in output_lines
             ):
                 detail += " [No subscription — check --steam-user account ownership]"
-            elif app_err_lines:
-                detail += f" [SteamCMD error: {app_err_lines[-1]}]"
-            elif nonzero_without_success:
-                detail += f" [SteamCMD exited with code {last_outcome.ret} without confirming success]"
-            elif unconfirmed_same_build_or_validate:
-                detail += f" [SteamCMD did not confirm completion for AppID {item.app.appid}]"
             elif language_not_applied:
                 detail += (
                     f" [Selected depot language '{target_lang}' was not installed; found "

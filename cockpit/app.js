@@ -1209,23 +1209,7 @@
     async function refreshStatus(options) {
         const opts = options || {};
         if (state.statusInFlight) {
-            const prevQuiet = state.statusPendingOpts ? Boolean(state.statusPendingOpts.quiet) : true;
-            state.statusPendingOpts = {
-                quiet: prevQuiet && Boolean(opts.quiet),
-            };
-            if (!state.statusPendingPromise) {
-                const runFollowup = () => {
-                    const nextOpts = state.statusPendingOpts;
-                    state.statusPendingOpts = null;
-                    state.statusPendingPromise = null;
-                    if (nextOpts) {
-                        return refreshStatus(nextOpts);
-                    }
-                    return undefined;
-                };
-                state.statusPendingPromise = state.statusInFlight.then(runFollowup, runFollowup);
-            }
-            return state.statusPendingPromise;
+            return state.statusInFlight;
         }
         state.statusInFlight = (async () => {
             try {
@@ -1474,7 +1458,6 @@
         }
 
         const canEdit = hasAdminAccess();
-        renderMasterIscsiControls(st);
         const busy = state.busyAction || job.running || lock.busy;
         dom["btn-hdr-force-update"].disabled = !canEdit || busy;
         dom["btn-hdr-force-refresh"].disabled = !canEdit || busy;
@@ -1741,7 +1724,6 @@
     function renderTabClones(st) {
         const m = st.master;
         const canEdit = hasAdminAccess();
-        renderMasterIscsiControls(st);
         const busy = state.busyAction || isJobRunning();
         const isZfs = st.storage_backend === "zfs" || m.backend === "zfs";
 
@@ -2222,7 +2204,6 @@
             return;
         }
         const canEdit = hasAdminAccess();
-        renderMasterIscsiControls(st);
         const entries = state.cloneWhitelistDraft || [];
         const rows = entries.map((entry) => {
             const row = document.createElement("div");
@@ -2411,7 +2392,6 @@
             return;
         }
         const canEdit = hasAdminAccess();
-        renderMasterIscsiControls(st);
         const entries = state.winRedirectsDraft || [];
         const rows = entries.map((entry) => {
             const row = document.createElement("div");
@@ -3136,9 +3116,10 @@
         mergeBtn.dataset.cloneMerge = clone;
         mergeBtn.dataset.canEdit = canEdit ? "true" : "false";
         mergeBtn.dataset.tip = "Re-validate and atomically copy the checked game files from this clone into the master drive (never deletes existing master files).";
-        const selectedCount = cloneChangeSelection(clone).size;
-        mergeBtn.textContent = selectedCount > 0 ? `Merge (${selectedCount})` : "Merge";
-        mergeBtn.disabled = !canEdit || busy || selectedCount === 0;
+        mergeBtn.textContent = summary && summary.eligible_count
+            ? "Merge"
+            : "No Files";
+        mergeBtn.disabled = !canEdit || busy || !summary || !summary.eligible_count;
         mergeBtn.addEventListener("click", () => {
             const selected = Array.from(cloneChangeSelection(clone));
             if (!selected.length) {
@@ -3297,7 +3278,6 @@
 
         const container = dom["clone-changes-sections"];
         const canEdit = hasAdminAccess();
-        renderMasterIscsiControls(st);
         const busy = state.busyAction || isJobRunning() || Boolean(cc.busy);
         const notice = dom["clone-changes-notice"];
         if (notice) {
@@ -3325,7 +3305,6 @@
         );
         container.replaceChildren(...cards);
         for (const item of state.cloneChangesStates) {
-            updateCloneMergeButton(item.clone);
             maybeFetchCloneChangesReport(item);
         }
     }
@@ -3371,7 +3350,6 @@
 
     function renderScanToolbar(st, cfg) {
         const canEdit = hasAdminAccess();
-        renderMasterIscsiControls(st);
         const busy = state.busyAction || isJobRunning();
         const mutatingDisabled = !canEdit || busy || state.gamesScanning;
         const m = st.master || {};
@@ -3761,7 +3739,6 @@
 
     function renderGarenaScheduleCard(st) {
         const canEdit = hasAdminAccess();
-        renderMasterIscsiControls(st);
         const info = getScheduleTargetInfo(st, "garena");
         const timerUnit = (st.units && st.units[info.timer_unit]) || {};
         const svcUnit = (st.units && st.units[info.service_unit]) || {};
@@ -3805,7 +3782,6 @@
             return;
         }
         const canEdit = hasAdminAccess();
-        renderMasterIscsiControls(st);
         const master = st.master || {};
         const jobBusy = isJobRunning();
         const busy = state.busyAction || jobBusy || state.garenaScanning;
@@ -4401,7 +4377,7 @@
         } finally {
             state.fcoDownloadingRec = "";
             if (state.status) {
-                renderTabWine(state.status);
+                renderTabVm(state.status);
             }
         }
     }
@@ -4643,7 +4619,6 @@
             return;
         }
         const canEdit = hasAdminAccess();
-        renderMasterIscsiControls(st);
         const busy = state.busyAction || isJobRunning() || state.gamesScanning;
         renderFcoWineCard(st, canEdit, busy);
 
@@ -4680,7 +4655,6 @@
             return;
         }
         const canEdit = hasAdminAccess();
-        renderMasterIscsiControls(st);
         const busy = state.busyAction || isJobRunning() || state.gamesScanning;
         const m = st.master || {};
         const vm = st.vm || {};
@@ -4752,7 +4726,6 @@
         const m = st.master || {};
         const iscsi = m.iscsi || {};
         const canEdit = hasAdminAccess();
-        renderMasterIscsiControls(st);
         const busy = state.busyAction || isJobRunning() || state.gamesScanning;
         const exposed = Boolean(iscsi.exposed);
         const activeSessions = Array.isArray(iscsi.active_sessions) ? iscsi.active_sessions : [];
@@ -4875,7 +4848,6 @@
             return;
         }
         const canEdit = hasAdminAccess();
-        renderMasterIscsiControls(st);
         const busy =
             state.busyAction ||
             isJobRunning() ||
@@ -5920,7 +5892,6 @@
 
     function onSteamTabActivated() {
         const canEdit = hasAdminAccess();
-        renderMasterIscsiControls(st);
         const m = state.status && state.status.master;
         if (
             canEdit &&
@@ -5938,7 +5909,6 @@
 
     function onHoyoTabActivated() {
         const canEdit = hasAdminAccess();
-        renderMasterIscsiControls(st);
         const m = state.status && state.status.master;
         if (
             canEdit &&
@@ -6239,7 +6209,6 @@
             return;
         }
         const canEdit = hasAdminAccess();
-        renderMasterIscsiControls(st);
         const busy = state.busyAction || isJobRunning() || state.gamesScanning;
         const data = state.steamDlcData;
         const showPaid = Boolean(dom["steam-dlc-show-paid"].checked);
@@ -7581,7 +7550,6 @@
 
     function renderIntervalScheduleCard(st, target) {
         const canEdit = hasAdminAccess();
-        renderMasterIscsiControls(st);
         const info = getScheduleTargetInfo(st, target);
         const timerUnit = (st.units && st.units[info.timer_unit]) || {};
         const svcUnit = (st.units && st.units[info.service_unit]) || {};
@@ -7629,7 +7597,6 @@
 
     function renderVmScheduleCard(st) {
         const canEdit = hasAdminAccess();
-        renderMasterIscsiControls(st);
         const info = getScheduleTargetInfo(st, "vm");
         const timerUnit = (st.units && st.units[info.timer_unit]) || {};
         const svcUnit = (st.units && st.units[info.service_unit]) || {};
@@ -7711,7 +7678,6 @@
 
     function renderTabUpdates(st) {
         const canEdit = hasAdminAccess();
-        renderMasterIscsiControls(st);
         const busy = state.busyAction || isJobRunning();
         const allowLegacyVm = Boolean(st && st.vm && st.vm.allow_legacy_update);
 
@@ -7759,7 +7725,6 @@
 
     function renderTabSettings(st) {
         const canEdit = hasAdminAccess();
-        renderMasterIscsiControls(st);
         const sched = st.schedule || {};
         const watcherUnit = st.units["nas-clone-watcher.service"];
 
@@ -8513,7 +8478,6 @@
             "nas-game-updater-vm.service",
             "nas-game-updater-steam.service",
             "nas-game-updater-hoyo.service",
-            "nas-game-updater-garena.service",
             "nas-game-updater.service",
         ];
         let bestUnit = "nas-game-updater-vm.service";
@@ -9950,68 +9914,40 @@
         }
     }
 
-    function clearStorageBusy() {
-        state.busyAction = false;
-        if (state.activeTab === "storage" && state.status) {
-            renderTabStorage(state.status);
-        }
-    }
-
     async function loadStorageStatus(options) {
         const opts = options || {};
         if (state.storageLoading) {
-            const prev = state.storagePendingOpts || { quiet: true, includeHealth: false };
-            state.storagePendingOpts = {
-                quiet: Boolean(prev.quiet) && Boolean(opts.quiet),
-                includeHealth: Boolean(prev.includeHealth) || Boolean(opts.includeHealth),
-            };
-            if (!state.storagePendingPromise && state.storageInFlight) {
-                const runFollowup = () => {
-                    const nextOpts = state.storagePendingOpts;
-                    state.storagePendingOpts = null;
-                    state.storagePendingPromise = null;
-                    if (nextOpts) {
-                        return loadStorageStatus(nextOpts);
-                    }
-                    return undefined;
-                };
-                state.storagePendingPromise = state.storageInFlight.then(runFollowup, runFollowup);
-            }
-            return state.storagePendingPromise;
+            return;
         }
         state.storageLoading = true;
-        state.storageInFlight = (async () => {
-            try {
-                const args = ["storage-status"];
-                if (opts.includeHealth) {
-                    args.push("--include-health");
-                }
-                const payload = await runApi(args, { requireAdmin: false });
-                state.storageData = payload;
-                state.storageLoadedOnce = true;
-                if (payload && payload.health && typeof payload.health === "object") {
-                    state.storageHealthData = payload.health;
-                }
-                if (!state.storagePathsDirty) {
-                    syncStoragePathsForm();
-                }
-                renderTabStorage(state.status);
-                if (payload && payload.health) {
-                    renderStorageHealthCard();
-                }
-                if (state.activeTab === "dashboard" && state.status) {
-                    renderTabDashboard(state.status);
-                }
-            } catch (err) {
-                if (!opts.quiet) {
-                    showToast(`Failed to load storage inventory: ${H.formatCockpitError(err)}`, "error");
-                }
-            } finally {
-                state.storageLoading = false;
-                state.storageInFlight = null;
+        try {
+            const args = ["storage-status"];
+            if (opts.includeHealth) {
+                args.push("--include-health");
             }
-        })();
-        return state.storageInFlight;
+            const payload = await runApi(args, { requireAdmin: false });
+            state.storageData = payload;
+            state.storageLoadedOnce = true;
+            if (payload && payload.health && typeof payload.health === "object") {
+                state.storageHealthData = payload.health;
+            }
+            if (!state.storagePathsDirty) {
+                syncStoragePathsForm();
+            }
+            renderTabStorage(state.status);
+            if (payload && payload.health) {
+                renderStorageHealthCard();
+            }
+            if (state.activeTab === "dashboard" && state.status) {
+                renderTabDashboard(state.status);
+            }
+        } catch (err) {
+            if (!opts.quiet) {
+                showToast(`Failed to load storage inventory: ${H.formatCockpitError(err)}`, "error");
+            }
+        } finally {
+            state.storageLoading = false;
+        }
     }
 
     function syncStoragePathsForm() {
@@ -10205,7 +10141,6 @@
 
     function renderTabStorage(st) {
         const canEdit = hasAdminAccess();
-        renderMasterIscsiControls(st);
         const actionBusy = state.busyAction;
         const gameJobBusy = state.busyAction || isJobRunning();
         const inv = state.storageData;
@@ -10696,7 +10631,7 @@
                 } catch (err) {
                     showToast(`Unmount failed: ${H.formatCockpitError(err)}`, "error");
                 } finally {
-                    clearStorageBusy();
+                    state.busyAction = false;
                 }
             },
             false
@@ -11927,7 +11862,7 @@
         } catch (err) {
             setValidationMessage(dom["storage-fmt-msg"], H.formatCockpitError(err), "error");
         } finally {
-            clearStorageBusy();
+            state.busyAction = false;
             syncStorageFormatModalState();
         }
     }
@@ -12081,7 +12016,7 @@
         } catch (err) {
             setValidationMessage(dom["storage-vg-msg"], H.formatCockpitError(err), "error");
         } finally {
-            clearStorageBusy();
+            state.busyAction = false;
         }
     }
 
@@ -12253,7 +12188,7 @@
         } catch (err) {
             setValidationMessage(dom["storage-lv-msg"], H.formatCockpitError(err), "error");
         } finally {
-            clearStorageBusy();
+            state.busyAction = false;
         }
     }
 
@@ -12278,7 +12213,7 @@
                 } catch (err) {
                     showToast(`Remove PV failed: ${H.formatCockpitError(err)}`, "error");
                 } finally {
-                    clearStorageBusy();
+                    state.busyAction = false;
                 }
             },
             true
@@ -12361,7 +12296,7 @@
         } catch (err) {
             setValidationMessage(dom["storage-vg-del-msg"], H.formatCockpitError(err), "error");
         } finally {
-            clearStorageBusy();
+            state.busyAction = false;
             syncStorageVgDeleteState();
         }
     }
@@ -12435,7 +12370,7 @@
         } catch (err) {
             setValidationMessage(dom["storage-lv-del-msg"], H.formatCockpitError(err), "error");
         } finally {
-            clearStorageBusy();
+            state.busyAction = false;
             syncStorageLvDeleteState();
         }
     }
@@ -13047,7 +12982,7 @@
         } catch (err) {
             setValidationMessage(dom["storage-rw-msg"], H.formatCockpitError(err), "error");
         } finally {
-            clearStorageBusy();
+            state.busyAction = false;
         }
     }
 
@@ -13239,7 +13174,7 @@
         } catch (err) {
             setValidationMessage(dom["storage-cache-msg"], H.formatCockpitError(err), "error");
         } finally {
-            clearStorageBusy();
+            state.busyAction = false;
         }
     }
 
@@ -13367,7 +13302,7 @@
         } catch (err) {
             setValidationMessage(dom["storage-cache-tune-msg"], H.formatCockpitError(err), "error");
         } finally {
-            clearStorageBusy();
+            state.busyAction = false;
         }
     }
 
@@ -13389,7 +13324,7 @@
                 } catch (err) {
                     showToast(`Detach cache failed: ${H.formatCockpitError(err)}`, "error");
                 } finally {
-                    clearStorageBusy();
+                    state.busyAction = false;
                 }
             },
             false
@@ -13494,7 +13429,7 @@
         } catch (err) {
             setValidationMessage(dom["storage-mnt-msg"], H.formatCockpitError(err), "error");
         } finally {
-            clearStorageBusy();
+            state.busyAction = false;
         }
     }
 
@@ -13516,7 +13451,7 @@
                 } catch (err) {
                     showToast(`Delete partition failed: ${H.formatCockpitError(err)}`, "error");
                 } finally {
-                    clearStorageBusy();
+                    state.busyAction = false;
                 }
             },
             true
@@ -13607,7 +13542,7 @@
         } catch (err) {
             setValidationMessage(dom["provision-master-msg"], H.formatCockpitError(err), "error");
         } finally {
-            clearStorageBusy();
+            state.busyAction = false;
             dom["btn-provision-master-ok"].disabled = false;
         }
     }
@@ -13795,7 +13730,7 @@
         } catch (err) {
             setValidationMessage(dom["storage-pp-msg"], H.formatCockpitError(err), "error");
         } finally {
-            clearStorageBusy();
+            state.busyAction = false;
             syncStoragePartPlanState();
         }
     }
@@ -13881,7 +13816,7 @@
         } catch (err) {
             setValidationMessage(dom["storage-pa-msg"], H.formatCockpitError(err), "error");
         } finally {
-            clearStorageBusy();
+            state.busyAction = false;
         }
     }
 
@@ -14092,7 +14027,7 @@
         } catch (err) {
             setValidationMessage(dom["storage-stg-msg"], H.formatCockpitError(err), "error");
         } finally {
-            clearStorageBusy();
+            state.busyAction = false;
         }
     }
 
@@ -14439,7 +14374,7 @@
         } catch (err) {
             setValidationMessage(dom["storage-cr-msg"], H.formatCockpitError(err), "error");
         } finally {
-            clearStorageBusy();
+            state.busyAction = false;
         }
     }
 
@@ -14554,7 +14489,7 @@
         } catch (err) {
             setValidationMessage(dom["storage-mdm-msg"], H.formatCockpitError(err), "error");
         } finally {
-            clearStorageBusy();
+            state.busyAction = false;
         }
     }
 
@@ -14638,7 +14573,7 @@
         } catch (err) {
             setValidationMessage(dom["storage-mdd-msg"], H.formatCockpitError(err), "error");
         } finally {
-            clearStorageBusy();
+            state.busyAction = false;
             syncStorageMdDeleteState();
         }
     }
@@ -14734,7 +14669,7 @@
         } catch (err) {
             setValidationMessage(dom["storage-dpt-msg"], H.formatCockpitError(err), "error");
         } finally {
-            clearStorageBusy();
+            state.busyAction = false;
             syncStorageDelPtableState();
         }
     }
@@ -14807,7 +14742,7 @@
         } catch (err) {
             setValidationMessage(dom["storage-sm-msg"], H.formatCockpitError(err), "error");
         } finally {
-            clearStorageBusy();
+            state.busyAction = false;
         }
     }
 
@@ -15056,7 +14991,6 @@
         const provider = dom["ai-provider"] ? dom["ai-provider"].value : "ollama";
         const isOllama = provider === "ollama";
         const canEdit = hasAdminAccess();
-        renderMasterIscsiControls(st);
 
         if (fetchBtn) {
             fetchBtn.textContent = state.aiPulling ? "Pulling..." : "Pull";
@@ -15174,7 +15108,6 @@
             return;
         }
         const canEdit = hasAdminAccess();
-        renderMasterIscsiControls(st);
         const filtered = H.filterAiDecisions(decisions, {
             status: dom["ai-filter-status"] ? dom["ai-filter-status"].value : "",
             category: dom["ai-filter-category"] ? dom["ai-filter-category"].value : "",
@@ -15441,7 +15374,6 @@
 
     function renderTabAiAdvisor(st) {
         const canEdit = hasAdminAccess();
-        renderMasterIscsiControls(st);
         const clones = (st && Array.isArray(st.clones)) ? st.clones.map((c) => c.clone_lv) : [];
         const sel = dom["ai-triage-clone-select"];
         if (sel) {
@@ -18273,7 +18205,6 @@
                 isJobRunning,
                 refreshStatus,
                 loadStorageStatus,
-                renderTabStorage,
                 openStorageFormatModal,
                 openConfirmModal,
                 collectExistingTargetLabels,

@@ -12,8 +12,7 @@ $GameDrive = $GameDrive.TrimEnd('\')
 if ($GameDrive -notmatch '^[A-Za-z]:$') {
     throw "Invalid GameDrive '$GameDrive'. Expected a drive letter like E:."
 }
-$GameDriveRoot = "$GameDrive\"
-if (-not (Test-Path -LiteralPath $GameDriveRoot)) {
+if (-not (Test-Path "$GameDrive\")) {
     throw "Game drive $GameDrive not found. Pass -GameDrive D: (or mount master first)."
 }
 
@@ -25,36 +24,32 @@ $Redirects = @(
 )
 
 foreach ($r in $Redirects) {
-    $linkPath = Join-Path $GameDriveRoot $r.RelPath
+    $linkPath = Join-Path $GameDrive $r.RelPath
     $parentDir = Split-Path -Parent $linkPath
     $targetDir = $r.Target
-    if (-not (Test-Path -LiteralPath $parentDir)) {
+    New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
+    if (-not (Test-Path $parentDir)) {
         Write-Host "[SKIP] Parent missing (game not installed yet): $parentDir" -ForegroundColor Yellow
         continue
     }
-    if (Test-Path -LiteralPath $linkPath -PathType Leaf) {
-        Write-Warning "[SKIP] Regular file (not a directory); client script handles single-file redirects: $linkPath"
-        continue
-    }
-    New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
-    $item = Get-Item -LiteralPath $linkPath -Force -ErrorAction SilentlyContinue
-    if ($null -ne $item) {
+    if (Test-Path -LiteralPath $linkPath) {
+        if (Test-Path -LiteralPath $linkPath -PathType Leaf) {
+            Write-Warning "[SKIP] Regular file (not a directory); client script handles single-file redirects: $linkPath"
+            continue
+        }
+        $item = Get-Item -LiteralPath $linkPath -Force
         if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
             Write-Host "[OK]   Already a Windows link: $linkPath" -ForegroundColor Green
             continue
         }
         if ($r.SeedDefaults) {
-            $defDir = Join-Path $GameDriveRoot '.nas_defaults'
+            $defDir = Join-Path $GameDrive '.nas_defaults'
             $defDir = Join-Path $defDir $r.Id
             New-Item -ItemType Directory -Force -Path $defDir | Out-Null
-            Get-ChildItem -LiteralPath $linkPath -Force -ErrorAction SilentlyContinue | ForEach-Object {
-                Copy-Item -LiteralPath $_.FullName -Destination $defDir -Recurse -Force -ErrorAction SilentlyContinue
-            }
+            Copy-Item -Path (Join-Path $linkPath '*') -Destination $defDir -Recurse -Force -ErrorAction SilentlyContinue
         }
         if (-not (Get-ChildItem -LiteralPath $targetDir -Force -ErrorAction SilentlyContinue)) {
-            Get-ChildItem -LiteralPath $linkPath -Force -ErrorAction SilentlyContinue | ForEach-Object {
-                Copy-Item -LiteralPath $_.FullName -Destination $targetDir -Recurse -Force -ErrorAction SilentlyContinue
-            }
+            Copy-Item -Path (Join-Path $linkPath '*') -Destination $targetDir -Recurse -Force -ErrorAction SilentlyContinue
         }
         Remove-Item -LiteralPath $linkPath -Recurse -Force
     }
@@ -75,7 +70,7 @@ $manifest = @{
         }
     })
 }
-$manifestPath = Join-Path $GameDriveRoot '.nas_redirects.json'
+$manifestPath = Join-Path $GameDrive '.nas_redirects.json'
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($manifestPath, ($manifest | ConvertTo-Json -Depth 5) + "`n", $utf8NoBom)
 Write-Host "Done. Manifest written to $manifestPath" -ForegroundColor Green

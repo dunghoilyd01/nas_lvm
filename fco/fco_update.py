@@ -934,24 +934,12 @@ def ensure_fsfilesystem_metadata_limit(
 
     backup_path = dll_path + ".orig"
     if not os.path.exists(backup_path) and not os.path.islink(backup_path):
-        backup_tmp = None
         try:
-            fd, backup_tmp = tempfile.mkstemp(
-                prefix=".FSFileSytem.orig.", suffix=".tmp", dir=libs_dir
-            )
-            with os.fdopen(fd, "wb") as bfp:
+            with open(backup_path, "wb") as bfp:
                 bfp.write(raw)
-            os.replace(backup_tmp, backup_path)
-            backup_tmp = None
         except OSError as exc:
             print(f"[!] Could not write backup '{backup_path}': {exc}")
             return "write_failed"
-        finally:
-            if backup_tmp and os.path.exists(backup_tmp):
-                try:
-                    os.unlink(backup_tmp)
-                except OSError:
-                    pass
 
     buf = bytearray(raw)
     struct.pack_into("<I", buf, imm_off, min_limit_bytes)
@@ -1143,10 +1131,6 @@ def sync_garena_metadata() -> None:
                 GARENA_PDATA_SRC,
                 GAME_PDATA_SYNC_DIR,
                 "/MIR",
-                "/XF",
-                "_garena_reg.reg",
-                "/XD",
-                "_garena_app",
                 "/R:2",
                 "/W:2",
                 "/NFL",

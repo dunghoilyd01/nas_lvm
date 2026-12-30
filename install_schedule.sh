@@ -471,14 +471,12 @@ while [[ $# -gt 0 ]]; do
         echo "Error: Option '$1' requires a comma-separated list of targets (vm,steam,hoyo,garena)." >&2
         exit 1
       fi
-      PARSED_TARGETS="$(parse_targets "$2")"
-      read -r -a SELECTED_TARGETS <<< "$PARSED_TARGETS"
+      read -r -a SELECTED_TARGETS <<< "$(parse_targets "$2")"
       TARGETS_EXPLICIT="true"
       shift 2
       ;;
     --targets=*)
-      PARSED_TARGETS="$(parse_targets "${1#*=}")"
-      read -r -a SELECTED_TARGETS <<< "$PARSED_TARGETS"
+      read -r -a SELECTED_TARGETS <<< "$(parse_targets "${1#*=}")"
       TARGETS_EXPLICIT="true"
       shift
       ;;
@@ -1114,9 +1112,6 @@ render_cron_block() {
   local cron_lines=""
   local t sched args
   for t in "${SELECTED_TARGETS[@]}"; do
-    if [[ "$t" == "vm" && "$TARGETS_EXPLICIT" == "false" && "$ENABLE_VM" == "false" ]]; then
-      continue
-    fi
     args="$(target_args_for "$t")"
     if [[ "$t" == "vm" ]]; then
       if [[ "$USE_RAW_CRON_SCHEDULE" == "true" ]]; then

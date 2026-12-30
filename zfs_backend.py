@@ -162,7 +162,7 @@ _ZFS_LIST_FIELDS = (
     "name,type,used,avail,refer,volsize,written,origin,guid,createtxg,"
     "mountpoint,mounted,compression,compressratio,volblocksize,volmode,"
     "sync,atime,primarycache,secondarycache,recordsize,casesensitivity,"
-    "quota,refreservation,logbias,copies,clones"
+    "quota,refreservation,logbias,copies"
 )
 _ZFS_ZVOL_FIELDS = (
     "name,guid,origin,written,volsize,used,refer,compression,compressratio,"
@@ -1064,7 +1064,6 @@ def parse_zfs_list(output: str) -> dict[str, list[dict[str, Any]]]:
             logbias_s,
             copies_s,
         ) = parts[:26]
-        clones_s = parts[26].strip() if len(parts) >= 27 else ""
 
         origin = "" if origin_s in {"-", ""} else origin_s
         pool_name = pool_from_dataset(name.split("@", 1)[0])
@@ -1124,11 +1123,6 @@ def parse_zfs_list(output: str) -> dict[str, list[dict[str, Any]]]:
             datasets.append(entry)
         elif dtype == "snapshot":
             ds_part, snap_part = name.split("@", 1) if "@" in name else (name, "")
-            if clones_s and clones_s != "-":
-                for cl in clones_s.split(","):
-                    cl_clean = cl.strip()
-                    if cl_clean and cl_clean != "-":
-                        snap_clones.setdefault(name, []).append(cl_clean)
             entry = {
                 **base_entry,
                 "dataset": ds_part,
@@ -1138,7 +1132,7 @@ def parse_zfs_list(output: str) -> dict[str, list[dict[str, Any]]]:
             snapshots.append(entry)
 
     for snap in snapshots:
-        snap["clones"] = sorted(set(snap_clones.get(snap["name"], [])))
+        snap["clones"] = sorted(snap_clones.get(snap["name"], []))
 
     return {"datasets": datasets, "zvols": zvols, "snapshots": snapshots}
 
@@ -3037,42 +3031,20 @@ def destroy_zfs_dataset(
             "VALIDATION_ERROR",
             f"Cannot destroy root pool dataset '{ds}' with zfs destroy; use destroy_zpool instead.",
         )
-    if not force_configured:
-        protected_hits = [
-            p for p in protected_datasets
-            if p == ds or (recursive and p.startswith(f"{ds}/"))
-        ]
-        if protected_hits:
-            if ds in protected_hits:
-                msg = (
-                    f"Dataset '{ds}' is currently configured as a NAS game volume. "
-                    "Pass force_configured=True to override."
-                )
-            else:
-                descendants = ", ".join(sorted(set(protected_hits)))
-                msg = (
-                    f"Cannot recursively destroy '{ds}': descendant dataset(s) {descendants} "
-                    "are currently configured as NAS game volume(s). Pass force_configured=True to override."
-                )
-            raise ZfsError("PROTECTED_LV", msg)
+    if not force_configured and ds in set(protected_datasets):
+        raise ZfsError(
+            "PROTECTED_LV",
+            f"Dataset '{ds}' is currently configured as a NAS game volume. Pass force_configured=True to override.",
+        )
 
     # Check snapshots & dependent clones before destroying
     inv = query_zfs_datasets(pool_filter=ds)
     for fs_row in inv["datasets"]:
-        if (
-            fs_row["name"] == ds or (recursive and fs_row["name"].startswith(f"{ds}/"))
-        ) and fs_row.get("protected"):
-            if fs_row["name"] == ds:
-                msg = (
-                    f"Refusing to destroy '{ds}': mounted on protected system path "
-                    f"'{fs_row['resolved_mountpoint']}'."
-                )
-            else:
-                msg = (
-                    f"Refusing to recursively destroy '{ds}': descendant '{fs_row['name']}' "
-                    f"is mounted on protected system path '{fs_row['resolved_mountpoint']}'."
-                )
-            raise ZfsError("PROTECTED_DEVICE", msg)
+        if fs_row["name"] == ds and fs_row.get("protected"):
+            raise ZfsError(
+                "PROTECTED_DEVICE",
+                f"Refusing to destroy '{ds}': mounted on protected system path '{fs_row['resolved_mountpoint']}'.",
+            )
     dep_clones: list[str] = []
     for sn in inv["snapshots"]:
         if sn["dataset"] == ds or (recursive and sn["dataset"].startswith(f"{ds}/")):

@@ -22,9 +22,6 @@
         config: Object.assign({}, DEFAULT_CONFIG),
         adminAllowed: false,
         status: null,
-        statusLoading: false,
-        statusError: "",
-        refreshSeq: 0,
         customUrl: "",
         bannerDismissed: false,
         loadedFrameUrl: "",
@@ -228,7 +225,7 @@
 
     function spawnApi(args, stdinText) {
         return new Promise((resolve, reject) => {
-            const cmd = [state.config.pythonBin, state.config.apiScript, "--cockpit"].concat(args);
+            const cmd = [state.config.pythonBin, state.config.apiScript].concat(args);
             const opts = { err: "message", superuser: "try" };
             let proc;
             try {
@@ -240,7 +237,7 @@
             if (typeof stdinText === "string") {
                 proc.input(stdinText, false);
             }
-            const onDone = (output) => {
+            proc.then((output) => {
                 let parsed;
                 try {
                     parsed = JSON.parse(output || "{}");
@@ -253,8 +250,7 @@
                     return;
                 }
                 resolve(parsed);
-            };
-            const onFail = (err, output) => {
+            }).catch((err, output) => {
                 if (output) {
                     try {
                         const parsed = JSON.parse(output);
@@ -267,12 +263,7 @@
                     }
                 }
                 reject(new Error((err && (err.message || String(err))) || "Failed to execute backend command."));
-            };
-            if (typeof proc.done === "function" && typeof proc.fail === "function") {
-                proc.done(onDone).fail(onFail);
-            } else {
-                proc.then(onDone, onFail);
-            }
+            });
         });
     }
 
@@ -478,29 +469,13 @@
         if (!payload) {
             els["incus-frame"].hidden = true;
             els["setup-card-wrap"].hidden = false;
+            els["setup-card-pill"].className = "pill pill-neutral";
+            els["setup-card-pill"].textContent = "Loading";
+            els["setup-card-title"].textContent = "Checking Incus status...";
+            els["setup-card-message"].textContent = "Inspecting the local Incus daemon, Web UI assets, remotes, and certificates.";
             els["setup-card-extra"].hidden = true;
             clearElement(els["setup-card-actions"]);
             els["setup-card-note"].hidden = true;
-
-            if (state.statusError && !state.statusLoading) {
-                els["status-badge"].className = "pill pill-danger";
-                els["status-badge-text"].textContent = "Error";
-                els["setup-card-pill"].className = "pill pill-danger";
-                els["setup-card-pill"].textContent = "Error";
-                els["setup-card-title"].textContent = "Unable to check Incus status";
-                els["setup-card-message"].textContent = state.statusError;
-                const retryBtn = document.createElement("button");
-                retryBtn.type = "button";
-                retryBtn.className = "btn btn-primary";
-                retryBtn.textContent = "Retry Status Check";
-                retryBtn.addEventListener("click", () => refreshStatus(false));
-                els["setup-card-actions"].appendChild(retryBtn);
-            } else {
-                els["setup-card-pill"].className = "pill pill-neutral";
-                els["setup-card-pill"].textContent = "Loading";
-                els["setup-card-title"].textContent = "Checking Incus status...";
-                els["setup-card-message"].textContent = "Inspecting the local Incus daemon, Web UI assets, remotes, and certificates.";
-            }
             return;
         }
 
@@ -674,19 +649,9 @@
     }
 
     async function refreshStatus(reloadIframe) {
-        const seq = ++state.refreshSeq;
-        state.statusLoading = true;
-        if (!state.status) {
-            renderSetupCard();
-        }
         try {
             const data = await spawnApi(["status"]);
-            if (seq !== state.refreshSeq) {
-                return;
-            }
             state.status = data;
-            state.statusLoading = false;
-            state.statusError = "";
             setErrorBanner("");
             renderAll();
             if (reloadIframe && !els["incus-frame"].hidden) {
@@ -695,12 +660,7 @@
                 state.loadedFrameUrl = url;
             }
         } catch (err) {
-            if (seq !== state.refreshSeq) {
-                return;
-            }
-            state.statusLoading = false;
-            state.statusError = err && err.message ? err.message : String(err || "Unknown error");
-            setErrorBanner(`Failed to query Incus backend: ${state.statusError}`);
+            setErrorBanner(`Failed to query Incus backend: ${err.message}`);
             renderAll();
         }
     }
@@ -1080,8 +1040,6 @@
         selectCertTab("pem");
         await loadPluginConfig();
         watchAdminPermission();
-        state.statusLoading = true;
-        state.statusError = "";
         renderSetupCard();
         await refreshStatus(false);
     }

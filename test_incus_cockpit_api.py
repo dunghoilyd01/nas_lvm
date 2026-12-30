@@ -260,30 +260,6 @@ class TestMutations(unittest.TestCase):
         self.assertEqual(data["service_state"], "active")
         mocked.assert_called_once_with(["/usr/bin/systemctl", "restart", "incus.service"], timeout=30)
 
-    def test_cockpit_mode_exits_zero_on_errors_and_app_js_uses_cockpit_done_fail(self) -> None:
-        # Without --cockpit: CLI returns exit code 1 with ok=False
-        rc_cli, data_cli = _run_main(["set-https-address", "--address", "bad address"])
-        self.assertEqual(rc_cli, 1)
-        self.assertFalse(data_cli["ok"])
-        self.assertIn("Invalid HTTPS address", data_cli["error"])
-
-        # With --cockpit: returns exit code 0 so Cockpit reads JSON error payload cleanly
-        rc_ckpt, data_ckpt = _run_main(["--cockpit", "set-https-address", "--address", "bad address"])
-        self.assertEqual(rc_ckpt, 0)
-        self.assertFalse(data_ckpt["ok"])
-        self.assertIn("Invalid HTTPS address", data_ckpt["error"])
-
-        with mock.patch.object(api, "cmd_status", side_effect=subprocess.TimeoutExpired(["incus"], 10)):
-            rc_to, data_to = _run_main(["--cockpit", "status"])
-        self.assertEqual(rc_to, 0)
-        self.assertFalse(data_to["ok"])
-        self.assertIn("timed out", data_to["error"].lower())
-
-        # Verify cockpit-incus/app.js spawnApi passes --cockpit and uses .done(...).fail(...)
-        app_js = (MODULE_PATH.parent / "app.js").read_text(encoding="utf-8")
-        self.assertIn('"--cockpit"', app_js)
-        self.assertIn("proc.done(onDone).fail(onFail)", app_js)
-
 
 if __name__ == "__main__":
     unittest.main()

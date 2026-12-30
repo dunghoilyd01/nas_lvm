@@ -213,7 +213,7 @@ def _select_target_lv(target: str, cfg: MaintenanceConfig) -> tuple[str, str]:
 
 
 def _require_lv(cfg: MaintenanceConfig, lv: str, kind: str) -> nc.LvInfo:
-    info = nc.get_lv_info(cfg.vg, lv, backend=cfg.storage_backend)
+    info = nc.get_lv_info(cfg.vg, lv)
     if info is None:
         raise MaintenanceMountError(f"LV {cfg.vg}/{lv} does not exist.")
     if not info.is_active:
@@ -231,12 +231,7 @@ def _require_lv(cfg: MaintenanceConfig, lv: str, kind: str) -> nc.LvInfo:
 
 
 def _check_clone_idle(cfg: MaintenanceConfig, clone_lv: str) -> None:
-    try:
-        statuses = cs.get_clone_serving_statuses(
-            cfg.vg, (clone_lv,), storage_backend=cfg.storage_backend
-        )
-    except TypeError:
-        statuses = cs.get_clone_serving_statuses(cfg.vg, (clone_lv,))
+    statuses = cs.get_clone_serving_statuses(cfg.vg, (clone_lv,))
     status = statuses.get(clone_lv)
     if status is None:
         raise MaintenanceMountError(f"Unable to query serving status for {cfg.vg}/{clone_lv}.")
@@ -519,13 +514,13 @@ def _wait_for_lv_closed(
     cfg: MaintenanceConfig, lv: str, logger: Any, attempts: int = 20
 ) -> None:
     """Refuse to map/mount while LIO/tgt or stale maps still hold the LV open."""
-    info = nc.get_lv_info(cfg.vg, lv, backend=cfg.storage_backend)
+    info = nc.get_lv_info(cfg.vg, lv)
     for _ in range(attempts):
         if info is None or not info.is_open:
             return
         nc.udev_settle()
         time.sleep(0.25)
-        info = nc.get_lv_info(cfg.vg, lv, backend=cfg.storage_backend)
+        info = nc.get_lv_info(cfg.vg, lv)
     if info is None or not info.is_open:
         return
     holders = cs.inspect_lv_holders(cfg.vg, lv)
@@ -1294,16 +1289,19 @@ def mount_target(
             _prepare_mount_dir(mount_dir)
             _mount_ntfs(cfg, device, mount_dir, logger)
             if not cfg.read_only and kind == MASTER_TARGET:
-                import win_redirects as wr
+                try:
+                    import win_redirects as wr
 
-                wr.swap_in_mounted(
-                    mount_dir,
-                    base=getattr(cfg, "clone_state_dir", None),
-                    run_as_user=cfg.run_as_user,
-                    logger=logger,
-                    write_manifest=True,
-                    track_host_sentinel=True,
-                )
+                    wr.swap_in_mounted(
+                        mount_dir,
+                        base=getattr(cfg, "clone_state_dir", None),
+                        run_as_user=cfg.run_as_user,
+                        logger=logger,
+                        write_manifest=True,
+                        track_host_sentinel=True,
+                    )
+                except Exception as exc:
+                    logger.log(f"[MAINT] Windows link swap skipped/failed: {exc}")
             state["phase"] = "mounted"
             state["mounted_at"] = time.time()
             _atomic_write_json(state_path, state)
@@ -1440,7 +1438,7 @@ def _teardown_state(
 
     # Wait for the partition maps/LIO closure to release the LV before re-export.
     for _ in range(12):
-        info = nc.get_lv_info(cfg.vg, lv, backend=cfg.storage_backend)
+        info = nc.get_lv_info(cfg.vg, lv)
         if info is None or not info.is_open:
             break
         nc.udev_settle()
@@ -1571,12 +1569,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--state-dir", default=str(default_state_dir()))
     parser.add_argument("--read-only", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument(
-        "--storage-backend",
-        default=nc.resolve_default_storage_backend(),
-        choices=("lvm", "zfs"),
-        help="Storage backend (lvm or zfs)",
-    )
 
     sub = parser.add_subparsers(dest="command", required=True)
     p_mount = sub.add_parser("mount", help="Mount the master or one clone on the host")
@@ -1613,7 +1605,6 @@ def _config_from_args(args: argparse.Namespace) -> MaintenanceConfig:
         state_dir=Path(args.state_dir),
         read_only=bool(args.read_only),
         dry_run=bool(args.dry_run),
-        storage_backend=nc.normalize_storage_backend(args.storage_backend),
     )
 
 

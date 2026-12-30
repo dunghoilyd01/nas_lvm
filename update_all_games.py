@@ -87,8 +87,8 @@ class OrchestratorConfig:
     thinpool_lv: str = DEFAULT_THINPOOL_LV
     clones: tuple[str, ...] = DEFAULT_CLONES
     mount_dir: Path = Path(DEFAULT_MOUNT_DIR)
-    hoyo_subdir: str = field(default_factory=nc.resolve_default_hoyo_subdir)
-    steam_subdir: str = field(default_factory=nc.resolve_default_steam_subdir)
+    hoyo_subdir: str = DEFAULT_HOYO_SUBDIR
+    steam_subdir: str = DEFAULT_STEAM_SUBDIR
     garena_subdir: str = field(default_factory=nc.resolve_default_garena_subdir)
     vm_name: str = DEFAULT_VM_NAME
     run_as_user: str = field(default_factory=nc.resolve_default_run_as)
@@ -396,9 +396,7 @@ class MasterVolumeMount:
                 "Aborting to avoid interfering with an active manual session."
             )
 
-        lv_info = nc.query_lv_info(
-            self.cfg.vg, self.cfg.master_lv, backend=self.cfg.storage_backend
-        )
+        lv_info = nc.get_lv_info(self.cfg.vg, self.cfg.master_lv)
         if lv_info is None:
             raise nc.SafetyAbortError(
                 f"Master LV {self.cfg.vg}/{self.cfg.master_lv} does not exist."
@@ -414,12 +412,7 @@ class MasterVolumeMount:
                 f"Master LV {master_dev} already has mounted partition(s): {desc}"
             )
         if lv_info.is_open:
-            try:
-                holders = cs.inspect_lv_holders(
-                    self.cfg.vg, self.cfg.master_lv, backend=self.cfg.storage_backend
-                )
-            except TypeError:
-                holders = cs.inspect_lv_holders(self.cfg.vg, self.cfg.master_lv)
+            holders = cs.inspect_lv_holders(self.cfg.vg, self.cfg.master_lv)
             if _are_stale_kpartx_maps(master_dev, holders):
                 map_names = ", ".join(name for name, _kernel in holders.dm_holders)
                 self.logger.log(
@@ -439,10 +432,7 @@ class MasterVolumeMount:
                         + f" Automatic detach failed: {detach_err}"
                     )
                 lv_info = (
-                    nc.query_lv_info(
-                        self.cfg.vg, self.cfg.master_lv, backend=self.cfg.storage_backend
-                    )
-                    or lv_info
+                    nc.get_lv_info(self.cfg.vg, self.cfg.master_lv) or lv_info
                 )
                 self.logger.log("[MOUNT] Stale partition maps detached cleanly.")
             if lv_info.is_open:
@@ -1034,15 +1024,12 @@ def run_fco_update(cfg: OrchestratorConfig, logger: nc.RunLogger) -> nc.StepResu
             "MOUNT_DIR": str(cfg.mount_dir),
             "MASTER_LV_PATH": cfg.master_dev_path,
             "NAS_FCO_SKIP_ZFS_ARC_SHRINK": "1",
-            "CHANGED_EXIT_CODE": str(CHANGED_EXIT_CODE),
         },
     )
     rc = nc.run_streaming(cmd, logger, prefix="[FCO]", env=env)
     nc.udev_settle()
-    if rc == CHANGED_EXIT_CODE:
-        return nc.StepResult("FCO", "UPDATED", f"VM {cfg.vm_name} applied FC Online update")
     if rc == 0:
-        return nc.StepResult("FCO", "OK", f"VM {cfg.vm_name} finished cleanly (no update)")
+        return nc.StepResult("FCO", "OK", f"VM {cfg.vm_name} finished cleanly")
     return nc.StepResult("FCO", "FAILED", f"Exit code {rc} (VM {cfg.vm_name})")
 
 
@@ -1553,7 +1540,7 @@ def _orchestrate_inner(cfg: OrchestratorConfig, logger: nc.RunLogger, start_ts: 
                             )
                             fco_res = run_fco_update(cfg, logger)
                             update_results.append(fco_res)
-                            if fco_res.status == "UPDATED":
+                            if fco_res.status in {"OK", "UPDATED"}:
                                 try:
                                     mcc.bump_master_generation(
                                         getattr(cfg, "clone_state_dir", None),

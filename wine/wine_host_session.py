@@ -264,16 +264,8 @@ def run_host_session(args: argparse.Namespace, logger: nc.RunLogger) -> int:
                 extra_env=extra_env,
             )
             grace = 30.0 if args.mode == "setup" else 20.0
-            try:
-                rc = nc.run_streaming(cmd, logger, prefix="[FCO]", env=env, term_grace_sec=grace)
-            except (SystemExit, KeyboardInterrupt) as exc:
-                if args.mode != "setup":
-                    raise
-                if isinstance(exc, SystemExit) and isinstance(exc.code, int) and exc.code < 128 and exc.code != 0:
-                    raise
-                logger.log("[*] Setup session interrupted; saving flushed changes and unmounting cleanly...")
-                rc = 0
-            if rc == uag.CHANGED_EXIT_CODE or (args.mode in ("setup", "export") and rc == 0):
+            rc = nc.run_streaming(cmd, logger, prefix="[FCO]", env=env, term_grace_sec=grace)
+            if rc == uag.CHANGED_EXIT_CODE or (args.mode == "setup" and rc == 0):
                 changed = True
                 try:
                     mcc.bump_master_generation(

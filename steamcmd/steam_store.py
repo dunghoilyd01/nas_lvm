@@ -433,7 +433,7 @@ def _http_get_json_via_urllib(url: str, timeout_sec: int) -> Any:
         raise SteamStoreError(
             f"Steam Store returned HTTP {exc.code} while requesting catalog data."
         ) from exc
-    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, zlib.error, OSError) as exc:
+    except (urllib.error.URLError, TimeoutError, zlib.error, OSError) as exc:
         raise SteamStoreError(f"Steam Store request failed: {exc}") from exc
 
     raw = _decode_http_body(raw_bytes, encoding)
@@ -496,11 +496,7 @@ def _http_get_json(url: str, timeout_sec: int = 12) -> Any:
                     loc = resp.getheader("Location")
                     if loc:
                         resp.read(65536)
-                        if (
-                            resp.will_close
-                            or not resp.isclosed()
-                            or (resp.getheader("Connection") or "").lower() == "close"
-                        ):
+                        if resp.will_close or (resp.getheader("Connection") or "").lower() == "close":
                             _close_quietly(conn)
                         else:
                             _HTTP_POOL.release(scheme, host, port, conn)
@@ -933,13 +929,8 @@ def search_steam_store_simple(
         if appid is None or not name:
             continue
         price_info = item.get("price")
-        cents: int | None = None
         if isinstance(price_info, dict) and price_info.get("final") is not None:
-            try:
-                cents = int(price_info["final"])
-            except (TypeError, ValueError):
-                cents = None
-        if cents is not None:
+            cents = int(price_info["final"])
             currency = str(price_info.get("currency") or "").strip()
             if cents == 0:
                 price_str = "Free"
@@ -1021,12 +1012,6 @@ def browse_steam_games(
         payload = _http_get_json(url, timeout_sec=timeout_sec)
         if not isinstance(payload, dict):
             raise SteamStoreError("Unexpected non-object payload from Steam Store search.")
-        if (
-            "success" in payload
-            and payload.get("success") not in (None, True, 1)
-            and not payload.get("results_html")
-        ):
-            raise SteamStoreError("Steam Store search returned unsuccessful response.")
         results_html = payload.get("results_html") or ""
         if isinstance(results_html, list):
             results_html = "".join(str(x) for x in results_html)
@@ -1141,13 +1126,8 @@ def _apply_batch_price_payload(
             continue
         data = entry.get("data")
         pov = data.get("price_overview") if isinstance(data, dict) else None
-        final_cents: int | None = None
         if isinstance(pov, dict) and pov.get("final") is not None:
-            try:
-                final_cents = int(pov["final"])
-            except (TypeError, ValueError):
-                final_cents = None
-        if final_cents is not None:
+            final_cents = int(pov["final"])
             if final_cents > 0:
                 cand["is_free"] = False
                 formatted = str(pov.get("final_formatted") or "").strip()
@@ -1262,7 +1242,7 @@ def _lookup_single_dlc_detail(
                     else:
                         updates["is_free"] = False
                         updates["price"] = "Paid / Bundle only"
-                return updates, None, None
+            return updates, None, None
 
         store_missing = True
         updates["store_missing"] = True
@@ -1441,7 +1421,7 @@ def _fetch_parent_steamcmd_info(
         listofdlc_raw = str(usl.get_ci(extended, "listofdlc", "") or "")
         dlc_ids = list(usl._parse_appid_csv_tuple(listofdlc_raw))
         dlc_depots = usl.extract_dlc_depots_from_appinfo(
-            app_node, branch="public", platform=platform, language=None
+            app_node, branch="public", platform=platform
         )
         for dlc_id, depot_ids in dlc_depots.items():
             if depot_ids:
