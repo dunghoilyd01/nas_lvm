@@ -2667,6 +2667,363 @@ class TestSteamLibraryUpdater(unittest.TestCase):
             self.assertEqual(rc_partial, usl.EXIT_ERROR)
             self.assertFalse((sa / "appmanifest_440.acf").exists())
 
+    def test_detect_login_error_markers_and_fetch_appinfo_rejects_stale_cached_vdf(self) -> None:
+        for marker in (
+            "Enter the current code from your Steam Guard Mobile Authenticator app:",
+            "Logging in user 'u' to Steam Public...FAILED (No Connection)",
+            "Logging in user 'u' to Steam Public...FAILED (Service Unavailable)",
+            "Logging in user 'u' to Steam Public...FAILED (Timeout)",
+            "ERROR! Not logged on.",
+            "Logging in user 'u' to Steam Public...FAILED (Account Locked)",
+        ):
+            self.assertIsNotNone(usl._detect_login_error(marker), msg=marker)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_steamcmd = root / "steamcmd.sh"
+            fake_steamcmd.write_text(
+                "#!/usr/bin/env python3\n"
+                "print(\"Logging in user 'my_user' to Steam Public...FAILED (No Connection)\")\n"
+                "print('\"730\"')\n"
+                "print('{')\n"
+                "print('  \"depots\" { \"branches\" { \"public\" { \"buildid\" \"999999\" } } }')\n"
+                "print('}')\n",
+                encoding="utf-8",
+            )
+            fake_steamcmd.chmod(fake_steamcmd.stat().st_mode | stat.S_IXUSR)
+            app = usl.InstalledApp(
+                appid="730",
+                name="CS2",
+                installdir="CS2",
+                local_buildid="100",
+                state_flags="4",
+                branch="public",
+                manifest_path=root / "appmanifest_730.acf",
+                had_platform_override=False,
+            )
+            with self.assertRaises(RuntimeError) as ctx:
+                usl.fetch_appinfo_via_steamcmd(fake_steamcmd, [app], "my_user", "windows")
+            self.assertIn("FAILED (No Connection)", str(ctx.exception))
+
+    def test_update_outdated_apps_rejects_failed_validate_login_error_and_prepatched_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            steamapps = root / "SteamLibrary" / "steamapps"
+            (steamapps / "common" / "CS2").mkdir(parents=True)
+            (steamapps / "common" / "CS2" / "cs2.exe").write_text("x", encoding="utf-8")
+            acf_path = steamapps / "appmanifest_730.acf"
+            acf_path.write_text(
+                '"AppState"\n{\n\t"appid"\t\t"730"\n\t"name"\t\t"CS2"\n'
+                '\t"installdir"\t\t"CS2"\n\t"StateFlags"\t\t"4"\n\t"buildid"\t\t"100"\n'
+                '\t"SizeOnDisk"\t\t"1024"\n'
+                '\t"InstalledDepots"\n\t{\n\t\t"731"\n\t\t{\n\t\t\t"manifest"\t\t"1"\n\t\t\t"size"\t\t"1024"\n\t\t}\n\t}\n}\n',
+                encoding="utf-8",
+            )
+            steamcmd_root = root / "steamcmd_home"
+            (steamcmd_root / "linux32").mkdir(parents=True)
+            fake_steamcmd = steamcmd_root / "steamcmd.sh"
+            fake_steamcmd.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_steamcmd.chmod(0o755)
+
+            app = usl.parse_manifest_file(acf_path)
+            assert app is not None
+            remote_info = usl.RemoteAppInfo(
+                appid="730",
+                name="CS2",
+                app_type="Game",
+                buildid="100",
+                parent_appid=None,
+                is_optional_dlc=False,
+                oslist=("windows",),
+                dlc_depots_by_dlc={},
+                source="webapi",
+                has_untagged_platform_depot=True,
+            )
+            item = usl.CheckResult(
+                app=app,
+                remote_buildid="100",
+                source="webapi",
+                needs_update=True,
+                reason="validate requested",
+                had_manifest_before=True,
+                remote_info=remote_info,
+            )
+
+            # 1) --validate failures with pre-existing StateFlags=4 must NOT report success
+            for ret_code, out_text in (
+                (0, "ERROR! Failed to install app '730' (Disk write failure)\n"),
+                (0, "Steam>Error! App '730' state is 0x202 after update job.\n"),
+                (7, "Downloading...\n"),
+                (0, "Nothing printed\n"),
+                (0, "Logging in user 'u' to Steam Public...FAILED (No Connection)\n"),
+            ):
+                with patch.object(usl, "run_steamcmd_pty", return_value=(ret_code, out_text)):
+                    succ, fail = usl.update_outdated_apps(
+                        steamcmd_bin=fake_steamcmd,
+                        steamcmd_root=steamcmd_root,
+                        steamapps_dir=steamapps,
+                        outdated=[item],
+                        steam_user="steamuser",
+                        platform="windows",
+                        validate=True,
+                    )
+                self.assertEqual(succ, [], msg=(ret_code, out_text))
+                self.assertEqual(len(fail), 1, msg=(ret_code, out_text))
+
+            # Clean --validate with explicit Success! line succeeds
+            with patch.object(
+                usl,
+                "run_steamcmd_pty",
+                return_value=(0, "Success! App '730' fully installed.\n"),
+            ):
+                succ_ok, fail_ok = usl.update_outdated_apps(
+                    steamcmd_bin=fake_steamcmd,
+                    steamcmd_root=steamcmd_root,
+                    steamapps_dir=steamapps,
+                    outdated=[item],
+                    steam_user="steamuser",
+                    platform="windows",
+                    validate=True,
+                )
+            self.assertEqual(len(succ_ok), 1)
+            self.assertEqual(fail_ok, [])
+
+            # 2) Failed pre-patched branch switch to public (same buildid, NO MountedConfig)
+            acf_path.write_text(
+                '"AppState"\n{\n\t"appid"\t\t"730"\n\t"name"\t\t"CS2"\n'
+                '\t"installdir"\t\t"CS2"\n\t"StateFlags"\t\t"4"\n\t"buildid"\t\t"100"\n'
+                '\t"SizeOnDisk"\t\t"1024"\n'
+                '\t"UserConfig"\n\t{\n\t\t"BetaKey"\t\t"beta"\n\t}\n}\n',
+                encoding="utf-8",
+            )
+            beta_app = usl.parse_manifest_file(acf_path)
+            assert beta_app is not None
+            beta_app.branch = "public"
+            beta_item = usl.CheckResult(
+                app=beta_app,
+                remote_buildid="100",
+                source="steamcmd",
+                needs_update=True,
+                reason="branch beta -> public",
+                remote_info=remote_info,
+            )
+            with patch.object(
+                usl,
+                "run_steamcmd_pty",
+                return_value=(0, "ERROR! Failed to install app '730' (No subscription)\n"),
+            ):
+                succ_br, fail_br = usl.update_outdated_apps(
+                    steamcmd_bin=fake_steamcmd,
+                    steamcmd_root=steamcmd_root,
+                    steamapps_dir=steamapps,
+                    outdated=[beta_item],
+                    steam_user="steamuser",
+                    platform="windows",
+                    validate=False,
+                )
+            self.assertEqual(succ_br, [])
+            self.assertEqual(len(fail_br), 1)
+            reverted_br = usl.parse_manifest_file(acf_path)
+            assert reverted_br is not None
+            self.assertEqual(reverted_br.branch, "beta")
+
+            # 3) Failed pre-patched language switch on game with requires_language == False
+            acf_path.write_text(
+                '"AppState"\n{\n\t"appid"\t\t"730"\n\t"name"\t\t"CS2"\n'
+                '\t"installdir"\t\t"CS2"\n\t"StateFlags"\t\t"4"\n\t"buildid"\t\t"100"\n'
+                '\t"SizeOnDisk"\t\t"1024"\n'
+                '\t"UserConfig"\n\t{\n\t\t"language"\t\t"english"\n\t}\n}\n',
+                encoding="utf-8",
+            )
+            lang_app = usl.parse_manifest_file(acf_path)
+            assert lang_app is not None
+            lang_app.target_language = "japanese"
+            lang_item = usl.CheckResult(
+                app=lang_app,
+                remote_buildid="100",
+                source="steamcmd",
+                needs_update=True,
+                reason="language english -> japanese",
+                remote_info=remote_info,
+            )
+            self.assertFalse(remote_info.requires_language)
+            with patch.object(
+                usl,
+                "run_steamcmd_pty",
+                return_value=(1, "FAILED (No Connection)\n"),
+            ):
+                succ_lg, fail_lg = usl.update_outdated_apps(
+                    steamcmd_bin=fake_steamcmd,
+                    steamcmd_root=steamcmd_root,
+                    steamapps_dir=steamapps,
+                    outdated=[lang_item],
+                    steam_user="steamuser",
+                    platform="windows",
+                    validate=False,
+                )
+            self.assertEqual(succ_lg, [])
+            self.assertEqual(len(fail_lg), 1)
+            reverted_lg = usl.parse_manifest_file(acf_path)
+            assert reverted_lg is not None
+            self.assertEqual(reverted_lg.language, "english")
+
+    def test_fetch_appinfo_via_webapi_catches_http_exception(self) -> None:
+        import http.client
+
+        for exc in (
+            http.client.IncompleteRead(b"partial"),
+            http.client.RemoteDisconnected("closed"),
+            http.client.BadStatusLine("bad"),
+        ):
+            with patch.object(usl.urllib.request, "urlopen", side_effect=exc):
+                self.assertIsNone(usl.fetch_appinfo_via_webapi("730", "public"))
+
+    def test_resolve_target_language_prefers_installed_base_depot_language(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            acf = Path(tmp) / "appmanifest_4125930.acf"
+            acf.write_text('"AppState"\n{\n\t"appid"\t"4125930"\n}\n', encoding="utf-8")
+            app = usl.InstalledApp(
+                appid="4125930",
+                name="Region Game",
+                installdir="RegionGame",
+                local_buildid="100",
+                state_flags="4",
+                branch="public",
+                manifest_path=acf,
+                had_platform_override=False,
+                installed_depots=frozenset({"1002"}),
+                language="",
+                explicit_language="",
+            )
+            info = usl.RemoteAppInfo(
+                appid="4125930",
+                name="Region Game",
+                app_type="Game",
+                buildid="100",
+                parent_appid=None,
+                is_optional_dlc=False,
+                platform_depot_languages=("english", "japanese"),
+                platform_depots={
+                    "1001": {"language": "english"},
+                    "1002": {"language": "japanese"},
+                },
+            )
+            self.assertTrue(info.requires_language)
+            self.assertEqual(usl._resolve_target_language(app, info), "japanese")
+
+    def test_download_staging_mixed_case_and_post_update_manifest_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            steamapps = root / "SteamLibrary" / "steamapps"
+            steamapps.mkdir(parents=True)
+            staging_root = root / "staging"
+            (steamapps / "Downloading").mkdir()
+            (steamapps / "Downloading" / "state_730_1.patch").write_text("p", encoding="utf-8")
+            (steamapps / "Temp").mkdir()
+
+            staging = usl.DownloadStaging(steamapps, staging_root)
+            staging.prepare()
+            self.assertFalse((steamapps / "Downloading").exists())
+            self.assertTrue((steamapps / "downloading").is_symlink())
+            self.assertTrue((staging_root / "downloading" / "state_730_1.patch").is_file())
+            staging.finalize(success=True, appids=["730"])
+            self.assertTrue((steamapps / "downloading").is_dir())
+            self.assertFalse((steamapps / "downloading").is_symlink())
+            self.assertFalse((steamapps / "Downloading").exists())
+
+            orig_acf = steamapps / "AppManifest_730.acf"
+            orig_acf.write_text('"AppState"\n{\n\t"appid"\t"730"\n}\n', encoding="utf-8")
+            canon_acf = steamapps / "appmanifest_730.acf"
+            canon_acf.write_text('"AppState"\n{\n\t"appid"\t"730"\n}\n', encoding="utf-8")
+            os.utime(orig_acf, (1000, 1000))
+            os.utime(canon_acf, (2000, 2000))
+            app = usl.InstalledApp(
+                appid="730",
+                name="CS2",
+                installdir="CS2",
+                local_buildid="100",
+                state_flags="4",
+                branch="public",
+                manifest_path=orig_acf,
+                had_platform_override=False,
+            )
+            item = usl.CheckResult(
+                app=app,
+                remote_buildid="100",
+                source="steamcmd",
+                needs_update=False,
+                reason="ok",
+            )
+            resolved = usl._resolve_post_update_manifest(steamapps, item)
+            self.assertEqual(resolved, canon_acf)
+            self.assertFalse(orig_acf.exists())
+
+    def test_extract_dlc_depots_from_appinfo_language_filter(self) -> None:
+        app_node = {
+            "common": {"name": "Game", "type": "Game"},
+            "depots": {
+                "1001": {
+                    "dlcappid": "7301",
+                    "config": {"oslist": "windows", "language": "japanese"},
+                    "manifests": {"public": {"gid": "1"}},
+                }
+            },
+        }
+        self.assertEqual(
+            usl.extract_dlc_depots_from_appinfo(app_node, "public", "windows"),
+            {},
+        )
+        self.assertEqual(
+            usl.extract_dlc_depots_from_appinfo(app_node, "public", "windows", language="japanese"),
+            {"7301": frozenset({"1001"})},
+        )
+        self.assertEqual(
+            usl.extract_dlc_depots_from_appinfo(app_node, "public", "windows", language=None),
+            {"7301": frozenset({"1001"})},
+        )
+        self.assertEqual(
+            usl.extract_dlc_depots_from_appinfo(app_node, "public", "windows", language="*"),
+            {"7301": frozenset({"1001"})},
+        )
+        info = usl.parse_remote_appinfo("730", app_node, "public", "windows", source="webapi")
+        self.assertEqual(info.dlc_depots_by_dlc, {"7301": frozenset({"1001"})})
+
+    def test_corrupted_vdf_handling_in_manifest_and_user_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            deep = '"a"\n' + "{\n" * 80 + "}\n" * 80
+            bad_acf = root / "appmanifest_730.acf"
+            bad_acf.write_text(deep, encoding="utf-8")
+            self.assertIsNone(usl.parse_manifest_file(bad_acf))
+
+            cfg_dir = root / "config"
+            cfg_dir.mkdir()
+            (cfg_dir / "loginusers.vdf").write_text(deep, encoding="utf-8")
+            (cfg_dir / "config.vdf").write_text(deep, encoding="utf-8")
+            self.assertIsNone(usl.detect_cached_steam_user(extra_config_dirs=[cfg_dir]))
+
+    def test_patch_manifest_user_config_single_line_multi_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            acf = Path(tmp) / "appmanifest_730.acf"
+            acf.write_text(
+                '"AppState"\n{\n\t"appid"\t"730"\n\t"UserConfig" { "language" "english" "BetaKey" "beta" "Other" "BetaKey" }\n}\n',
+                encoding="utf-8",
+            )
+            changed = usl.patch_manifest_user_config(acf, {"BetaKey": "next"})
+            self.assertTrue(changed)
+            parsed = usl.parse_vdf(acf.read_text(encoding="utf-8"))
+            uc = usl.get_ci(usl.get_ci(parsed, "AppState"), "UserConfig")
+            self.assertEqual(uc["BetaKey"], "next")
+            self.assertEqual(uc["Other"], "BetaKey")
+
+            changed2 = usl.patch_manifest_user_config(acf, {"BetaKey": None, "language": None})
+            self.assertTrue(changed2)
+            parsed2 = usl.parse_vdf(acf.read_text(encoding="utf-8"))
+            uc2 = usl.get_ci(usl.get_ci(parsed2, "AppState"), "UserConfig")
+            self.assertNotIn("BetaKey", uc2)
+            self.assertNotIn("language", uc2)
+            self.assertEqual(uc2["Other"], "BetaKey")
+
 
 if __name__ == "__main__":
     unittest.main()
