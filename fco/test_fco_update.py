@@ -663,6 +663,200 @@ fi
         com_lines = self.status_file.read_text(encoding="utf-8").splitlines()
         self.assertEqual(com_lines[-1], "STATUS=ERROR_UPDATER_FAILED")
 
+    def test_sync_garena_metadata_excludes_wine_reg_and_app_backups(self) -> None:
+        src_pdata = self.tmp_path / "src_pdata"
+        src_pdata.mkdir()
+        (src_pdata / "gxx.db").write_text("db", encoding="utf-8")
+
+        fake_proc = MagicMock(returncode=0, stdout="", stderr="")
+        with (
+            patch.object(self.fco, "GARENA_PDATA_SRC", str(src_pdata)),
+            patch.object(self.fco, "GAME_PDATA_SYNC_DIR", str(self.tmp_path / "_garena_pdata")),
+            patch.object(self.fco.subprocess, "run", return_value=fake_proc) as mock_run,
+        ):
+            self.fco.sync_garena_metadata()
+
+        mock_run.assert_called_once()
+        cmd = mock_run.call_args.args[0]
+        self.assertEqual(cmd[0], "robocopy")
+        self.assertIn("/MIR", cmd)
+        xf_idx = cmd.index("/XF")
+        self.assertEqual(cmd[xf_idx + 1], "_garena_reg.reg")
+        xd_idx = cmd.index("/XD")
+        self.assertEqual(cmd[xd_idx + 1], "_garena_app")
+
+    def test_update_fco_changed_exit_code_and_sigterm_during_incus_start(self) -> None:
+        import time
+
+        script_src = Path(__file__).resolve().parent / "update-fco.sh"
+        run_dir = self.tmp_path / "run_h30_h7"
+        run_dir.mkdir()
+        patched_script = run_dir / "update-fco.sh"
+        status_log = self.tmp_path / "fco_h7_status.log"
+        lock_file = self.tmp_path / "fco_h7.lock"
+        fake_bin = self.tmp_path / "bin_h7"
+        fake_bin.mkdir()
+        incus_log = self.tmp_path / "incus_calls.log"
+        start_started_flag = self.tmp_path / "start_started"
+        state_file = self.tmp_path / "vm_state"
+
+        body = script_src.read_text(encoding="utf-8")
+        body = body.replace('STATUS_FILE="/tmp/fco_vm_status.log"', f'STATUS_FILE="{status_log}"')
+        body = body.replace('LOCK_FILE="/tmp/update-fco.lock"', f'LOCK_FILE="{lock_file}"')
+        body = body.replace("MAX_WAIT_ITERATIONS=600", "MAX_WAIT_ITERATIONS=3")
+        body = body.replace("sleep 10", "sleep 0")
+        patched_script.write_text(body, encoding="utf-8")
+        patched_script.chmod(patched_script.stat().st_mode | stat.S_IXUSR)
+
+        def write_tool(name: str, code: str) -> None:
+            p = fake_bin / name
+            p.write_text(f"#!/usr/bin/env bash\n{code}\n", encoding="utf-8")
+            p.chmod(p.stat().st_mode | stat.S_IXUSR)
+
+        write_tool("mountpoint", "exit 1")
+        write_tool("lsblk", "exit 0")
+        write_tool("findmnt", "exit 1")
+
+        # 1) CHANGED_EXIT_CODE=20 (env & CLI) returns 20 on STATUS=UPDATED and 0 on STATUS=NO_UPDATE
+        write_tool(
+            "incus",
+            f"""
+if [[ "$1" == "list" ]]; then
+  echo "STOPPED"
+elif [[ "$1" == "config" && "$2" == "show" ]]; then
+  echo "name: tiny10"
+elif [[ "$1" == "start" ]]; then
+  printf "STATUS=UPDATED\\n" > "{status_log}"
+fi
+""",
+        )
+        env = os.environ.copy()
+        env["PATH"] = f"{fake_bin}:{env['PATH']}"
+        env["MOUNT_DIR"] = str(self.tmp_path / "unused_mnt_h7")
+
+        res_env_20 = subprocess.run(
+            ["bash", str(patched_script)],
+            env={**env, "CHANGED_EXIT_CODE": "20"},
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_env_20.returncode, 20, msg=res_env_20.stdout + res_env_20.stderr)
+
+        res_cli_20 = subprocess.run(
+            ["bash", str(patched_script), "--changed-exit-code", "20"],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_cli_20.returncode, 20, msg=res_cli_20.stdout + res_cli_20.stderr)
+
+        write_tool(
+            "incus",
+            f"""
+if [[ "$1" == "list" ]]; then
+  echo "STOPPED"
+elif [[ "$1" == "config" && "$2" == "show" ]]; then
+  echo "name: tiny10"
+elif [[ "$1" == "start" ]]; then
+  printf "STATUS=NO_UPDATE\\n" > "{status_log}"
+fi
+""",
+        )
+        res_no_upd = subprocess.run(
+            ["bash", str(patched_script)],
+            env={**env, "CHANGED_EXIT_CODE": "20"},
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res_no_upd.returncode, 0, msg=res_no_upd.stdout + res_no_upd.stderr)
+
+        # 2) SIGTERM arriving DURING `incus start` must still trigger `incus stop`
+        state_file.write_text("STOPPED", encoding="utf-8")
+        write_tool(
+            "incus",
+            f"""
+echo "$*" >> "{incus_log}"
+if [[ "$1" == "list" ]]; then
+  cat "{state_file}"
+elif [[ "$1" == "config" && "$2" == "show" ]]; then
+  echo "name: tiny10"
+elif [[ "$1" == "start" ]]; then
+  echo "RUNNING" > "{state_file}"
+  touch "{start_started_flag}"
+  sleep 10
+elif [[ "$1" == "stop" ]]; then
+  echo "STOPPED" > "{state_file}"
+fi
+""",
+        )
+        proc = subprocess.Popen(
+            ["bash", str(patched_script)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        deadline = time.monotonic() + 5.0
+        while not start_started_flag.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(start_started_flag.exists(), "incus start did not begin in time")
+        proc.terminate()
+        stdout_txt, stderr_txt = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 143, msg=stdout_txt + stderr_txt)
+        calls = incus_log.read_text(encoding="utf-8").splitlines()
+        self.assertTrue(any(c.startswith("stop tiny10") for c in calls), msg=calls)
+
+    def test_flush_vm_com_log_caps_read_to_stat_size(self) -> None:
+        """L-13: flush_vm_com_log must not read bytes appended between stat and tail."""
+        status_log = self.tmp_path / "vm_status.log"
+        status_log.write_text("line1\nline2\n", encoding="utf-8")
+        script_path = Path(__file__).resolve().parent / "update-fco.sh"
+        script_src = script_path.read_text(encoding="utf-8")
+        self.assertIn('head -c "$byte_count"', script_src)
+
+        bash_test = f"""
+set -euo pipefail
+STATUS_FILE="{status_log}"
+VM_LOG_OFFSET=0
+VM_LOG_PARTIAL=""
+WARNED_UNREADABLE=0
+STALE_STATUS_SIG=""
+log() {{ printf '%s\\n' "$*"; }}
+stat() {{
+  if [[ "$1" == "-c" && "$2" == "%s" ]]; then
+    echo 6
+  else
+    command stat "$@"
+  fi
+}}
+eval "$(sed -n '/^status_file_ready()/,/^stop_vm_safely()/{{/^stop_vm_safely()/d; p;}}' "{script_path}")"
+flush_vm_com_log 0
+printf 'OFF=%s\\n' "$VM_LOG_OFFSET"
+"""
+        res = subprocess.run(["bash", "-c", bash_test], capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+        self.assertEqual(res.stdout.splitlines(), ["[VM] line1", "OFF=6"])
+
+    def test_ensure_fsfilesystem_backup_is_atomic(self) -> None:
+        """L-14: failed backup write must not leave a truncated FSFileSytem.dll.orig."""
+        ver_dir = self.tmp_path / "ver_l14"
+        libs_dir = ver_dir / "libs"
+        libs_dir.mkdir(parents=True)
+        dll_path = libs_dir / "FSFileSytem.dll"
+        stub = (
+            b"\x90" * 16
+            + self.fco._FSFILESYSTEM_PATCH_PREFIX
+            + struct.pack("<I", 100 * 1024 * 1024)
+            + self.fco._FSFILESYSTEM_PATCH_SUFFIX
+            + b"\x90" * 16
+        )
+        dll_path.write_bytes(stub)
+        with patch.object(self.fco.os, "replace", side_effect=OSError("disk full")):
+            res = self.fco.ensure_fsfilesystem_metadata_limit(str(ver_dir))
+        self.assertEqual(res, "write_failed")
+        self.assertFalse((libs_dir / "FSFileSytem.dll.orig").exists())
+        self.assertEqual(list(libs_dir.glob(".FSFileSytem.orig.*.tmp")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

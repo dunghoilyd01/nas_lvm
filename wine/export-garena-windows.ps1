@@ -53,8 +53,13 @@ foreach ($rk in @('HKLM\SOFTWARE\WOW6432Node\Garena', 'HKLM\SOFTWARE\Garena', 'H
     try {
         & reg.exe export $rk $tmpReg /y 2>$null | Out-Null
         if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $tmpReg)) {
-            $rawLines = Get-Content -LiteralPath $tmpReg -Encoding Unicode -ErrorAction SilentlyContinue
-            if (-not $rawLines) { $rawLines = Get-Content -LiteralPath $tmpReg -Encoding UTF8 }
+            $sr = New-Object System.IO.StreamReader($tmpReg, [System.Text.Encoding]::Unicode, $true)
+            try {
+                $rawText = $sr.ReadToEnd()
+            } finally {
+                $sr.Dispose()
+            }
+            $rawLines = $rawText -split "\r?\n"
             $body = @($rawLines | Where-Object { $_ -notmatch '^Windows Registry Editor' })
             if ($body.Count -gt 0) {
                 $regChunks.Add('')
@@ -68,8 +73,7 @@ foreach ($rk in @('HKLM\SOFTWARE\WOW6432Node\Garena', 'HKLM\SOFTWARE\Garena', 'H
 }
 
 if ($exportedAny) {
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllText($regDst, ($regChunks -join "`r`n") + "`r`n", $utf8NoBom)
+    [System.IO.File]::WriteAllText($regDst, ($regChunks -join "`r`n") + "`r`n", [System.Text.Encoding]::Unicode)
     Write-Host "[+] Exported Garena registry keys -> $regDst" -ForegroundColor Green
 } else {
     Write-Warning "No Garena registry keys were found to export."
