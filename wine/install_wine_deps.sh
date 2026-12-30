@@ -147,6 +147,9 @@ for opt_pkg in "${APT_OPTIONAL_PACKAGES[@]}"; do
   apt-get install -y "$opt_pkg" 2>/dev/null || echo "[*] Optional package '$opt_pkg' skipped (not available)."
 done
 
+CLEANUP_TMP_DIR=""
+trap '[[ -n "${CLEANUP_TMP_DIR:-}" ]] && rm -rf "$CLEANUP_TMP_DIR"' EXIT
+
 install_umu_run() {
   local existing=""
   existing="$(command -v umu-run 2>/dev/null || true)"
@@ -163,7 +166,7 @@ install_umu_run() {
   echo "[*] Installing umu-run (Open-Wine-Components/umu-launcher)..."
   local tmp_dir api_json dl_url archive_path
   tmp_dir="$(mktemp -d)"
-  trap 'rm -rf "$tmp_dir"' RETURN
+  CLEANUP_TMP_DIR="$tmp_dir"
 
   api_json="$(curl -fsSL "https://api.github.com/repos/Open-Wine-Components/umu-launcher/releases/latest")"
   dl_url="$("$PYTHON_BIN" -c '
@@ -179,6 +182,8 @@ for asset in data.get("assets", []):
   if [[ -z "$dl_url" ]]; then
     echo "Error: Could not find umu-launcher zipapp release asset on GitHub." >&2
     echo "       You can re-run with '--runtime wine' or install umu-run manually to /usr/local/bin/umu-run." >&2
+    rm -rf "$tmp_dir"
+    CLEANUP_TMP_DIR=""
     return 1
   fi
 
@@ -189,9 +194,13 @@ for asset in data.get("assets", []):
   extracted="$(find "$tmp_dir" -type f -name 'umu-run' | head -n 1 || true)"
   if [[ -z "$extracted" ]]; then
     echo "Error: Extracted umu archive did not contain 'umu-run'." >&2
+    rm -rf "$tmp_dir"
+    CLEANUP_TMP_DIR=""
     return 1
   fi
   install -m 0755 "$extracted" /usr/local/bin/umu-run
+  rm -rf "$tmp_dir"
+  CLEANUP_TMP_DIR=""
   echo "[+] Installed /usr/local/bin/umu-run"
 }
 
@@ -201,8 +210,13 @@ else
   echo "[*] Installing system Wine packages (with i386 multiarch)..."
   dpkg --add-architecture i386 || true
   apt-get update
-  apt-get install -y wine || true
-  apt-get install -y wine32 wine64 2>/dev/null || true
+  if ! apt-get install -y wine; then
+    apt-get install -y wine32 wine64 || true
+  fi
+  if ! command -v wine >/dev/null 2>&1 && ! command -v wine64 >/dev/null 2>&1; then
+    echo "Error: Failed to install system Wine ('wine' / 'wine64' not found in PATH)." >&2
+    exit 1
+  fi
 fi
 
 echo ""

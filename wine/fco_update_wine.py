@@ -845,6 +845,7 @@ def stop_wineserver(
     ws = runtime.wineserver_bin or _find_wineserver_for_proton(runtime.proton_path)
     env = runtime.build_env(prefix_root)
     if ws and Path(ws).is_file():
+        need_force_kill = False
         for args in (["-k"], ["-w"]):
             try:
                 subprocess.run(
@@ -854,8 +855,29 @@ def stop_wineserver(
                     timeout=15,
                     check=False,
                 )
-            except (OSError, subprocess.TimeoutExpired):
-                pass
+            except subprocess.TimeoutExpired:
+                need_force_kill = True
+                break
+            except OSError as exc:
+                if logger:
+                    logger.log(f"[!] wineserver {args[0]} warning: {exc}")
+                return
+
+        if need_force_kill:
+            if logger:
+                logger.log("[!] wineserver did not exit cleanly; escalating to wineserver -k9...")
+            for args, tout in ((["-k9"], 10), (["-w"], 5)):
+                try:
+                    subprocess.run(
+                        [ws, *args],
+                        env=env,
+                        capture_output=True,
+                        timeout=tout,
+                        check=False,
+                    )
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    if logger:
+                        logger.log(f"[!] wineserver {args[0]} warning: {exc}")
         return
 
     # Fallback when wineserver path isn't known (e.g. UMU-Proton cached in non-standard location)
@@ -1005,6 +1027,11 @@ def sync_pdata_to_master(
     return ok
 
 
+def _registry_tool_timeout(prefix_root: Path) -> int:
+    """Allow extra time for first-run Wine/Proton prefix creation before registry calls."""
+    return 30 if (prefix_root / "system.reg").is_file() else 120
+
+
 def export_garena_registry(
     runtime: WineRuntime,
     prefix_root: Path,
@@ -1017,27 +1044,33 @@ def export_garena_registry(
     env = runtime.build_env(prefix_root, display=display)
     chunks: list[str] = ["Windows Registry Editor Version 5.00\r\n\r\n"]
     exported_any = False
+    reg_timeout = _registry_tool_timeout(prefix_root)
 
     with tempfile.TemporaryDirectory(prefix="fco-reg-exp-") as tmpdir:
         for idx, reg_key in enumerate(GARENA_REG_KEYS):
             tmp_file = Path(tmpdir) / f"part{idx}.reg"
             # Z:\ maps to Linux / inside Wine
             wine_tmp = "Z:" + str(tmp_file).replace("/", "\\")
-            res = subprocess.run(
-                runtime.build_tool_command(
-                    "reg", "export", reg_key, wine_tmp, "/y", prefix_root=prefix_root
-                ),
-                env=env,
-                capture_output=True,
-                timeout=30,
-                check=False,
-            )
+            try:
+                res = subprocess.run(
+                    runtime.build_tool_command(
+                        "reg", "export", reg_key, wine_tmp, "/y", prefix_root=prefix_root
+                    ),
+                    env=env,
+                    capture_output=True,
+                    timeout=reg_timeout,
+                    check=False,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                if logger:
+                    logger.log(f"[!] Warning: reg export '{reg_key}' failed/timed out ({exc}).")
+                continue
             if res.returncode == 0 and tmp_file.is_file():
                 raw = tmp_file.read_bytes()
-                try:
-                    text = raw.decode("utf-16")
-                except UnicodeDecodeError:
-                    text = raw.decode("utf-8", errors="replace")
+                if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+                    text = raw.decode("utf-16", errors="replace")
+                else:
+                    text = raw.decode("utf-8-sig", errors="replace")
                 lines = text.splitlines()
                 body = "\r\n".join(
                     ln for ln in lines
@@ -1050,7 +1083,8 @@ def export_garena_registry(
     if not exported_any:
         return False
 
-    ok = _atomic_write_bytes(out_reg_path, "".join(chunks).encode("utf-8"), mode=0o644)
+    reg_bytes = b"\xff\xfe" + "".join(chunks).encode("utf-16-le")
+    ok = _atomic_write_bytes(out_reg_path, reg_bytes, mode=0o644)
     if ok and logger:
         logger.log(f"[+] Exported Garena registry backup to '{out_reg_path}'.")
     return ok
@@ -1094,15 +1128,21 @@ def import_from_master(
     if reg_file.is_file():
         wine_reg = "Z:" + str(reg_file.resolve()).replace("/", "\\")
         env = runtime.build_env(prefix_root, display=display)
+        reg_timeout = _registry_tool_timeout(prefix_root)
         if logger:
             logger.log(f"[*] Importing Garena registry entries from '{reg_file}'...")
-        subprocess.run(
-            runtime.build_tool_command("regedit", "/S", wine_reg, prefix_root=prefix_root),
-            env=env,
-            capture_output=True,
-            timeout=30,
-            check=False,
-        )
+        try:
+            subprocess.run(
+                runtime.build_tool_command("regedit", "/S", wine_reg, prefix_root=prefix_root),
+                env=env,
+                capture_output=True,
+                timeout=reg_timeout,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            if logger:
+                logger.log(f"[!] Warning: Registry import from '{reg_file}' failed/timed out ({exc}).")
+            return False
     return ok
 
 
@@ -1260,38 +1300,40 @@ class VirtualDisplaySession:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        try:
+            sock_path = Path(f"/tmp/.X11-unix/X{disp_num}")
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                if self._xvfb_proc.poll() is not None:
+                    raise RuntimeError(
+                        f"Xvfb failed to start on display {self.display} (exit={self._xvfb_proc.returncode})."
+                    )
+                if sock_path.exists():
+                    break
+                time.sleep(0.1)
+            if not sock_path.exists():
+                raise RuntimeError(f"Timed out waiting for X11 socket {sock_path}.")
 
-        sock_path = Path(f"/tmp/.X11-unix/X{disp_num}")
-        deadline = time.monotonic() + 10.0
-        while time.monotonic() < deadline:
-            if self._xvfb_proc.poll() is not None:
-                raise RuntimeError(
-                    f"Xvfb failed to start on display {self.display} (exit={self._xvfb_proc.returncode})."
+            x_env = os.environ.copy()
+            x_env["DISPLAY"] = self.display
+
+            openbox_bin = shutil.which("openbox")
+            if openbox_bin:
+                self._wm_proc = subprocess.Popen(
+                    [openbox_bin],
+                    env=x_env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
                 )
-            if sock_path.exists():
-                break
-            time.sleep(0.1)
-        if not sock_path.exists():
+                time.sleep(0.3)
+
+            self._start_vnc_and_novnc(x_env)
+            self._start_recording(x_env)
+            self._write_session_state(active=True)
+            return self
+        except BaseException:
             self.__exit__(None, None, None)
-            raise RuntimeError(f"Timed out waiting for X11 socket {sock_path}.")
-
-        x_env = os.environ.copy()
-        x_env["DISPLAY"] = self.display
-
-        openbox_bin = shutil.which("openbox")
-        if openbox_bin:
-            self._wm_proc = subprocess.Popen(
-                [openbox_bin],
-                env=x_env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            time.sleep(0.3)
-
-        self._start_vnc_and_novnc(x_env)
-        self._start_recording(x_env)
-        self._write_session_state(active=True)
-        return self
+            raise
 
     def _start_vnc_and_novnc(self, x_env: dict[str, str]) -> None:
         if self.vnc_port <= 0:
@@ -1372,18 +1414,31 @@ class VirtualDisplaySession:
             ws_bin = shutil.which("websockify")
             novnc_dir = _find_novnc_web_dir()
             if ws_bin and novnc_dir:
-                listen_addr = (
-                    f"127.0.0.1:{self.novnc_port}"
-                    if self.vnc_bind in ("127.0.0.1", "localhost", "::1")
-                    else f"{self.vnc_bind}:{self.novnc_port}"
-                )
+                if self.vnc_bind in ("127.0.0.1", "localhost"):
+                    listen_addr = f"127.0.0.1:{self.novnc_port}"
+                elif self.vnc_bind == "::1":
+                    listen_addr = f"[::1]:{self.novnc_port}"
+                elif ":" in self.vnc_bind and not self.vnc_bind.startswith("["):
+                    listen_addr = f"[{self.vnc_bind}]:{self.novnc_port}"
+                else:
+                    listen_addr = f"{self.vnc_bind}:{self.novnc_port}"
+
+                if self.vnc_bind in ("0.0.0.0", "::", "", "127.0.0.1", "localhost"):
+                    target_addr = f"127.0.0.1:{self.vnc_active_port}"
+                elif self.vnc_bind == "::1":
+                    target_addr = f"[::1]:{self.vnc_active_port}"
+                elif ":" in self.vnc_bind and not self.vnc_bind.startswith("["):
+                    target_addr = f"[{self.vnc_bind}]:{self.vnc_active_port}"
+                else:
+                    target_addr = f"{self.vnc_bind}:{self.vnc_active_port}"
+
                 self._novnc_proc = subprocess.Popen(
                     [
                         ws_bin,
                         "--web",
                         str(novnc_dir),
                         listen_addr,
-                        f"127.0.0.1:{self.vnc_active_port}",
+                        target_addr,
                     ],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -1498,7 +1553,10 @@ class VirtualDisplaySession:
         _stop_subprocess(proc, sigint_first=sigint_first)
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
-        self._write_session_state(active=False)
+        try:
+            self._write_session_state(active=False)
+        except OSError:
+            pass
         self._stop_proc(self._ffmpeg_proc, sigint_first=True)
         self._ffmpeg_proc = None
         self._stop_proc(self._novnc_proc)
@@ -2082,6 +2140,8 @@ def click_update_button(
     diag_dir: Path | None = None,
     logger: _StatusLogger | None = None,
     max_attempts: int = CLICK_ATTEMPTS,
+    detected_btn: tuple[int, int] | None = None,
+    require_updating_state: bool = False,
 ) -> bool:
     """Activate Garena Update window, click 'Update app selected', and verify UI reaction."""
     xdotool_bin = shutil.which("xdotool")
@@ -2099,13 +2159,16 @@ def click_update_button(
         shot = capture_display_image(display)
         if session is not None and shot is not None:
             session.publish_live_frame(shot)
-        state, detected_btn = detect_ui_state(shot, win_rect=win_rect, templates_dir=templates_dir)
+        state, fresh_btn = detect_ui_state(shot, win_rect=win_rect, templates_dir=templates_dir)
         if state == "UPDATED":
             return True
         if state == "ERROR":
             return False
+        if require_updating_state and state != "UPDATING":
+            return False
 
-        target = resolve_update_button(win_rect, detected_btn)
+        btn_hint = fresh_btn or (detected_btn if attempt == 1 else None)
+        target = resolve_update_button(win_rect, btn_hint)
         if not target:
             return False
 
@@ -2330,20 +2393,6 @@ def run_update_workflow(args: argparse.Namespace, logger: _StatusLogger) -> int:
 
     ensure_drive_e(prefix_root, game_mount)
 
-    # Auto-seed ProgramData/Garena from E:\_garena_pdata if the local Wine prefix is empty
-    local_pdata = prefix_root / GARENA_PDATA_REL
-    master_pdata = game_mount / GAME_PDATA_DIR_NAME
-    if not _dir_has_entries(local_pdata) and _dir_has_entries(master_pdata):
-        logger.log("[*] Local Wine Garena metadata is empty; seeding from E:\\_garena_pdata...")
-        import_from_master(runtime, prefix_root, game_mount, logger=logger)
-
-    logger.log(f"[*] Waiting for Internet connection (game.garena.com:443)...")
-    if not wait_for_internet(timeout=args.internet_timeout):
-        logger.log("[-] Error: Internet connection timed out.")
-        logger.log("STATUS=ERROR_NO_INTERNET")
-        return 1
-    logger.log("[+] Internet connection is ready.")
-
     proc: subprocess.Popen | None = None
     live_frame_path = (
         Path(args.live_frame).expanduser()
@@ -2357,232 +2406,254 @@ def run_update_workflow(args: argparse.Namespace, logger: _StatusLogger) -> int:
     )
     diag_dir = Path(args.video_dir).expanduser() if args.video_dir else default_recordings_dir()
 
-    with VirtualDisplaySession(
-        preferred_display=args.display_num,
-        vnc_port=args.vnc_port,
-        vnc_bind=args.vnc_bind,
-        vnc_viewonly=not args.allow_vnc_input,
-        novnc_port=args.novnc_port,
-        record_video=not args.no_record,
-        video_dir=diag_dir,
-        video_keep=args.video_keep,
-        live_frame_path=live_frame_path,
-        session_file=session_file,
-        mode="update",
-        logger=logger,
-    ) as vdisp:
-        try:
-            log_offsets = _snapshot_garena_log_offsets(prefix_root)
-            patch_meta = not getattr(args, "no_patch_metadata_limit", False)
-            proc = launch_gxxupdate(
-                runtime,
-                prefix_root,
-                display=vdisp.display,
-                region=args.region,
-                patch_metadata_limit=patch_meta,
-                logger=logger,
-            )
-            time.sleep(3.0)
+    try:
+        # Auto-seed ProgramData/Garena from E:\_garena_pdata if the local Wine prefix is empty
+        local_pdata = prefix_root / GARENA_PDATA_REL
+        master_pdata = game_mount / GAME_PDATA_DIR_NAME
+        if not _dir_has_entries(local_pdata) and _dir_has_entries(master_pdata):
+            logger.log("[*] Local Wine Garena metadata is empty; seeding from E:\\_garena_pdata...")
+            import_from_master(runtime, prefix_root, game_mount, logger=logger)
 
-            logger.log(f"[*] Checking FC Online update status (timeout: {args.detect_timeout}s)...")
-            action: str | None = None
-            detected_btn: tuple[int, int] | None = None
-            last_win_rect: tuple[int, int, int, int] | None = None
-            initial_error_detail: str | None = None
-            initial_error_hits = 0
-            exited_early = False
-            deadline_check = time.monotonic() + args.detect_timeout
+        logger.log(f"[*] Waiting for Internet connection (game.garena.com:443)...")
+        if not wait_for_internet(timeout=args.internet_timeout):
+            logger.log("[-] Error: Internet connection timed out.")
+            logger.log("STATUS=ERROR_NO_INTERNET")
+            return 1
+        logger.log("[+] Internet connection is ready.")
 
-            while time.monotonic() < deadline_check:
-                wid, win_rect = _find_updater_window(vdisp.display)
-                last_win_rect = win_rect or last_win_rect
-                shot = capture_display_image(vdisp.display)
-                if shot is not None:
-                    vdisp.publish_live_frame(shot)
-                state, detected_btn = detect_ui_state(
-                    shot, win_rect=win_rect, templates_dir=templates_dir
-                )
-                if state in ("NO_UPDATE", "UPDATING", "UPDATED"):
-                    action = state
-                    break
-                log_err = _detect_garena_log_error(prefix_root, log_offsets)
-                if state == "ERROR":
-                    initial_error_hits += 1
-                    if log_err or detected_btn is not None or initial_error_hits >= ERROR_UI_CONFIRM_POLLS:
-                        action = "ERROR"
-                        initial_error_detail = log_err or "Garena Update UI reported 'Error'"
-                        break
-                else:
-                    initial_error_hits = 0
-                    if log_err:
-                        action = "ERROR"
-                        initial_error_detail = log_err
-                        break
-                if proc.poll() is not None:
-                    exited_early = True
-                    break
-                time.sleep(2.0)
-
-            if action in ("NO_UPDATE", "UPDATED"):
-                if action == "NO_UPDATE":
-                    logger.log("[+] FC Online is already up to date. Closing Garena Update.")
-                    logger.log("STATUS=NO_UPDATE")
-                    return 0
-                logger.log("[+] FC Online update already completed!")
-                sync_pdata_to_master(prefix_root, game_mount, logger=logger)
-                logger.log("STATUS=UPDATED")
-                return args.changed_exit_code
-
-            if action == "ERROR":
-                logger.log(
-                    f"[-] Error: Garena Update reported a failure ({initial_error_detail})."
-                )
-                save_debug_screenshot(vdisp.display, "last_error.png", out_dir=diag_dir, logger=logger)
-                click_close_button(
-                    vdisp.display, last_win_rect, detected_btn, proc=proc, logger=logger
-                )
-                logger.log("STATUS=ERROR_UPDATER_FAILED")
-                return 1
-
-            if action == "UPDATING":
-                clicked = click_update_button(
-                    vdisp.display,
-                    templates_dir=templates_dir,
-                    session=vdisp,
-                    diag_dir=diag_dir,
+        with VirtualDisplaySession(
+            preferred_display=args.display_num,
+            vnc_port=args.vnc_port,
+            vnc_bind=args.vnc_bind,
+            vnc_viewonly=not args.allow_vnc_input,
+            novnc_port=args.novnc_port,
+            record_video=not args.no_record,
+            video_dir=diag_dir,
+            video_keep=args.video_keep,
+            live_frame_path=live_frame_path,
+            session_file=session_file,
+            mode="update",
+            logger=logger,
+        ) as vdisp:
+            try:
+                log_offsets = _snapshot_garena_log_offsets(prefix_root)
+                patch_meta = not getattr(args, "no_patch_metadata_limit", False)
+                proc = launch_gxxupdate(
+                    runtime,
+                    prefix_root,
+                    display=vdisp.display,
+                    region=args.region,
+                    patch_metadata_limit=patch_meta,
                     logger=logger,
                 )
-                if clicked:
-                    logger.log(
-                        f"[+] Clicked 'Update app selected'. "
-                        f"Downloading and applying patch (max wait: {args.timeout // 60} minutes)..."
-                    )
-                else:
-                    logger.log(
-                        "[!] Update button clicked but UI did not change yet. "
-                        "Keeping patch window open and retrying while waiting..."
-                    )
+                time.sleep(3.0)
 
-                deadline = time.monotonic() + args.timeout
-                next_reclick = time.monotonic() + CLICK_RETRY_INTERVAL
-                updated_ok = False
-                updater_exited = False
-                updater_error_detail: str | None = None
-                error_ui_hits = 0
-                error_btn_pt: tuple[int, int] | None = None
-                last_win_rect = None
+                logger.log(f"[*] Checking FC Online update status (timeout: {args.detect_timeout}s)...")
+                action: str | None = None
+                detected_btn: tuple[int, int] | None = None
+                last_win_rect: tuple[int, int, int, int] | None = None
+                initial_error_detail: str | None = None
+                initial_error_hits = 0
+                exited_early = False
+                deadline_check = time.monotonic() + args.detect_timeout
 
-                while time.monotonic() < deadline:
+                while time.monotonic() < deadline_check:
                     wid, win_rect = _find_updater_window(vdisp.display)
-                    if _ensure_window_on_screen(vdisp.display, wid, win_rect):
-                        wid, win_rect = _find_updater_window(vdisp.display)
-                    if win_rect is not None:
-                        last_win_rect = win_rect
+                    last_win_rect = win_rect or last_win_rect
                     shot = capture_display_image(vdisp.display)
                     if shot is not None:
                         vdisp.publish_live_frame(shot)
-                    state, state_btn = detect_ui_state(
+                    state, detected_btn = detect_ui_state(
                         shot, win_rect=win_rect, templates_dir=templates_dir
                     )
-                    if state == "UPDATED":
-                        updated_ok = True
+                    if state in ("NO_UPDATE", "UPDATING", "UPDATED"):
+                        action = state
                         break
                     log_err = _detect_garena_log_error(prefix_root, log_offsets)
                     if state == "ERROR":
-                        error_ui_hits += 1
-                        if log_err or state_btn is not None or error_ui_hits >= ERROR_UI_CONFIRM_POLLS:
-                            updater_error_detail = log_err or "Garena Update UI reported 'Error'"
-                            error_btn_pt = state_btn
+                        initial_error_hits += 1
+                        if log_err or detected_btn is not None or initial_error_hits >= ERROR_UI_CONFIRM_POLLS:
+                            action = "ERROR"
+                            initial_error_detail = log_err or "Garena Update UI reported 'Error'"
                             break
                     else:
-                        error_ui_hits = 0
+                        initial_error_hits = 0
                         if log_err:
-                            updater_error_detail = log_err
+                            action = "ERROR"
+                            initial_error_detail = log_err
                             break
                     if proc.poll() is not None:
-                        shot2 = capture_display_image(vdisp.display)
-                        st2, _ = detect_ui_state(
-                            shot2, win_rect=win_rect, templates_dir=templates_dir
-                        )
-                        if st2 == "UPDATED":
-                            updated_ok = True
-                        else:
-                            updater_exited = True
+                        exited_early = True
                         break
-                    if time.monotonic() >= next_reclick:
-                        next_reclick = time.monotonic() + CLICK_RETRY_INTERVAL
-                        should_reclick = (
-                            not clicked and (state == "UPDATING" or detected_btn is not None)
-                        ) or (
-                            clicked
-                            and state == "UPDATING"
-                            and _is_update_still_unstarted(shot, win_rect)
-                        )
-                        if should_reclick:
-                            clicked = click_update_button(
-                                vdisp.display,
-                                templates_dir=templates_dir,
-                                session=vdisp,
-                                diag_dir=diag_dir,
-                                logger=logger,
-                            )
-                            if clicked:
-                                logger.log(
-                                    "[+] Clicked 'Update app selected' on retry. "
-                                    "Downloading and applying patch..."
-                                )
-                    time.sleep(5.0)
+                    time.sleep(2.0)
 
-                if updated_ok:
+                if action in ("NO_UPDATE", "UPDATED"):
+                    if action == "NO_UPDATE":
+                        logger.log("[+] FC Online is already up to date. Closing Garena Update.")
+                        logger.log("STATUS=NO_UPDATE")
+                        return 0
+                    _stop_subprocess(proc)
                     time.sleep(5.0)
                     stop_wineserver(runtime, prefix_root, logger=logger)
-                    logger.log("[+] FC Online update completed successfully!")
+                    logger.log("[+] FC Online update already completed!")
                     sync_pdata_to_master(prefix_root, game_mount, logger=logger)
                     logger.log("STATUS=UPDATED")
                     return args.changed_exit_code
 
-                if updater_error_detail:
+                if action == "ERROR":
                     logger.log(
-                        f"[-] Error: Garena Update reported a failure ({updater_error_detail})."
+                        f"[-] Error: Garena Update reported a failure ({initial_error_detail})."
                     )
                     save_debug_screenshot(vdisp.display, "last_error.png", out_dir=diag_dir, logger=logger)
                     click_close_button(
-                        vdisp.display, last_win_rect, error_btn_pt, proc=proc, logger=logger
+                        vdisp.display, last_win_rect, detected_btn, proc=proc, logger=logger
                     )
                     logger.log("STATUS=ERROR_UPDATER_FAILED")
                     return 1
 
-                if updater_exited:
+                if action == "UPDATING":
+                    clicked = click_update_button(
+                        vdisp.display,
+                        templates_dir=templates_dir,
+                        session=vdisp,
+                        diag_dir=diag_dir,
+                        logger=logger,
+                    )
+                    if clicked:
+                        logger.log(
+                            f"[+] Clicked 'Update app selected'. "
+                            f"Downloading and applying patch (max wait: {args.timeout // 60} minutes)..."
+                        )
+                    else:
+                        logger.log(
+                            "[!] Update button clicked but UI did not change yet. "
+                            "Keeping patch window open and retrying while waiting..."
+                        )
+
+                    deadline = time.monotonic() + args.timeout
+                    next_reclick = time.monotonic() + CLICK_RETRY_INTERVAL
+                    updated_ok = False
+                    updater_exited = False
+                    updater_error_detail: str | None = None
+                    error_ui_hits = 0
+                    error_btn_pt: tuple[int, int] | None = None
+                    last_win_rect = None
+
+                    while time.monotonic() < deadline:
+                        wid, win_rect = _find_updater_window(vdisp.display)
+                        if _ensure_window_on_screen(vdisp.display, wid, win_rect):
+                            wid, win_rect = _find_updater_window(vdisp.display)
+                        if win_rect is not None:
+                            last_win_rect = win_rect
+                        shot = capture_display_image(vdisp.display)
+                        if shot is not None:
+                            vdisp.publish_live_frame(shot)
+                        state, state_btn = detect_ui_state(
+                            shot, win_rect=win_rect, templates_dir=templates_dir
+                        )
+                        if state == "UPDATED":
+                            updated_ok = True
+                            break
+                        log_err = _detect_garena_log_error(prefix_root, log_offsets)
+                        if state == "ERROR":
+                            error_ui_hits += 1
+                            if log_err or state_btn is not None or error_ui_hits >= ERROR_UI_CONFIRM_POLLS:
+                                updater_error_detail = log_err or "Garena Update UI reported 'Error'"
+                                error_btn_pt = state_btn
+                                break
+                        else:
+                            error_ui_hits = 0
+                            if log_err:
+                                updater_error_detail = log_err
+                                break
+                        if proc.poll() is not None:
+                            shot2 = capture_display_image(vdisp.display)
+                            st2, _ = detect_ui_state(
+                                shot2, win_rect=win_rect, templates_dir=templates_dir
+                            )
+                            if st2 == "UPDATED":
+                                updated_ok = True
+                            else:
+                                updater_exited = True
+                            break
+                        if time.monotonic() >= next_reclick:
+                            next_reclick = time.monotonic() + CLICK_RETRY_INTERVAL
+                            should_reclick = (
+                                not clicked and state == "UPDATING"
+                            ) or (
+                                clicked
+                                and state == "UPDATING"
+                                and _is_update_still_unstarted(shot, win_rect)
+                            )
+                            if should_reclick:
+                                clicked = click_update_button(
+                                    vdisp.display,
+                                    templates_dir=templates_dir,
+                                    session=vdisp,
+                                    diag_dir=diag_dir,
+                                    logger=logger,
+                                    detected_btn=state_btn,
+                                    require_updating_state=True,
+                                )
+                                if clicked:
+                                    logger.log(
+                                        "[+] Clicked 'Update app selected' on retry. "
+                                        "Downloading and applying patch..."
+                                    )
+                        time.sleep(5.0)
+
+                    if updated_ok:
+                        time.sleep(5.0)
+                        stop_wineserver(runtime, prefix_root, logger=logger)
+                        logger.log("[+] FC Online update completed successfully!")
+                        sync_pdata_to_master(prefix_root, game_mount, logger=logger)
+                        logger.log("STATUS=UPDATED")
+                        return args.changed_exit_code
+
+                    if updater_error_detail:
+                        logger.log(
+                            f"[-] Error: Garena Update reported a failure ({updater_error_detail})."
+                        )
+                        save_debug_screenshot(vdisp.display, "last_error.png", out_dir=diag_dir, logger=logger)
+                        click_close_button(
+                            vdisp.display, last_win_rect, error_btn_pt, proc=proc, logger=logger
+                        )
+                        logger.log("STATUS=ERROR_UPDATER_FAILED")
+                        return 1
+
+                    if updater_exited:
+                        logger.log(
+                            f"[-] Error: gxxupdate.exe exited prematurely (code={proc.returncode}) "
+                            "before completion screen appeared."
+                        )
+                    else:
+                        logger.log("[-] Error: Update timed out before completion screen appeared.")
+                    save_debug_screenshot(vdisp.display, "last_error.png", out_dir=diag_dir, logger=logger)
+                    if not clicked:
+                        logger.log("STATUS=ERROR_CLICK_FAILED")
+                    elif updater_exited:
+                        logger.log("STATUS=ERROR_UPDATER_EXITED")
+                    else:
+                        logger.log("STATUS=ERROR_TIMEOUT")
+                    return 1
+
+                # Unknown UI
+                if exited_early:
                     logger.log(
-                        f"[-] Error: gxxupdate.exe exited prematurely (code={proc.returncode}) "
-                        "before completion screen appeared."
+                        f"[-] Error: gxxupdate.exe exited prematurely (code={proc.returncode}) during UI detection."
                     )
                 else:
-                    logger.log("[-] Error: Update timed out before completion screen appeared.")
-                save_debug_screenshot(vdisp.display, "last_error.png", out_dir=diag_dir, logger=logger)
-                if not clicked:
-                    logger.log("STATUS=ERROR_CLICK_FAILED")
-                elif updater_exited:
-                    logger.log("STATUS=ERROR_UPDATER_EXITED")
-                else:
-                    logger.log("STATUS=ERROR_TIMEOUT")
+                    logger.log(
+                        f"[-] Error: Could not recognize Garena Update UI within {args.detect_timeout}s."
+                    )
+                save_debug_screenshot(vdisp.display, "last_unknown.png", out_dir=diag_dir, logger=logger)
+                logger.log("STATUS=ERROR_UI_NOT_FOUND")
                 return 1
-
-            # Unknown UI
-            if exited_early:
-                logger.log(
-                    f"[-] Error: gxxupdate.exe exited prematurely (code={proc.returncode}) during UI detection."
-                )
-            else:
-                logger.log(
-                    f"[-] Error: Could not recognize Garena Update UI within {args.detect_timeout}s."
-                )
-            save_debug_screenshot(vdisp.display, "last_unknown.png", out_dir=diag_dir, logger=logger)
-            logger.log("STATUS=ERROR_UI_NOT_FOUND")
-            return 1
-        finally:
-            _stop_subprocess(proc)
-            stop_wineserver(runtime, prefix_root, logger=logger)
+            finally:
+                _stop_subprocess(proc)
+    finally:
+        _stop_subprocess(proc)
+        stop_wineserver(runtime, prefix_root, logger=logger)
 
 
 def _discover_garena_installer(game_mount: Path, explicit: str = "") -> Path | None:
@@ -2623,12 +2694,6 @@ def run_setup_workflow(args: argparse.Namespace, logger: _StatusLogger) -> int:
     ensure_drive_e(prefix_root, game_mount)
     logger.log(f"[*] Mapped Wine drive E:\\ -> {game_mount}")
 
-    # Optionally import existing metadata first if prefix is empty and master already has _garena_pdata
-    if not _dir_has_entries(prefix_root / GARENA_PDATA_REL) and _dir_has_entries(
-        game_mount / GAME_PDATA_DIR_NAME
-    ):
-        import_from_master(runtime, prefix_root, game_mount, logger=logger)
-
     live_frame_path = (
         Path(args.live_frame).expanduser()
         if args.live_frame
@@ -2644,117 +2709,134 @@ def run_setup_workflow(args: argparse.Namespace, logger: _StatusLogger) -> int:
     stop_event = threading.Event()
     proc: subprocess.Popen | None = None
     setup_failed = False
+    wine_dirty = False
 
-    with VirtualDisplaySession(
-        preferred_display=args.display_num,
-        vnc_port=args.vnc_port,
-        vnc_bind=args.vnc_bind,
-        vnc_viewonly=False,
-        novnc_port=args.novnc_port,
-        record_video=bool(args.record_setup),
-        video_dir=diag_dir,
-        video_keep=args.video_keep,
-        live_frame_path=live_frame_path,
-        session_file=session_file,
-        mode="setup",
-        logger=logger,
-    ) as vdisp:
-        def _frame_pump() -> None:
-            while not stop_event.wait(2.0):
-                shot = capture_display_image(vdisp.display)
-                if shot is not None:
-                    vdisp.publish_live_frame(shot)
+    try:
+        # Optionally import existing metadata first if prefix is empty and master already has _garena_pdata
+        if not _dir_has_entries(prefix_root / GARENA_PDATA_REL) and _dir_has_entries(
+            game_mount / GAME_PDATA_DIR_NAME
+        ):
+            wine_dirty = True
+            import_from_master(runtime, prefix_root, game_mount, logger=logger)
 
-        pump_thread = threading.Thread(target=_frame_pump, daemon=True)
-        pump_thread.start()
+        with VirtualDisplaySession(
+            preferred_display=args.display_num,
+            vnc_port=args.vnc_port,
+            vnc_bind=args.vnc_bind,
+            vnc_viewonly=False,
+            novnc_port=args.novnc_port,
+            record_video=bool(args.record_setup),
+            video_dir=diag_dir,
+            video_keep=args.video_keep,
+            live_frame_path=live_frame_path,
+            session_file=session_file,
+            mode="setup",
+            logger=logger,
+        ) as vdisp:
+            wine_dirty = True
 
-        try:
-            env = runtime.build_env(prefix_root, display=vdisp.display)
-            garena_exe = find_garena_exe(prefix_root)
-            installer_exe = _discover_garena_installer(game_mount, args.installer)
-            ran_installer = False
-            installer_rc: int | None = None
+            def _frame_pump() -> None:
+                while not stop_event.wait(2.0):
+                    shot = capture_display_image(vdisp.display)
+                    if shot is not None:
+                        vdisp.publish_live_frame(shot)
 
-            if garena_exe is None and installer_exe is not None:
-                logger.log(f"[*] Launching Garena installer: {installer_exe}")
-                logger.log("[*] Complete the Garena installation inside VNC/noVNC.")
-                proc = subprocess.Popen(
-                    runtime.build_command(str(installer_exe)),
-                    cwd=str(installer_exe.parent),
-                    env=env,
-                )
-                while proc.poll() is None and not stop_event.is_set():
-                    time.sleep(1.0)
-                installer_rc = proc.returncode
-                proc = None
-                ran_installer = True
+            pump_thread = threading.Thread(target=_frame_pump, daemon=True)
+            pump_thread.start()
+
+            try:
+                env = runtime.build_env(prefix_root, display=vdisp.display)
                 garena_exe = find_garena_exe(prefix_root)
-                if garena_exe is None and not stop_event.is_set():
-                    # Give stub installers a moment to flush files on exit
-                    for _ in range(4):
+                installer_exe = _discover_garena_installer(game_mount, args.installer)
+                ran_installer = False
+                installer_rc: int | None = None
+
+                if garena_exe is None and installer_exe is not None:
+                    logger.log(f"[*] Launching Garena installer: {installer_exe}")
+                    logger.log("[*] Complete the Garena installation inside VNC/noVNC.")
+                    proc = subprocess.Popen(
+                        runtime.build_command(str(installer_exe)),
+                        cwd=str(installer_exe.parent),
+                        env=env,
+                    )
+                    while proc.poll() is None and not stop_event.is_set():
                         time.sleep(1.0)
-                        garena_exe = find_garena_exe(prefix_root)
-                        if garena_exe is not None:
-                            break
+                    installer_rc = proc.returncode
+                    proc = None
+                    ran_installer = True
+                    garena_exe = find_garena_exe(prefix_root)
+                    if garena_exe is None and not stop_event.is_set():
+                        # Give stub installers a moment to flush files on exit
+                        for _ in range(4):
+                            time.sleep(1.0)
+                            garena_exe = find_garena_exe(prefix_root)
+                            if garena_exe is not None:
+                                break
 
-            if garena_exe is not None:
-                if not getattr(args, "no_patch_metadata_limit", False):
-                    latest_upd = find_latest_gxxupdate(prefix_root)
-                    if latest_upd is not None:
-                        ensure_fsfilesystem_metadata_limit(latest_upd.parent, logger=logger)
-                logger.log(f"[*] Launching Garena client: {garena_exe}")
-                logger.log(
-                    "[*] Log into Garena in VNC/noVNC, choose FC Online, and select/install on E:\\ (which points to your NAS master drive)."
-                )
-                logger.log("[*] Close Garena (or stop this setup job) when done.")
-                proc = subprocess.Popen(
-                    runtime.build_command(str(garena_exe)),
-                    cwd=str(garena_exe.parent),
-                    env=env,
-                )
-                while proc.poll() is None and not stop_event.is_set():
-                    time.sleep(1.0)
-            elif ran_installer:
-                setup_failed = True
-                logger.log(
-                    f"[-] Installer '{installer_exe.name}' exited (code={installer_rc}) and Garena.exe was not found in '{prefix_root}'."
-                )
-                return 1
-            else:
-                logger.log(
-                    "[!] Garena.exe is not installed in this Wine prefix yet, and no installer .exe was found."
-                )
-                logger.log(
-                    f"[*] Download the official Garena PC installer (e.g. from https://www.garena.vn/gpc), "
-                    f"place it in '{game_mount / INSTALLER_SUBDIR_NAME}' (or pass --installer /path/to/GarenaInstaller.exe), "
-                    f"or open it using the Wine File Manager ('winefile') on the VNC desktop."
-                )
-                proc = subprocess.Popen(
-                    runtime.build_tool_command("winefile", prefix_root=prefix_root),
-                    cwd=str(prefix_root),
-                    env=env,
-                )
-                while proc.poll() is None and not stop_event.is_set():
-                    time.sleep(1.0)
+                if garena_exe is not None:
+                    if not getattr(args, "no_patch_metadata_limit", False):
+                        latest_upd = find_latest_gxxupdate(prefix_root)
+                        if latest_upd is not None:
+                            ensure_fsfilesystem_metadata_limit(latest_upd.parent, logger=logger)
+                    logger.log(f"[*] Launching Garena client: {garena_exe}")
+                    logger.log(
+                        "[*] Log into Garena in VNC/noVNC, choose FC Online, and select/install on E:\\ (which points to your NAS master drive)."
+                    )
+                    logger.log("[*] Close Garena (or stop this setup job) when done.")
+                    proc = subprocess.Popen(
+                        runtime.build_command(str(garena_exe)),
+                        cwd=str(garena_exe.parent),
+                        env=env,
+                    )
+                    while proc.poll() is None and not stop_event.is_set():
+                        time.sleep(1.0)
+                elif ran_installer:
+                    setup_failed = True
+                    logger.log(
+                        f"[-] Installer '{installer_exe.name}' exited (code={installer_rc}) and Garena.exe was not found in '{prefix_root}'."
+                    )
+                    return 1
+                else:
+                    logger.log(
+                        "[!] Garena.exe is not installed in this Wine prefix yet, and no installer .exe was found."
+                    )
+                    logger.log(
+                        f"[*] Download the official Garena PC installer (e.g. from https://www.garena.vn/gpc), "
+                        f"place it in '{game_mount / INSTALLER_SUBDIR_NAME}' (or pass --installer /path/to/GarenaInstaller.exe), "
+                        f"or open it using the Wine File Manager ('winefile') on the VNC desktop."
+                    )
+                    proc = subprocess.Popen(
+                        runtime.build_tool_command("winefile", prefix_root=prefix_root),
+                        cwd=str(prefix_root),
+                        env=env,
+                    )
+                    while proc.poll() is None and not stop_event.is_set():
+                        time.sleep(1.0)
 
-            logger.log("[*] Setup desktop closed; flushing Wine metadata to master drive...")
-            return 0
-        finally:
-            stop_event.set()
-            pump_thread.join(timeout=3.0)
-            _stop_subprocess(proc)
-            stop_wineserver(runtime, prefix_root, logger=logger)
-            if _dir_has_entries(prefix_root / GARENA_PDATA_REL):
-                sync_pdata_to_master(prefix_root, game_mount, logger=logger)
-                export_garena_registry(
-                    runtime,
-                    prefix_root,
-                    game_mount / GAME_PDATA_DIR_NAME / REG_EXPORT_FILENAME,
-                    display="",
-                    logger=logger,
-                )
+                logger.log("[*] Setup desktop closed; flushing Wine metadata to master drive...")
+                return 0
+            finally:
+                stop_event.set()
+                pump_thread.join(timeout=3.0)
+                _stop_subprocess(proc)
                 stop_wineserver(runtime, prefix_root, logger=logger)
-            logger.log("STATUS=ERROR_SETUP_FAILED" if setup_failed else "STATUS=SETUP_COMPLETE")
+                wine_dirty = False
+                if _dir_has_entries(prefix_root / GARENA_PDATA_REL):
+                    sync_pdata_to_master(prefix_root, game_mount, logger=logger)
+                    wine_dirty = True
+                    export_garena_registry(
+                        runtime,
+                        prefix_root,
+                        game_mount / GAME_PDATA_DIR_NAME / REG_EXPORT_FILENAME,
+                        display="",
+                        logger=logger,
+                    )
+                    stop_wineserver(runtime, prefix_root, logger=logger)
+                    wine_dirty = False
+                logger.log("STATUS=ERROR_SETUP_FAILED" if setup_failed else "STATUS=SETUP_COMPLETE")
+    finally:
+        if wine_dirty:
+            stop_wineserver(runtime, prefix_root, logger=logger)
 
 
 def run_import_workflow(args: argparse.Namespace, logger: _StatusLogger) -> int:
@@ -2768,8 +2850,11 @@ def run_import_workflow(args: argparse.Namespace, logger: _StatusLogger) -> int:
         wine_bin=args.wine_bin,
     )
     prefix_root.mkdir(parents=True, exist_ok=True)
-    ok = import_from_master(runtime, prefix_root, game_mount, logger=logger)
-    stop_wineserver(runtime, prefix_root, logger=logger)
+    ok = False
+    try:
+        ok = import_from_master(runtime, prefix_root, game_mount, logger=logger)
+    finally:
+        stop_wineserver(runtime, prefix_root, logger=logger)
     logger.log("STATUS=IMPORTED" if ok else "STATUS=ERROR_IMPORT_FAILED")
     return 0 if ok else 1
 
@@ -2784,15 +2869,18 @@ def run_export_workflow(args: argparse.Namespace, logger: _StatusLogger) -> int:
         proton_dir=args.proton_dir,
         wine_bin=args.wine_bin,
     )
-    ok = sync_pdata_to_master(prefix_root, game_mount, logger=logger)
-    if ok:
-        export_garena_registry(
-            runtime,
-            prefix_root,
-            game_mount / GAME_PDATA_DIR_NAME / REG_EXPORT_FILENAME,
-            logger=logger,
-        )
-    stop_wineserver(runtime, prefix_root, logger=logger)
+    ok = False
+    try:
+        ok = sync_pdata_to_master(prefix_root, game_mount, logger=logger)
+        if ok:
+            export_garena_registry(
+                runtime,
+                prefix_root,
+                game_mount / GAME_PDATA_DIR_NAME / REG_EXPORT_FILENAME,
+                logger=logger,
+            )
+    finally:
+        stop_wineserver(runtime, prefix_root, logger=logger)
     logger.log("STATUS=EXPORTED" if ok else "STATUS=ERROR_EXPORT_FAILED")
     return 0 if ok else 1
 

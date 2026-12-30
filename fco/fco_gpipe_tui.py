@@ -559,8 +559,8 @@ class FcoGPipeTui:
 
     def _prompt_text_modal(self, stdscr: curses.window, title: str, prompt: str, initial: str = "") -> str | None:
         h, w = stdscr.getmaxyx()
-        mh = 7
-        mw = max(44, min(w - 4, 86))
+        mh = min(h, max(6, min(h - 2, 7)))
+        mw = min(w, max(20, min(w - 4, 86)))
         my = max(0, (h - mh) // 2)
         mx = max(0, (w - mw) // 2)
         win = curses.newwin(mh, mw, my, mx)
@@ -573,13 +573,13 @@ class FcoGPipeTui:
                 win.box()
                 self._safe_addstr(win, 0, 2, f" {title} ", self._color(5) | curses.A_BOLD)
                 self._safe_addstr(win, 2, 2, prompt)
-                field_w = mw - 6
+                field_w = max(1, mw - 6)
                 val = "".join(buf)
                 shown = val[-field_w:] if len(val) > field_w else val
                 self._safe_addstr(win, 3, 2, shown.ljust(field_w), curses.A_UNDERLINE)
-                self._safe_addstr(win, 5, 2, "Enter: Confirm   Esc: Cancel", curses.A_DIM)
+                self._safe_addstr(win, min(5, mh - 2), 2, "Enter: Confirm   Esc: Cancel", curses.A_DIM)
                 try:
-                    win.move(3, min(mw - 3, 2 + len(shown)))
+                    win.move(min(3, mh - 2), min(max(2, mw - 3), 2 + len(shown)))
                 except curses.error:
                     pass
                 win.refresh()
@@ -602,8 +602,8 @@ class FcoGPipeTui:
 
     def _confirm_modal(self, stdscr: curses.window, title: str, lines: list[str]) -> bool:
         h, w = stdscr.getmaxyx()
-        mh = min(h - 2, max(8, len(lines) + 6))
-        mw = max(48, min(w - 4, 82))
+        mh = min(h, max(6, min(h - 2, max(8, len(lines) + 6))))
+        mw = min(w, max(20, min(w - 4, 82)))
         my = max(0, (h - mh) // 2)
         mx = max(0, (w - mw) // 2)
         win = curses.newwin(mh, mw, my, mx)
@@ -612,11 +612,11 @@ class FcoGPipeTui:
             win.erase()
             win.box()
             self._safe_addstr(win, 0, 2, f" {title} ", self._color(5) | curses.A_BOLD)
-            for idx, ln in enumerate(lines[: mh - 5]):
+            for idx, ln in enumerate(lines[: max(0, mh - 5)]):
                 self._safe_addstr(win, 2 + idx, 2, ln)
             self._safe_addstr(
                 win,
-                mh - 2,
+                max(1, mh - 2),
                 2,
                 "[y / Enter] Proceed     [n / Esc] Cancel",
                 self._color(2) | curses.A_BOLD,
@@ -655,12 +655,14 @@ class FcoGPipeTui:
             display_rows.append((line, attr))
 
         h, w = stdscr.getmaxyx()
-        mh = max(10, h - 4)
-        mw = max(44, w - 4)
-        win = curses.newwin(mh, mw, 2, 2)
+        mh = min(h, max(6, h - 4))
+        mw = min(w, max(20, w - 4))
+        my = max(0, (h - mh) // 2)
+        mx = max(0, (w - mw) // 2)
+        win = curses.newwin(mh, mw, my, mx)
         win.keypad(True)
         top = 0
-        body_h = mh - 4
+        body_h = max(1, mh - 4)
         while True:
             win.erase()
             win.box()
@@ -709,12 +711,14 @@ class FcoGPipeTui:
                 selected = max(0, len(entries) - 1)
 
             h, w = stdscr.getmaxyx()
-            mh = max(12, h - 2)
-            mw = max(46, w - 4)
-            win = curses.newwin(mh, mw, 1, 2)
+            mh = min(h, max(6, h - 2))
+            mw = min(w, max(20, w - 4))
+            my = max(0, (h - mh) // 2)
+            mx = max(0, (w - mw) // 2)
+            win = curses.newwin(mh, mw, my, mx)
             win.keypad(True)
             body_top = 4
-            body_h = max(3, mh - 7)
+            body_h = max(1, mh - 7)
 
             if selected < scroll:
                 scroll = selected
@@ -828,7 +832,15 @@ class FcoGPipeTui:
 
         # If no target folder was supplied on CLI, immediately prompt user to select one!
         if self.target_dir is None:
-            self._draw(stdscr)
+            while True:
+                h, w = stdscr.getmaxyx()
+                self._draw(stdscr)
+                if h >= 12 and w >= 44:
+                    break
+                ch = stdscr.getch()
+                if ch in (ord("q"), ord("Q"), 27):
+                    return 0
+                time.sleep(0.08)
             chosen = self._folder_picker_modal(stdscr)
             if chosen is None:
                 return 0
@@ -1132,6 +1144,11 @@ def _run_cli_mode(client: gp.GPipeClient, args: argparse.Namespace) -> int:
         if emit_markers:
             print(gp.format_progress_marker(gp.ProgressSnapshot(phase="error", message=str(exc))), flush=True)
         print(f"\n[ERROR] {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        if emit_markers:
+            print(gp.format_progress_marker(gp.ProgressSnapshot(phase="error", message=str(exc))), flush=True)
+        print(f"\n[ERROR] Unexpected error: {exc}", file=sys.stderr)
         return 1
     finally:
         if prev_sigterm is not None:
