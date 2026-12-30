@@ -377,10 +377,8 @@ class AiAdvisorError(RuntimeError):
 def state_dir(explicit: Path | str | None = None) -> Path:
     if explicit:
         return Path(explicit)
-    raw = os.environ.get("NAS_CLONE_STATE_DIR", "").strip()
-    if raw:
-        return Path(raw)
-    return DEFAULT_STATE_DIR
+    raw = nc.resolve_env_value("NAS_CLONE_STATE_DIR", str(DEFAULT_STATE_DIR))
+    return Path(raw).expanduser()
 
 
 def config_path(base: Path | str | None = None) -> Path:
@@ -3331,6 +3329,7 @@ def get_next_vm_update_schedule(
     saw_installed_timer = False
     saw_active_timer = False
     active_unit = ""
+    candidates: list[dict[str, Any]] = []
 
     for unit in timer_units:
         unit_file_exists = (sysd / unit).is_file()
@@ -3353,16 +3352,20 @@ def get_next_vm_update_schedule(
             next_ts = _parse_systemd_timestamp_epoch((props or {}).get("NextElapseUSecRealtime"))
             if next_ts is not None and next_ts >= now - 60.0:
                 next_dt = datetime.fromtimestamp(next_ts).astimezone()
-                return {
-                    "scheduled": True,
-                    "source": f"systemd:{unit}",
-                    "timer_unit": unit,
-                    "next_ts": next_ts,
-                    "next_iso": _iso(next_ts),
-                    "next_time": next_dt.strftime("%H:%M"),
-                    "remaining_sec": max(0.0, next_ts - now),
-                }
-            break
+                candidates.append(
+                    {
+                        "scheduled": True,
+                        "source": f"systemd:{unit}",
+                        "timer_unit": unit,
+                        "next_ts": next_ts,
+                        "next_iso": _iso(next_ts),
+                        "next_time": next_dt.strftime("%H:%M"),
+                        "remaining_sec": max(0.0, next_ts - now),
+                    }
+                )
+
+    if candidates:
+        return min(candidates, key=lambda c: float(c["next_ts"]))
 
     if saw_installed_timer and not saw_active_timer:
         return {
@@ -5895,16 +5898,18 @@ def evaluate_clone_changes(
 
         if mode == "on" and rec.get("applied"):
             act = rec.get("action")
+            created_effect = (rec.get("applied_effect") or {}).get("created") is True
             if act in ("merge_and_whitelist", "merge_once") and rec.get("category") == "shared_game_asset":
                 merge_approved.extend(grp["safe_paths"])
                 dec_id = str(rec.get("id") or "")
                 for sp in grp["safe_paths"]:
                     merge_decision_id_by_path[sp] = dec_id
-                if act == "merge_and_whitelist":
+                if act == "merge_and_whitelist" and created_effect:
                     whitelisted_added.append(grp["target_path"])
             elif act == "add_win_redirect":
                 exclude_paths.extend(grp["all_paths"])
-                redirects_added.append(grp["target_path"])
+                if created_effect:
+                    redirects_added.append(grp["target_path"])
             elif act == "ignore":
                 exclude_paths.extend(grp["all_paths"])
 
@@ -6384,9 +6389,10 @@ def process_pending_decisions(
             else:
                 succeeded += 1
                 if mode == "on" and outcome["applied"]:
-                    if outcome["action"] == "add_win_redirect":
+                    created_effect = (outcome.get("applied_effect") or {}).get("created") is True
+                    if outcome["action"] == "add_win_redirect" and created_effect:
                         redirects_added.append(target_path)
-                    elif outcome["action"] == "merge_and_whitelist":
+                    elif outcome["action"] == "merge_and_whitelist" and created_effect:
                         whitelisted_added.append(target_path)
             if logger and hasattr(logger, "log"):
                 logger.log(
