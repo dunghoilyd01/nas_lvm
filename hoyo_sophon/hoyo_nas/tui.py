@@ -63,6 +63,8 @@ class HoyoNasTui:
         self.spinner_idx: int = 0
         self.build_cache: dict[tuple[str, str, str], list[SophonCategoryManifest]] = {}
         self._has_colors: bool = False
+        self._worker_thread: threading.Thread | None = None
+        self._stopping = threading.Event()
 
         # Match initial region mode index
         self.region_mode_idx = 0
@@ -79,10 +81,16 @@ class HoyoNasTui:
                     self.logs.append(f"[{stamp}] {line}")
 
     def run(self) -> int:
+        self._stopping.clear()
         try:
             return curses.wrapper(self._main_loop)
         finally:
+            self._stopping.set()
             terminate_active_subprocesses()
+            with self.state_lock:
+                worker = self._worker_thread
+            if worker is not None and worker.is_alive():
+                worker.join(timeout=3.0)
 
     def _color(self, pair_id: int) -> int:
         return curses.color_pair(pair_id) if self._has_colors else 0
@@ -122,40 +130,37 @@ class HoyoNasTui:
         return ("NOT INSTALLED", curses.A_DIM)
 
     def _refresh_catalog_async(self) -> None:
-        with self.state_lock:
-            if self.busy:
-                return
-            self.busy = True
-            self.busy_title = f"Fetching HoYoPlay catalog ({'+'.join(self.engine.regions)})..."
-
         def worker() -> None:
             try:
                 plans = self.engine.build_status_plans()
-                with self.state_lock:
-                    self.plans = plans
-                    if self.selected_idx >= len(self.plans):
-                        self.selected_idx = max(0, len(self.plans) - 1)
-                self.log(
-                    f"Loaded {len(plans)} HoYoPlay games "
-                    f"({sum(1 for p in plans if p.installed)} installed in {self.engine.games_root})."
-                )
+                if not self._stopping.is_set():
+                    with self.state_lock:
+                        self.plans = plans
+                        if self.selected_idx >= len(self.plans):
+                            self.selected_idx = max(0, len(self.plans) - 1)
+                    self.log(
+                        f"Loaded {len(plans)} HoYoPlay games "
+                        f"({sum(1 for p in plans if p.installed)} installed in {self.engine.games_root})."
+                    )
             except Exception as exc:
                 self.log(f"ERROR fetching catalog: {exc}")
             finally:
                 with self.state_lock:
                     self.busy = False
                     self.busy_title = ""
+                    if self._worker_thread is threading.current_thread():
+                        self._worker_thread = None
 
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _run_background_task(self, title: str, fn: Callable[[], None]) -> None:
+        thread = threading.Thread(target=worker, daemon=True)
         with self.state_lock:
-            if self.busy:
-                self.log("Busy with current task; please wait for completion.")
+            if self.busy or self._stopping.is_set():
                 return
             self.busy = True
-            self.busy_title = title
+            self.busy_title = f"Fetching HoYoPlay catalog ({'+'.join(self.engine.regions)})..."
+            self._worker_thread = thread
+        thread.start()
 
+    def _run_background_task(self, title: str, fn: Callable[[], None]) -> None:
         def worker() -> None:
             try:
                 with FileLock(self.engine.games_root):
@@ -163,19 +168,31 @@ class HoyoNasTui:
             except Exception as exc:
                 self.log(f"ERROR: {exc}")
             finally:
-                try:
-                    plans = self.engine.build_status_plans()
-                    with self.state_lock:
-                        self.plans = plans
-                        if self.selected_idx >= len(self.plans):
-                            self.selected_idx = max(0, len(self.plans) - 1)
-                except Exception as refresh_exc:
-                    self.log(f"Refresh error: {refresh_exc}")
+                if not self._stopping.is_set():
+                    try:
+                        plans = self.engine.build_status_plans()
+                        with self.state_lock:
+                            self.plans = plans
+                            if self.selected_idx >= len(self.plans):
+                                self.selected_idx = max(0, len(self.plans) - 1)
+                    except Exception as refresh_exc:
+                        self.log(f"Refresh error: {refresh_exc}")
                 with self.state_lock:
                     self.busy = False
                     self.busy_title = ""
+                    if self._worker_thread is threading.current_thread():
+                        self._worker_thread = None
 
-        threading.Thread(target=worker, daemon=True).start()
+        thread = threading.Thread(target=worker, daemon=True)
+        with self.state_lock:
+            if self.busy or self._stopping.is_set():
+                if self.busy:
+                    self.log("Busy with current task; please wait for completion.")
+                return
+            self.busy = True
+            self.busy_title = title
+            self._worker_thread = thread
+        thread.start()
 
     def _safe_addstr(self, win: curses.window, y: int, x: int, text: str, attr: int = 0) -> None:
         h, w = win.getmaxyx()
@@ -716,6 +733,8 @@ class HoyoNasTui:
                         def do_all(items: list[GameStatusPlan] = actionable) -> None:
                             backend = resolve_backend(self.backend_choice, self.sophon_bin, self.threads)
                             for item in items:
+                                if self._stopping.is_set():
+                                    break
                                 try:
                                     self.engine.execute_plan(item, backend, self.log)
                                 except Exception as exc:

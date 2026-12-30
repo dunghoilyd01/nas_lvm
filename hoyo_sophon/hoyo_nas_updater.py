@@ -25,7 +25,7 @@ import sys
 import time
 
 from hoyo_nas.api import REGIONS, HoyoApiClient, HoyoApiError
-from hoyo_nas.backends import BackendError, resolve_backend
+from hoyo_nas.backends import BackendError, resolve_backend, terminate_active_subprocesses
 from hoyo_nas.engine import (
     EXIT_ACTION_NEEDED,
     EXIT_ERROR,
@@ -231,7 +231,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("a folder path (games_dir) is required when running in terminal CLI mode (e.g. --cli /path/to/folder).")
 
     games_root: Path = (args.games_dir if args.games_dir is not None else Path.cwd()).expanduser()
-    regions = [r.strip().upper() for r in args.regions.split(",") if r.strip()]
+    regions = list(dict.fromkeys(r.strip().upper() for r in args.regions.split(",") if r.strip()))
     if not regions:
         parser.error("--regions must specify at least one region (OSREL, CNREL).")
     invalid_regions = [r for r in regions if r not in REGIONS]
@@ -259,32 +259,35 @@ def main(argv: list[str] | None = None) -> int:
         staging_reflink=args.staging_reflink,
     )
 
-    if use_tui:
-        from hoyo_nas.tui import HoyoNasTui
-
-        tui = HoyoNasTui(
-            engine=engine,
-            backend_choice=args.backend,
-            sophon_bin=args.sophon_bin,
-            threads=args.threads,
-        )
-        try:
-            return tui.run()
-        except KeyboardInterrupt:
-            return 130
-
     def _handle_term_signal(signum: int, _frame) -> None:
         raise SystemExit(128 + signum)
 
-    prev_sigterm = signal.getsignal(signal.SIGTERM)
-    signal.signal(signal.SIGTERM, _handle_term_signal)
+    prev_sigterm = None
     prev_sighup = None
-    if hasattr(signal, "SIGHUP"):
-        prev_sighup = signal.getsignal(signal.SIGHUP)
-        if prev_sighup != signal.SIG_IGN:
-            signal.signal(signal.SIGHUP, _handle_term_signal)
+    try:
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _handle_term_signal)
+        if hasattr(signal, "SIGHUP"):
+            sighup_cur = signal.getsignal(signal.SIGHUP)
+            if sighup_cur != signal.SIG_IGN:
+                prev_sighup = sighup_cur
+                signal.signal(signal.SIGHUP, _handle_term_signal)
+    except (ValueError, OSError):
+        prev_sigterm = None
+        prev_sighup = None
 
     try:
+        if use_tui:
+            from hoyo_nas.tui import HoyoNasTui
+
+            tui = HoyoNasTui(
+                engine=engine,
+                backend_choice=args.backend,
+                sophon_bin=args.sophon_bin,
+                threads=args.threads,
+            )
+            return tui.run()
+
         with FileLock(games_root):
             # Headless --install (single or comma-separated batch install / voice-pack merge)
             if args.install:
@@ -373,8 +376,9 @@ def main(argv: list[str] | None = None) -> int:
                                 for d, meta in find_incomplete_game_dirs(games_root)
                                 if target_key
                                 in (
-                                    str(meta.get("biz") or "").lower(),
-                                    str(meta.get("game_id") or "").lower(),
+                                    str(meta.get("biz") or "").strip().lower(),
+                                    str(meta.get("biz") or "").strip().lower().split("_", 1)[0],
+                                    str(meta.get("game_id") or "").strip().lower(),
                                     d.name.lower(),
                                 )
                             ),
@@ -456,6 +460,7 @@ def main(argv: list[str] | None = None) -> int:
                 return EXIT_OK
 
             # Clean stale predownload caches for games that are already up to date (e.g. updated externally)
+            # or no longer installed when running an unfiltered scan.
             for plan in plans:
                 if (
                     plan.action == GameAction.UP_TO_DATE
@@ -463,7 +468,9 @@ def main(argv: list[str] | None = None) -> int:
                     and plan.installed.predownload is not None
                 ):
                     clear_predownload_state(games_root, plan.catalog.biz)
-            if args.watch_maintenance:
+                elif not only_biz and plan.action == GameAction.NOT_INSTALLED:
+                    clear_predownload_state(games_root, plan.catalog.biz)
+            if args.watch_maintenance or not only_biz:
                 refresh_armed_marker(games_root)
 
             if not actionable:
@@ -474,23 +481,32 @@ def main(argv: list[str] | None = None) -> int:
             log_stdout(f"Using Sophon backend: {backend.name} ({len(actionable)} game(s) require action)")
 
             errors = 0
+            changed_live = 0
+            changed_cache = 0
             for plan in actionable:
                 try:
                     engine.execute_plan(plan, backend, log_stdout)
+                    if plan.action in (GameAction.EXTRACT_PREDOWNLOAD, GameAction.UPDATE_AVAILABLE):
+                        changed_live += 1
+                    else:
+                        changed_cache += 1
                 except Exception as exc:
                     errors += 1
                     log_stdout(f"ERROR processing {plan.catalog.name} ({plan.catalog.biz}): {exc}")
 
             if errors:
+                if args.changed_exit_code and changed_live:
+                    log_stdout(
+                        f"[WARN] {changed_live} live game(s) updated despite {errors} error(s); "
+                        f"returning exit code {args.changed_exit_code} so master state stays in sync."
+                    )
+                    return args.changed_exit_code
                 return EXIT_ERROR
-            if args.changed_exit_code and actionable:
+            if args.changed_exit_code and (changed_live or changed_cache):
                 return args.changed_exit_code
             return EXIT_OK
 
     except (KeyboardInterrupt, SystemExit) as exc:
-        from hoyo_nas.backends import terminate_active_subprocesses
-
-        terminate_active_subprocesses()
         code = exc.code if isinstance(exc, SystemExit) and isinstance(exc.code, int) else 130
         print(f"\nInterrupted (exit={code}).", file=sys.stderr)
         return code if code else 143
@@ -498,8 +514,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return EXIT_ERROR
     finally:
+        terminate_active_subprocesses()
         try:
-            signal.signal(signal.SIGTERM, prev_sigterm)
+            if prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
             if prev_sighup is not None:
                 signal.signal(signal.SIGHUP, prev_sighup)
         except (ValueError, OSError):
