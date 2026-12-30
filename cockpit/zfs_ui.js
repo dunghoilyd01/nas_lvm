@@ -31,6 +31,20 @@
         return (inv && inv.zfs) || null;
     }
 
+    function clearZfsBusy() {
+        if (!ctx || !ctx.state) {
+            return;
+        }
+        ctx.state.busyAction = false;
+        if (
+            ctx.state.activeTab === "storage" &&
+            ctx.state.status &&
+            typeof ctx.renderTabStorage === "function"
+        ) {
+            ctx.renderTabStorage(ctx.state.status);
+        }
+    }
+
     function collectEligibleZfsDevices(inv) {
         const items = [];
         const mds = Array.isArray(inv && inv.md_arrays) ? inv.md_arrays : [];
@@ -668,7 +682,7 @@
                             : []),
                         {
                             label: "Destroy Pool...",
-                            danger: true,
+                            variant: "danger",
                             disabled: !canEdit || gameJobBusy,
                             onClick: () => openDestroyModal("pool", p.name, false),
                         },
@@ -805,7 +819,7 @@
             }
             overflow.push({
                 label: "Destroy...",
-                danger: true,
+                variant: "danger",
                 disabled: !canEdit || gameJobBusy || Boolean(item.protected),
                 onClick: () => openDestroyModal("dataset", item.name, isZvol),
             });
@@ -1035,7 +1049,7 @@
         } catch (err) {
             ctx.setValidationMessage(el("zfs-tune-msg"), H.formatCockpitError(err), "error");
         } finally {
-            ctx.state.busyAction = false;
+            clearZfsBusy();
             if (applyBtn) applyBtn.disabled = !ctx.hasAdminAccess();
             if (previewBtn) previewBtn.disabled = false;
         }
@@ -1062,7 +1076,7 @@
         } catch (err) {
             ctx.showToast(H.formatCockpitError(err), "error");
         } finally {
-            ctx.state.busyAction = false;
+            clearZfsBusy();
             if (shrinkBtn) shrinkBtn.disabled = !ctx.hasAdminAccess();
             if (restoreBtn) restoreBtn.disabled = !ctx.hasAdminAccess();
         }
@@ -1184,7 +1198,7 @@
         } catch (err) {
             ctx.setValidationMessage(el("zfs-wiz-msg"), H.formatCockpitError(err), "error");
         } finally {
-            ctx.state.busyAction = false;
+            clearZfsBusy();
             if (okBtn) okBtn.disabled = false;
             if (prevBtn) prevBtn.disabled = false;
         }
@@ -1260,7 +1274,7 @@
         } catch (err) {
             ctx.setValidationMessage(el("zfs-pool-msg"), H.formatCockpitError(err), "error");
         } finally {
-            ctx.state.busyAction = false;
+            clearZfsBusy();
             if (okBtn) okBtn.disabled = false;
             if (prevBtn) prevBtn.disabled = false;
         }
@@ -1361,7 +1375,7 @@
         } catch (err) {
             ctx.setValidationMessage(el("zfs-pm-msg"), H.formatCockpitError(err), "error");
         } finally {
-            ctx.state.busyAction = false;
+            clearZfsBusy();
             if (okBtn) okBtn.disabled = false;
             if (prevBtn) prevBtn.disabled = false;
         }
@@ -1377,7 +1391,7 @@
         } catch (err) {
             ctx.showToast(H.formatCockpitError(err), "error");
         } finally {
-            ctx.state.busyAction = false;
+            clearZfsBusy();
         }
     }
 
@@ -1415,7 +1429,7 @@
                 } catch (err) {
                     ctx.showToast(H.formatCockpitError(err), "error");
                 } finally {
-                    ctx.state.busyAction = false;
+                    clearZfsBusy();
                 }
             },
             false
@@ -1531,7 +1545,7 @@
         } catch (err) {
             ctx.setValidationMessage(el("zfs-vol-msg"), H.formatCockpitError(err), "error");
         } finally {
-            ctx.state.busyAction = false;
+            clearZfsBusy();
             if (okBtn) okBtn.disabled = false;
             if (prevBtn) prevBtn.disabled = false;
         }
@@ -1614,7 +1628,7 @@
         } catch (err) {
             ctx.setValidationMessage(el("zfs-props-msg"), H.formatCockpitError(err), "error");
         } finally {
-            ctx.state.busyAction = false;
+            clearZfsBusy();
             if (okBtn) okBtn.disabled = false;
             if (prevBtn) prevBtn.disabled = false;
         }
@@ -1708,7 +1722,7 @@
         } catch (err) {
             ctx.setValidationMessage(el("zfs-cl-msg"), H.formatCockpitError(err), "error");
         } finally {
-            ctx.state.busyAction = false;
+            clearZfsBusy();
             if (okBtn) okBtn.disabled = false;
             if (prevBtn) prevBtn.disabled = false;
         }
@@ -1803,7 +1817,7 @@
                         [
                             {
                                 label: "Destroy Snapshot",
-                                danger: true,
+                                variant: "danger",
                                 disabled: !canEdit || ctx.state.busyAction || cl.length > 0,
                                 onClick: () => runDestroySnapshot(sn.name),
                             },
@@ -1836,7 +1850,7 @@
         } catch (err) {
             ctx.setValidationMessage(el("zfs-snap-msg"), H.formatCockpitError(err), "error");
         } finally {
-            ctx.state.busyAction = false;
+            clearZfsBusy();
             if (btn) btn.disabled = false;
         }
     }
@@ -1863,7 +1877,7 @@
                 } catch (err) {
                     ctx.setValidationMessage(el("zfs-snap-msg"), H.formatCockpitError(err), "error");
                 } finally {
-                    ctx.state.busyAction = false;
+                    clearZfsBusy();
                 }
             },
             true
@@ -1882,7 +1896,7 @@
         } catch (err) {
             ctx.setValidationMessage(el("zfs-snap-msg"), H.formatCockpitError(err), "error");
         } finally {
-            ctx.state.busyAction = false;
+            clearZfsBusy();
         }
     }
 
@@ -1901,7 +1915,7 @@
         } catch (err) {
             ctx.setValidationMessage(el("zfs-snap-msg"), H.formatCockpitError(err), "error");
         } finally {
-            ctx.state.busyAction = false;
+            clearZfsBusy();
             if (btn) btn.disabled = false;
         }
     }
@@ -1974,7 +1988,7 @@
         } catch (err) {
             ctx.setValidationMessage(el("zfs-del-msg"), H.formatCockpitError(err), "error");
         } finally {
-            ctx.state.busyAction = false;
+            clearZfsBusy();
             syncDestroyState();
             if (prevBtn) prevBtn.disabled = false;
         }

@@ -2353,6 +2353,10 @@
             }
             dState.tourRunning = false;
             ctx.state.busyAction = false;
+            await Promise.allSettled([
+                ctx.refreshStatus({ quiet: true }),
+                ctx.loadStorageStatus({ quiet: true }),
+            ]);
             renderTourStepper();
             if (typeof ctx.renderAll === "function") {
                 ctx.renderAll();
