@@ -675,8 +675,10 @@ def _installed_dlc_ids(app: usl.InstalledApp) -> list[str]:
     )
 
 
-def select_free_dlcs_interactive(installed: list[usl.InstalledApp]) -> str | None:
-    """Interactively pick Free DLCs for an installed or remote Steam game."""
+def _select_free_dlcs_interactive_with_parent(
+    installed: list[usl.InstalledApp],
+) -> tuple[str, usl.InstalledApp | None] | None:
+    """Interactively pick Free DLCs and return `(appid_csv, installed_parent_or_None)`."""
     if installed:
         print("\nInstalled Steam games:")
         for idx, app in enumerate(installed, start=1):
@@ -773,11 +775,82 @@ def select_free_dlcs_interactive(installed: list[usl.InstalledApp]) -> str | Non
     if not selected_ids:
         return None
     if parent_app is not None:
-        return ",".join(selected_ids)
-    return ",".join([parent_appid, *selected_ids])
+        return ",".join(selected_ids), parent_app
+    return ",".join([parent_appid, *selected_ids]), None
 
 
-def steam_menu(cfg: uag.OrchestratorConfig, mnt: Path) -> bool:
+def select_free_dlcs_interactive(installed: list[usl.InstalledApp]) -> str | None:
+    """Interactively pick Free DLCs for an installed or remote Steam game."""
+    res = _select_free_dlcs_interactive_with_parent(installed)
+    return res[0] if res is not None else None
+
+
+def _record_session_change(session_state: dict[str, bool] | None) -> None:
+    if session_state is not None:
+        session_state["changed"] = True
+
+
+def _finalize_master_mutation(
+    cfg: uag.OrchestratorConfig,
+    logger: nc.RunLogger,
+    *,
+    changed: bool,
+    updated_by: str,
+    path_prefixes: tuple[str, ...],
+    raise_on_quiesce_error: bool = True,
+) -> None:
+    """Verify master quiescence and bump master gen (+ ZFS @gen snapshot) if changed."""
+    try:
+        cs.verify_master_quiescent(cfg)
+        logger.log(f"[SAFE] Verified {cfg.master_dev_path} is unmounted and closed.")
+    except nc.SafetyAbortError as exc:
+        if raise_on_quiesce_error:
+            raise RuntimeError(f"Master volume did not quiesce cleanly: {exc}") from exc
+        logger.log(f"[WARN] Master volume did not quiesce cleanly after interrupt: {exc}")
+        return
+
+    if not changed:
+        return
+
+    try:
+        import merge_clone_changes as mcc
+
+        new_ms = mcc.bump_master_for_paths(
+            getattr(cfg, "clone_state_dir", None),
+            updated_by=updated_by,
+            path_prefixes=path_prefixes,
+        )
+        if nc.is_zfs_backend(getattr(cfg, "storage_backend", None)) and not getattr(
+            cfg, "dry_run", False
+        ):
+            try:
+                import zfs_backend as zb
+
+                m_gen = int((new_ms or {}).get("master_gen", 0))
+                if not m_gen:
+                    m_gen = int(
+                        mcc.get_master_state(getattr(cfg, "clone_state_dir", None)).get(
+                            "master_gen", 0
+                        )
+                    )
+                zb.ensure_master_generation_snapshot(
+                    zb.zvol_dataset_name(cfg.vg, cfg.master_lv),
+                    generation=m_gen,
+                    logger=logger,
+                    dry_run=False,
+                )
+            except Exception as exc:
+                logger.log(f"[ZFS][WARN] Could not create post-update @gen snapshot: {exc}")
+    except Exception as exc:
+        logger.log(f"[WARN] Could not bump master gen after {updated_by}: {exc}")
+
+
+def steam_menu(
+    cfg: uag.OrchestratorConfig,
+    mnt: Path,
+    *,
+    session_state: dict[str, bool] | None = None,
+) -> bool:
     """Interactive SteamLibrary management submenu. Returns True if drive may have changed."""
     steam_dir = uag.resolve_case_insensitive_subdir(mnt, cfg.steam_subdir)
     updater = cfg.repo_dir / "steamcmd" / "update_steam_library.py"
@@ -823,6 +896,7 @@ def steam_menu(cfg: uag.OrchestratorConfig, mnt: Path) -> bool:
             )
             if rc == 0:
                 changed = True
+                _record_session_change(session_state)
             else:
                 print(f"[WARN] Steam install exited with status {rc}.")
         elif choice == "2":
@@ -835,6 +909,7 @@ def steam_menu(cfg: uag.OrchestratorConfig, mnt: Path) -> bool:
             )
             if rc == 0:
                 changed = True
+                _record_session_change(session_state)
         elif choice == "3":
             run_user_interactive(
                 [
@@ -869,6 +944,7 @@ def steam_menu(cfg: uag.OrchestratorConfig, mnt: Path) -> bool:
             )
             if rc == 0:
                 changed = True
+                _record_session_change(session_state)
         elif choice == "5":
             appid = browse_f2p_steam_interactive()
             if not appid:
@@ -892,15 +968,22 @@ def steam_menu(cfg: uag.OrchestratorConfig, mnt: Path) -> bool:
             )
             if rc == 0:
                 changed = True
+                _record_session_change(session_state)
             else:
                 print(f"[WARN] Steam install exited with status {rc}.")
         elif choice == "6":
-            appid = select_free_dlcs_interactive(installed)
-            if not appid:
+            dlc_selection = _select_free_dlcs_interactive_with_parent(installed)
+            if not dlc_selection:
                 continue
-            branch, beta_password = select_steam_branch_interactive(
-                appid, default_branch="public", cfg=cfg
-            )
+            appid, parent_app = dlc_selection
+            if parent_app is not None:
+                branch = parent_app.branch or ""
+                beta_password = ""
+            else:
+                parent_appid = appid.split(",", 1)[0]
+                branch, beta_password = select_steam_branch_interactive(
+                    parent_appid, default_branch="public", cfg=cfg
+                )
             validate = prompt_yes_no("Verify files (validate)?", default=False)
             rc = run_steam_install_cli(
                 cfg,
@@ -912,6 +995,7 @@ def steam_menu(cfg: uag.OrchestratorConfig, mnt: Path) -> bool:
             )
             if rc == 0:
                 changed = True
+                _record_session_change(session_state)
             else:
                 print(f"[WARN] Steam DLC install exited with status {rc}.")
         elif choice == "7":
@@ -956,6 +1040,7 @@ def steam_menu(cfg: uag.OrchestratorConfig, mnt: Path) -> bool:
             )
             if rc == 0:
                 changed = True
+                _record_session_change(session_state)
             else:
                 print(f"[WARN] Steam branch switch exited with status {rc}.")
         else:
@@ -1008,7 +1093,12 @@ def run_hoyo_uninstall_cli(
     return run_user_interactive(cmd, run_as_user=cfg.run_as_user)
 
 
-def hoyo_menu(cfg: uag.OrchestratorConfig, mnt: Path) -> bool:
+def hoyo_menu(
+    cfg: uag.OrchestratorConfig,
+    mnt: Path,
+    *,
+    session_state: dict[str, bool] | None = None,
+) -> bool:
     """Interactive HoYoPlay management submenu. Returns True if drive may have changed."""
     hoyo_dir = uag.resolve_case_insensitive_subdir(mnt, cfg.hoyo_subdir)
     updater = cfg.repo_dir / "hoyo_sophon" / "hoyo_nas_updater.py"
@@ -1034,6 +1124,7 @@ def hoyo_menu(cfg: uag.OrchestratorConfig, mnt: Path) -> bool:
                 run_as_user=cfg.run_as_user,
             )
             changed = True
+            _record_session_change(session_state)
             if rc != 0:
                 print(f"[WARN] HoYoPlay TUI exited with status {rc}.")
         elif choice == "2":
@@ -1058,6 +1149,7 @@ def hoyo_menu(cfg: uag.OrchestratorConfig, mnt: Path) -> bool:
             rc = run_hoyo_install_cli(cfg, hoyo_dir, target, audio_langs=audio)
             if rc == 0:
                 changed = True
+                _record_session_change(session_state)
         elif choice == "3":
             if not hoyo_dir.is_dir():
                 print(f"HoYo directory does not exist yet: {hoyo_dir}")
@@ -1068,6 +1160,7 @@ def hoyo_menu(cfg: uag.OrchestratorConfig, mnt: Path) -> bool:
             )
             if rc == 0:
                 changed = True
+                _record_session_change(session_state)
         elif choice == "4":
             if not hoyo_dir.is_dir():
                 print(f"HoYo directory does not exist yet: {hoyo_dir}")
@@ -1080,7 +1173,12 @@ def hoyo_menu(cfg: uag.OrchestratorConfig, mnt: Path) -> bool:
             print("Unknown option.")
 
 
-def fco_gpipe_menu(cfg: uag.OrchestratorConfig, mnt: Path) -> bool:
+def fco_gpipe_menu(
+    cfg: uag.OrchestratorConfig,
+    mnt: Path,
+    *,
+    session_state: dict[str, bool] | None = None,
+) -> bool:
     """Launch the TUI-only Garena GPipe FC Online tester anchored at `mnt`.
 
     Returns True if FC Online files on the mounted volume were modified.
@@ -1100,6 +1198,7 @@ def fco_gpipe_menu(cfg: uag.OrchestratorConfig, mnt: Path) -> bool:
     ]
     rc = run_user_interactive(cmd, run_as_user=cfg.run_as_user)
     if rc == uag.CHANGED_EXIT_CODE:
+        _record_session_change(session_state)
         return True
     if rc != 0:
         print(f"[WARN] FC Online GPipe TUI exited with status {rc}.")
@@ -1111,16 +1210,18 @@ def interactive_main_menu(
     mnt: Path,
     logger: nc.RunLogger,
     initial_area: str | None = None,
+    *,
+    session_state: dict[str, bool] | None = None,
 ) -> bool:
     """Top-level interactive menu while lv_game_master is safely mounted."""
     changed = False
 
     if initial_area == "steam":
-        changed |= steam_menu(cfg, mnt)
+        changed |= steam_menu(cfg, mnt, session_state=session_state)
     elif initial_area == "hoyo":
-        changed |= hoyo_menu(cfg, mnt)
+        changed |= hoyo_menu(cfg, mnt, session_state=session_state)
     elif initial_area == "fco":
-        changed |= fco_gpipe_menu(cfg, mnt)
+        changed |= fco_gpipe_menu(cfg, mnt, session_state=session_state)
 
     while True:
         pool_line = ""
@@ -1163,17 +1264,19 @@ def interactive_main_menu(
         if choice in ("0", "q", "quit", "exit"):
             break
         elif choice == "1":
-            changed |= steam_menu(cfg, mnt)
+            changed |= steam_menu(cfg, mnt, session_state=session_state)
         elif choice == "2":
-            changed |= hoyo_menu(cfg, mnt)
+            changed |= hoyo_menu(cfg, mnt, session_state=session_state)
         elif choice == "3":
             hoyo_res = uag.run_hoyo_update(cfg, mnt, logger)
             steam_res = uag.run_steam_update(cfg, mnt, logger)
             print(f"\nHoYo: {hoyo_res.status} ({hoyo_res.detail})")
             print(f"Steam: {steam_res.status} ({steam_res.detail})")
-            changed = True
+            if hoyo_res.status == "UPDATED" or steam_res.status == "UPDATED":
+                changed = True
+                _record_session_change(session_state)
         elif choice == "4":
-            changed |= fco_gpipe_menu(cfg, mnt)
+            changed |= fco_gpipe_menu(cfg, mnt, session_state=session_state)
         else:
             print("Unknown option.")
 
@@ -1248,6 +1351,15 @@ def build_arg_parser():
         "--lock-file",
         default=nc.DEFAULT_LOCK_FILE,
         help=f"Shared lock file (default: {nc.DEFAULT_LOCK_FILE})",
+    )
+    parser.add_argument(
+        "--lock-wait",
+        type=float,
+        default=None,
+        help=(
+            "Wait up to N seconds for the updater lock if busy (< 0 waits indefinitely; "
+            "--process-queue defaults to 30s, other modes default to 0)"
+        ),
     )
 
     mode_group = parser.add_mutually_exclusive_group()
@@ -1476,6 +1588,7 @@ def _execute_selected_ops(
     steam_language: str | None = None,
     audio_langs: str = "ja-jp",
     hoyo_regions: str | None = None,
+    session_state: dict[str, bool] | None = None,
 ) -> tuple[int, bool]:
     """Execute one or more Steam/HoYo install or uninstall phases on mounted `mnt`."""
     rc = 0
@@ -1513,6 +1626,7 @@ def _execute_selected_ops(
         phase_results.append((op_name, phase_rc))
         if phase_rc == 0:
             changed = True
+            _record_session_change(session_state)
         elif rc == 0:
             rc = phase_rc
     if total_phases > 1:
@@ -1622,6 +1736,25 @@ def _build_ops_for_queue_item(
     return selected_ops, opts, ""
 
 
+def _release_stranded_starting_worker(queue_path: Path) -> None:
+    """Reset queue worker_state from 'starting' to 'idle' if no active worker owns it."""
+
+    def _mut(data: dict[str, Any]) -> None:
+        if data.get("worker_state") == "starting" and not data.get("worker_pid"):
+            data["worker_state"] = "idle"
+            data["worker_active"] = False
+            data["worker_unit"] = ""
+            data["worker_pid"] = None
+            data["worker_starting_at"] = None
+            data["worker_exiting_at"] = time.time()
+            data["worker_launch_token"] = ""
+
+    try:
+        nc.update_install_queue(queue_path, _mut)
+    except Exception:
+        pass
+
+
 def _run_queue_worker(
     cfg: uag.OrchestratorConfig,
     args: argparse.Namespace,
@@ -1631,6 +1764,10 @@ def _run_queue_worker(
 ) -> int:
     """Drain queued game install/uninstall/batch jobs inside minimal mount sessions."""
     unit_name = uag.detect_systemd_unit()
+    my_pid = os.getpid()
+    claimed_worker = False
+    startup_launch_token = ""
+    released_cleanly = False
     current_item_id: str | None = None
     total_processed = 0
     succeeded = 0
@@ -1641,8 +1778,20 @@ def _run_queue_worker(
     cancelled = False
     fatal_error: str | None = None
 
+    def _owns_worker_slot(data: dict[str, Any]) -> bool:
+        if claimed_worker and data.get("worker_pid") == my_pid:
+            return True
+        if (
+            startup_launch_token
+            and data.get("worker_state") == "starting"
+            and data.get("worker_launch_token") == startup_launch_token
+        ):
+            return True
+        return False
+
     def _claim_worker() -> bool:
-        def _mut(data: dict[str, Any]) -> bool:
+        def _mut(data: dict[str, Any]) -> tuple[bool, str]:
+            tok = str(data.get("worker_launch_token") or "")
             now = time.time()
             for entry in data["items"]:
                 if entry.get("status") == "running":
@@ -1652,13 +1801,16 @@ def _run_queue_worker(
             data["worker_state"] = "running"
             data["worker_active"] = True
             data["worker_unit"] = unit_name
-            data["worker_pid"] = os.getpid()
+            data["worker_pid"] = my_pid
             data["worker_starting_at"] = None
             data["worker_exiting_at"] = None
             data["worker_launch_token"] = ""
-            return any(entry.get("status") == "pending" for entry in data["items"])
+            return any(entry.get("status") == "pending" for entry in data["items"]), tok
 
-        _, has_pending = nc.update_install_queue(queue_path, _mut)
+        nonlocal claimed_worker, startup_launch_token
+        _, (has_pending, tok) = nc.update_install_queue(queue_path, _mut)
+        startup_launch_token = tok
+        claimed_worker = True
         return bool(has_pending)
 
     def _pop_next_pending() -> dict[str, Any] | None:
@@ -1697,19 +1849,24 @@ def _run_queue_worker(
         nc.update_install_queue(queue_path, _mut)
 
     def _release_if_empty() -> bool:
-        def _mut(data: dict[str, Any]) -> bool:
+        def _mut(data: dict[str, Any]) -> tuple[bool, bool]:
             has_pending = any(entry.get("status") == "pending" for entry in data["items"])
             if not has_pending:
-                data["worker_state"] = "idle"
-                data["worker_active"] = False
-                data["worker_unit"] = ""
-                data["worker_pid"] = None
-                data["worker_starting_at"] = None
-                data["worker_exiting_at"] = time.time()
-                data["worker_launch_token"] = ""
-            return has_pending
+                if _owns_worker_slot(data):
+                    data["worker_state"] = "idle"
+                    data["worker_active"] = False
+                    data["worker_unit"] = ""
+                    data["worker_pid"] = None
+                    data["worker_starting_at"] = None
+                    data["worker_exiting_at"] = time.time()
+                    data["worker_launch_token"] = ""
+                return False, True
+            return True, False
 
-        _, has_pending = nc.update_install_queue(queue_path, _mut)
+        _, (has_pending, released) = nc.update_install_queue(queue_path, _mut)
+        if released:
+            nonlocal released_cleanly
+            released_cleanly = True
         return bool(has_pending)
 
     def _force_release(reason: str | None = None, mark_cancelled: bool = False) -> None:
@@ -1724,13 +1881,14 @@ def _run_queue_worker(
                         )
                         entry["finished_at"] = now
                         break
-            data["worker_state"] = "idle"
-            data["worker_active"] = False
-            data["worker_unit"] = ""
-            data["worker_pid"] = None
-            data["worker_starting_at"] = None
-            data["worker_exiting_at"] = now
-            data["worker_launch_token"] = ""
+            if _owns_worker_slot(data):
+                data["worker_state"] = "idle"
+                data["worker_active"] = False
+                data["worker_unit"] = ""
+                data["worker_pid"] = None
+                data["worker_starting_at"] = None
+                data["worker_exiting_at"] = now
+                data["worker_launch_token"] = ""
 
         try:
             nc.update_install_queue(queue_path, _mut)
@@ -1769,111 +1927,110 @@ def _run_queue_worker(
 
             session_changed = False
             session_refresh = False
+            mount_entered = False
+            interrupted_or_error = False
             with cs.MasterIscsiQuiesce(cfg, logger) as master_iscsi:
-                with uag.MasterVolumeMount(cfg, logger) as mnt:
-                    while True:
-                        item = _pop_next_pending()
-                        if item is None:
-                            break
-                        current_item_id = str(item["id"])
-                        item_kind = str(item.get("kind") or "")
-                        target_type = str(item.get("target_type") or "")
-                        target_id = str(item.get("target_id") or "")
-                        target_name = str(item.get("target_name") or target_id or item_kind)
-                        last_item_name = target_name
-                        total_processed += 1
+                try:
+                    with uag.MasterVolumeMount(cfg, logger) as mnt:
+                        mount_entered = True
+                        while True:
+                            item = _pop_next_pending()
+                            if item is None:
+                                break
+                            current_item_id = str(item["id"])
+                            item_kind = str(item.get("kind") or "")
+                            target_type = str(item.get("target_type") or "")
+                            target_id = str(item.get("target_id") or "")
+                            target_name = str(item.get("target_name") or target_id or item_kind)
+                            last_item_name = target_name
+                            total_processed += 1
 
-                        selected_ops, opts, val_err = _build_ops_for_queue_item(item)
-                        if val_err:
-                            nc.delete_queue_item_secret(queue_path, current_item_id)
-                            logger.log(f"[ERROR] Queue item {current_item_id} invalid: {val_err}")
-                            _mark_item(current_item_id, "failed", exit_code=2, error=val_err)
-                            failed += 1
-                            current_item_id = None
-                            continue
-
-                        is_uninstall_only = all(
-                            op_name in ("uninstall-steam", "uninstall-hoyo")
-                            for op_name, _, _ in selected_ops
-                        )
-                        try:
-                            nc.check_thinpool_headroom(cfg, logger)
-                        except nc.SafetyAbortError as exc:
-                            if is_uninstall_only:
-                                logger.log(
-                                    f"[WARN] {exc} Proceeding because queued item '{target_name}' is uninstall-only."
-                                )
-                            else:
+                            selected_ops, opts, val_err = _build_ops_for_queue_item(item)
+                            if val_err:
                                 nc.delete_queue_item_secret(queue_path, current_item_id)
-                                logger.log(f"[ABORT] Queue item '{target_name}': {exc}")
-                                _mark_item(current_item_id, "failed", exit_code=1, error=str(exc))
+                                logger.log(f"[ERROR] Queue item {current_item_id} invalid: {val_err}")
+                                _mark_item(current_item_id, "failed", exit_code=2, error=val_err)
                                 failed += 1
                                 current_item_id = None
                                 continue
 
-                        item_beta_pw = nc.consume_queue_item_secret(queue_path, current_item_id) or ""
-                        tracker.reset_target(
-                            action=item_kind,
-                            target_type=target_type,
-                            target_id=target_id,
-                            target_name=target_name,
-                            stage="starting",
-                            message=f"Starting {target_name}...",
-                            queue_item_id=current_item_id,
-                        )
-                        logger.log(
-                            f"=== [Queue] Starting {item_kind}: {target_name} ({current_item_id}) ==="
-                        )
-                        item_rc, item_changed = _execute_selected_ops(
-                            cfg,
-                            mnt,
-                            logger,
-                            selected_ops,
-                            explicit_install_branch=opts["explicit_install_branch"],
-                            validate=opts["validate"],
-                            beta_password=item_beta_pw,
-                            steam_language=opts["steam_language"],
-                            audio_langs=opts["audio_langs"],
-                            hoyo_regions=opts["hoyo_regions"],
-                        )
-                        if item_changed:
-                            session_changed = True
-                        if item_rc == 0:
-                            succeeded += 1
-                            _mark_item(current_item_id, "completed", exit_code=0, error=None)
-                            if item.get("refresh_clones") is True and not args.no_refresh_clones:
-                                session_refresh = True
-                            logger.log(f"=== [Queue] Completed: {target_name} ===")
-                        else:
-                            failed += 1
-                            _mark_item(
-                                current_item_id,
-                                "failed",
-                                exit_code=item_rc,
-                                error=f"Exited with code {item_rc}",
+                            is_uninstall_only = all(
+                                op_name in ("uninstall-steam", "uninstall-hoyo")
+                                for op_name, _, _ in selected_ops
+                            )
+                            try:
+                                nc.check_thinpool_headroom(cfg, logger)
+                            except nc.SafetyAbortError as exc:
+                                if is_uninstall_only:
+                                    logger.log(
+                                        f"[WARN] {exc} Proceeding because queued item '{target_name}' is uninstall-only."
+                                    )
+                                else:
+                                    nc.delete_queue_item_secret(queue_path, current_item_id)
+                                    logger.log(f"[ABORT] Queue item '{target_name}': {exc}")
+                                    _mark_item(current_item_id, "failed", exit_code=1, error=str(exc))
+                                    failed += 1
+                                    current_item_id = None
+                                    continue
+
+                            item_beta_pw = nc.consume_queue_item_secret(queue_path, current_item_id) or ""
+                            tracker.reset_target(
+                                action=item_kind,
+                                target_type=target_type,
+                                target_id=target_id,
+                                target_name=target_name,
+                                stage="starting",
+                                message=f"Starting {target_name}...",
+                                queue_item_id=current_item_id,
                             )
                             logger.log(
-                                f"=== [Queue] Failed: {target_name} (exit {item_rc}) ==="
+                                f"=== [Queue] Starting {item_kind}: {target_name} ({current_item_id}) ==="
                             )
-                        current_item_id = None
-
-                try:
-                    cs.verify_master_quiescent(cfg)
-                    logger.log(f"[SAFE] Verified {cfg.master_dev_path} is unmounted and closed.")
-                except nc.SafetyAbortError as exc:
-                    raise RuntimeError(f"Master volume did not quiesce cleanly: {exc}") from exc
-
-                if session_changed:
-                    try:
-                        import merge_clone_changes as mcc
-
-                        mcc.bump_master_for_paths(
-                            getattr(cfg, "clone_state_dir", None),
+                            item_rc, item_changed = _execute_selected_ops(
+                                cfg,
+                                mnt,
+                                logger,
+                                selected_ops,
+                                explicit_install_branch=opts["explicit_install_branch"],
+                                validate=opts["validate"],
+                                beta_password=item_beta_pw,
+                                steam_language=opts["steam_language"],
+                                audio_langs=opts["audio_langs"],
+                                hoyo_regions=opts["hoyo_regions"],
+                            )
+                            if item_changed:
+                                session_changed = True
+                            if item_rc == 0:
+                                succeeded += 1
+                                _mark_item(current_item_id, "completed", exit_code=0, error=None)
+                                if item.get("refresh_clones") is True and not args.no_refresh_clones:
+                                    session_refresh = True
+                                logger.log(f"=== [Queue] Completed: {target_name} ===")
+                            else:
+                                failed += 1
+                                _mark_item(
+                                    current_item_id,
+                                    "failed",
+                                    exit_code=item_rc,
+                                    error=f"Exited with code {item_rc}",
+                                )
+                                logger.log(
+                                    f"=== [Queue] Failed: {target_name} (exit {item_rc}) ==="
+                                )
+                            current_item_id = None
+                except BaseException:
+                    interrupted_or_error = True
+                    raise
+                finally:
+                    if mount_entered:
+                        _finalize_master_mutation(
+                            cfg,
+                            logger,
+                            changed=session_changed,
                             updated_by="manage_games:queue",
                             path_prefixes=(cfg.hoyo_subdir, cfg.steam_subdir),
+                            raise_on_quiesce_error=not interrupted_or_error,
                         )
-                    except Exception as exc:
-                        logger.log(f"[WARN] Could not bump master gen after queue updates: {exc}")
 
                 if session_refresh and session_changed:
                     if master_iscsi.has_detached:
@@ -1977,7 +2134,7 @@ def _run_queue_worker(
             finished_progress = True
         raise
     finally:
-        if not cancelled and not fatal_error:
+        if not cancelled and not fatal_error and not released_cleanly:
             _force_release(None, mark_cancelled=False)
 
 
@@ -2223,8 +2380,14 @@ def run_manager(
     rc = 0
     changed = False
     finished_progress = False
+    session_state: dict[str, bool] = {"changed": False}
+    prefixes = [cfg.hoyo_subdir, cfg.steam_subdir]
+    if normalized_garena_subdir:
+        prefixes.append(normalized_garena_subdir)
     try:
         with cs.MasterIscsiQuiesce(cfg, logger) as master_iscsi:
+            mount_entered = False
+            interrupted_or_error = False
             try:
                 mount_mgr = (
                     uag.MasterVolumeMount(cfg, logger, read_only=True)
@@ -2232,6 +2395,7 @@ def run_manager(
                     else uag.MasterVolumeMount(cfg, logger)
                 )
                 with mount_mgr as mnt:
+                    mount_entered = True
                     if selected_ops:
                         non_garena_ops = [op for op in selected_ops if op[1] != "garena"]
                         garena_ops = [op for op in selected_ops if op[1] == "garena"]
@@ -2247,6 +2411,7 @@ def run_manager(
                                 steam_language=steam_language,
                                 audio_langs=args.audio,
                                 hoyo_regions=hoyo_regions,
+                                session_state=session_state,
                             )
                         for op_name, _op_type, op_subdir in garena_ops:
                             g_act = op_name.removeprefix("garena-")
@@ -2255,6 +2420,7 @@ def run_manager(
                             )
                             if g_changed:
                                 changed = True
+                                _record_session_change(session_state)
                             if g_rc != 0 and rc == 0:
                                 rc = g_rc
                         if not changed and rc == 0 and hasattr(mount_mgr, "skip_fstrim_reason"):
@@ -2269,7 +2435,15 @@ def run_manager(
                                 else ("fco" if getattr(args, "fco", False) else None)
                             )
                         )
-                        changed = interactive_main_menu(cfg, mnt, logger, initial_area=initial_area)
+                        changed = interactive_main_menu(
+                            cfg,
+                            mnt,
+                            logger,
+                            initial_area=initial_area,
+                            session_state=session_state,
+                        )
+                        if changed:
+                            _record_session_change(session_state)
                     if changed and rc == 0:
                         try:
                             import ai_advisor as aia
@@ -2288,32 +2462,25 @@ def run_manager(
                         except Exception as exc:
                             logger.log(f"[AI][WARN] Post-install new game detection failed: {exc}")
             except KeyboardInterrupt:
+                interrupted_or_error = True
                 logger.log("\n[WARN] Interrupted — drive safely unmounted.")
                 rc = 130
                 tracker.finish("cancelled", message="Cancelled by user")
                 finished_progress = True
-
-            # Confirm master LV is completely unmounted and closed after exiting MasterVolumeMount
-            try:
-                cs.verify_master_quiescent(cfg)
-                logger.log(f"[SAFE] Verified {cfg.master_dev_path} is unmounted and closed.")
-            except nc.SafetyAbortError as exc:
-                raise RuntimeError(f"Master volume did not quiesce cleanly: {exc}") from exc
-
-            if changed:
-                try:
-                    import merge_clone_changes as mcc
-
-                    prefixes = [cfg.hoyo_subdir, cfg.steam_subdir]
-                    if normalized_garena_subdir:
-                        prefixes.append(normalized_garena_subdir)
-                    mcc.bump_master_for_paths(
-                        getattr(cfg, "clone_state_dir", None),
+            except BaseException:
+                interrupted_or_error = True
+                raise
+            finally:
+                changed = bool(changed or session_state["changed"])
+                if mount_entered:
+                    _finalize_master_mutation(
+                        cfg,
+                        logger,
+                        changed=changed,
                         updated_by="manage_games",
                         path_prefixes=tuple(prefixes),
+                        raise_on_quiesce_error=not interrupted_or_error,
                     )
-                except Exception as exc:
-                    logger.log(f"[WARN] Could not bump master gen after manage_games: {exc}")
 
             # Optionally refresh idle PC clones now that lv_game_master is closed
             should_refresh = False
@@ -2418,8 +2585,41 @@ def main(argv: list[str] | None = None) -> int:
         usl.print_branches_table(payload)
         return 0
 
+    raw_lock_wait = getattr(args, "lock_wait", None)
+    if raw_lock_wait is not None:
+        lock_wait = float(raw_lock_wait)
+    elif getattr(args, "process_queue", False):
+        lock_wait = 30.0
+    else:
+        lock_wait = 0.0
+
     lock = nc.ExclusiveLock(cfg.lock_file)
-    if not lock.acquire():
+    if lock_wait != 0:
+        acquired = lock.acquire()
+        if not acquired:
+            target_lock = lock.active_path or cfg.lock_file
+            if lock_wait < 0:
+                print(f"[INFO] Waiting for lock {target_lock} ...", flush=True)
+            else:
+                print(
+                    f"[INFO] Waiting up to {lock_wait:g}s for lock {target_lock} ...",
+                    flush=True,
+                )
+            try:
+                acquired = lock.acquire(timeout=lock_wait, poll_interval=0.25)
+            except TypeError:
+                acquired = lock.acquire(timeout=lock_wait)
+    else:
+        acquired = lock.acquire()
+
+    if not acquired:
+        if getattr(args, "process_queue", False):
+            queue_path = (
+                Path(args.queue_file).expanduser()
+                if getattr(args, "queue_file", None)
+                else nc.install_queue_file_for_lock(cfg.lock_file)
+            )
+            _release_stranded_starting_worker(queue_path)
         print(
             f"[ERROR] Another updater or manager session holds {lock.active_path}. Exiting.",
             file=sys.stderr,
