@@ -610,6 +610,11 @@ def cmd_service_action(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Backend API for the standalone Incus Cockpit plugin.")
+    parser.add_argument(
+        "--cockpit",
+        action="store_true",
+        help="Exit 0 after printing JSON error payloads (for Cockpit spawn).",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_status = sub.add_parser("status", help="Inspect Incus installation, Web UI, remotes, certs, and readiness.")
@@ -655,19 +660,22 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    cockpit_mode = "--cockpit" in raw_argv
     parser = build_parser()
     try:
-        args = parser.parse_args(argv)
+        args = parser.parse_args(raw_argv)
+        cockpit_mode = bool(getattr(args, "cockpit", False))
         return args.func(args)
     except ApiError as exc:
-        return _err(str(exc), 1)
+        return _err(str(exc), 0 if cockpit_mode else 1)
     except SystemExit as exc:
         code = exc.code if isinstance(exc.code, int) else 1
         return code
     except subprocess.TimeoutExpired:
-        return _err("Command timed out while communicating with Incus.", 1)
+        return _err("Command timed out while communicating with Incus.", 0 if cockpit_mode else 1)
     except Exception as exc:  # noqa: BLE001
-        return _err(f"Unexpected error: {exc}", 1)
+        return _err(f"Unexpected error: {exc}", 0 if cockpit_mode else 1)
 
 
 if __name__ == "__main__":
