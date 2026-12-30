@@ -521,6 +521,40 @@ class MaintenanceMountTests(unittest.TestCase):
         self.assertEqual(payload["mount_dir"], "/mnt/game_master")
         self.assertEqual(len(payload["busy_processes"]), 1)
 
+    def test_cli_storage_backend_flag_wired_to_config_and_get_lv_info(self) -> None:
+        parser = mm.build_arg_parser()
+        args = parser.parse_args(["--storage-backend", "zfs", "status"])
+        cfg = mm._config_from_args(args)
+        self.assertEqual(cfg.storage_backend, "zfs")
+
+        with (
+            mock.patch.object(mm.nc, "get_lv_info", return_value=_lv_info("zpool_games", "lv_game_pc1")) as get_info,
+        ):
+            mm._require_lv(cfg, "lv_game_pc1", "clone")
+            mm._wait_for_lv_closed(cfg, "lv_game_pc1", self.logger, attempts=1)
+        self.assertTrue(all(call.kwargs.get("backend") == "zfs" for call in get_info.call_args_list))
+
+    def test_mount_target_rw_master_rolls_back_when_win_redirects_fails(self) -> None:
+        cfg = self.cfg
+        fake_wr = type("WR", (), {"swap_in_mounted": staticmethod(mock.MagicMock(side_effect=RuntimeError("junction failed")))})()
+        with (
+            mock.patch.object(mm, "_require_lv", return_value=_lv_info("vg_raid0", "lv_game_master")),
+            mock.patch.object(mm, "_detach_exports", return_value=([], [])),
+            mock.patch.object(mm, "_wait_for_lv_closed"),
+            mock.patch.object(mm, "_expose_ntfs_device", return_value=("/dev/mapper/vg_raid0-lv_game_masterp1", "kpartx", None)),
+            mock.patch.object(mm, "_prepare_mount_dir"),
+            mock.patch.object(mm, "_mount_ntfs"),
+            mock.patch.dict("sys.modules", {"win_redirects": fake_wr}),
+            mock.patch.object(mm, "_umount") as umount_mock,
+            mock.patch.object(mm, "_detach_mapped_device") as detach_mock,
+            mock.patch.object(mm, "_restore_exports") as restore_mock,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "junction failed"):
+                mm.mount_target("master", cfg, self.logger)
+        umount_mock.assert_called_once()
+        detach_mock.assert_called_once()
+        restore_mock.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
