@@ -383,7 +383,7 @@ def overlay_directory_atomic(src_dir: Path, dst_dir: Path, log_cb: LogCallback) 
                 try:
                     _copy_file_cross_fs(src_file, dst_tmp)
                     os.replace(dst_tmp, dst_file)
-                except Exception:
+                except BaseException:
                     dst_tmp.unlink(missing_ok=True)
                     raise
                 src_file.unlink(missing_ok=True)
@@ -439,7 +439,9 @@ def apply_deletefiles_and_hdiff(
             target_file = game_dir / rel_name
             if not _is_within_dir(staging_resolved, hdiff_file) or not _is_within_dir(game_resolved, target_file):
                 continue
-            if hdiff_file.is_file() and target_file.is_file():
+            if hdiff_file.is_file():
+                if not target_file.is_file():
+                    raise BackendError(f"Missing base file for hdiff patch: {rel_name}")
                 if not patcher:
                     raise BackendError(
                         f"Found binary diff {hdiff_file.name} but 'hpatchz' is not installed."
@@ -457,7 +459,7 @@ def apply_deletefiles_and_hdiff(
                         log_cb,
                     )
                     os.replace(patched_tmp, target_file)
-                except Exception:
+                except BaseException:
                     patched_tmp.unlink(missing_ok=True)
                     raise
                 hdiff_file.unlink(missing_ok=True)
@@ -724,6 +726,28 @@ class SophonToolsBackend(SophonBackend):
         core_packages: list[str] | None = None,
     ) -> None:
         cache_dir.mkdir(parents=True, exist_ok=True)
+        payload_dir = cache_dir / "payload"
+        if from_version not in pre_branch.diff_tags:
+            log_cb(
+                f"[{entry.biz}] Local v{from_version} not in predownload diff_tags {pre_branch.diff_tags}; "
+                f"staging full Sophon packages into {payload_dir}."
+            )
+            self.download_full(
+                entry,
+                pre_branch,
+                audio_langs,
+                payload_dir,
+                cache_dir,
+                log_cb,
+                core_packages=core_packages,
+            )
+            return
+
+        if payload_dir.is_symlink():
+            payload_dir.unlink(missing_ok=True)
+        elif payload_dir.is_dir():
+            shutil.rmtree(payload_dir, ignore_errors=True)
+
         cores = core_packages if core_packages is not None else default_core_packages(entry.biz)
         packages = [*cores, *(lang.lower() for lang in audio_langs)]
         for idx, pkg in enumerate(packages, start=1):
@@ -762,6 +786,18 @@ class SophonToolsBackend(SophonBackend):
         log_cb: LogCallback,
         core_packages: list[str] | None = None,
     ) -> None:
+        payload_dir = cache_dir / "payload"
+        if payload_dir.is_symlink():
+            raise BackendError(f"Refusing symlinked predownload payload directory: {payload_dir}")
+        if payload_dir.is_dir():
+            log_cb(
+                f"[{entry.biz}] Extracting staged full predownload {from_version} -> {main_branch.tag} "
+                f"from {payload_dir}"
+            )
+            apply_deletefiles_and_hdiff(payload_dir, game_dir, None, log_cb)
+            overlay_directory_atomic(payload_dir, game_dir, log_cb)
+            return
+
         # Reuses ldiff chunks already cached inside cache_dir from predownload()!
         log_cb(
             f"[{entry.biz}] Extracting cached predownload {from_version} -> {main_branch.tag} "

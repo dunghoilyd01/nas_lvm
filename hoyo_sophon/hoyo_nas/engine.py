@@ -103,12 +103,23 @@ class FileLock:
         self.games_root = games_root
         digest = hashlib.sha1(str(games_root.resolve()).encode("utf-8")).hexdigest()[:12]
         self._preferred_lock = games_root / ".hoyo_updater.lock"
-        self._fallback_lock = Path(f"/tmp/hoyo_sophon_nas_{digest}.lock")
-        self.lock_path = self._preferred_lock if games_root.is_dir() else self._fallback_lock
+        uid = os.getuid() if hasattr(os, "getuid") else 0
+        self._fallback_lock = Path(f"/tmp/hoyo_sophon_nas_{uid}_{digest}.lock")
+        self.lock_path = self._preferred_lock
         self._fp: TextIO | None = None
 
-    def __enter__(self) -> FileLock:
+    def acquire(self) -> FileLock:
+        """Acquire exclusive non-blocking flock, creating games_root when parent is writable."""
         import errno
+
+        if self.lock_path == self._preferred_lock and not self.games_root.is_dir():
+            if self.games_root.parent.exists():
+                try:
+                    self.games_root.mkdir(parents=True, exist_ok=True)
+                except OSError:
+                    self.lock_path = self._fallback_lock
+            else:
+                self.lock_path = self._fallback_lock
 
         flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
         try:
@@ -116,10 +127,21 @@ class FileLock:
         except OSError as exc:
             if (
                 self.lock_path == self._preferred_lock
-                and exc.errno in (errno.EACCES, errno.EROFS, errno.EPERM)
+                and exc.errno in (errno.EACCES, errno.EROFS, errno.EPERM, errno.ENOENT, errno.ENOTDIR)
             ):
-                fd = os.open(self._fallback_lock, flags, 0o600)
                 self.lock_path = self._fallback_lock
+                try:
+                    fd = os.open(self._fallback_lock, flags, 0o600)
+                except OSError as fb_exc:
+                    if fb_exc.errno == errno.ELOOP:
+                        raise
+                    raise RuntimeError(
+                        f"Could not open fallback lock file {self._fallback_lock}: {fb_exc}"
+                    ) from fb_exc
+            elif self.lock_path == self._fallback_lock and exc.errno != errno.ELOOP:
+                raise RuntimeError(
+                    f"Could not open fallback lock file {self._fallback_lock}: {exc}"
+                ) from exc
             else:
                 raise
         fp = os.fdopen(fd, "a+")
@@ -133,7 +155,8 @@ class FileLock:
         self._fp = fp
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
+    def release(self) -> None:
+        """Release held flock and close lock descriptor."""
         if self._fp is not None:
             try:
                 fcntl.flock(self._fp.fileno(), fcntl.LOCK_UN)
@@ -145,6 +168,12 @@ class FileLock:
                 except OSError:
                     pass
                 self._fp = None
+
+    def __enter__(self) -> FileLock:
+        return self.acquire()
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.release()
 
 
 class HoyoNasEngine:
@@ -231,6 +260,7 @@ class HoyoNasEngine:
                     pre_state is not None
                     and pre_state.status == "ready"
                     and pre_state.target_version == pre_b.tag
+                    and (not pre_state.from_version or pre_state.from_version == local_ver)
                     and set(pre_state.audio_langs) >= set(inst.audio_langs)
                 ):
                     plans.append(
@@ -451,7 +481,13 @@ class HoyoNasEngine:
                     action=GameAction.PREDOWNLOAD_AVAILABLE,
                     detail=f"Predownload available: v{main_b.tag} -> v{pre_b.tag}",
                 )
-                self.execute_plan(followup, backend, log_cb)
+                try:
+                    self.execute_plan(followup, backend, log_cb)
+                except (BackendError, HoyoApiError, OSError, RuntimeError) as exc:
+                    log_cb(
+                        f"[WARN] Live update succeeded, but follow-up pre-download failed "
+                        f"(will retry next run): {exc}"
+                    )
 
         elif plan.action == GameAction.PREDOWNLOAD_AVAILABLE:
             assert pre_b is not None
@@ -612,7 +648,7 @@ class HoyoNasEngine:
         self.games_root.mkdir(parents=True, exist_ok=True)
         cfg_path = target_dir / "config.ini"
         existing_meta = read_game_meta(target_dir)
-        if not cfg_path.is_file() or existing_meta.get("install_status") in (None, "incomplete", "installing"):
+        if not cfg_path.is_file() or existing_meta.get("install_status") in ("incomplete", "installing"):
             write_incomplete_game_meta(target_dir, entry, langs, target_version=main_b.tag)
         backend.download_full(
             entry=entry,
@@ -649,35 +685,87 @@ class HoyoNasEngine:
             raise BackendError(f"No main Sophon branch available for {entry.name}")
 
         core_pkgs, avail_voices = self._resolve_manifest_packages(entry, main_b)
-        if not avail_voices or not entry.supports_voice_packs:
-            if inst.local_version != main_b.tag:
-                return self.install_game(entry, [], backend, log_cb, custom_dir=inst.install_path)
+        supports_voice = bool(avail_voices and entry.supports_voice_packs)
+        if supports_voice:
+            requested = self._effective_audio_langs(entry, audio_langs, avail_voices, log_cb)
+            final_langs = (
+                sorted(set(inst.audio_langs) | set(requested))
+                if merge_existing
+                else requested
+            )
+            inst_lang_set = {lang.lower() for lang in inst.audio_langs}
+            common_langs = [lang for lang in final_langs if lang.lower() in inst_lang_set]
+            added_langs = [lang for lang in final_langs if lang.lower() not in inst_lang_set]
+        else:
+            final_langs = []
+            common_langs = []
+            added_langs = []
+
+        cache_dir = self.games_root / CACHE_DIRNAME / entry.biz / main_b.tag
+
+        # If the installed game is outdated, run live delta update for core + existing langs
+        # and download only newly added voice packs (never wipe/redownload the entire game).
+        if _is_remote_newer(main_b.tag, inst.local_version):
+            if inst.predownload is not None and inst.predownload.target_version != main_b.tag:
+                clear_predownload_state(self.games_root, entry.biz)
+
+            delta_note = ", ".join([*core_pkgs, *common_langs])
+            extra_note = f" | new voice: {', '.join(added_langs)}" if added_langs else ""
+            log_cb(
+                f"==> [{entry.name}] Updating installed game v{inst.local_version} -> v{main_b.tag} "
+                f"(delta: {delta_note}{extra_note})..."
+            )
+
+            def _do_update_and_voices(target_dir: Path) -> None:
+                backend.update_live(
+                    entry=entry,
+                    main_branch=main_b,
+                    from_version=inst.local_version,
+                    audio_langs=common_langs,
+                    game_dir=target_dir,
+                    cache_dir=cache_dir,
+                    log_cb=log_cb,
+                    core_packages=core_pkgs,
+                )
+                write_or_update_config_ini(target_dir, main_b.tag, entry.biz)
+                write_game_meta(target_dir, entry, common_langs)
+                if added_langs:
+                    backend.download_packages(
+                        entry=entry,
+                        branch=main_b,
+                        packages=added_langs,
+                        game_dir=target_dir,
+                        cache_dir=cache_dir,
+                        log_cb=log_cb,
+                    )
+                    write_game_meta(target_dir, entry, final_langs)
+
+            self._run_with_optional_staging(
+                inst.install_path,
+                _do_update_and_voices,
+                log_cb=log_cb,
+            )
+            clear_predownload_state(self.games_root, entry.biz)
+            log_cb(
+                f"==> [{entry.name}] Updated to v{main_b.tag} "
+                f"(audio: {', '.join(final_langs) or 'bundled'})."
+            )
+            return inst.install_path
+
+        if not supports_voice:
             log_cb(f"==> [{entry.name}] Audio is bundled inside core packages ({', '.join(core_pkgs)}).")
             write_game_meta(inst.install_path, entry, [])
             return inst.install_path
 
-        requested = self._effective_audio_langs(entry, audio_langs, avail_voices, log_cb)
-        final_langs = (
-            sorted(set(inst.audio_langs) | set(requested))
-            if merge_existing
-            else requested
-        )
-
-        # If the installed game is outdated, bring the full game + all target voice packs to main_b.tag
-        if inst.local_version != main_b.tag:
-            return self.install_game(entry, final_langs, backend, log_cb, custom_dir=inst.install_path)
-
-        missing_langs = [lang for lang in final_langs if lang not in inst.audio_langs]
-        cache_dir = self.games_root / CACHE_DIRNAME / entry.biz / main_b.tag
-        if missing_langs:
+        if added_langs:
             log_cb(
-                f"==> [{entry.name}] Downloading selected voice pack(s): {', '.join(missing_langs)} "
+                f"==> [{entry.name}] Downloading selected voice pack(s): {', '.join(added_langs)} "
                 f"-> {inst.install_path}"
             )
             backend.download_packages(
                 entry=entry,
                 branch=main_b,
-                packages=missing_langs,
+                packages=added_langs,
                 game_dir=inst.install_path,
                 cache_dir=cache_dir,
                 log_cb=log_cb,
