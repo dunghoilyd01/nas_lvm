@@ -88,11 +88,16 @@ validate_clones_csv() {
   local cleaned
   cleaned="$(printf '%s' "$raw" | tr -d ' \t')"
   if [[ -z "${cleaned//,/}" ]]; then
+    echo "Error: --clones / WATCH_CLONES must specify at least one clone LV name (or 'none')." >&2
+    exit 1
+  fi
+  if [[ "${cleaned,,}" == "none" ]]; then
     return 0
   fi
-  local IFS=','
+  local -a items=()
   local item
-  for item in $cleaned; do
+  IFS=',' read -r -a items <<< "$cleaned"
+  for item in "${items[@]}"; do
     [[ -n "$item" ]] || continue
     if [[ ! "$item" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ ]]; then
       echo "Error: Invalid clone LV name '${item}' in WATCH_CLONES." >&2
