@@ -192,7 +192,12 @@ def parse_client_local_paths_txt(path: Path) -> list[dict]:
         )
         eid = cols[4] if len(cols) >= 5 and cols[4] else ""
         if not is_safe_id(eid):
-            slug = re.sub(r"[^a-z0-9]+", "-", rel.lower()).strip("-")[-48:].strip("-")
+            import hashlib
+            slug = re.sub(r"[^a-z0-9]+", "-", rel.lower()).strip("-")
+            if len(slug) > 48:
+                h6 = hashlib.sha1(rel.encode("utf-8")).hexdigest()[:6]
+                tail = slug[-41:].strip("-")
+                slug = f"{tail}-{h6}" if tail else f"item-{h6}"
             eid = slug if is_safe_id(slug) else "client-item"
         out.append(
             {
@@ -551,6 +556,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import tempfile
 import time
 
 mnt = Path(sys.argv[1])
@@ -567,6 +573,16 @@ if ":" in owner_spec:
     except ValueError:
         uid = gid = -1
 
+try:
+    rel_path = str(link_path.relative_to(mnt).as_posix())
+except ValueError:
+    print(f"[nas-games] skipping compatdata link outside mount ({link_path})", file=sys.stderr)
+    sys.exit(0)
+
+if link_path.parent.is_symlink():
+    print(f"[nas-games] refusing to link compatdata under symlink parent ({link_path.parent})", file=sys.stderr)
+    sys.exit(0)
+
 if os.path.islink(link_path):
     try:
         if os.readlink(link_path) == str(local_target):
@@ -575,11 +591,20 @@ if os.path.islink(link_path):
         pass
 
 stash_dir = mnt / stash_name
+if stash_dir.is_symlink():
+    print(f"[nas-games] refusing to use symlink stash dir ({stash_dir})", file=sys.stderr)
+    sys.exit(0)
 state_file = stash_dir / "state.json"
+if state_file.is_symlink():
+    print(f"[nas-games] refusing to write symlink state file ({state_file})", file=sys.stderr)
+    sys.exit(0)
+
+prev_state_bytes = None
 existing_state = {}
 if state_file.is_file():
     try:
-        parsed = json.loads(state_file.read_text(encoding="utf-8"))
+        prev_state_bytes = state_file.read_bytes()
+        parsed = json.loads(prev_state_bytes.decode("utf-8"))
         if isinstance(parsed, dict) and isinstance(parsed.get("entries"), dict):
             existing_state = parsed["entries"]
     except (OSError, ValueError):
@@ -587,18 +612,14 @@ if state_file.is_file():
 
 stash_dir.mkdir(parents=True, exist_ok=True)
 stash_path = stash_dir / "steam_compatdata"
-rel_path = str(link_path.relative_to(mnt).as_posix())
 
 orig_target = ""
-if os.path.islink(link_path):
+had_link = os.path.islink(link_path)
+if had_link:
     try:
         orig_target = os.readlink(link_path)
     except OSError:
         orig_target = ""
-    if not os.path.lexists(stash_path):
-        os.rename(link_path, stash_path)
-    else:
-        os.unlink(link_path)
 
 existing_state["steam_compatdata"] = {
     "id": "steam_compatdata",
@@ -607,11 +628,49 @@ existing_state["steam_compatdata"] = {
     "original_readlink": orig_target,
     "swapped_at": time.time(),
 }
-tmp_state = stash_dir / ".state.json.tmp"
-tmp_state.write_text(json.dumps({"version": 1, "entries": existing_state}, indent=2) + "\n", encoding="utf-8")
-os.replace(tmp_state, state_file)
+state_payload = json.dumps({"version": 1, "entries": existing_state}, indent=2) + "\n"
+fd, tmp_name = tempfile.mkstemp(prefix=".state.json.", dir=str(stash_dir))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(state_payload)
+    os.replace(tmp_name, state_file)
+except BaseException:
+    try:
+        os.unlink(tmp_name)
+    except OSError:
+        pass
+    raise
 
-os.symlink(str(local_target), link_path)
+def _rollback_state() -> None:
+    try:
+        if prev_state_bytes is not None:
+            rfd, rtmp = tempfile.mkstemp(prefix=".state.json.", dir=str(stash_dir))
+            with os.fdopen(rfd, "wb") as rfh:
+                rfh.write(prev_state_bytes)
+            os.replace(rtmp, state_file)
+        elif state_file.exists():
+            state_file.unlink()
+    except OSError:
+        pass
+
+stashed = False
+try:
+    if had_link:
+        if not os.path.lexists(stash_path):
+            os.rename(link_path, stash_path)
+            stashed = True
+        else:
+            os.unlink(link_path)
+    os.symlink(str(local_target), link_path)
+except BaseException:
+    if stashed and not os.path.lexists(link_path) and os.path.lexists(stash_path):
+        try:
+            os.rename(stash_path, link_path)
+        except OSError:
+            pass
+    _rollback_state()
+    raise
+
 if os.geteuid() == 0 and uid >= 0 and gid >= 0:
     try:
         os.lchown(link_path, uid, gid)
@@ -651,16 +710,31 @@ do_mount() {
         sleep 1
     done
 
+    had_session=0
+    if iscsiadm -m session 2>/dev/null | awk -v t="$TARGET" '{for(i=1;i<=NF;i++) if($i==t){found=1;exit}} END{exit(found?0:1)}'; then
+        had_session=1
+    fi
+
     # Login (rc 15 = session already exists)
     timeout 60 iscsiadm -m node -T "$TARGET" -p "$PORTAL" --login >/dev/null 2>&1
     rc=$?
     [ "$rc" -eq 0 ] || [ "$rc" -eq 15 ] || { log "login failed ($rc)"; exit 1; }
+    did_login=0
+    if [ "$had_session" -eq 0 ] && [ "$rc" -eq 0 ]; then
+        did_login=1
+    fi
 
     # Wait for the partition node (max 30s)
     n=0
     until [ -b "$DEV" ]; do
         n=$((n + 1))
-        [ "$n" -ge 30 ] && { log "device node timeout"; exit 1; }
+        if [ "$n" -ge 30 ]; then
+            log "device node timeout"
+            if [ "$did_login" -eq 1 ]; then
+                iscsiadm -m node -T "$TARGET" -p "$PORTAL" --logout >/dev/null 2>&1 || true
+            fi
+            exit 1
+        fi
         sleep 1
     done
     udevadm settle -t 10
@@ -671,6 +745,9 @@ do_mount() {
         bind_games
     else
         log "mount failed"
+        if [ "$did_login" -eq 1 ]; then
+            iscsiadm -m node -T "$TARGET" -p "$PORTAL" --logout >/dev/null 2>&1 || true
+        fi
         exit 1
     fi
 }
@@ -681,7 +758,10 @@ do_unmount() {
     if mountpoint -q "$MNT"; then
         restore_win_links || log "win link restore warning"
         sync -f "$MNT" 2>/dev/null || sync
-        umount "$MNT" || log "umount $MNT failed"
+        if ! umount "$MNT" || mountpoint -q "$MNT"; then
+            log "umount $MNT failed; skipping iSCSI logout to protect mounted filesystem"
+            return 1
+        fi
     fi
     iscsiadm -m node -T "$TARGET" -p "$PORTAL" --logout >/dev/null 2>&1 || true
 }

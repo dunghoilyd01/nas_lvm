@@ -394,7 +394,7 @@ if ($InstallTask) {
         Copy-Item -LiteralPath $PSCommandPath -Destination $scriptPath -Force
     }
     $vbsContent = 'CreateObject("WScript.Shell").Run "powershell.exe -NoProfile -ExecutionPolicy Bypass -File ""' + $scriptPath + '"" -GameDrive ""' + $GameDrive + '"" -InstallDir ""' + $InstallDir + '""", 0, False'
-    Set-Content -LiteralPath $vbsPath -Value $vbsContent -Encoding ASCII
+    Set-Content -LiteralPath $vbsPath -Value $vbsContent -Encoding Unicode
     $action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument "//B //Nologo `"$vbsPath`""
     $trigger = New-ScheduledTaskTrigger -AtLogOn
     Register-ScheduledTask -TaskName 'NAS-GameData-Bootstrap' -Action $action -Trigger $trigger -Force | Out-Null
@@ -434,7 +434,17 @@ function Parse-ClientLocalPathsFile([string]$Path, [string]$BaseLocalDir) {
         $eid = if ($cols.Count -ge 5 -and $cols[4]) { $cols[4] } else { '' }
         if (-not $eid) {
             $slug = (($rel.ToLowerInvariant()) -replace '[^a-z0-9]+', '-').Trim('-')
-            if ($slug.Length -gt 48) { $slug = $slug.Substring($slug.Length - 48).Trim('-') }
+            if ($slug.Length -gt 48) {
+                $sha1 = [System.Security.Cryptography.SHA1]::Create()
+                try {
+                    $hashBytes = $sha1.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($rel))
+                    $h6 = ([System.BitConverter]::ToString($hashBytes) -replace '-', '').ToLowerInvariant().Substring(0, 6)
+                } finally {
+                    $sha1.Dispose()
+                }
+                $tail = $slug.Substring($slug.Length - 41).Trim('-')
+                $slug = if ($tail) { "$tail-$h6" } else { "item-$h6" }
+            }
             $eid = if ($slug) { $slug } else { 'client-item' }
         }
         if (-not $winTarget) { $winTarget = Join-Path $BaseLocalDir $eid }
@@ -475,6 +485,19 @@ $AllowedTargets = @{}
 foreach ($fb in $Fallback) { $AllowedTargets[$fb.windows_target.ToLowerInvariant()] = $true }
 $InstallDirPrefix = ($InstallDir.TrimEnd('\') + '\').ToLowerInvariant()
 $DriveReady = Test-NasVolumeMounted $GameDriveRoot
+$ConfigFileExtensions = @(
+    '.ini', '.cfg', '.conf', '.json', '.xml', '.yaml', '.yml',
+    '.toml', '.properties', '.sav', '.save', '.dat', '.db',
+    '.sqlite', '.sqlite3', '.vdf', '.prefs', '.plist', '.bin',
+    '.reg', '.inf', '.txt', '.config', '.settings', '.options',
+    '.profile', '.lua', '.sol'
+)
+function Normalize-JunctionComparePath([string]$Path) {
+    $p = ([string]$Path).Trim().Replace('/', '\')
+    if ($p.StartsWith('\??\') -or $p.StartsWith('\\?\')) { $p = $p.Substring(4) }
+    while ($p.Length -gt 3 -and $p.EndsWith('\')) { $p = $p.Substring(0, $p.Length - 1) }
+    return $p.ToLowerInvariant()
+}
 
 foreach ($r in $Items) {
     $entryId = [string]$r.id
@@ -506,33 +529,59 @@ foreach ($r in $Items) {
         }
     }
 
-    if ($DriveReady -and $relOk) {
-        $linkPath = Join-Path $GameDriveRoot $relWin
-        $parentDir = Split-Path -Parent $linkPath
-        if (Test-Path -LiteralPath $linkPath -PathType Leaf) {
-            # Single-file client-local config: keep local copy under $InstallDir (avoid brittle file symlinks).
-            if (Test-Path -LiteralPath $target -PathType Container) {
-                Write-Warning "Skipping single-file redirect '$relPath': local target '$target' is an existing directory."
-                continue
-            }
+    if (-not $DriveReady) {
+        continue
+    }
+    if (-not $relOk) {
+        continue
+    }
+
+    $linkPath = Join-Path $GameDriveRoot $relWin
+    $parentDir = Split-Path -Parent $linkPath
+    $linkItem = Get-Item -LiteralPath $linkPath -Force -ErrorAction SilentlyContinue
+    $linkExists = ($null -ne $linkItem) -or (Test-Path -LiteralPath $linkPath)
+    $linkIsLeaf = Test-Path -LiteralPath $linkPath -PathType Leaf
+    $linkIsContainer = Test-Path -LiteralPath $linkPath -PathType Container
+    $targetExists = Test-Path -LiteralPath $target
+    $targetIsLeaf = Test-Path -LiteralPath $target -PathType Leaf
+    $targetIsContainer = Test-Path -LiteralPath $target -PathType Container
+    $relExt = [System.IO.Path]::GetExtension($relWin)
+    $relExtLower = if ($relExt) { $relExt.ToLowerInvariant() } else { '' }
+    $targetExt = [System.IO.Path]::GetExtension($target)
+    $targetExtLower = if ($targetExt) { $targetExt.ToLowerInvariant() } else { '' }
+    $looksLikeSingleFile = ($ConfigFileExtensions -contains $relExtLower) -or ($ConfigFileExtensions -contains $targetExtLower)
+
+    if ($linkIsLeaf -or $targetIsLeaf -or ((-not $linkExists) -and (-not $targetExists) -and $looksLikeSingleFile)) {
+        # Single-file client-local config: keep local copy under $InstallDir (avoid brittle file symlinks).
+        if ($targetIsContainer) {
+            Write-Warning "Skipping single-file redirect '$relPath': local target '$target' is an existing directory."
+            continue
+        }
+        if ($linkIsContainer -and (-not $linkIsLeaf)) {
+            Write-Warning "Skipping single-file redirect '$relPath': volume path '$linkPath' is an existing directory."
+            continue
+        }
+        if ($linkIsLeaf) {
             $targetParent = Split-Path -Parent $target
             if ($targetParent -and -not (Test-Path -LiteralPath $targetParent)) {
                 New-Item -ItemType Directory -Force -Path $targetParent | Out-Null
             }
-            if (Test-Path -LiteralPath $target -PathType Leaf) {
+            if ($targetIsLeaf) {
                 Copy-Item -LiteralPath $target -Destination $linkPath -Force -ErrorAction SilentlyContinue
                 Write-Host "[FILE]  $target -> $linkPath" -ForegroundColor Cyan
             } else {
                 Copy-Item -LiteralPath $linkPath -Destination $target -Force -ErrorAction SilentlyContinue
                 Write-Host "[SEED]  $linkPath -> $target" -ForegroundColor Green
             }
-            continue
+        } elseif ($targetIsLeaf) {
+            if ($parentDir -and (Test-Path -LiteralPath $parentDir -PathType Container)) {
+                Copy-Item -LiteralPath $target -Destination $linkPath -Force -ErrorAction SilentlyContinue
+                Write-Host "[FILE]  $target -> $linkPath" -ForegroundColor Cyan
+            }
         }
-    }
-
-    if (-not $DriveReady) {
         continue
     }
+
     if (-not (Test-Path -LiteralPath $target)) {
         New-Item -ItemType Directory -Force -Path $target | Out-Null
         Write-Host "[MKDIR] $target" -ForegroundColor Cyan
@@ -541,35 +590,50 @@ foreach ($r in $Items) {
         $defDir = Join-Path (Join-Path $GameDriveRoot '.nas_defaults') $entryId
         $hasFiles = Get-ChildItem -LiteralPath $target -Force -ErrorAction SilentlyContinue
         if ((-not $hasFiles) -and (Test-Path -LiteralPath $defDir)) {
-            Copy-Item -Path (Join-Path $defDir '*') -Destination $target -Recurse -Force -ErrorAction SilentlyContinue
+            Get-ChildItem -LiteralPath $defDir -Force -ErrorAction SilentlyContinue | ForEach-Object {
+                Copy-Item -LiteralPath $_.FullName -Destination $target -Recurse -Force -ErrorAction SilentlyContinue
+            }
             Write-Host "[SEED]  $defDir -> $target" -ForegroundColor Green
         }
     }
 
     # Automatically wire NTFS directory junction on this PC's thin clone for any new entry.
-    if ($DriveReady -and $relOk) {
-        $linkPath = Join-Path $GameDriveRoot $relWin
-        $parentDir = Split-Path -Parent $linkPath
-        if (-not (Test-Path -LiteralPath $parentDir)) {
-            continue
-        }
-        if (Test-Path -LiteralPath $linkPath) {
-            $item = Get-Item -LiteralPath $linkPath -Force
-            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+    if (-not (Test-Path -LiteralPath $parentDir -PathType Container)) {
+        continue
+    }
+    $item = Get-Item -LiteralPath $linkPath -Force -ErrorAction SilentlyContinue
+    if ($null -ne $item) {
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            $rawTargets = @($item.Target | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
+            if ($rawTargets.Count -eq 0) {
                 continue
             }
+            $curTargetNorm = Normalize-JunctionComparePath ([string]$rawTargets[0])
+            $wantTargetNorm = Normalize-JunctionComparePath $target
+            if ($curTargetNorm -eq $wantTargetNorm) {
+                continue
+            }
+            Write-Host "[RELINK] $linkPath ($($rawTargets[0]) -> $target)" -ForegroundColor Yellow
+            if ($item.PSIsContainer) {
+                [System.IO.Directory]::Delete($linkPath)
+            } else {
+                [System.IO.File]::Delete($linkPath)
+            }
+        } else {
             $hasLocal = Get-ChildItem -LiteralPath $target -Force -ErrorAction SilentlyContinue
             if ($r.seed_defaults -and (-not $hasLocal)) {
-                Copy-Item -Path (Join-Path $linkPath '*') -Destination $target -Recurse -Force -ErrorAction SilentlyContinue
+                Get-ChildItem -LiteralPath $linkPath -Force -ErrorAction SilentlyContinue | ForEach-Object {
+                    Copy-Item -LiteralPath $_.FullName -Destination $target -Recurse -Force -ErrorAction SilentlyContinue
+                }
             }
             Remove-Item -LiteralPath $linkPath -Recurse -Force
         }
-        try {
-            New-Item -ItemType Junction -Path $linkPath -Target $target | Out-Null
-            Write-Host "[LINK]  $linkPath -> $target" -ForegroundColor Cyan
-        } catch {
-            Write-Warning "Could not create junction $linkPath -> ${target}: $_"
-        }
+    }
+    try {
+        New-Item -ItemType Junction -Path $linkPath -Target $target | Out-Null
+        Write-Host "[LINK]  $linkPath -> $target" -ForegroundColor Cyan
+    } catch {
+        Write-Warning "Could not create junction $linkPath -> ${target}: $_"
     }
 }
 Write-Host "$InstallDir & clone redirects are ready." -ForegroundColor Green
