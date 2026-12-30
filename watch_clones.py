@@ -31,6 +31,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+import inspect
 import json
 import os
 from pathlib import Path
@@ -64,7 +65,7 @@ def _default_maintenance_state_dir() -> Path:
     mm_mod = sys.modules.get("maintenance_mount")
     if mm_mod is not None:
         return mm_mod.default_state_dir()
-    override = os.environ.get("NAS_MAINTENANCE_STATE_DIR", "").strip()
+    override = nc.resolve_env_value("NAS_MAINTENANCE_STATE_DIR", "").strip()
     if override:
         return Path(override).expanduser()
     return _DEFAULT_MAINTENANCE_STATE_DIR
@@ -129,7 +130,7 @@ def _is_ai_active_fast(base: Path | str | None = None) -> bool:
         except (OSError, json.JSONDecodeError):
             mode = ""
     if not mode:
-        mode = os.environ.get("NAS_AI_MODE", "off").strip().lower()
+        mode = nc.resolve_env_value("NAS_AI_MODE", "off").strip().lower()
     return mode in ("advisory", "on")
 
 
@@ -304,9 +305,23 @@ def format_duration_sec(seconds: float) -> str:
     return f"{base} ({' '.join(parts)})"
 
 
-def query_all_clone_sessions(cfg: WatcherConfig) -> dict[str, list[str]]:
+def query_all_clone_sessions(
+    cfg: WatcherConfig,
+    *,
+    backend: str | None = None,
+) -> dict[str, list[str]]:
     """Query active iSCSI sessions for all configured clones via `clone_serving`."""
-    return cs.query_all_clone_sessions(cfg.vg, cfg.clones)
+    resolved_backend = (
+        backend if backend is not None else getattr(cfg, "storage_backend", None)
+    )
+    try:
+        return cs.query_all_clone_sessions(
+            cfg.vg,
+            cfg.clones,
+            backend=resolved_backend,
+        )
+    except TypeError:
+        return cs.query_all_clone_sessions(cfg.vg, cfg.clones)
 
 
 def trigger_clone_refresh(cfg: WatcherConfig, clone_lv: str) -> str:
@@ -349,6 +364,9 @@ def trigger_clone_refresh(cfg: WatcherConfig, clone_lv: str) -> str:
         "--maintenance-state-dir",
         str(cfg.maintenance_state_dir),
     ]
+    storage_backend = getattr(cfg, "storage_backend", None)
+    if storage_backend:
+        cmd.extend(["--storage-backend", str(storage_backend)])
     if cfg.dry_run:
         cmd.append("--dry-run")
 
@@ -420,6 +438,11 @@ def trigger_clone_auto_merge(cfg: WatcherConfig, clone_lv: str) -> str:
         "--hold-minutes",
         f"{cfg.hold_seconds / 60.0:g}",
     ]
+    if getattr(cfg, "maintenance_state_dir", None) is not None:
+        cmd.extend(["--maintenance-state-dir", str(cfg.maintenance_state_dir)])
+    storage_backend = getattr(cfg, "storage_backend", None)
+    if storage_backend:
+        cmd.extend(["--storage-backend", str(storage_backend)])
     if cfg.dry_run:
         cmd.append("--dry-run")
     cmd.extend(["auto-merge", "--clone", clone_lv])
@@ -488,6 +511,11 @@ def trigger_clone_ai_triage(cfg: WatcherConfig, clone_lv: str) -> str:
         "--state-dir",
         str(cfg.clone_state_dir),
     ]
+    if getattr(cfg, "maintenance_state_dir", None) is not None:
+        cmd.extend(["--maintenance-state-dir", str(cfg.maintenance_state_dir)])
+    storage_backend = getattr(cfg, "storage_backend", None)
+    if storage_backend:
+        cmd.extend(["--storage-backend", str(storage_backend)])
     if cfg.dry_run:
         cmd.append("--dry-run")
     cmd.extend(["ai-triage", "--clone", clone_lv])
@@ -524,7 +552,7 @@ class CloneDisconnectWatcher:
     def __init__(
         self,
         cfg: WatcherConfig,
-        query_fn: Callable[[WatcherConfig], dict[str, list[str]]] = query_all_clone_sessions,
+        query_fn: Callable[..., dict[str, list[str]]] = query_all_clone_sessions,
         refresh_fn: Callable[[WatcherConfig, str], str] = trigger_clone_refresh,
         auto_merge_fn: Callable[[WatcherConfig, str], str] = trigger_clone_auto_merge,
         clock_fn: Callable[[], float] = time.monotonic,
@@ -543,6 +571,14 @@ class CloneDisconnectWatcher:
         self.states: dict[str, CloneWatchState] = {c: CloneWatchState() for c in cfg.clones}
         self._initialized = False
         self._last_zfs_gc_at: float | None = None
+        self._query_accepts_backend = self.query_fn is query_all_clone_sessions
+        if not self._query_accepts_backend:
+            try:
+                self._query_accepts_backend = (
+                    "backend" in inspect.signature(self.query_fn).parameters
+                )
+            except (TypeError, ValueError):
+                self._query_accepts_backend = False
 
     def _hold_now(self, monotonic_now: float) -> float:
         """
@@ -658,6 +694,35 @@ class CloneDisconnectWatcher:
             st.pending_action = "ai_triage"
             st.next_retry_at = now + self.cfg.lock_retry_sec
             return
+        if ai_outcome == "FAILED":
+            # Never discard client data after a failed AI triage. With review
+            # protection ON, expose a normal review countdown; otherwise keep
+            # retrying while the clone stays disconnected.
+            if mcc.protection_enabled(clone_lv, self.cfg.clone_state_dir):
+                hold = mcc.ensure_hold(
+                    clone_lv,
+                    self.cfg.hold_seconds,
+                    base=self.cfg.clone_state_dir,
+                    reason="AI triage failed; review remaining changes",
+                )
+                st.state = "HOLD_WAIT"
+                st.hold_until = hold.get("hold_until")
+                st.next_retry_at = None
+                st.pending_action = "refresh"
+                until = hold.get("hold_until_iso") or "unknown"
+                self.log(
+                    f"[WATCH] {clone_lv} AI triage failed; holding until {until} "
+                    "for review instead of refreshing."
+                )
+                return
+            st.state = "RETRY_WAIT"
+            st.pending_action = "ai_triage"
+            st.next_retry_at = now + max(self.cfg.lock_retry_sec, 30.0)
+            self.log(
+                f"[WATCH] {clone_lv} AI triage failed; retrying before any refresh "
+                "so client changes are not discarded."
+            )
+            return
         self._enter_protection_hold_or_refresh(clone_lv, st, now, outcomes)
 
     def _attempt_refresh(
@@ -678,6 +743,15 @@ class CloneDisconnectWatcher:
             st.state = "RETRY_WAIT"
             st.pending_action = "refresh"
             st.next_retry_at = now + self.cfg.lock_retry_sec
+            return
+        if outcome == "FAILED":
+            retry_delay = max(self.cfg.lock_retry_sec, 30.0)
+            st.state = "RETRY_WAIT"
+            st.pending_action = "refresh"
+            st.next_retry_at = now + retry_delay
+            self.log(
+                f"[WATCH] {clone_lv} refresh failed; scheduling retry in {retry_delay:.0f}s."
+            )
             return
         st.state = cs.CLONE_STATE_IDLE
         st.disconnected_at = None
@@ -718,6 +792,7 @@ class CloneDisconnectWatcher:
                 master_lv=self.cfg.master_lv,
                 thinpool_lv=self.cfg.thinpool_lv,
                 base=self.cfg.clone_state_dir,
+                storage_backend=getattr(self.cfg, "storage_backend", None),
             ):
                 self.log(
                     f"[WATCH] Keeping idle clone {other_lv} untouched after {source_clone} merge "
@@ -818,7 +893,11 @@ class CloneDisconnectWatcher:
         """
         now = self.clock_fn()
         hold_now = self._hold_now(now)
-        sessions_by_clone = self.query_fn(self.cfg)
+        sessions_by_clone = (
+            self.query_fn(self.cfg, backend=getattr(self.cfg, "storage_backend", None))
+            if self._query_accepts_backend
+            else self.query_fn(self.cfg)
+        )
         outcomes: list[tuple[str, str]] = []
 
         for clone_lv in self.cfg.clones:
@@ -1064,6 +1143,15 @@ def build_arg_parser():
         )
     )
     parser.add_argument(
+        "--storage-backend",
+        choices=("lvm", "zfs"),
+        default=None,
+        help=(
+            "Storage backend: lvm or zfs "
+            f"(default: NAS_STORAGE_BACKEND or {nc.DEFAULT_STORAGE_BACKEND})"
+        ),
+    )
+    parser.add_argument(
         "--vg",
         default=nc.resolve_default_vg(),
         help=f"LVM VG (default: NAS_VG or {nc.DEFAULT_VG})",
@@ -1182,17 +1270,31 @@ def resolve_watcher_config(
         )
     else:
         raw_clones = (
-            source_env.get("WATCH_CLONES", "").strip()
-            or source_env.get("NAS_CLONES", "").strip()
-            or source_env.get("CLONES", "").strip()
-            or nc.resolve_default_clones_csv()
+            nc.resolve_env_value("WATCH_CLONES", "", aliases=("NAS_CLONES", "CLONES"))
+            or ",".join(nc.DEFAULT_CLONES)
         )
-    clones = tuple(c.strip() for c in raw_clones.split(",") if c.strip())
-    if not clones:
-        raise ValueError("--clones must specify at least one LV name.")
-    invalid = [c for c in clones if not mcc.valid_clone_name(c)]
-    if invalid:
-        raise ValueError(f"Invalid clone LV name(s): {', '.join(invalid)}")
+    if raw_clones.strip().lower() == nc.EMPTY_CLONES_SENTINEL:
+        clones: tuple[str, ...] = ()
+    else:
+        clones = tuple(c.strip() for c in raw_clones.split(",") if c.strip())
+        if not clones:
+            raise ValueError("--clones must specify at least one LV name.")
+        invalid = [c for c in clones if not mcc.valid_clone_name(c)]
+        if invalid:
+            raise ValueError(f"Invalid clone LV name(s): {', '.join(invalid)}")
+
+    raw_backend = getattr(args, "storage_backend", None)
+    if raw_backend:
+        storage_backend = nc.normalize_storage_backend(raw_backend)
+    elif env is not None:
+        env_backend = source_env.get("NAS_STORAGE_BACKEND", "").strip()
+        storage_backend = (
+            nc.normalize_storage_backend(env_backend)
+            if env_backend
+            else nc.DEFAULT_STORAGE_BACKEND
+        )
+    else:
+        storage_backend = nc.resolve_default_storage_backend()
 
     poll_interval = (
         args.poll_interval
@@ -1236,6 +1338,7 @@ def resolve_watcher_config(
         clone_state_dir=Path(args.state_dir),
         maintenance_state_dir=Path(args.maintenance_state_dir),
         hold_seconds=max(0.0, float(args.hold_minutes) * 60.0),
+        storage_backend=storage_backend,
     )
 
 
@@ -1255,7 +1358,7 @@ def main(argv: list[str] | None = None) -> int:
 
     log_msg(
         f"[WATCH] Starting NAS clone disconnect watcher "
-        f"(vg={cfg.vg}, clones={','.join(cfg.clones)}, "
+        f"(vg={cfg.vg}, backend={cfg.storage_backend}, clones={','.join(cfg.clones) or 'none'}, "
         f"poll={cfg.poll_interval}s, disconnect_delay={format_duration_sec(cfg.debounce_sec)}, "
         f"dry_run={cfg.dry_run})"
     )
