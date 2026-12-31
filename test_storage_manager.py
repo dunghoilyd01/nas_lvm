@@ -2617,6 +2617,117 @@ class TestDiskActivityAndHealth(unittest.TestCase):
         self.assertTrue(cinfo["metadata_on_hdd"])
         self.assertEqual(cinfo["hdd_devices"], ["/dev/sdb"])
 
+    def test_zfs_pool_member_disks_partitions_and_md_arrays_are_protected(self) -> None:
+        lsblk_nodes = [
+            {"name": "/dev/sdb", "type": "disk", "size": 10**12, "rota": True, "fstype": "zfs_member", "children": []},
+            {
+                "name": "/dev/sdc",
+                "type": "disk",
+                "size": 10**12,
+                "rota": True,
+                "fstype": None,
+                "children": [
+                    {"name": "/dev/sdc1", "type": "part", "size": 10**12, "fstype": "zfs_member", "children": []},
+                ],
+            },
+        ]
+        disks = sm.query_block_devices(pvs=[], lsblk_nodes=lsblk_nodes)
+        by_name = {d["name"]: d for d in disks}
+        self.assertTrue(by_name["/dev/sdb"]["in_use"])
+        self.assertFalse(by_name["/dev/sdb"]["can_partition"])
+        self.assertTrue(any("ZFS" in r for r in by_name["/dev/sdb"]["reasons"]))
+        self.assertTrue(by_name["/dev/sdc"]["in_use"])
+        sdc1 = by_name["/dev/sdc"]["partitions"][0]
+        self.assertTrue(sdc1["in_use"])
+        self.assertFalse(sdc1["can_format"])
+        self.assertTrue(any("ZFS" in r for r in sdc1["reasons"]))
+
+        with self.assertRaises(sm.StorageError) as ctx_disk:
+            sm.verify_device_safe_for_destructive_op(
+                "/dev/sdb", allow_lvm_lv=False, disks=disks, vgs=[], lvs=[], md_arrays=[]
+            )
+        self.assertEqual(ctx_disk.exception.code, "DEVICE_BUSY")
+        with self.assertRaises(sm.StorageError) as ctx_dpt:
+            sm.delete_disk_partition_table(
+                "/dev/sdb", detach_raid_member=True, force_stop_array=True, dry_run=True,
+                disks=disks, pvs=[], vgs=[], lvs=[], md_arrays=[],
+            )
+        self.assertEqual(ctx_dpt.exception.code, "PROTECTED_DEVICE")
+
+        md_nodes = [
+            {"name": "/dev/md0", "kname": "md0", "type": "raid5", "size": 3 * 10**12, "fstype": "zfs_member", "children": []},
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            with (
+                patch.object(sm.shutil, "which", return_value="/usr/sbin/mdadm"),
+                patch.object(nc, "run_capture", return_value=_cp(1, "", "")),
+            ):
+                mds = sm.query_md_arrays(
+                    pvs=[], disks=[], lsblk_nodes=md_nodes, proc_mounts=[],
+                    mdstat_path=Path(td) / "missing_mdstat",
+                )
+        self.assertEqual(len(mds), 1)
+        self.assertTrue(mds[0]["in_use"])
+        self.assertTrue(any("ZFS" in r for r in mds[0]["reasons"]))
+        with self.assertRaises(sm.StorageError) as ctx_md:
+            sm.verify_device_safe_for_destructive_op(
+                "/dev/md0", allow_lvm_lv=False, allow_md_array=True, disks=[], vgs=[], lvs=[], md_arrays=mds
+            )
+        self.assertEqual(ctx_md.exception.code, "DEVICE_BUSY")
+        with self.assertRaises(sm.StorageError) as ctx_del_md:
+            sm.delete_md_array(
+                "/dev/md0", dry_run=True, disks=[], pvs=[], vgs=[], lvs=[], md_arrays=mds
+            )
+        self.assertEqual(ctx_del_md.exception.code, "PROTECTED_DEVICE")
+
+    def test_delete_partition_table_force_stop_array_preserves_other_vg_pvs(self) -> None:
+        disks = [
+            {
+                "name": "/dev/sdb",
+                "size_bytes": 10**11,
+                "protected": False,
+                "mounts": [],
+                "partitions": [
+                    {"name": "/dev/sdb1", "size_bytes": 10**11, "mounts": []},
+                ],
+            },
+            {
+                "name": "/dev/sdc",
+                "size_bytes": 10**11,
+                "protected": False,
+                "mounts": [],
+                "partitions": [
+                    {"name": "/dev/sdc1", "size_bytes": 10**11, "mounts": []},
+                ],
+            },
+        ]
+        pvs = [
+            {"pv_name": "/dev/sdb1", "vg_name": "vg_duo", "pv_used_bytes": 0, "pv_size_bytes": 10**11},
+            {"pv_name": "/dev/sdc1", "vg_name": "vg_duo", "pv_used_bytes": 10**11, "pv_size_bytes": 10**11},
+        ]
+        vgs = [{"vg_name": "vg_duo", "pv_count": 2}]
+        with (
+            patch.object(sm.shutil, "which", return_value="/usr/sbin/tool"),
+            patch.object(sm, "parse_proc_mounts", return_value=[]),
+            patch.object(nc, "find_mounted_children", return_value=[]),
+        ):
+            plan = sm.delete_disk_partition_table(
+                "/dev/sdb",
+                detach_raid_member=True,
+                force_stop_array=True,
+                dry_run=True,
+                disks=disks,
+                pvs=pvs,
+                vgs=vgs,
+                lvs=[],
+                md_arrays=[],
+            )
+        self.assertIn("vgreduce vg_duo /dev/sdb1", plan["commands"])
+        self.assertIn("pvremove -y /dev/sdb1", plan["commands"])
+        self.assertNotIn("vgremove -y vg_duo", plan["commands"])
+        self.assertNotIn("pvremove -y /dev/sdc1", plan["commands"])
+        self.assertEqual(plan["removed_vgs"], [])
+
     def test_zvol_not_treated_as_physical_disk_and_sfdisk_omits_hardcoded_start_2048(self) -> None:
         # 1. query_block_devices skips /dev/zd0 kernel ZVOL nodes
         lsblk_nodes = [

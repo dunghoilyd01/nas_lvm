@@ -1310,6 +1310,8 @@ def query_block_devices(
         sys_mounts = [m for m in mounts if _is_protected_mount(m)]
         node_type = str(node.get("type") or "").strip().lower()
         dev_name = str(node.get("name") or "").strip()
+        node_fstype = str(node.get("fstype") or "").strip().lower()
+        zfs_member = node_fstype in {"zfs_member", "zfs"}
         matched_pv = _match_pv(dev_name) if dev_name else None
         vgs: list[str] = []
         if matched_pv and matched_pv.get("vg_name"):
@@ -1320,6 +1322,7 @@ def query_block_devices(
             if not isinstance(child, Mapping):
                 continue
             sub = _inspect_subtree(child)
+            zfs_member = zfs_member or bool(sub["zfs_member"])
             for m in sub["mounts"]:
                 if m not in mounts:
                     mounts.append(m)
@@ -1338,6 +1341,7 @@ def query_block_devices(
             "vgs": vgs,
             "pv": matched_pv,
             "has_holders": has_holders,
+            "zfs_member": zfs_member,
         }
 
     disks: list[dict[str, Any]] = []
@@ -1366,6 +1370,8 @@ def query_block_devices(
             reasons.append(f"In LVM VG ({', '.join(disk_sub['vgs'])})")
         elif disk_sub["has_holders"]:
             reasons.append("Has active LVM/RAID/DM holders")
+        if disk_sub["zfs_member"]:
+            reasons.append("ZFS pool member")
         if ro:
             reasons.append("Read-only device")
 
@@ -1395,6 +1401,8 @@ def query_block_devices(
                 c_reasons.append(f"LVM PV in VG '{', '.join(csub['vgs'])}'")
             elif csub["has_holders"]:
                 c_reasons.append("Has active DM/RAID holders")
+            if csub["zfs_member"]:
+                c_reasons.append("ZFS pool member")
             if cro:
                 c_reasons.append("Read-only")
 
@@ -2100,6 +2108,8 @@ def query_md_arrays(
             reasons.append("Initialized as LVM PV")
         if md["is_nested_member"] and md["parent_md_array"]:
             reasons.append(f"Nested member of {md['parent_md_array']}")
+        if str(md.get("fstype") or "").strip().lower() in {"zfs_member", "zfs"}:
+            reasons.append("ZFS pool member filesystem")
         active_holders = list(md.get("active_holders") or [])
         non_md_holders = [
             h for h in active_holders
@@ -7387,6 +7397,12 @@ def delete_md_array(
             f"MD RAID array {md_dev} is a nested member of {parent_md}.",
             f"Delete outer array {parent_md} first.",
         )
+    if md_entry.get("zfs_pool") or str(md_entry.get("fstype") or "").strip().lower() in {"zfs_member", "zfs"}:
+        raise StorageError(
+            "PROTECTED_DEVICE",
+            f"Refusing to delete MD RAID array {md_dev}: it is a member of a ZFS pool.",
+            "Destroy or export the ZFS pool first; never wipe live ZFS vdevs from storage manager.",
+        )
 
     md_ids = _md_identities(md_entry)
     matched_pv = next(
@@ -7618,6 +7634,21 @@ def delete_disk_partition_table(
         )
     if target_disk.get("readonly"):
         raise StorageError("DEVICE_BUSY", f"Disk {disk_dev} is read-only.")
+    zfs_labeled = bool(
+        target_disk.get("zfs_pool")
+        or str(target_disk.get("fstype") or "").strip().lower() in {"zfs_member", "zfs"}
+        or any(
+            p.get("zfs_pool")
+            or str(p.get("fstype") or "").strip().lower() in {"zfs_member", "zfs"}
+            for p in child_parts
+        )
+    )
+    if zfs_labeled:
+        raise StorageError(
+            "PROTECTED_DEVICE",
+            f"Refusing to delete partition table on {disk_dev}: disk is a ZFS pool member.",
+            "Destroy or export the ZFS pool first; never wipe live ZFS vdevs from storage manager.",
+        )
 
     # Collect all canonical identities belonging to this disk or any of its partitions
     disk_and_part_ids: set[str] = set(nc.canonical_dev_identities(disk_dev))
@@ -7647,6 +7678,12 @@ def delete_disk_partition_table(
             raise StorageError(
                 "PROTECTED_DEVICE",
                 f"Refusing to detach {disk_dev} from protected MD RAID array {md['name']}.",
+            )
+        if md.get("zfs_pool") or str(md.get("fstype") or "").strip().lower() in {"zfs_member", "zfs"}:
+            raise StorageError(
+                "PROTECTED_DEVICE",
+                f"Refusing to detach {disk_dev} from ZFS pool member MD RAID array {md['name']}.",
+                "Destroy or export the ZFS pool first; never wipe live ZFS vdevs from storage manager.",
             )
         if not detach_raid_member:
             raise StorageError(
@@ -7737,7 +7774,7 @@ def delete_disk_partition_table(
                 )
             vg_pv_count = remaining_vg_pvs[pv_vg]
             pv_used = int(pv.get("pv_used_bytes") or 0)
-            if pv_used == 0 and vg_pv_count > 1 and not force_stop_array:
+            if pv_used == 0 and vg_pv_count > 1:
                 remaining_vg_pvs[pv_vg] = vg_pv_count - 1
                 commands.append(format_cmd(["vgreduce", pv_vg, pv_dev]))
                 commands.append(format_cmd(["pvremove", "-y", pv_dev]))
