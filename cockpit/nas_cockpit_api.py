@@ -1377,8 +1377,9 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
         )
 
     watcher_unit = units[WATCHER_SERVICE_UNIT]
-    fco_logs = _list_fco_logs(paths.repo_dir / "wine", paths.repo_dir / "fco")
+    wine_logs = _list_fco_logs(paths.repo_dir / "wine")
     vm_only_logs = _list_fco_logs(paths.repo_dir / "fco")
+    fco_logs = _merge_fco_log_lists(wine_logs, vm_only_logs)
     allow_legacy_vm_update = nc.resolve_default_allow_legacy_vm_update(env_file=paths.env_file)
 
     vm_timer_unit = units[TARGET_TIMER_UNITS["vm"]]
@@ -1517,7 +1518,7 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
             "vm_logs": vm_only_logs,
             "games": discover_vm_games(paths, fco_logs),
         },
-        "fco": _collect_fco_status(paths),
+        "fco": _collect_fco_status(paths, wine_logs=wine_logs),
         "garena": _collect_garena_cached_status(paths),
         "lock": {
             "path": str(paths.lock_file),
@@ -5561,12 +5562,10 @@ def _list_log_dir_entries(
     return [item[2] for item in rows[:DEFAULT_LOG_LIST_LIMIT]]
 
 
-def _list_fco_logs(*fco_dirs: Path) -> list[dict[str, Any]]:
-    if len(fco_dirs) == 1:
-        return _list_log_dir_entries(fco_dirs[0], include_kind=False, ignore_errors=True)
+def _merge_fco_log_lists(*log_lists: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     merged: dict[str, dict[str, Any]] = {}
-    for log_dir in fco_dirs:
-        for item in _list_log_dir_entries(log_dir, include_kind=False, ignore_errors=True):
+    for items in log_lists:
+        for item in items:
             name = str(item.get("name", ""))
             if not name:
                 continue
@@ -5574,13 +5573,24 @@ def _list_fco_logs(*fco_dirs: Path) -> list[dict[str, Any]]:
             if prev is None or int(item.get("mtime_epoch_ms", 0)) > int(
                 prev.get("mtime_epoch_ms", 0)
             ):
-                merged[name] = item
+                merged[name] = dict(item)
     rows = list(merged.values())
     rows.sort(
         key=lambda item: (int(item.get("mtime_epoch_ms", 0)), str(item.get("name", ""))),
         reverse=True,
     )
     return rows[:DEFAULT_LOG_LIST_LIMIT]
+
+
+def _list_fco_logs(*fco_dirs: Path) -> list[dict[str, Any]]:
+    if len(fco_dirs) == 1:
+        return _list_log_dir_entries(fco_dirs[0], include_kind=False, ignore_errors=True)
+    return _merge_fco_log_lists(
+        *(
+            _list_log_dir_entries(log_dir, include_kind=False, ignore_errors=True)
+            for log_dir in fco_dirs
+        )
+    )
 
 
 def _resolve_fco_wine_runtime_paths(paths: ApiPaths) -> tuple[Path, Path, Path]:
@@ -5676,7 +5686,9 @@ def _list_fco_recordings(recordings_dir: Path) -> list[dict[str, Any]]:
     return [item[2] for item in rows[:30]]
 
 
-def _collect_fco_status(paths: ApiPaths) -> dict[str, Any]:
+def _collect_fco_status(
+    paths: ApiPaths, *, wine_logs: Sequence[Mapping[str, Any]] | None = None
+) -> dict[str, Any]:
     fco_backend = nc.resolve_default_fco_backend(env_file=paths.env_file)
     wine_runtime = nc.resolve_env_value("FCO_WINE_RUNTIME", "auto", env_file=paths.env_file)
     proton_dir = nc.resolve_env_value("FCO_PROTON_DIR", "", env_file=paths.env_file)
@@ -5774,7 +5786,8 @@ def _collect_fco_status(paths: ApiPaths) -> dict[str, Any]:
             pass
 
     recordings = _list_fco_recordings(paths.repo_dir / "wine" / "recordings")
-    wine_logs = _list_fco_logs(paths.repo_dir / "wine")
+    if wine_logs is None:
+        wine_logs = _list_fco_logs(paths.repo_dir / "wine")
 
     return {
         "backend": fco_backend,
@@ -5810,7 +5823,7 @@ def _collect_fco_status(paths: ApiPaths) -> dict[str, Any]:
             "live_frame_exists": live_frame_exists,
             "live_frame_mtime_ms": live_frame_mtime_ms,
             "recordings": recordings,
-            "logs": wine_logs,
+            "logs": list(wine_logs),
         },
     }
 
