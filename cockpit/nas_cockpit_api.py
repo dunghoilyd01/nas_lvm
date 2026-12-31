@@ -15,6 +15,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import inspect
 import json
 import math
 import os
@@ -3648,12 +3649,18 @@ def _scan_steam_games_mounted(mnt: Path, steam_subdir: str) -> list[dict[str, An
 def _call_cs_with_backend(
     fn: Any, *args: Any, storage_backend: str | None, **kwargs: Any
 ) -> Any:
-    """Forward `backend=storage_backend` for ZFS while staying compatible with fixed-signature mocks."""
-    if nc.is_zfs_backend(storage_backend):
+    """Forward an explicit storage backend only when the callee accepts it."""
+    if storage_backend:
+        accepts_backend = False
         try:
+            params = inspect.signature(fn).parameters
+            accepts_backend = "backend" in params or any(
+                param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_backend = False
+        if accepts_backend:
             return fn(*args, backend=storage_backend, **kwargs)
-        except TypeError:
-            pass
     return fn(*args, **kwargs)
 
 

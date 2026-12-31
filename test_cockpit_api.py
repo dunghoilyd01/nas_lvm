@@ -1289,6 +1289,28 @@ class TestCockpitApi(unittest.TestCase):
         self.assertEqual(cat_payload["games"][0]["biz"], "nap_global")
         self.assertEqual(cat_payload["games"][0]["live_version"], "1.7.0")
 
+    def test_call_cs_with_backend_checks_signature_without_swallowing_typeerror(self) -> None:
+        calls: list[str | None] = []
+
+        def accepts(x: str, *, backend: str | None = None) -> tuple[str, str | None]:
+            calls.append(backend)
+            return x, backend
+
+        def fixed(x: str) -> str:
+            return x
+
+        def internal_error(*, backend: str | None = None) -> None:
+            calls.append(backend)
+            raise TypeError("internal failure")
+
+        self.assertEqual(
+            api._call_cs_with_backend(accepts, "a", storage_backend="zfs"), ("a", "zfs")
+        )
+        self.assertEqual(api._call_cs_with_backend(fixed, "b", storage_backend="zfs"), "b")
+        with self.assertRaisesRegex(TypeError, "internal failure"):
+            api._call_cs_with_backend(internal_error, storage_backend="zfs")
+        self.assertEqual(calls, ["zfs", "zfs"])
+
     def test_fco_status_detects_umu_run_in_run_as_user_home(self) -> None:
         fake_home = self.tmp_path / "home"
         umu_bin = fake_home / ".local" / "bin" / "umu-run"
