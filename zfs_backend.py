@@ -3693,8 +3693,24 @@ def setup_zfs_nas_stack(
     """
     pname = validate_pool_name(pool_name)
     parent = validate_parent_dataset(parent_dataset)
+    if parent:
+        if parent == pname:
+            parent = ""
+            container = pname
+        elif parent.startswith(f"{pname}/"):
+            parent = parent[len(pname) + 1 :]
+            container = f"{pname}/{parent}"
+        elif "/" in parent:
+            raise ZfsError(
+                "VALIDATION_ERROR",
+                f"Parent dataset '{parent}' belongs to a different pool than '{pname}'.",
+                f"Use a relative dataset name or a path under '{pname}/'.",
+            )
+        else:
+            container = f"{pname}/{parent}"
+    else:
+        container = pname
     mname = validate_dataset_name(f"{pname}/{master_name}").rsplit("/", 1)[-1]
-    container = f"{pname}/{parent}" if parent else pname
     master_ds = zvol_dataset_name(container, mname)
 
     commands: list[str] = []

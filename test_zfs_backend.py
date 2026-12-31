@@ -684,6 +684,39 @@ class TestZfsRuntimeIntegration(unittest.TestCase):
             for p in reversed(inv_patches):
                 p.stop()
 
+    def test_setup_zfs_nas_stack_normalizes_pool_qualified_parent_dataset(self) -> None:
+        fake_vol = {"commands": ["zfs create zvol"]}
+        fake_snap = {"commands": ["zfs snapshot"]}
+        with (
+            mock.patch.object(zb, "query_zpools", return_value=[{"name": "tank"}]),
+            mock.patch.object(zb, "create_zfs_volume", return_value=fake_vol),
+            mock.patch.object(zb, "create_zfs_snapshot", return_value=fake_snap),
+        ):
+            res_qualified = zb.setup_zfs_nas_stack(
+                "tank", use_existing_pool=True, parent_dataset="tank/games",
+                master_size="1G", init_game_dirs=False, dry_run=True,
+            )
+            res_relative = zb.setup_zfs_nas_stack(
+                "tank", use_existing_pool=True, parent_dataset="games",
+                master_size="1G", init_game_dirs=False, dry_run=True,
+            )
+        self.assertEqual(res_qualified["container"], "tank/games")
+        self.assertEqual(res_qualified["parent_dataset"], "games")
+        self.assertEqual(res_relative["container"], "tank/games")
+        self.assertEqual(res_relative["parent_dataset"], "games")
+
+        with (
+            mock.patch.object(zb, "query_zpools", return_value=[{"name": "tank"}]),
+            mock.patch.object(zb, "create_zfs_volume", return_value=fake_vol),
+            mock.patch.object(zb, "create_zfs_snapshot", return_value=fake_snap),
+        ):
+            with self.assertRaises(zb.ZfsError) as ctx:
+                zb.setup_zfs_nas_stack(
+                    "tank", use_existing_pool=True, parent_dataset="other/games",
+                    master_size="1G", init_game_dirs=False, dry_run=True,
+                )
+        self.assertEqual(ctx.exception.code, "VALIDATION_ERROR")
+
     def test_recreate_zfs_clone_validates_snapshot_before_destroy(self) -> None:
         existing = mock.Mock(is_open=False)
         with (
