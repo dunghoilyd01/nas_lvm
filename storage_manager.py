@@ -5890,6 +5890,25 @@ def setup_raid_lvm_stack(
 
     # Restrict primary RAID & extra VG LVs to slow/data PVs so SSD cache/staging PVs aren't accidentally mixed into HDD RAID stripes.
     data_pv_filter = selected_devs if selected_devs else ()
+    if use_existing_vg and not data_pv_filter:
+        excluded_ids: set[str] = set()
+        if validated_cache is not None:
+            excluded_ids |= nc.canonical_dev_identities(
+                str(validated_cache.get("fast_device") or "")
+            )
+        if validated_staging is not None and validated_staging.get("device"):
+            excluded_ids |= nc.canonical_dev_identities(
+                str(validated_staging.get("device") or "")
+            )
+        derived_pvs = [
+            str(pv.get("pv_name") or "")
+            for pv in eff_pvs
+            if str(pv.get("vg_name") or "") == norm_vg
+            and str(pv.get("pv_name") or "")
+            and not (nc.canonical_dev_identities(str(pv.get("pv_name") or "")) & excluded_ids)
+        ]
+        if derived_pvs:
+            data_pv_filter = tuple(derived_pvs)
     created_lvs_in_stack: list[str] = []
     mounted_in_stack: list[tuple[str, bool]] = []
     created_extras_summary: list[dict[str, Any]] = []
