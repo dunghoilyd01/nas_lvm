@@ -2586,18 +2586,21 @@ def _sync_master_redirects_best_effort(paths: ApiPaths) -> bool:
         if not nc.is_vm_quiescent_state(vm_state):
             return False
         clones = _configured_clones(paths)
-        cfg = uag.UpdaterConfig(
+        cfg = uag.OrchestratorConfig(
             repo_dir=paths.repo_dir,
             vg=paths.vg,
             master_lv=paths.master_lv,
             thinpool_lv=paths.thinpool_lv,
             clones=clones,
             mount_dir=paths.mount_dir,
+            hoyo_subdir=nc.resolve_default_hoyo_subdir(env_file=paths.env_file),
+            steam_subdir=nc.resolve_default_steam_subdir(env_file=paths.env_file),
+            garena_subdir=nc.resolve_default_garena_subdir(env_file=paths.env_file),
             vm_name=paths.vm_name,
             run_as_user=paths.run_as_user,
             log_dir=paths.log_dir,
             lock_file=paths.lock_file,
-            clone_state_dir=paths.clone_state_dir,
+            storage_backend=paths.storage_backend,
         )
         silent_logger = _NullLogger(paths.log_dir)
         with cs.MasterIscsiQuiesce(cfg, silent_logger):
@@ -2777,18 +2780,21 @@ def cmd_ai_decision_action(paths: ApiPaths, args: argparse.Namespace) -> dict[st
                             "Stop tiny10 before reverting merged files on lv_game_master.",
                         )
                     clones = _configured_clones(paths)
-                    cfg_uag = uag.UpdaterConfig(
+                    cfg_uag = uag.OrchestratorConfig(
                         repo_dir=paths.repo_dir,
                         vg=paths.vg,
                         master_lv=paths.master_lv,
                         thinpool_lv=paths.thinpool_lv,
                         clones=clones,
                         mount_dir=paths.mount_dir,
+                        hoyo_subdir=nc.resolve_default_hoyo_subdir(env_file=paths.env_file),
+                        steam_subdir=nc.resolve_default_steam_subdir(env_file=paths.env_file),
+                        garena_subdir=nc.resolve_default_garena_subdir(env_file=paths.env_file),
                         vm_name=paths.vm_name,
                         run_as_user=paths.run_as_user,
                         log_dir=paths.log_dir,
                         lock_file=paths.lock_file,
-                        clone_state_dir=paths.clone_state_dir,
+                        storage_backend=paths.storage_backend,
                     )
                     silent_logger = _NullLogger(paths.log_dir)
                     try:
@@ -3115,11 +3121,15 @@ def cmd_ai_analyze_games(paths: ApiPaths, args: argparse.Namespace) -> dict[str,
             thinpool_lv=paths.thinpool_lv,
             clones=clones,
             mount_dir=paths.mount_dir,
+            hoyo_subdir=nc.resolve_default_hoyo_subdir(env_file=paths.env_file),
+            steam_subdir=nc.resolve_default_steam_subdir(env_file=paths.env_file),
+            garena_subdir=nc.resolve_default_garena_subdir(env_file=paths.env_file),
             vm_name=paths.vm_name,
             run_as_user=paths.run_as_user,
             lock_file=paths.lock_file,
             log_dir=paths.log_dir,
             run_fstrim=False,
+            storage_backend=paths.storage_backend,
         )
         silent_logger = _NullLogger(paths.log_dir)
         force_all = bool(getattr(args, "force_all", False))
@@ -3773,11 +3783,15 @@ def cmd_scan_games(paths: ApiPaths, raw_regions: str) -> dict[str, Any]:
             thinpool_lv=paths.thinpool_lv,
             clones=clones,
             mount_dir=paths.mount_dir,
+            hoyo_subdir=nc.resolve_default_hoyo_subdir(env_file=paths.env_file),
+            steam_subdir=nc.resolve_default_steam_subdir(env_file=paths.env_file),
+            garena_subdir=nc.resolve_default_garena_subdir(env_file=paths.env_file),
             vm_name=paths.vm_name,
             run_as_user=paths.run_as_user,
             lock_file=paths.lock_file,
             log_dir=paths.log_dir,
             run_fstrim=False,
+            storage_backend=paths.storage_backend,
         )
         silent_logger = _NullLogger(paths.log_dir)
 

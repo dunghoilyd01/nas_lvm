@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import redirect_stdout
+from dataclasses import replace
 from html.parser import HTMLParser
 import io
 import json
@@ -1287,6 +1288,58 @@ class TestCockpitApi(unittest.TestCase):
         self.assertEqual(cat_payload["regions"], ["OSREL"])
         self.assertEqual(cat_payload["games"][0]["biz"], "nap_global")
         self.assertEqual(cat_payload["games"][0]["live_version"], "1.7.0")
+
+    def test_sync_master_redirects_uses_orchestrator_config_with_env(self) -> None:
+        env_file = self.tmp_path / ".env"
+        env_file.write_text(
+            "NAS_HOYO_SUBDIR=myhoyo\nNAS_STEAM_SUBDIR=MySteam\nNAS_GARENA_SUBDIR=9999\n",
+            encoding="utf-8",
+        )
+        paths = replace(
+            self.paths,
+            env_file=env_file,
+            storage_backend="zfs",
+            vg="zpool_games",
+        )
+        captured: dict[str, object] = {}
+        mount_root = self.tmp_path
+
+        class FakeQuiesce:
+            def __init__(self, cfg, _logger) -> None:
+                captured["cfg"] = cfg
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args) -> None:
+                pass
+
+        class FakeMount:
+            def __init__(self, _cfg, _logger, *, read_only: bool = False) -> None:
+                self.read_only = read_only
+
+            def __enter__(self) -> Path:
+                return mount_root
+
+            def __exit__(self, *_args) -> None:
+                pass
+
+        with (
+            patch.object(api.mm, "is_managed", return_value=False),
+            patch.object(api.nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(api.cs, "MasterIscsiQuiesce", FakeQuiesce),
+            patch.object(api.uag, "MasterVolumeMount", FakeMount),
+            patch.object(api.wr, "get_redirects", return_value={"entries": []}),
+            patch.object(api.wr, "sync_master_manifest", return_value=True),
+        ):
+            self.assertTrue(api._sync_master_redirects_best_effort(paths))
+
+        cfg = captured["cfg"]
+        self.assertEqual(type(cfg).__name__, "OrchestratorConfig")
+        self.assertEqual(cfg.hoyo_subdir, "myhoyo")
+        self.assertEqual(cfg.steam_subdir, "MySteam")
+        self.assertEqual(cfg.garena_subdir, "9999")
+        self.assertEqual(cfg.storage_backend, "zfs")
 
     def test_scan_games_readonly_mount_and_offline_fallback(self) -> None:
         mnt = self.tmp_path / "mnt_scan"
