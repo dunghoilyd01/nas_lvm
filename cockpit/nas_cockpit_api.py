@@ -9025,19 +9025,25 @@ def cmd_storage_zfs_tuning(paths: ApiPaths, args: argparse.Namespace) -> dict[st
         require_privileged(f"configure ZFS ARC/L2ARC cache tuning ({action})")
 
     if action == "shrink-now":
-        res = zb.shrink_arc_before_vm_start(
-            target_mb=args.vm_mb,
-            daytime_mb=args.daytime_mb,
-            env_file=paths.env_file,
-            dry_run=dry_run,
-        )
+        try:
+            res = zb.shrink_arc_before_vm_start(
+                target_mb=args.vm_mb,
+                daytime_mb=args.daytime_mb,
+                env_file=paths.env_file,
+                dry_run=dry_run,
+            )
+        except zb.ZfsError as exc:
+            raise _wrap_storage_error(exc) from exc
         return {"ok": True, "action": action, **res, "message": "Shrank ZFS ARC to VM target."}
     if action == "restore-now":
-        res = zb.restore_arc_after_vm_stop(
-            daytime_mb=args.daytime_mb,
-            env_file=paths.env_file,
-            dry_run=dry_run,
-        )
+        try:
+            res = zb.restore_arc_after_vm_stop(
+                daytime_mb=args.daytime_mb,
+                env_file=paths.env_file,
+                dry_run=dry_run,
+            )
+        except zb.ZfsError as exc:
+            raise _wrap_storage_error(exc) from exc
         return {"ok": True, "action": action, **res, "message": "Restored daytime ZFS ARC target."}
 
     params = _parse_json_arg(args.params_json, "ZFS tuning parameters JSON")

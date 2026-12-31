@@ -1289,6 +1289,23 @@ class TestCockpitApi(unittest.TestCase):
         self.assertEqual(cat_payload["games"][0]["biz"], "nap_global")
         self.assertEqual(cat_payload["games"][0]["live_version"], "1.7.0")
 
+    def test_zfs_tuning_shrink_restore_wrap_zfs_errors(self) -> None:
+        for action, fn_name in (
+            ("shrink-now", "shrink_arc_before_vm_start"),
+            ("restore-now", "restore_arc_after_vm_stop"),
+        ):
+            args = argparse.Namespace(
+                action=action, dry_run=True, vm_mb=1024, daytime_mb=2048,
+                params_json="", persist_modprobe=False,
+            )
+            with (
+                patch.object(api.zb, fn_name, side_effect=api.zb.ZfsError("ZFS_ERROR", "zfs failed")),
+                self.assertRaises(api.ApiError) as ctx,
+            ):
+                api.cmd_storage_zfs_tuning(self.paths, args)
+            self.assertEqual(ctx.exception.code, "ZFS_ERROR")
+            self.assertIn("zfs failed", ctx.exception.message)
+
     def test_is_pid_alive_rejects_booleans_and_recognizes_current_pid(self) -> None:
         self.assertFalse(api._is_pid_alive(True))
         self.assertFalse(api._is_pid_alive(False))
