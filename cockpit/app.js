@@ -15489,11 +15489,33 @@
                 canEdit &&
                 !item.applied &&
                 !["dismissed", "approved_by_user", "applied", "reverted"].includes(String(item.status || ""));
+            const canManualChoose =
+                canEdit &&
+                !item.applied &&
+                !["approved_by_user", "applied"].includes(String(item.status || "")) &&
+                Boolean(String(item.target_path || "").trim());
 
-            if (canReevaluate || canRevert || canApprove || canDismiss) {
+            if (canReevaluate || canRevert || canApprove || canDismiss || canManualChoose) {
                 const primaryActions = [];
                 const overflowItems = [];
                 const isPending = String(item.status || "") === "pending_llm";
+
+                if (canManualChoose) {
+                    primaryActions.push({
+                        label: "Add to Local folder",
+                        variant: "secondary",
+                        disabled: state.aiBulkReevaluating,
+                        tip: "Add to Local folder\n\nAdds this path to client_local_paths.txt / win_redirects.json so each client PC stores it locally on C:\\GameData instead of merging it to master.",
+                        onClick: () => handleAiDecisionAction(item.id, "local_folder"),
+                    });
+                    primaryActions.push({
+                        label: "Merge",
+                        variant: "secondary",
+                        disabled: state.aiBulkReevaluating,
+                        tip: "Merge (Auto Merge)\n\nAdds this path to clone_whitelist.json so changes in this folder are automatically merged into the master drive.",
+                        onClick: () => handleAiDecisionAction(item.id, "merge"),
+                    });
+                }
 
                 if (canApprove) {
                     primaryActions.push({

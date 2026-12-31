@@ -2016,6 +2016,92 @@ class CockpitAiApiTests(unittest.TestCase):
                 self.assertEqual(warm_res["model"], "qwen3.5:2b")
                 warm_mock.assert_called_once()
 
+    def test_manual_local_folder_and_merge_decision_buttons(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = self._make_paths(Path(tmp))
+            dec_local = aia.record_decision(
+                {
+                    "mode": "advisory",
+                    "trigger": "manual_scan_triage",
+                    "game_scope": "steam:mygame",
+                    "game_name": "MyGame",
+                    "target_path": "SteamLibrary/steamapps/common/MyGame/Saved/Config",
+                    "category": "shared_game_asset",
+                    "action": "manual_review",
+                    "confidence": 0.5,
+                    "reason": "Manual review",
+                },
+                paths.clone_state_dir,
+            )
+            dec_merge = aia.record_decision(
+                {
+                    "mode": "advisory",
+                    "trigger": "manual_scan_triage",
+                    "game_scope": "steam:mygame",
+                    "game_name": "MyGame",
+                    "target_path": "SteamLibrary/steamapps/common/MyGame/Content/Pak",
+                    "category": "manual_review",
+                    "action": "manual_review",
+                    "confidence": 0.5,
+                    "reason": "Manual review",
+                },
+                paths.clone_state_dir,
+            )
+
+            with mock.patch.object(api, "require_privileged", return_value=None):
+                local_res = api.cmd_ai_decision_action(
+                    paths, argparse.Namespace(id=dec_local["id"], action="local_folder")
+                )
+            self.assertTrue(local_res["ok"])
+            self.assertEqual(local_res["decision"]["status"], "approved_by_user")
+            self.assertTrue(local_res["decision"]["applied"])
+            self.assertEqual(local_res["decision"]["action"], "add_win_redirect")
+            self.assertEqual(local_res["decision"]["manual_choice"], "local_folder")
+            redirects = wr.get_redirects(paths.clone_state_dir)["entries"]
+            match = [e for e in redirects if e["master_rel_path"].endswith("MyGame/Saved/Config")]
+            self.assertEqual(len(match), 1)
+            self.assertEqual(match[0]["kind"], "client_only")
+            self.assertTrue(match[0]["windows_target"].startswith("C:\\GameData\\"))
+            self.assertIn(
+                "MyGame/Saved/Config",
+                wr.get_client_local_paths_text(paths.clone_state_dir)["text"],
+            )
+
+            with mock.patch.object(api, "require_privileged", return_value=None):
+                reverted_local = api.cmd_ai_decision_action(
+                    paths, argparse.Namespace(id=dec_local["id"], action="revert", force_files=False)
+                )
+            self.assertTrue(reverted_local["ok"])
+            self.assertFalse(
+                any(
+                    e["master_rel_path"].endswith("MyGame/Saved/Config")
+                    for e in wr.get_redirects(paths.clone_state_dir)["entries"]
+                )
+            )
+
+            with mock.patch.object(api, "require_privileged", return_value=None):
+                merge_res = api.cmd_ai_decision_action(
+                    paths, argparse.Namespace(id=dec_merge["id"], action="merge")
+                )
+            self.assertTrue(merge_res["ok"])
+            self.assertEqual(merge_res["decision"]["status"], "approved_by_user")
+            self.assertEqual(merge_res["decision"]["action"], "merge_and_whitelist")
+            self.assertEqual(merge_res["decision"]["manual_choice"], "merge")
+            self.assertIn(
+                "SteamLibrary/steamapps/common/MyGame/Content/Pak",
+                mcc.get_whitelist(paths.clone_state_dir)["entries"],
+            )
+
+            with mock.patch.object(api, "require_privileged", return_value=None):
+                reverted_merge = api.cmd_ai_decision_action(
+                    paths, argparse.Namespace(id=dec_merge["id"], action="revert", force_files=False)
+                )
+            self.assertTrue(reverted_merge["ok"])
+            self.assertNotIn(
+                "SteamLibrary/steamapps/common/MyGame/Content/Pak",
+                mcc.get_whitelist(paths.clone_state_dir)["entries"],
+            )
+
     def test_pull_ollama_model_and_cockpit_endpoint(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             paths = self._make_paths(Path(tmp))

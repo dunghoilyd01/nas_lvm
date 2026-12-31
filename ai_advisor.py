@@ -4572,6 +4572,156 @@ def approve_decision_by_id(
         _release_lock(fp)
 
 
+def apply_manual_decision_choice(
+    decision_id: str,
+    choice: str,
+    base: Path | str | None = None,
+) -> dict[str, Any]:
+    """
+    Operator manually overrides a logged decision with one of two decisions:
+
+    - ``local_folder``: add ``target_path`` to ``client_local_paths.txt`` /
+      ``win_redirects.json`` (kind ``client_only``) so each client PC mounts it
+      on its local ``C:\\GameData``.
+    - ``merge``: add ``target_path`` to ``clone_whitelist.json`` so it is
+      included in automatic clone merges.
+
+    The decision record is updated as a manual approval, and the created rule
+    is tracked in ``applied_effect`` so the normal Revert button can undo it.
+    """
+    import merge_clone_changes as mcc
+    import win_redirects as wr
+
+    root = state_dir(base)
+    norm_choice = str(choice or "").strip().lower()
+    if norm_choice not in ("local_folder", "merge"):
+        raise AiAdvisorError(f"Unsupported manual decision choice: {choice!r}")
+
+    all_items = get_decisions(root, limit=0)
+    match = next((d for d in all_items if str(d.get("id")) == str(decision_id)), None)
+    if match is None:
+        raise AiAdvisorError(f"AI decision {decision_id!r} not found.")
+    if match.get("applied") or str(match.get("status") or "") in ("applied", "approved_by_user"):
+        raise AiAdvisorError(
+            "Decision is already applied; revert it first before choosing a new decision."
+        )
+
+    target_path_raw = str(match.get("target_path") or "").strip()
+    if not target_path_raw:
+        raise AiAdvisorError("Decision has no target_path.")
+    try:
+        norm_rel = mcc.normalize_rel_path(target_path_raw)
+    except mcc.CloneChangesError as exc:
+        raise AiAdvisorError(f"Blocked by path policy: {exc}") from exc
+
+    old_action = str(match.get("action") or "")
+    effect: dict[str, Any]
+    if norm_choice == "local_folder":
+        reg = wr.get_redirects(root)
+        existing = list(reg.get("entries") or [])
+        rel_fold = norm_rel.casefold()
+        matched_entry: dict[str, Any] | None = None
+        for item in existing:
+            ex_fold = str(item.get("master_rel_path") or "").casefold()
+            if ex_fold == rel_fold:
+                matched_entry = item
+                break
+            if rel_fold.startswith(ex_fold + "/") or ex_fold.startswith(rel_fold + "/"):
+                raise AiAdvisorError(
+                    f"Redirect conflict: '{norm_rel}' overlaps existing redirect "
+                    f"'{item.get('master_rel_path')}'."
+                )
+        if matched_entry is not None:
+            effect = {
+                "type": "win_redirect",
+                "created": False,
+                "redirect_id": str(matched_entry.get("id") or ""),
+                "master_rel_path": norm_rel,
+                "windows_target": str(matched_entry.get("windows_target") or ""),
+            }
+            summary = (
+                f"'{norm_rel}' already has a local redirect "
+                f"({matched_entry.get('id')} -> {matched_entry.get('windows_target')})."
+            )
+        else:
+            game_name = str(
+                match.get("game_name") or PurePosixPath(norm_rel).parts[0]
+            )
+            new_entry = _build_win_redirect_entry(
+                game_name=game_name,
+                target_path=norm_rel,
+                kind="client_only",
+                source="manual",
+            )
+            existing.append(new_entry)
+            try:
+                wr.set_redirects(existing, root)
+            except wr.WinRedirectError as exc:
+                raise AiAdvisorError(f"Blocked by win_redirects policy: {exc}") from exc
+            effect = {
+                "type": "win_redirect",
+                "created": True,
+                "redirect_id": new_entry["id"],
+                "master_rel_path": norm_rel,
+                "windows_target": new_entry["windows_target"],
+            }
+            summary = (
+                f"Added '{norm_rel}' -> '{new_entry['windows_target']}' to local folder paths "
+                "(client_local_paths.txt & win_redirects.json)."
+            )
+        new_action = "add_win_redirect"
+        new_fields = {"redirect_kind": "client_only"}
+    else:
+        wl_info = mcc.get_whitelist(root)
+        entries = list(wl_info.get("entries") or [])
+        if mcc.is_whitelisted(norm_rel, entries):
+            effect = {"type": "whitelist", "created": False, "entry": norm_rel}
+            summary = f"'{norm_rel}' is already covered by clone_whitelist.json."
+        else:
+            entries.append(norm_rel)
+            mcc.set_whitelist(entries, root, smart_options=wl_info.get("smart_options"))
+            effect = {"type": "whitelist", "created": True, "entry": norm_rel}
+            summary = f"Added '{norm_rel}' to clone_whitelist.json for auto merge."
+        new_action = "merge_and_whitelist"
+        new_fields = {"redirect_kind": "none"}
+
+    _clear_revert_suppression(target_path_raw, old_action, root)
+    _clear_revert_suppression(target_path_raw, new_action, root)
+    _invalidate_folder_cache_for_path(target_path_raw, root)
+
+    now = _now()
+    fp = _state_lock_fd(root)
+    try:
+        raw = _read_json(decisions_path(root))
+        items = list(raw.get("decisions") or []) if isinstance(raw, Mapping) else []
+        target: dict[str, Any] | None = None
+        for item in items:
+            if isinstance(item, dict) and str(item.get("id")) == str(decision_id):
+                if not item.get("original_action"):
+                    item["original_action"] = old_action
+                item.update(new_fields)
+                item["action"] = new_action
+                item["manual_override"] = True
+                item["manual_choice"] = norm_choice
+                item["status"] = "approved_by_user"
+                item["applied"] = True
+                item["applied_summary"] = _sanitize_text(summary, max_len=400)
+                item["applied_effect"] = effect
+                item["acted_at"] = now
+                item["acted_at_iso"] = _iso(now)
+                target = dict(item)
+                break
+        if target is None:
+            raise AiAdvisorError(f"AI decision {decision_id!r} not found.")
+        _atomic_write_json(
+            decisions_path(root),
+            {"version": 1, "updated_at": now, "decisions": items},
+        )
+        return target
+    finally:
+        _release_lock(fp)
+
+
 def revert_decision_by_id(
     decision_id: str,
     base: Path | str | None = None,

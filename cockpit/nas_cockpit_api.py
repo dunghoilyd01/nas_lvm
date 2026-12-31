@@ -2746,6 +2746,17 @@ def cmd_ai_decision_action(paths: ApiPaths, args: argparse.Namespace) -> dict[st
         if action == "approve":
             updated = aia.approve_decision_by_id(decision_id, paths.clone_state_dir)
             msg = updated.get("applied_summary") or "Decision approved and applied."
+        elif action == "local_folder":
+            updated = aia.apply_manual_decision_choice(
+                decision_id, "local_folder", paths.clone_state_dir
+            )
+            msg = updated.get("applied_summary") or "Added path to local folder."
+            _sync_master_redirects_best_effort(paths)
+        elif action == "merge":
+            updated = aia.apply_manual_decision_choice(
+                decision_id, "merge", paths.clone_state_dir
+            )
+            msg = updated.get("applied_summary") or "Added path to auto merge."
         elif action == "dismiss":
             updated = aia.dismiss_decision_by_id(decision_id, paths.clone_state_dir)
             msg = "Decision dismissed."
@@ -11223,7 +11234,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     p_ai_act = subparsers.add_parser("ai-decision-action", help="Approve, dismiss, re-evaluate, or revert a logged AI decision")
     p_ai_act.add_argument("--id", required=True)
-    p_ai_act.add_argument("--action", required=True, choices=("approve", "dismiss", "reevaluate", "revert"))
+    p_ai_act.add_argument(
+        "--action",
+        required=True,
+        choices=("approve", "dismiss", "reevaluate", "revert", "local_folder", "merge"),
+    )
     p_ai_act.add_argument("--force-files", action="store_true")
 
     subparsers.add_parser("ai-clear-decisions", help="Clear all entries in the AI decision log")
