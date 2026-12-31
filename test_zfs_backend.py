@@ -233,6 +233,30 @@ class TestZfsBackendParsingAndValidation(unittest.TestCase):
 
 
 class TestZfsRuntimeIntegration(unittest.TestCase):
+    def test_ensure_master_generation_snapshot_uses_delta_written_property(self) -> None:
+        snaps = [{"dataset": "zpool_games/lv_game_master", "snapshot": "gen_3", "name": "zpool_games/lv_game_master@gen_3"}]
+        seen_cmds: list[list[str]] = []
+
+        def fake_capture(cmd: list[str], timeout: int = 0) -> subprocess.CompletedProcess[str]:
+            seen_cmds.append(cmd)
+            if cmd[:2] == ["zfs", "get"]:
+                prop = cmd[5]
+                if prop == "written":
+                    return _cp("999999999\n")
+                if prop == "written@gen_3":
+                    return _cp("0\n")
+            return _cp("", "unexpected command", 1)
+
+        with (
+            mock.patch.object(zb, "validate_dataset_name", return_value="zpool_games/lv_game_master"),
+            mock.patch.object(zb, "list_zfs_snapshots", return_value=snaps),
+            mock.patch.object(nc, "run_capture", side_effect=fake_capture),
+            mock.patch.object(zb, "create_zfs_snapshot") as create_snap,
+        ):
+            full = zb.ensure_master_generation_snapshot("zpool_games/lv_game_master", generation=3)
+        self.assertEqual(full, "zpool_games/lv_game_master@gen_3")
+        create_snap.assert_not_called()
+        self.assertTrue(any("written@gen_3" in c for c in seen_cmds), seen_cmds)
     def test_nas_common_zfs_backend_headroom_and_dev_paths(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             env_f = Path(td) / ".env"

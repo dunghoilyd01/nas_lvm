@@ -3175,13 +3175,17 @@ def ensure_master_generation_snapshot(
     by_name = {s["snapshot"]: s for s in existing}
 
     if base_name in by_name:
-        # Check if master has written anything since the most recent snapshot
-        res = nc.run_capture(["zfs", "get", "-Hp", "-o", "value", "written", ds], timeout=15)
-        written = _safe_int(res.stdout.strip()) if res.returncode == 0 else None
+        # Check bytes written since this snapshot (not cumulative dataset `written`).
+        res = nc.run_capture(
+            ["zfs", "get", "-Hp", "-o", "value", f"written@{base_name}", ds], timeout=15
+        )
+        written_since = _safe_int(res.stdout.strip()) if res.returncode == 0 else None
         latest_snap = existing[-1]["snapshot"] if existing else ""
-        if latest_snap == base_name and written == 0:
+        if latest_snap == base_name and written_since == 0:
             if logger and hasattr(logger, "log"):
-                logger.log(f"[ZFS] Reusing clean master snapshot {ds}@{base_name} (written=0).")
+                logger.log(
+                    f"[ZFS] Reusing clean master snapshot {ds}@{base_name} (written@{base_name}=0)."
+                )
             return f"{ds}@{base_name}"
         ts = datetime.now().strftime("%Y%m%d-%H%M%S")
         snap_name = f"{base_name}_{ts}"
