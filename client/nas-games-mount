@@ -8,6 +8,9 @@
 #      and redirects every listed config/shader-cache folder or file onto
 #      $LOCAL_DATA_ROOT/<id> on this PC's local SSD (rename-stashing existing
 #      Windows mklink/J junctions or regular directories into .nas_winlinks_client/<id>).
+#      A background link watcher keeps reconciling redirects while mounted, so
+#      paths whose parent/game folders are created later (or new list entries
+#      added by the NAS) are swapped automatically without a remount.
 #   3. Auto-discovers installed Anime Games Launcher HoYo directories and bind-mounts
 #      each NAS HoYo game folder onto global_game_files so bwrap sees it read-write.
 #   4. On `--unmount` (called by /etc/init.d/nas-games stop): unmounts AGL bind mounts,
@@ -16,9 +19,10 @@
 #      NAS disconnect watcher can run Smart Auto-Merge.
 #
 # Usage:
-#   nas-games-mount            # mount + swap links + bind AGL HoYo games
-#   nas-games-mount --unmount  # unbind AGL + restore Windows links + umount + iSCSI logout
-#   nas-games-mount --status   # print current mount, swapped links, and AGL bind mounts
+#   nas-games-mount            # mount + swap links + start link watcher + bind AGL HoYo games
+#   nas-games-mount --unmount  # stop watcher + unbind AGL + restore Windows links + umount + iSCSI logout
+#   nas-games-mount --status   # print current mount, swapped links, watcher, and AGL bind mounts
+#   nas-games-mount --watch    # internal foreground reconciler loop (auto-started after mount)
 set -u
 
 NAS="${NAS:-192.168.1.200}"
@@ -34,12 +38,116 @@ LOCAL_DATA_ROOT="${LOCAL_DATA_ROOT:-$CLIENT_HOME/.local/share/nas-game-data}"
 STEAM_COMPAT_LOCAL="${STEAM_COMPAT_LOCAL:-$CLIENT_HOME/.local/share/Steam/steamapps/compatdata}"
 STEAM_COMPAT_NAS="${STEAM_COMPAT_NAS:-$MNT/SteamLibrary/steamapps/compatdata}"
 STASH_DIR_NAME=".nas_winlinks_client"
+WATCH_INTERVAL="${WATCH_INTERVAL:-2}"
+SELF="$0"
+case "$SELF" in
+    /*) ;;
+    *) SELF="$(pwd)/$SELF" ;;
+esac
+if [ -n "${NAS_GAMES_RUNTIME_DIR:-}" ]; then
+    RUNTIME_DIR="$NAS_GAMES_RUNTIME_DIR"
+elif [ -d /run ] && [ -w /run ]; then
+    RUNTIME_DIR=/run
+else
+    RUNTIME_DIR="$LOCAL_DATA_ROOT"
+fi
+WATCH_PID_FILE="${WATCH_PID_FILE:-$RUNTIME_DIR/nas-games-mount.watch.pid}"
+LINK_LOCK_FILE="${LINK_LOCK_FILE:-$RUNTIME_DIR/nas-games-mount.lock}"
+WATCH_LOG="${WATCH_LOG:-$RUNTIME_DIR/nas-games-mount.watch.log}"
 
 log() {
     if command -v logger >/dev/null 2>&1; then
         logger -t nas-games "$*"
     fi
     printf '[nas-games] %s\n' "$*" >&2
+}
+
+prepare_local_root() {
+    if [ -L "$LOCAL_DATA_ROOT" ]; then
+        log "ERROR refusing symlinked LOCAL_DATA_ROOT"
+        return 1
+    fi
+    mkdir -p "$LOCAL_DATA_ROOT" || return 1
+    if [ ! -d "$RUNTIME_DIR" ]; then
+        mkdir -p "$RUNTIME_DIR" || return 1
+    fi
+}
+
+run_locked() {
+    prepare_local_root || return 1
+    if command -v flock >/dev/null 2>&1; then
+        ( flock -x 9; "$@" ) 9>>"$LINK_LOCK_FILE"
+    else
+        "$@"
+    fi
+}
+
+watcher_pid_owned() {
+    _wpid="$1"
+    case "$_wpid" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    kill -0 "$_wpid" 2>/dev/null || return 1
+    if [ -r "/proc/$_wpid/cmdline" ]; then
+        _wcmd=$(tr '\0' ' ' < "/proc/$_wpid/cmdline" 2>/dev/null || true)
+        case "$_wcmd" in
+            *nas-games-mount*--watch*) ;;
+            *) return 1 ;;
+        esac
+    fi
+    return 0
+}
+
+link_watcher_running() {
+    [ -f "$WATCH_PID_FILE" ] || return 1
+    _pid=$(cat "$WATCH_PID_FILE" 2>/dev/null || true)
+    watcher_pid_owned "$_pid"
+}
+
+stop_link_watcher() {
+    [ -f "$WATCH_PID_FILE" ] || return 0
+    _pid=$(cat "$WATCH_PID_FILE" 2>/dev/null || true)
+    if watcher_pid_owned "$_pid"; then
+        kill -TERM "$_pid" 2>/dev/null || true
+        _n=0
+        while kill -0 "$_pid" 2>/dev/null && [ "$_n" -lt 50 ]; do
+            sleep 0.1 2>/dev/null || sleep 1
+            _n=$((_n + 1))
+        done
+        if kill -0 "$_pid" 2>/dev/null; then
+            kill -KILL "$_pid" 2>/dev/null || true
+        fi
+    fi
+    rm -f "$WATCH_PID_FILE"
+}
+
+start_link_watcher() {
+    if link_watcher_running; then
+        return 0
+    fi
+    prepare_local_root || return 1
+    rm -f "$WATCH_PID_FILE"
+    (
+        trap '' HUP
+        export MNT LOCAL_DATA_ROOT OWNER STASH_DIR_NAME WATCH_INTERVAL WATCH_PID_FILE LINK_LOCK_FILE
+        exec sh "$SELF" --watch
+    ) </dev/null >>"$WATCH_LOG" 2>&1 &
+    _pid=$!
+    if ! printf '%s\n' "$_pid" > "$WATCH_PID_FILE" 2>/dev/null; then
+        kill -TERM "$_pid" 2>/dev/null || true
+        return 1
+    fi
+    log "link watcher started (pid $_pid)"
+}
+
+watch_win_links() {
+    while :; do
+        sleep "$WATCH_INTERVAL" 2>/dev/null || sleep 1
+        if ! mountpoint -q "$MNT" || [ ! -d "$MNT" ]; then
+            exit 0
+        fi
+        run_locked swap_win_links || log "periodic win link swap failed"
+    done
 }
 
 swap_win_links() {
@@ -301,14 +409,17 @@ for entry in redirects:
     if not is_within(local_root_resolved, local_dir):
         continue
     chown_best_effort(local_dir)
-    if entry.get("seed_defaults"):
-        seed_if_empty(entry_id, local_dir)
 
     link_path = resolve_ci(mnt, rel_path)
     if link_path is None:
+        if entry.get("seed_defaults"):
+            seed_if_empty(entry_id, local_dir)
         continue
     if not link_path.parent.is_dir() or link_path.parent.is_symlink():
-        # Game/parent folder not installed yet on this volume
+        # Game/parent folder not installed yet on this volume; the link watcher
+        # will reconcile it automatically as soon as the parent path appears.
+        if entry.get("seed_defaults"):
+            seed_if_empty(entry_id, local_dir)
         continue
 
     exists_now = os.path.lexists(link_path)
@@ -326,8 +437,12 @@ for entry in redirects:
             except OSError:
                 continue
         link_target_path = local_file
-    elif is_reg_dir and entry.get("seed_defaults"):
+    elif is_reg_dir:
+        # Preserve anything a game/launcher wrote before the redirect took
+        # effect (e.g. HoYoPass login token, shader cache) on the local SSD.
         seed_from_dir_if_empty(link_path, local_dir)
+    if entry.get("seed_defaults"):
+        seed_if_empty(entry_id, local_dir)
 
     cur_target = ""
     if is_sym:
@@ -705,9 +820,10 @@ unbind_steam_compat() {
 do_mount() {
     if mountpoint -q "$MNT"; then
         if ls "$MNT" >/dev/null 2>&1; then
-            swap_win_links || log "win link swap failed"
+            run_locked swap_win_links || log "win link swap failed"
             bind_steam_compat
             bind_games
+            start_link_watcher || log "failed to start link watcher"
             exit 0
         fi
         log "stale mount detected at $MNT (I/O error); unmounting and reconnecting..."
@@ -715,6 +831,7 @@ do_mount() {
             log "failed to detach bind mounts under $MNT; refusing to log out iSCSI"
             exit 1
         fi
+        stop_link_watcher
         timeout 30 umount "$MNT" 2>/dev/null || timeout 20 umount -l "$MNT" 2>/dev/null || true
         if mountpoint -q "$MNT"; then
             log "stale mount $MNT is still mounted; refusing to log out iSCSI"
@@ -762,9 +879,10 @@ do_mount() {
     udevadm settle -t 10
 
     if timeout 60 mount "$MNT"; then
-        swap_win_links || log "win link swap failed"
+        run_locked swap_win_links || log "win link swap failed"
         bind_steam_compat
         bind_games
+        start_link_watcher || log "failed to start link watcher"
     else
         log "mount failed"
         if [ "$did_login" -eq 1 ]; then
@@ -783,8 +901,9 @@ do_unmount() {
         log "failed to unmount compatdata bind mount; skipping iSCSI logout"
         return 1
     fi
+    stop_link_watcher
     if mountpoint -q "$MNT"; then
-        restore_win_links || log "win link restore warning"
+        run_locked restore_win_links || log "win link restore warning"
         timeout 60 sync -f "$MNT" 2>/dev/null || timeout 60 sync || true
         if ! timeout 60 umount "$MNT" || mountpoint -q "$MNT"; then
             log "umount $MNT failed; skipping iSCSI logout to protect mounted filesystem"
@@ -810,6 +929,11 @@ do_status() {
         else
             printf 'Steam compat:  not linked/bound\n'
         fi
+        if link_watcher_running; then
+            printf 'Link watcher:  RUNNING (pid %s, every %ss)\n' "$(cat "$WATCH_PID_FILE" 2>/dev/null)" "$WATCH_INTERVAL"
+        else
+            printf 'Link watcher:  not running\n'
+        fi
     else
         printf 'Mount:         NOT MOUNTED (%s)\n' "$MNT"
     fi
@@ -832,16 +956,20 @@ case "${1:-mount}" in
         do_status
         ;;
     --swap-only)
-        swap_win_links
+        run_locked swap_win_links
         ;;
     --restore-only)
-        restore_win_links
+        stop_link_watcher
+        run_locked restore_win_links
+        ;;
+    --watch)
+        watch_win_links
         ;;
     --mount|mount|start|"")
         do_mount
         ;;
     *)
-        printf 'Usage: %s [mount|--unmount|--status|--swap-only|--restore-only]\n' "$0" >&2
+        printf 'Usage: %s [mount|--unmount|--status|--swap-only|--restore-only|--watch]\n' "$0" >&2
         exit 2
         ;;
 esac

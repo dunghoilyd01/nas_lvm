@@ -374,6 +374,108 @@ class WinLinkSwapperTests(unittest.TestCase):
         self.assertTrue(ini_file.is_file())
         self.assertFalse((self.mnt / ".nas_winlinks_client").exists())
 
+    def test_linux_client_watcher_reconciles_late_paths_and_preserves_new_files(self) -> None:
+        import subprocess
+        import time
+
+        script = Path(__file__).resolve().parent / "client" / "nas-games-mount"
+        local_data = self.root / "local-ssd-watch"
+        runtime = self.root / "runtime"
+        runtime.mkdir()
+        fake_bin = self.root / "watch_fake_bin"
+        fake_bin.mkdir()
+        mountpoint = fake_bin / "mountpoint"
+        mountpoint.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        mountpoint.chmod(0o755)
+
+        txt = self.mnt / wr.MASTER_CLIENT_LOCAL_FILENAME
+        txt.write_text(
+            "config | hoyo/Star Rail Games/StarRail_Data/SDKCaches/HoYoPass | "
+            "C:\\GameData\\HoYoPass | false | hsr_login | default\n",
+            encoding="utf-8",
+        )
+
+        env = dict(os.environ)
+        env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+        env["MNT"] = str(self.mnt)
+        env["LOCAL_DATA_ROOT"] = str(local_data)
+        env["OWNER"] = f"{os.getuid()}:{os.getgid()}"
+        env["WATCH_INTERVAL"] = "0.05"
+        env["WATCH_PID_FILE"] = str(runtime / "watch.pid")
+        env["LINK_LOCK_FILE"] = str(runtime / "watch.lock")
+        env["WATCH_LOG"] = str(runtime / "watch.log")
+
+        proc = subprocess.Popen(
+            ["sh", str(script), "--watch"],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        try:
+            def wait_for(predicate, timeout: float = 5.0) -> None:
+                deadline = time.time() + timeout
+                while time.time() < deadline:
+                    if predicate():
+                        return
+                    time.sleep(0.05)
+                self.fail("watcher did not reconcile redirect path before timeout")
+
+            # Parent directories do not exist at start: local folder is created,
+            # but no NAS symlink can be placed yet.
+            wait_for(lambda: (local_data / "hsr_login").is_dir())
+            game_root = self.mnt / "hoyo" / "Star Rail Games" / "StarRail_Data"
+            sdk_caches = game_root / "SDKCaches"
+            hoyo_pass = sdk_caches / "HoYoPass"
+
+            # Simulate the game creating the whole parent chain + login token after mount.
+            token_dir = hoyo_pass / "7C579BEC01DF94CA35CE996D8A279043"
+            token_dir.mkdir(parents=True)
+            (token_dir / "HYPass_2").write_text("login-token\n", encoding="utf-8")
+
+            wait_for(lambda: hoyo_pass.is_symlink())
+            self.assertEqual(os.readlink(hoyo_pass), str(local_data / "hsr_login"))
+            self.assertEqual(
+                (local_data / "hsr_login" / "7C579BEC01DF94CA35CE996D8A279043" / "HYPass_2").read_text(encoding="utf-8"),
+                "login-token\n",
+            )
+            self.assertTrue((self.mnt / ".nas_winlinks_client" / "hsr_login" / "7C579BEC01DF94CA35CE996D8A279043" / "HYPass_2").is_file())
+
+            # A redirect added to the list while mounted must also be picked up live.
+            second_cfg = self.mnt / "GameTwo" / "Saved" / "Config"
+            second_cfg.mkdir(parents=True)
+            (second_cfg / "Settings.ini").write_text("lang=en\n", encoding="utf-8")
+            with txt.open("a", encoding="utf-8") as fh:
+                fh.write(
+                    "config | GameTwo/Saved/Config | C:\\GameData\\GameTwo\\Config | "
+                    "false | game_two_cfg | default\n"
+                )
+            wait_for(lambda: second_cfg.is_symlink())
+            self.assertEqual(os.readlink(second_cfg), str(local_data / "game_two_cfg"))
+            self.assertEqual(
+                (local_data / "game_two_cfg" / "Settings.ini").read_text(encoding="utf-8"),
+                "lang=en\n",
+            )
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+
+        res_restore = subprocess.run(
+            ["sh", str(script), "--restore-only"],
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(res_restore.returncode, 0, msg=res_restore.stderr)
+        self.assertFalse(hoyo_pass.is_symlink())
+        self.assertTrue((hoyo_pass / "7C579BEC01DF94CA35CE996D8A279043" / "HYPass_2").is_file())
+        self.assertTrue((local_data / "hsr_login" / "7C579BEC01DF94CA35CE996D8A279043" / "HYPass_2").is_file())
+
     def test_windows_scripts_sync_drive_root_single_file_and_junction_retarget(self) -> None:
         # H-12: master script uses $GameDriveRoot, literal Test-Path, and matches checked-in file.
         master_file = (

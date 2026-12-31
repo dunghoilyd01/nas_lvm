@@ -148,9 +148,10 @@ LOCAL_DATA_ROOT="${LOCAL_DATA_ROOT:-$CLIENT_HOME/.local/share/nas-game-data}"
 
 - **On mount (`nas-games-mount`):**
   1. Waits up to 120s for the NAS to respond to ping, logs into the iSCSI target, waits for the partition block device, and mounts `/media/nas_games`.
-  2. Reads `/media/nas_games/.nas_client_local_paths.txt` (or `.nas_redirects.json`), **rename-stashes** any existing Windows `mklink /J` junctions into `.nas_winlinks_client/<id>`, and swaps in Linux symlinks pointing to `$LOCAL_DATA_ROOT/<id>` on the PC's local SSD!
-  3. Redirects `SteamLibrary/steamapps/compatdata` to your PC's local `~/.local/share/Steam/steamapps/compatdata` (Proton prefixes stay fast and local!).
-  4. Auto-discovers **Anime Games Launcher (AGL)** HoYo game directories under `~/.local/share/anime-games-launcher/packages/persistent/*-<game>` and bind-mounts each NAS HoYo folder (`Star Rail Games`, `Genshin Impact game`, `ZenlessZoneZero Game`, `Petit Planet Game`, `Honkai Impact 3rd game`) onto `global_game_files` so `bwrap` sees it read-write!
+  2. Reads `/media/nas_games/.nas_client_local_paths.txt` (or `.nas_redirects.json`), **rename-stashes** any existing Windows `mklink /J` junctions into `.nas_winlinks_client/<id>`, and swaps in Linux symlinks pointing to `$LOCAL_DATA_ROOT/<id>` on the PC's local SSD! Existing contents of a not-yet-redirected directory (for example a HoYoPass login token or shader cache created before the swap) are seeded into the local folder first.
+  3. Starts a background **link watcher** (`--watch`, interval `WATCH_INTERVAL`, default 2s) that keeps reconciling redirects while the NAS is mounted. If a game creates missing parent folders later (e.g. `StarRail_Data/SDKCaches/HoYoPass` after launching the game) or the NAS adds a new entry to `.nas_client_local_paths.txt`, the redirect is applied automatically without remounting. `--unmount` stops the watcher before restoring links.
+  4. Redirects `SteamLibrary/steamapps/compatdata` to your PC's local `~/.local/share/Steam/steamapps/compatdata` (Proton prefixes stay fast and local!).
+  5. Auto-discovers **Anime Games Launcher (AGL)** HoYo game directories under `~/.local/share/anime-games-launcher/packages/persistent/*-<game>` and bind-mounts each NAS HoYo folder (`Star Rail Games`, `Genshin Impact game`, `ZenlessZoneZero Game`, `Petit Planet Game`, `Honkai Impact 3rd game`) onto `global_game_files` so `bwrap` sees it read-write!
 - **On unmount (`nas-games-mount --unmount`):**
   1. Unmounts all AGL bind mounts and Steam `compatdata` binds.
   2. Removes the temporary Linux symlinks and **restores the exact original Windows junctions** back out of `.nas_winlinks_client/`.
