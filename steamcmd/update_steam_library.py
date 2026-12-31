@@ -807,8 +807,9 @@ def uninstall_app(
     """
     Safely uninstall an installed Steam AppID from `steamapps_dir`.
 
-    Deletes `appmanifest_<appid>.acf` first, removes `common/<installdir>` only when
-    not shared by another installed app, and cleans up per-AppID staging/workshop cache.
+    Removes `common/<installdir>` only when not shared by another installed app, cleans up
+    per-AppID staging/workshop cache, and deletes `appmanifest_<appid>.acf` last so a
+    validation or removal failure never unregisters an app whose files remain on disk.
     """
     cleaned_id = str(appid).strip()
     if not cleaned_id.isdigit():
@@ -856,8 +857,6 @@ def uninstall_app(
                 break
 
     removed_paths: list[str] = []
-    manifest_path.unlink()
-    removed_paths.append(str(manifest_path))
 
     removed_game_dir = False
     if installdir and not shared_installdir:
@@ -903,6 +902,9 @@ def uninstall_app(
         ws_acf = _find_child_ci(workshop_dir, f"appworkshop_{cleaned_id}.acf")
         if ws_acf is not None and ws_acf.is_file():
             _safe_remove_inside(steamapps_dir, ws_acf, removed_paths)
+
+    manifest_path.unlink()
+    removed_paths.append(str(manifest_path))
 
     return {
         "appid": cleaned_id,

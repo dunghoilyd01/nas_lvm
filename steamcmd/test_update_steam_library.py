@@ -1190,6 +1190,17 @@ class TestSteamLibraryUpdater(unittest.TestCase):
                 usl.uninstall_app(steamapps, "999")
             self.assertTrue((steamapps / "appmanifest_999.acf").exists())
 
+            # 4. A failure while removing the game dir keeps the manifest registered
+            (common / "LinkedGame").symlink_to(common / "KeepGame", target_is_directory=True)
+            (steamapps / "appmanifest_998.acf").write_text(
+                '"AppState"\n{\n\t"appid"\t\t"998"\n\t"name"\t\t"Linked"\n'
+                '\t"installdir"\t\t"LinkedGame"\n\t"StateFlags"\t\t"4"\n}\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                usl.uninstall_app(steamapps, "998")
+            self.assertTrue((steamapps / "appmanifest_998.acf").exists())
+
     def test_download_staging_redirects_and_cleans_after_success(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
