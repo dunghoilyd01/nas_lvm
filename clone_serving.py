@@ -1612,10 +1612,18 @@ class MasterIscsiQuiesce:
         )
         try:
             for so, lun_objs, spec in backups:
-                for lun in lun_objs:
-                    lun.delete()
-                so.delete()
                 self._detached.append(spec)
+                try:
+                    for lun in lun_objs:
+                        lun.delete()
+                    so.delete()
+                except BaseException:
+                    try:
+                        if hasattr(so, "delete"):
+                            so.delete()
+                    except Exception:
+                        pass
+                    raise
         except BaseException:
             self._restore(ignore_quiescent_check=True, raise_on_error=False)
             raise
@@ -1906,10 +1914,18 @@ class CloneServingQuiesce:
                 )
                 try:
                     for so, lun_objs, spec in backups:
-                        for lun in lun_objs:
-                            lun.delete()
-                        so.delete()
                         self._lio_detached.append(spec)
+                        try:
+                            for lun in lun_objs:
+                                lun.delete()
+                            so.delete()
+                        except BaseException:
+                            try:
+                                if hasattr(so, "delete"):
+                                    so.delete()
+                            except Exception:
+                                pass
+                            raise
                     nc.udev_settle()
                 except BaseException:
                     self._restore_lio()
@@ -2399,10 +2415,18 @@ def unexpose_master_lio(
     detached_specs: list[LioStorageBackup] = []
     try:
         for so, lun_objs, spec in backups:
-            for lun in lun_objs:
-                lun.delete()
-            so.delete()
             detached_specs.append(spec)
+            try:
+                for lun in lun_objs:
+                    lun.delete()
+                so.delete()
+            except BaseException:
+                try:
+                    if hasattr(so, "delete"):
+                        so.delete()
+                except Exception:
+                    pass
+                raise
     except BaseException:
         for spec in detached_specs:
             try:
