@@ -14,6 +14,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock as unittest_mock
 
 FCO_DIR = Path(__file__).resolve().parent
 if str(FCO_DIR) not in sys.path:
@@ -864,7 +865,7 @@ class TestFcoGPipeTuiHelpers(unittest.TestCase):
             gp.parse_torrent_metadata(ih, raw_meta)
 
         client = gp.GPipeClient(api_base_url="http://127.0.0.1:1/api/")
-        with unittest.mock.patch(
+        with unittest_mock.patch(
             "urllib.request.urlopen",
             side_effect=http.client.RemoteDisconnected("peer closed"),
         ):
