@@ -2499,7 +2499,9 @@ def run_update_workflow(args: argparse.Namespace, logger: _StatusLogger) -> int:
                     time.sleep(5.0)
                     stop_wineserver(runtime, prefix_root, logger=logger)
                     logger.log("[+] FC Online update already completed!")
-                    sync_pdata_to_master(prefix_root, game_mount, logger=logger)
+                    if not sync_pdata_to_master(prefix_root, game_mount, logger=logger):
+                        logger.log("STATUS=ERROR_METADATA_SYNC")
+                        return 1
                     logger.log("STATUS=UPDATED")
                     return args.changed_exit_code
 
@@ -2609,7 +2611,9 @@ def run_update_workflow(args: argparse.Namespace, logger: _StatusLogger) -> int:
                         time.sleep(5.0)
                         stop_wineserver(runtime, prefix_root, logger=logger)
                         logger.log("[+] FC Online update completed successfully!")
-                        sync_pdata_to_master(prefix_root, game_mount, logger=logger)
+                        if not sync_pdata_to_master(prefix_root, game_mount, logger=logger):
+                            logger.log("STATUS=ERROR_METADATA_SYNC")
+                            return 1
                         logger.log("STATUS=UPDATED")
                         return args.changed_exit_code
 
@@ -2817,7 +2821,6 @@ def run_setup_workflow(args: argparse.Namespace, logger: _StatusLogger) -> int:
                         time.sleep(1.0)
 
                 logger.log("[*] Setup desktop closed; flushing Wine metadata to master drive...")
-                return 0
             finally:
                 stop_event.set()
                 pump_thread.join(timeout=3.0)
@@ -2825,9 +2828,9 @@ def run_setup_workflow(args: argparse.Namespace, logger: _StatusLogger) -> int:
                 stop_wineserver(runtime, prefix_root, logger=logger)
                 wine_dirty = False
                 if _dir_has_entries(prefix_root / GARENA_PDATA_REL):
-                    sync_pdata_to_master(prefix_root, game_mount, logger=logger)
+                    sync_ok = sync_pdata_to_master(prefix_root, game_mount, logger=logger)
                     wine_dirty = True
-                    export_garena_registry(
+                    reg_ok = export_garena_registry(
                         runtime,
                         prefix_root,
                         game_mount / GAME_PDATA_DIR_NAME / REG_EXPORT_FILENAME,
@@ -2836,7 +2839,10 @@ def run_setup_workflow(args: argparse.Namespace, logger: _StatusLogger) -> int:
                     )
                     stop_wineserver(runtime, prefix_root, logger=logger)
                     wine_dirty = False
+                    if not (sync_ok and reg_ok):
+                        setup_failed = True
                 logger.log("STATUS=ERROR_SETUP_FAILED" if setup_failed else "STATUS=SETUP_COMPLETE")
+            return 1 if setup_failed else 0
     finally:
         if wine_dirty:
             stop_wineserver(runtime, prefix_root, logger=logger)
@@ -2876,7 +2882,7 @@ def run_export_workflow(args: argparse.Namespace, logger: _StatusLogger) -> int:
     try:
         ok = sync_pdata_to_master(prefix_root, game_mount, logger=logger)
         if ok:
-            export_garena_registry(
+            ok = export_garena_registry(
                 runtime,
                 prefix_root,
                 game_mount / GAME_PDATA_DIR_NAME / REG_EXPORT_FILENAME,

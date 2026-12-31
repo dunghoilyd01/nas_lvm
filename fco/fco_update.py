@@ -1114,25 +1114,25 @@ def terminate_updater(proc: subprocess.Popen | None) -> None:
         pass
 
 
-def sync_garena_metadata() -> None:
+def sync_garena_metadata() -> bool:
     """Mirror C:\\ProgramData\\Garena to the shared game drive so client PCs see the new version."""
     drive = os.path.splitdrive(GAME_PDATA_SYNC_DIR)[0]
     if drive and not os.path.exists(drive + "\\"):
         print(f"[!] Warning: Game drive '{drive}\\' does not exist. Skipping ProgramData sync.")
-        return
+        return False
     if not os.path.isdir(GARENA_PDATA_SRC):
         print(f"[!] Warning: Source metadata folder '{GARENA_PDATA_SRC}' does not exist. Skipping ProgramData sync.")
-        return
+        return False
     try:
         if not any(os.scandir(GARENA_PDATA_SRC)):
             print(
                 f"[!] Warning: Source metadata folder '{GARENA_PDATA_SRC}' is empty. "
                 "Skipping robocopy /MIR to avoid wiping master metadata."
             )
-            return
+            return False
     except OSError as exc:
         print(f"[!] Warning: Cannot inspect '{GARENA_PDATA_SRC}' ({exc}). Skipping ProgramData sync.")
-        return
+        return False
 
     print(f"[*] Syncing Garena metadata '{GARENA_PDATA_SRC}' -> '{GAME_PDATA_SYNC_DIR}'...")
     # /R:2 /W:2 prevents Robocopy from hanging if gxxsvc.exe holds a lock on a log file
@@ -1162,7 +1162,7 @@ def sync_garena_metadata() -> None:
         )
     except (OSError, subprocess.SubprocessError) as exc:
         print(f"[!] Warning: Robocopy metadata sync failed ({exc}).")
-        return
+        return False
     for out_stream in (result.stdout, result.stderr):
         if out_stream:
             for line in out_stream.splitlines():
@@ -1171,8 +1171,9 @@ def sync_garena_metadata() -> None:
     # Robocopy exit codes 0-7 indicate success; 8 or higher indicates an error
     if result.returncode >= 8:
         print(f"[!] Warning: Robocopy completed with error code {result.returncode}.")
-    else:
-        print("[+] Garena metadata synchronized successfully.")
+        return False
+    print("[+] Garena metadata synchronized successfully.")
+    return True
 
 
 # ==============================================================================
@@ -1281,8 +1282,11 @@ def main() -> int:
                 terminate_updater(proc)
                 time.sleep(3)
                 print("[+] FC Online update completed successfully!")
-                sync_garena_metadata()
-                report_to_nas("STATUS=UPDATED")
+                if sync_garena_metadata():
+                    report_to_nas("STATUS=UPDATED")
+                else:
+                    exit_code = 1
+                    report_to_nas("STATUS=ERROR_METADATA_SYNC")
             else:
                 exit_code = 1
                 if updater_error_detail:
