@@ -4753,6 +4753,9 @@
     }
 
     function renderMasterIscsiControls(st) {
+        if (!st) {
+            return;
+        }
         const m = st.master || {};
         const iscsi = m.iscsi || {};
         const canEdit = hasAdminAccess();

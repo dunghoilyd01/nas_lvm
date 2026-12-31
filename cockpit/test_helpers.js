@@ -1783,4 +1783,7 @@ test("app.js renderMasterIscsiControls calls cannot recurse or use undefined st"
         }
     }
     assert.deepEqual(errors, []);
+
+    const iscsiFn = src.match(/function renderMasterIscsiControls\(st\) \{[\s\S]{0,120}/);
+    assert.ok(iscsiFn && /if \(!st\)/.test(iscsiFn[0]), "renderMasterIscsiControls must guard null status");
 });
