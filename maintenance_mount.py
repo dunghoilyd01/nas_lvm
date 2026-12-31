@@ -310,7 +310,11 @@ def _collect_exports(
     lio_backups: list[tuple[Any, list[Any], cs.LioStorageBackup]] = []
     if rtslib_mod is not None and cs.DEFAULT_CONFIGFS_ROOT.is_dir():
         lio_backups, active_reasons = cs.collect_lio_backups_for_lv(
-            cfg.vg, lv, rtslib_mod, configfs_root=cs.DEFAULT_CONFIGFS_ROOT
+            cfg.vg,
+            lv,
+            rtslib_mod,
+            configfs_root=cs.DEFAULT_CONFIGFS_ROOT,
+            backend=cfg.storage_backend,
         )
         if active_reasons:
             raise MaintenanceMountError(
@@ -324,7 +328,9 @@ def _collect_exports(
             timeout=30,
         )
         if res.returncode == 0:
-            target_ids = nc.clone_dev_identities(cfg.vg, lv)
+            target_ids = nc.clone_dev_identities(
+                cfg.vg, lv, backend=cfg.storage_backend
+            )
             tgt_matches = [
                 spec
                 for spec in cs.parse_tgtadm_targets(res.stdout)
