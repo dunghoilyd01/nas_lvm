@@ -2139,7 +2139,14 @@ def query_md_arrays(
 
 
 def parse_proc_mounts(proc_mounts_path: Path = Path("/proc/mounts")) -> list[dict[str, str]]:
-    txt = nc.read_text_safe(proc_mounts_path)
+    try:
+        txt = Path(proc_mounts_path).read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise StorageError(
+            "MOUNT_TABLE_UNAVAILABLE",
+            f"Unable to read mount table {proc_mounts_path}: {exc}",
+            "Refusing destructive storage operations without mount visibility.",
+        ) from exc
     entries: list[dict[str, str]] = []
     for line in txt.splitlines():
         parts = line.split()

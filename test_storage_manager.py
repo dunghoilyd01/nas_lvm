@@ -2620,6 +2620,13 @@ class TestDiskActivityAndHealth(unittest.TestCase):
         self.assertTrue(cinfo["metadata_on_hdd"])
         self.assertEqual(cinfo["hdd_devices"], ["/dev/sdb"])
 
+    def test_parse_proc_mounts_fails_closed_when_unreadable(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            missing = Path(td) / "missing_mounts"
+            with self.assertRaises(sm.StorageError) as ctx:
+                sm.parse_proc_mounts(missing)
+            self.assertEqual(ctx.exception.code, "MOUNT_TABLE_UNAVAILABLE")
+
     def test_zfs_pool_member_disks_partitions_and_md_arrays_are_protected(self) -> None:
         lsblk_nodes = [
             {"name": "/dev/sdb", "type": "disk", "size": 10**12, "rota": True, "fstype": "zfs_member", "children": []},
