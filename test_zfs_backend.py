@@ -684,6 +684,45 @@ class TestZfsRuntimeIntegration(unittest.TestCase):
             for p in reversed(inv_patches):
                 p.stop()
 
+    def test_manage_zpool_add_vdev_validates_special_and_log_topologies(self) -> None:
+        disks = [
+            {"name": f"/dev/sd{c}", "kname": f"sd{c}", "protected": False, "in_use": False,
+             "reasons": [], "partitions": [], "size_bytes": 10**12}
+            for c in ("b", "c", "d", "e", "f")
+        ]
+        pools = [{"name": "zpool_games", "all_devices": ["/dev/sda"]}]
+        with (
+            mock.patch.object(sm, "query_pvs", return_value=[]),
+            mock.patch.object(sm, "query_vgs", return_value=[]),
+            mock.patch.object(sm, "query_lvs", return_value=[]),
+            mock.patch.object(sm, "query_block_devices", return_value=disks),
+            mock.patch.object(sm, "query_md_arrays", return_value=[]),
+            mock.patch.object(nc, "find_mounted_children", return_value=[]),
+            mock.patch.object(zb, "query_zpools", return_value=pools),
+            mock.patch.object(zb.shutil, "which", side_effect=lambda c: f"/usr/sbin/{c}"),
+        ):
+            special = zb.manage_zpool(
+                "zpool_games", action="add_vdev", vdev_role="special",
+                vdev_raid_type="raidz2", devices=["/dev/sdb", "/dev/sdc", "/dev/sdd", "/dev/sde"],
+                dry_run=True,
+            )
+            self.assertEqual(
+                special["commands"][-1],
+                "zpool add zpool_games special raidz2 /dev/sdb /dev/sdc /dev/sdd /dev/sde",
+            )
+            log_mirror = zb.manage_zpool(
+                "zpool_games", action="add_vdev", vdev_role="log",
+                vdev_raid_type="mirror", devices=["/dev/sdb", "/dev/sdc"], dry_run=True,
+            )
+            self.assertEqual(log_mirror["commands"][-1], "zpool add zpool_games log mirror /dev/sdb /dev/sdc")
+            with self.assertRaises(zb.ZfsError) as ctx:
+                zb.manage_zpool(
+                    "zpool_games", action="add_vdev", vdev_role="log",
+                    vdev_raid_type="raidz1", devices=["/dev/sdb", "/dev/sdc", "/dev/sdd"],
+                    dry_run=True,
+                )
+            self.assertEqual(ctx.exception.code, "VALIDATION_ERROR")
+
     def test_setup_zfs_nas_stack_normalizes_pool_qualified_parent_dataset(self) -> None:
         fake_vol = {"commands": ["zfs create zvol"]}
         fake_snap = {"commands": ["zfs snapshot"]}

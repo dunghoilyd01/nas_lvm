@@ -2551,11 +2551,25 @@ def manage_zpool(
         elif role in {"cache", "spare"}:
             cmd.append(role)
             cmd.extend(clean_devs)
-        elif role in {"log", "special"}:
+        elif role == "log":
+            log_type = (vdev_raid_type or "stripe").strip().lower()
+            if log_type not in {"stripe", "mirror"}:
+                raise ZfsError(
+                    "VALIDATION_ERROR",
+                    f"Unsupported log (SLOG) vdev type {vdev_raid_type!r}; use stripe or mirror.",
+                )
+            if log_type == "mirror" and len(clean_devs) < 2:
+                raise ZfsError(
+                    "VALIDATION_ERROR",
+                    "A mirrored log (SLOG) vdev requires at least 2 devices.",
+                )
             cmd.append(role)
-            if vdev_raid_type == "mirror" and len(clean_devs) >= 2:
+            if log_type == "mirror":
                 cmd.append("mirror")
             cmd.extend(clean_devs)
+        elif role == "special":
+            cmd.append(role)
+            cmd.extend(_build_vdev_args(vdev_raid_type, clean_devs))
         run_cmds.append(cmd)
     elif act == "remove_vdev":
         target = (old_device or (devices[0] if devices else "")).strip()
