@@ -2092,15 +2092,64 @@ def _collect_zfs_device_validation_inventory() -> tuple[Any, list[dict[str, Any]
     return sm, inv_disks, inv_lvs, inv_vgs, inv_mds
 
 
+def _reject_existing_zfs_pool_devices(
+    devices: Sequence[str], pools: Sequence[Mapping[str, Any]]
+) -> None:
+    """Reject candidate devices that are live members of any existing imported ZFS pool."""
+    owner_by_alias: dict[str, str] = {}
+    for pool in pools or ():
+        if not isinstance(pool, Mapping):
+            continue
+        pname = str(pool.get("name") or "?")
+        raw_devs: list[Any] = list(pool.get("all_devices") or [])
+        for vdev in pool.get("vdevs") or ():
+            if not isinstance(vdev, Mapping):
+                continue
+            for member in vdev.get("members") or ():
+                if not isinstance(member, Mapping):
+                    continue
+                raw_devs.extend([member.get("device"), member.get("canonical_device")])
+        for raw_dev in raw_devs:
+            if not raw_dev or not str(raw_dev).strip():
+                continue
+            dev_s = str(raw_dev).strip()
+            aliases = set(nc.canonical_dev_identities(dev_s))
+            canon = _canonicalize_member_dev(dev_s)
+            if canon:
+                aliases.add(canon)
+                aliases |= set(nc.canonical_dev_identities(canon))
+            for alias in aliases:
+                owner_by_alias[alias] = pname
+    if not owner_by_alias:
+        return
+    for d in devices:
+        aliases = set(nc.canonical_dev_identities(d))
+        canon = _canonicalize_member_dev(d)
+        if canon:
+            aliases.add(canon)
+            aliases |= set(nc.canonical_dev_identities(canon))
+        for alias in aliases:
+            if alias in owner_by_alias:
+                pname = owner_by_alias[alias]
+                raise ZfsError(
+                    "DEVICE_BUSY",
+                    f"Device {d} is already a member of ZFS pool '{pname}'.",
+                    "Select unused devices; wiping or adding a live pool vdev can destroy that pool.",
+                )
+
+
 def _validate_zfs_pool_devices(
     devices: Sequence[str],
     inv: tuple[Any, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]],
+    *,
+    existing_pools: Sequence[Mapping[str, Any]] = (),
 ) -> None:
     sm, inv_disks, inv_lvs, inv_vgs, inv_mds = inv
     try:
         sm._validate_no_overlapping_devices(devices, inv_disks, inv_mds)
     except sm.StorageError as exc:
         raise ZfsError(exc.code, exc.message, exc.detail) from exc
+    _reject_existing_zfs_pool_devices(devices, existing_pools)
     for d in devices:
         try:
             sm.verify_device_safe_for_destructive_op(
@@ -2276,7 +2325,8 @@ def create_zpool(
     if atime_v not in SUPPORTED_ZFS_ATIME:
         raise ZfsError("VALIDATION_ERROR", f"atime must be 'on' or 'off' (got {atime!r}).")
 
-    existing = {p["name"] for p in query_zpools()}
+    existing_pools = query_zpools()
+    existing = {p["name"] for p in existing_pools}
     if pname in existing:
         raise ZfsError("POOL_EXISTS", f"ZFS pool '{pname}' already exists.")
 
@@ -2300,7 +2350,7 @@ def create_zpool(
 
     # Validate non-OS safety (including LVM LVs, MD arrays with stale partitions, and overlaps)
     inv = _collect_zfs_device_validation_inventory()
-    _validate_zfs_pool_devices(all_devs, inv)
+    _validate_zfs_pool_devices(all_devs, inv, existing_pools=existing_pools)
 
     wipefs_bin = shutil.which("wipefs")
     if wipe_signatures and not wipefs_bin and not dry_run:
@@ -2481,7 +2531,7 @@ def manage_zpool(
         if not clean_devs:
             raise ZfsError("VALIDATION_ERROR", "Select at least one device to add.")
         inv = _collect_zfs_device_validation_inventory()
-        _validate_zfs_pool_devices(clean_devs, inv)
+        _validate_zfs_pool_devices(clean_devs, inv, existing_pools=list(pools.values()))
         wipefs_bin = shutil.which("wipefs")
         if wipe_signatures and not wipefs_bin and not dry_run:
             raise ZfsError(
@@ -2520,7 +2570,7 @@ def manage_zpool(
         if _canonicalize_member_dev(old_d) == _canonicalize_member_dev(new_d):
             raise ZfsError("VALIDATION_ERROR", "Replacement device must differ from the current pool device.")
         inv = _collect_zfs_device_validation_inventory()
-        _validate_zfs_pool_devices([new_d], inv)
+        _validate_zfs_pool_devices([new_d], inv, existing_pools=list(pools.values()))
         wipefs_bin = shutil.which("wipefs")
         if wipe_signatures and not wipefs_bin and not dry_run:
             raise ZfsError(

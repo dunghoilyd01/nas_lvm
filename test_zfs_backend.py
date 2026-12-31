@@ -684,6 +684,43 @@ class TestZfsRuntimeIntegration(unittest.TestCase):
             for p in reversed(inv_patches):
                 p.stop()
 
+    def test_create_and_manage_zpool_reject_existing_pool_member_devices(self) -> None:
+        disks = [
+            {"name": "/dev/sdb", "kname": "sdb", "protected": False, "in_use": False, "reasons": [], "partitions": [], "size_bytes": 10**12},
+            {"name": "/dev/sdc", "kname": "sdc", "protected": False, "in_use": False, "reasons": [], "partitions": [], "size_bytes": 10**12},
+        ]
+        existing_pools = [
+            {
+                "name": "zpool_games",
+                "all_devices": ["/dev/sdb"],
+                "vdevs": [{"kind": "data", "members": [{"device": "/dev/sdb", "canonical_device": "/dev/sdb"}]}],
+            }
+        ]
+        with (
+            mock.patch.object(sm, "query_pvs", return_value=[]),
+            mock.patch.object(sm, "query_vgs", return_value=[]),
+            mock.patch.object(sm, "query_lvs", return_value=[]),
+            mock.patch.object(sm, "query_block_devices", return_value=disks),
+            mock.patch.object(sm, "query_md_arrays", return_value=[]),
+            mock.patch.object(nc, "find_mounted_children", return_value=[]),
+            mock.patch.object(zb, "query_zpools", return_value=existing_pools),
+            mock.patch.object(zb.shutil, "which", side_effect=lambda c: f"/usr/sbin/{c}"),
+        ):
+            with self.assertRaises(zb.ZfsError) as ctx_create:
+                zb.create_zpool("zpool_new", ["/dev/sdb", "/dev/sdc"], raid_type="mirror", dry_run=True)
+            self.assertEqual(ctx_create.exception.code, "DEVICE_BUSY")
+            self.assertIn("zpool_games", str(ctx_create.exception))
+
+            with self.assertRaises(zb.ZfsError) as ctx_add:
+                zb.manage_zpool(
+                    "zpool_games",
+                    action="add_vdev",
+                    vdev_role="cache",
+                    devices=["/dev/sdb"],
+                    dry_run=True,
+                )
+            self.assertEqual(ctx_add.exception.code, "DEVICE_BUSY")
+
     def test_create_zpool_auto_forces_mixed_sizes_and_orders_stripe_vdevs_first(self) -> None:
         gib = 1024**3
         sizes = {"sdb": 10 * gib, "sdc": 5 * gib, "sdd": 10 * gib, "sde": 5 * gib, "sdf": 5 * gib}
