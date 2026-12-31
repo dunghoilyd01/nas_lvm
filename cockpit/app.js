@@ -67,6 +67,7 @@
         watchRetryUnit: "sec",
 
         logFiles: [],
+        logReqId: 0,
         journalStream: null,
         streamUnit: null,
         confirmCallback: null,
@@ -8699,6 +8700,7 @@
     }
 
     async function loadSelectedLogSource() {
+        const reqId = ++state.logReqId;
         const src = dom["log-source-select"].value;
         const isFile = src === "file";
         dom["log-file-wrap"].hidden = !isFile;
@@ -8709,6 +8711,9 @@
             dom["log-meta-text"].textContent = "Loading log file...";
             try {
                 const selectedName = await loadLogFilesList();
+                if (reqId !== state.logReqId) {
+                    return;
+                }
                 if (!selectedName) {
                     dom["log-output"].textContent = "(No log files found in log directory)";
                     dom["log-meta-text"].textContent = "Log Files";
@@ -8717,6 +8722,9 @@
                 const data = await runApi(["read-log", "--name", selectedName, "--tail", "400"], {
                     requireAdmin: false,
                 });
+                if (reqId !== state.logReqId) {
+                    return;
+                }
                 dom["log-output"].textContent = data.content || "(empty log file)";
                 dom["log-meta-text"].textContent =
                     `${data.name} · ${data.lines} line(s)${data.truncated ? " (showing tail)" : ""}`;
@@ -8724,6 +8732,9 @@
                     dom["log-output"].scrollTop = dom["log-output"].scrollHeight;
                 }
             } catch (err) {
+                if (reqId !== state.logReqId) {
+                    return;
+                }
                 dom["log-output"].textContent = `Error reading log: ${H.formatCockpitError(err)}`;
             }
             return;
@@ -8741,12 +8752,18 @@
             const data = await runApi(["journal", "--unit", unit, "--lines", "200"], {
                 requireAdmin: false,
             });
+            if (reqId !== state.logReqId) {
+                return;
+            }
             dom["log-output"].textContent = data.content || `(No journal entries for ${unit})`;
             dom["log-meta-text"].textContent = `Journal: ${unit} (last ${data.lines} lines)`;
             if (dom["log-autoscroll-toggle"].checked) {
                 dom["log-output"].scrollTop = dom["log-output"].scrollHeight;
             }
         } catch (err) {
+            if (reqId !== state.logReqId) {
+                return;
+            }
             dom["log-output"].textContent =
                 `Could not read journal for ${unit}: ${H.formatCockpitError(err)}`;
             dom["log-meta-text"].textContent = `Journal: ${unit}`;
@@ -17448,14 +17465,21 @@
                 if (!name) {
                     return;
                 }
+                const reqId = ++state.logReqId;
                 try {
                     const data = await runApi(["read-log", "--name", name, "--tail", "400"], {
                         requireAdmin: false,
                     });
+                    if (reqId !== state.logReqId) {
+                        return;
+                    }
                     dom["log-output"].textContent = data.content || "(empty log file)";
                     dom["log-meta-text"].textContent =
                         `${data.name} · ${data.lines} line(s)${data.truncated ? " (showing tail)" : ""}`;
                 } catch (err) {
+                    if (reqId !== state.logReqId) {
+                        return;
+                    }
                     showToast(`Failed to read log: ${H.formatCockpitError(err)}`, "error");
                 }
             }
