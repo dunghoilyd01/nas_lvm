@@ -233,6 +233,19 @@ class TestZfsBackendParsingAndValidation(unittest.TestCase):
 
 
 class TestZfsRuntimeIntegration(unittest.TestCase):
+    def test_destroy_dataset_fails_closed_when_zfs_list_fails(self) -> None:
+        with (
+            mock.patch.object(zb, "validate_dataset_name", side_effect=lambda x, **kw: x),
+            mock.patch.object(zb, "validate_pool_name", side_effect=lambda x: x),
+            mock.patch.object(zb.shutil, "which", return_value="/usr/sbin/zfs"),
+            mock.patch.object(nc, "run_capture", return_value=_cp("", "permission denied", 1)),
+            mock.patch.object(zb, "_run_zfs_cmd") as run_zfs,
+        ):
+            with self.assertRaises(zb.ZfsError) as ctx:
+                zb.destroy_zfs_dataset("zpool_games/lv_game_pc1")
+        self.assertEqual(ctx.exception.code, "ZFS_LIST_FAILED")
+        run_zfs.assert_not_called()
+
     def test_ensure_master_generation_snapshot_uses_delta_written_property(self) -> None:
         snaps = [{"dataset": "zpool_games/lv_game_master", "snapshot": "gen_3", "name": "zpool_games/lv_game_master@gen_3"}]
         seen_cmds: list[list[str]] = []

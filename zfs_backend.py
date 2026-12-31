@@ -1143,14 +1143,25 @@ def parse_zfs_list(output: str) -> dict[str, list[dict[str, Any]]]:
     return {"datasets": datasets, "zvols": zvols, "snapshots": snapshots}
 
 
-def query_zfs_datasets(pool_filter: str = "") -> dict[str, list[dict[str, Any]]]:
+def query_zfs_datasets(
+    pool_filter: str = "", *, strict: bool = False
+) -> dict[str, list[dict[str, Any]]]:
     if not shutil.which("zfs"):
+        if strict:
+            raise ZfsError("TOOL_MISSING", "zfs command not found; cannot verify dataset safety.")
         return {"datasets": [], "zvols": [], "snapshots": []}
     cmd = ["zfs", "list", "-Hp", "-t", "filesystem,volume,snapshot", "-o", _ZFS_LIST_FIELDS]
     if pool_filter:
         cmd.extend(["-r", validate_dataset_name(pool_filter)])
     res = nc.run_capture(cmd, timeout=25)
     if res.returncode != 0:
+        if strict:
+            detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+            raise ZfsError(
+                "ZFS_LIST_FAILED",
+                f"Unable to list ZFS datasets for {pool_filter or 'all pools'}: {detail}",
+                "Refusing destructive operation without complete dataset visibility.",
+            )
         return {"datasets": [], "zvols": [], "snapshots": []}
     return parse_zfs_list(res.stdout)
 
@@ -2703,7 +2714,7 @@ def destroy_zpool(
     if pname not in pools:
         raise ZfsError("POOL_NOT_FOUND", f"ZFS pool '{pname}' not found.")
 
-    ds_info = query_zfs_datasets(pool_filter=pname)
+    ds_info = query_zfs_datasets(pool_filter=pname, strict=True)
     for ds in ds_info["datasets"]:
         if ds.get("protected"):
             raise ZfsError(
@@ -3121,7 +3132,7 @@ def destroy_zfs_dataset(
             raise ZfsError("PROTECTED_LV", msg)
 
     # Check snapshots & dependent clones before destroying
-    inv = query_zfs_datasets(pool_filter=ds)
+    inv = query_zfs_datasets(pool_filter=ds, strict=True)
     for fs_row in inv["datasets"]:
         if (
             fs_row["name"] == ds or (recursive and fs_row["name"].startswith(f"{ds}/"))
