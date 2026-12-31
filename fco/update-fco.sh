@@ -68,6 +68,8 @@ log() {
   fi
 }
 
+ACTIVE_CHILD_PID=""
+
 run_logged() {
   local out rc=0
   out=$("$@" 2>&1) || rc=$?
@@ -76,6 +78,24 @@ run_logged() {
       log "$line"
     done <<< "$out"
   fi
+  return "$rc"
+}
+
+run_logged_timeout() {
+  local secs="$1"; shift
+  local tmp_out child rc=0
+  tmp_out="$(mktemp "${TMPDIR:-/tmp}/fco-run.XXXXXX")"
+  timeout --kill-after=5 "$secs" "$@" >"$tmp_out" 2>&1 &
+  child=$!
+  ACTIVE_CHILD_PID="$child"
+  wait "$child" || rc=$?
+  ACTIVE_CHILD_PID=""
+  if [[ -s "$tmp_out" ]]; then
+    while IFS= read -r line; do
+      log "$line"
+    done < "$tmp_out"
+  fi
+  rm -f "$tmp_out"
   return "$rc"
 }
 
@@ -186,6 +206,9 @@ stop_vm_safely() {
 
 on_signal_abort() {
   log "WARN: update-fco.sh interrupted by signal; shutting down VM '$VM_NAME' before exiting..."
+  if [[ -n "${ACTIVE_CHILD_PID:-}" ]]; then
+    kill "$ACTIVE_CHILD_PID" 2>/dev/null || true
+  fi
   stop_vm_safely "signal"
   exit 143
 }
@@ -395,7 +418,7 @@ if [[ -L "$STATUS_FILE" ]]; then
 fi
 log "Starting Windows Updater VM '$VM_NAME'..."
 VM_STARTED_BY_US=1
-if ! run_logged timeout 120 incus start "$VM_NAME"; then
+if ! run_logged_timeout 120 incus start "$VM_NAME"; then
   if [[ "$(get_incus_vm_state)" == "STOPPED" ]]; then
     VM_STARTED_BY_US=0
   else
