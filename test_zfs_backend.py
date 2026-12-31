@@ -233,6 +233,28 @@ class TestZfsBackendParsingAndValidation(unittest.TestCase):
 
 
 class TestZfsRuntimeIntegration(unittest.TestCase):
+    def test_parse_zpool_status_dedup_bucket_and_member_error_totals(self) -> None:
+        status = """\
+  pool: testpool
+ state: DEGRADED
+config:
+
+\tNAME                      STATE     READ WRITE CKSUM
+\ttestpool                  DEGRADED     0     0     0
+\t  raidz1-0                DEGRADED     5     1     2
+\t    /dev/sda              ONLINE       5     1     2
+\t    /dev/sdb              DEGRADED     0     0     0
+\tdedup
+\t  /dev/nvme0n1            ONLINE       0     0     0
+"""
+        parsed = zb.parse_zpool_status(status)["testpool"]
+        self.assertEqual(parsed["total_read_errors"], 5)
+        self.assertEqual(parsed["total_write_errors"], 1)
+        self.assertEqual(parsed["total_cksum_errors"], 2)
+        self.assertEqual(parsed["dedup_devices"], ["/dev/nvme0n1"])
+        self.assertNotIn("/dev/nvme0n1", parsed["data_devices"])
+        self.assertIn("/dev/nvme0n1", parsed["all_devices"])
+
     def test_destroy_dataset_fails_closed_when_zfs_list_fails(self) -> None:
         with (
             mock.patch.object(zb, "validate_dataset_name", side_effect=lambda x, **kw: x),

@@ -642,15 +642,19 @@ def parse_zpool_status(output: str) -> dict[str, dict[str, Any]]:
         log_devs: list[str] = []
         special_devs: list[str] = []
         spare_devs: list[str] = []
+        dedup_devs: list[str] = []
         all_devs: list[str] = []
         faulty: list[str] = []
         r_err = w_err = c_err = 0
 
         for vdev in cur["vdevs"]:
-            r_err += int(vdev.get("read_errors", 0) or 0)
-            w_err += int(vdev.get("write_errors", 0) or 0)
-            c_err += int(vdev.get("cksum_errors", 0) or 0)
-            for m in vdev.get("members", []):
+            members = list(vdev.get("members") or [])
+            if not members:
+                # Fallback for unusual direct vdev rows with no leaf member parsed
+                r_err += int(vdev.get("read_errors", 0) or 0)
+                w_err += int(vdev.get("write_errors", 0) or 0)
+                c_err += int(vdev.get("cksum_errors", 0) or 0)
+            for m in members:
                 dev = m["canonical_device"] or m["device"]
                 m_state = (m.get("state") or "").upper()
                 r_err += int(m.get("read_errors", 0) or 0)
@@ -668,6 +672,7 @@ def parse_zpool_status(output: str) -> dict[str, dict[str, Any]]:
                         "logs": log_devs,
                         "special": special_devs,
                         "spares": spare_devs,
+                        "dedup": dedup_devs,
                     }.get(kind, data_devs)
                     if dev not in bucket:
                         bucket.append(dev)
@@ -677,6 +682,7 @@ def parse_zpool_status(output: str) -> dict[str, dict[str, Any]]:
         cur["log_devices"] = log_devs
         cur["special_devices"] = special_devs
         cur["spare_devices"] = spare_devs
+        cur["dedup_devices"] = dedup_devs
         cur["all_devices"] = all_devs
         cur["total_read_errors"] = r_err
         cur["total_write_errors"] = w_err
@@ -1000,6 +1006,7 @@ def query_zpools() -> list[dict[str, Any]]:
             pool["log_devices"] = st["log_devices"]
             pool["special_devices"] = st["special_devices"]
             pool["spare_devices"] = st["spare_devices"]
+            pool["dedup_devices"] = st.get("dedup_devices", [])
             pool["all_devices"] = st["all_devices"]
             pool["total_read_errors"] = st["total_read_errors"]
             pool["total_write_errors"] = st["total_write_errors"]
@@ -1015,6 +1022,7 @@ def query_zpools() -> list[dict[str, Any]]:
             pool.setdefault("log_devices", [])
             pool.setdefault("special_devices", [])
             pool.setdefault("spare_devices", [])
+            pool.setdefault("dedup_devices", [])
             pool.setdefault("all_devices", [])
             pool.setdefault("faulty_members", [])
             pool.setdefault("uses_md_member", False)
