@@ -1694,6 +1694,7 @@ comp = args[args.index("--component") + 1]
 
         bad_lock = FileLock(self.root / "missing_parent" / "games")
         bad_lock._fallback_lock = self.root / "missing_fallback_dir" / "bad.lock"
+        bad_lock.lock_path = bad_lock._fallback_lock
         with self.assertRaises(RuntimeError):
             with bad_lock:
                 pass

@@ -105,7 +105,11 @@ class FileLock:
         self._preferred_lock = games_root / ".hoyo_updater.lock"
         uid = os.getuid() if hasattr(os, "getuid") else 0
         self._fallback_lock = Path(f"/tmp/hoyo_sophon_nas_{uid}_{digest}.lock")
-        self.lock_path = self._preferred_lock
+        # Choose a stable lock location at construction time so concurrent runs
+        # cannot pick different lock files while games_root is being created.
+        self.lock_path = (
+            self._preferred_lock if games_root.parent.exists() else self._fallback_lock
+        )
         self._fp: TextIO | None = None
 
     def acquire(self) -> FileLock:
