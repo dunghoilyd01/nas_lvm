@@ -2658,12 +2658,27 @@ def manage_zpool(
             res_dry["flushed_devices"] = flushed_devs
         return res_dry
 
-    for c in run_cmds:
-        _run_zfs_cmd(c, timeout=180, error_code="ZPOOL_MANAGE_FAILED")
-        if (len(c) >= 2 and c[0] == "wipefs") or (
-            len(c) >= 2 and c[0] == "zpool" and c[1] in {"remove", "labelclear"}
-        ):
-            nc.udev_settle()
+    removed_cache_devs: list[str] = []
+    try:
+        for c in run_cmds:
+            _run_zfs_cmd(c, timeout=180, error_code="ZPOOL_MANAGE_FAILED")
+            if act == "flush_l2arc" and len(c) >= 4 and c[0] == "zpool" and c[1] == "remove":
+                removed_cache_devs.append(c[3])
+            if (len(c) >= 2 and c[0] == "wipefs") or (
+                len(c) >= 2 and c[0] == "zpool" and c[1] in {"remove", "labelclear"}
+            ):
+                nc.udev_settle()
+    except BaseException:
+        if act == "flush_l2arc" and removed_cache_devs:
+            try:
+                _run_zfs_cmd(
+                    ["zpool", "add", "-f", pname, "cache", *removed_cache_devs],
+                    timeout=120,
+                    error_code="ZPOOL_MANAGE_FAILED",
+                )
+            except Exception:
+                pass
+        raise
     nc.udev_settle()
     detail = (
         f"Flushed L2ARC cache ({', '.join(flushed_devs)}) on ZFS pool '{pname}'."
