@@ -190,6 +190,7 @@ def _run_watcher_child(
         stderr=subprocess.STDOUT,
         text=True,
         errors="replace",
+        start_new_session=True,
     )
     timed_out = False
 
@@ -197,9 +198,12 @@ def _run_watcher_child(
         nonlocal timed_out
         timed_out = True
         try:
-            proc.kill()
+            os.killpg(proc.pid, signal.SIGKILL)
         except OSError:
-            pass
+            try:
+                proc.kill()
+            except OSError:
+                pass
 
     timer = threading.Timer(float(timeout), _kill_child)
     timer.daemon = True

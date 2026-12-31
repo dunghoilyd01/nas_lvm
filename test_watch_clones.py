@@ -9,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -1072,6 +1073,35 @@ class SessionQueryAndLockTests(unittest.TestCase):
                 self.assertIn("DISCONNECT_DELAY_SEC=14", updated)
                 self.assertIn("Restarted nas-clone-watcher.service", res_upd.stdout)
                 self.assertIn("restart nas-clone-watcher.service", sys_log.read_text(encoding="utf-8"))
+
+
+class _WatcherChildProcessGroupTests(unittest.TestCase):
+    def test_timeout_kills_child_process_group_and_grandchildren(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pid_file = Path(td) / "grandchild.pid"
+            code = (
+                "import pathlib, subprocess, sys, time\n"
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+                "pathlib.Path(sys.argv[1]).write_text(str(p.pid))\n"
+                "time.sleep(60)\n"
+            )
+            with self.assertRaises(subprocess.TimeoutExpired):
+                wc._run_watcher_child([sys.executable, "-c", code, str(pid_file)], timeout=1)
+            self.assertTrue(pid_file.is_file())
+            gpid = int(pid_file.read_text().strip())
+            deadline = time.monotonic() + 3.0
+            alive = True
+            while time.monotonic() < deadline:
+                try:
+                    stat = Path(f"/proc/{gpid}/stat").read_text()
+                    state = stat.rsplit(")", 1)[1].split()[0]
+                    alive = state != "Z"
+                except OSError:
+                    alive = False
+                if not alive:
+                    break
+                time.sleep(0.05)
+            self.assertFalse(alive, f"grandchild process {gpid} survived watcher timeout")
 
 
 class SmartAutoMergeFanoutTests(unittest.TestCase):
