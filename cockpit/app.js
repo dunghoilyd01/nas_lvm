@@ -9749,6 +9749,15 @@
         if (effFilter) {
             args.push("--vg", effFilter);
         }
+        if ((state.storageIoStreamVg || "") !== effFilter) {
+            state.storageIoLastSample = null;
+            if (
+                window.NasDashboardUi &&
+                typeof window.NasDashboardUi.resetIoHistory === "function"
+            ) {
+                window.NasDashboardUi.resetIoHistory();
+            }
+        }
 
         const proc = cockpit.spawn(args, {
             superuser: "try",
