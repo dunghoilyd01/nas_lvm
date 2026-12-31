@@ -465,6 +465,10 @@ def _run_refresh_inner(cfg: RefreshConfig, logger: nc.RunLogger, start_ts: float
         f"vm={cfg.vm_name}, dry_run={cfg.dry_run})"
     )
 
+    if not cfg.clones:
+        logger.log("[INFO] No clones configured; nothing to refresh.")
+        return 0
+
     if not cfg.dry_run and os.geteuid() != 0:
         logger.log(
             "[ERROR] Must run as root (via sudo or systemd service) so LVM and iSCSI "
@@ -647,8 +651,6 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     clones = tuple(c.strip() for c in args.clones.split(",") if c.strip())
-    if not clones:
-        parser.error("--clones must specify at least one LV name.")
     invalid = [c for c in clones if not mcc.valid_clone_name(c)]
     if invalid:
         parser.error(f"Invalid clone LV name(s): {', '.join(invalid)}")

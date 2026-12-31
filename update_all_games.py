@@ -1602,7 +1602,9 @@ def _orchestrate_inner(cfg: OrchestratorConfig, logger: nc.RunLogger, start_ts: 
                 any_update_failed = had_fatal_error or any(r.status == "FAILED" for r in update_results)
 
                 # Post-update clone refresh: refresh idle clones only (connected clones skipped)
-                if cfg.run_clones:
+                if cfg.run_clones and not cfg.clones:
+                    logger.log("=== [Phase 3] Skipping idle-clone refresh: no clones configured ===")
+                elif cfg.run_clones:
                     if cfg.clones_only_if_changed and not any(
                         r.status in {"UPDATED", "DRY_RUN"} for r in update_results
                     ):
@@ -1680,8 +1682,6 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     clones = tuple(c.strip() for c in args.clones.split(",") if c.strip())
-    if not clones:
-        parser.error("--clones must specify at least one LV name.")
 
     def phase_enabled(name: str, skip_flag: bool) -> bool:
         if skip_flag:

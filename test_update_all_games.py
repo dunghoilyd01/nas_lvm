@@ -725,6 +725,16 @@ class TestUpdateAllGames(unittest.TestCase):
         self.assertFalse(seen_cfgs[0].run_clones)
 
         with (
+            patch.dict(os.environ, {"AUTO_REFRESH_CLONES": "false"}, clear=False),
+            patch.object(uag, "orchestrate", side_effect=fake_orchestrate),
+        ):
+            rc_empty = uag.main(
+                ["--clones", "", "--lock-file", str(lock_path), "--log-dir", str(log_dir)]
+            )
+        self.assertEqual(rc_empty, 0)
+        self.assertEqual(seen_cfgs[-1].clones, ())
+
+        with (
             patch.dict(os.environ, {"AUTO_REFRESH_CLONES": "bogus"}, clear=False),
             redirect_stderr(io.StringIO()),
             self.assertRaises(SystemExit) as ctx_bad_env,

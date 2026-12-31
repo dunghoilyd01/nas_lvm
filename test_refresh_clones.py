@@ -463,6 +463,27 @@ class TestRefreshClones(unittest.TestCase):
         with patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
             rc_mod.main(["--clones", "../escape"])
 
+    def test_cli_allows_empty_clone_list(self) -> None:
+        seen: list[rc_mod.RefreshConfig] = []
+
+        def fake_run(cfg: rc_mod.RefreshConfig, _logger: nc.RunLogger) -> int:
+            seen.append(cfg)
+            return 0
+
+        with patch.object(rc_mod, "run_refresh", side_effect=fake_run):
+            rc = rc_mod.main(
+                [
+                    "--clones",
+                    "",
+                    "--lock-file",
+                    str(self.tmp_path / "empty.lock"),
+                    "--log-dir",
+                    str(self.tmp_path / "logs"),
+                ]
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen[0].clones, ())
+
 
 if __name__ == "__main__":
     unittest.main()

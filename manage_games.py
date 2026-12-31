@@ -2484,7 +2484,7 @@ def run_manager(
 
             # Optionally refresh idle PC clones now that lv_game_master is closed
             should_refresh = False
-            if args.no_refresh_clones or rc not in (0,):
+            if args.no_refresh_clones or rc not in (0,) or not cfg.clones:
                 should_refresh = False
             elif args.refresh_clones:
                 should_refresh = True
@@ -2555,8 +2555,6 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     clones = tuple(c.strip() for c in args.clones.split(",") if c.strip())
-    if not clones:
-        parser.error("--clones must specify at least one LV name.")
 
     cfg = uag.OrchestratorConfig(
         vg=args.vg,
