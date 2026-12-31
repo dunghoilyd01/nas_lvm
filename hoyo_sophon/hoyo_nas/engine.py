@@ -578,6 +578,23 @@ class HoyoNasEngine:
 
         staging_dir = game_dir.parent / f"{game_dir.name}.staging"
         old_dir = game_dir.parent / f"{game_dir.name}.old"
+        if old_dir.exists():
+            if not game_dir.exists():
+                # Recover an interrupted swap where live directory was moved aside.
+                try:
+                    old_dir.rename(game_dir)
+                    log_cb(f"Recovered interrupted update backup {old_dir.name} -> {game_dir.name}.")
+                except OSError as exc:
+                    raise RuntimeError(
+                        f"Cannot recover interrupted backup {old_dir}; refusing to update: {exc}"
+                    ) from exc
+            else:
+                try:
+                    shutil.rmtree(old_dir)
+                except OSError as exc:
+                    raise RuntimeError(
+                        f"Cannot clear stale backup directory {old_dir}; refusing to update: {exc}"
+                    ) from exc
         shutil.rmtree(staging_dir, ignore_errors=True)
         try:
             cp_res = subprocess.run(
@@ -605,7 +622,10 @@ class HoyoNasEngine:
             moved_to_old = True
             staging_dir.rename(game_dir)
             moved_to_old = False
-            shutil.rmtree(old_dir, ignore_errors=True)
+            try:
+                shutil.rmtree(old_dir)
+            except OSError as exc:
+                log_cb(f"Warning: could not remove old game backup {old_dir}: {exc}")
         except BaseException:
             if moved_to_old and old_dir.exists() and not game_dir.exists():
                 try:
