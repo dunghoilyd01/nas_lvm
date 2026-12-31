@@ -6158,6 +6158,11 @@ def setup_raid_lvm_stack(
                 nc.run_capture(["umount", mp], timeout=30)
                 if persist_fstab:
                     _remove_fstab_entry(eff_fstab, mp)
+            if cache_result is not None:
+                cache_target = norm_pool if norm_layout == "thinpool_master" else norm_lv
+                nc.run_capture(
+                    ["lvconvert", "-y", "--uncache", f"{norm_vg}/{cache_target}"], timeout=120
+                )
             for created_name in reversed(created_lvs_in_stack):
                 nc.run_capture(["lvremove", "-y", f"{norm_vg}/{created_name}"], timeout=60)
         raise
@@ -6461,12 +6466,14 @@ def attach_lvm_cache(
 
     _run_checked(create_cache_cmd, timeout=120, error_code="LVCREATE_FAILED")
     deactivated_for_writecache = False
+    cache_attached = False
     try:
         if norm_type == "writecache" and target_entry.get("is_active"):
             _run_checked(["lvchange", "-an", f"{norm_vg}/{norm_target}"], timeout=60, error_code="LVCHANGE_FAILED")
             deactivated_for_writecache = True
         try:
             _run_checked(convert_cmd, timeout=180, error_code="LVCONVERT_CACHE_FAILED")
+            cache_attached = True
         except StorageError as primary_err:
             if target_entry.get("role") != "thin-pool":
                 raise
@@ -6501,6 +6508,7 @@ def attach_lvm_cache(
                 ]
             try:
                 _run_checked(fallback_tdata, timeout=180, error_code="LVCONVERT_CACHE_FAILED")
+                cache_attached = True
             except StorageError:
                 if norm_type != "cache":
                     raise primary_err
@@ -6536,6 +6544,7 @@ def attach_lvm_cache(
                     timeout=180,
                     error_code="LVCONVERT_CACHE_FAILED",
                 )
+                cache_attached = True
         if deactivated_for_writecache:
             _run_checked(["lvchange", "-ay", f"{norm_vg}/{norm_target}"], timeout=60, error_code="LVCHANGE_FAILED")
             deactivated_for_writecache = False
@@ -6544,6 +6553,10 @@ def attach_lvm_cache(
     except BaseException:
         if deactivated_for_writecache:
             nc.run_capture(["lvchange", "-ay", f"{norm_vg}/{norm_target}"], timeout=60)
+        if cache_attached:
+            nc.run_capture(
+                ["lvconvert", "-y", "--uncache", f"{norm_vg}/{norm_target}"], timeout=120
+            )
         nc.run_capture(["lvremove", "-y", f"{norm_vg}/{eff_cache_lv}"], timeout=30)
         raise
     nc.udev_settle()
