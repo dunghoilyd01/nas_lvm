@@ -3562,8 +3562,23 @@ def recreate_zfs_clone(
     cds = zvol_dataset_name(container, clone_vol)
     existing = get_zvol_as_lv_info(container, clone_vol)
 
+    resolved_snapshot: str | None = None
+    if snapshot_name:
+        if "@" in snapshot_name:
+            snap_ds, snap_leaf = validate_full_snapshot_name(snapshot_name)
+            if snap_ds != mds:
+                raise ZfsError(
+                    "VALIDATION_ERROR",
+                    f"Snapshot '{snapshot_name}' does not belong to master '{mds}'.",
+                )
+            resolved_snapshot = f"{mds}@{snap_leaf}"
+        else:
+            resolved_snapshot = f"{mds}@{validate_snapshot_name(snapshot_name)}"
+
     if dry_run:
-        snap_desc = snapshot_name or f"{mds}@gen_{generation}"
+        snap_desc = resolved_snapshot or (
+            snapshot_name or f"{mds}@gen_{generation}"
+        )
         if logger and hasattr(logger, "log"):
             logger.log(
                 f"[ZFS][DRY-RUN] Would destroy {cds} (if present) and "
@@ -3578,6 +3593,21 @@ def recreate_zfs_clone(
                 format_cmd(["zfs", "clone", "-p", "-o", f"volmode={volmode}", "-o", f"sync={sync}", snap_desc, cds]),
             ],
         }
+
+    # Resolve/validate the target snapshot BEFORE destroying an existing clone.
+    if resolved_snapshot is not None:
+        snap_leaf = resolved_snapshot.split("@", 1)[1]
+        existing_snaps = list_zfs_snapshots(mds)
+        if not any(str(s.get("snapshot") or "") == snap_leaf for s in existing_snaps):
+            raise ZfsError(
+                "SNAPSHOT_NOT_FOUND",
+                f"Snapshot '{resolved_snapshot}' not found; leaving existing clone untouched.",
+            )
+        full_snap = resolved_snapshot
+    else:
+        full_snap = ensure_master_generation_snapshot(
+            mds, generation=generation, logger=logger, dry_run=False
+        )
 
     if existing is not None:
         if existing.is_open:
@@ -3595,7 +3625,7 @@ def recreate_zfs_clone(
     res = create_zfs_clone(
         mds,
         cds,
-        snapshot_name=snapshot_name,
+        snapshot_name=full_snap,
         generation=generation,
         volmode=volmode,
         sync=sync,

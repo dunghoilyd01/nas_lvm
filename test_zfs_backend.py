@@ -684,6 +684,39 @@ class TestZfsRuntimeIntegration(unittest.TestCase):
             for p in reversed(inv_patches):
                 p.stop()
 
+    def test_recreate_zfs_clone_validates_snapshot_before_destroy(self) -> None:
+        existing = mock.Mock(is_open=False)
+        with (
+            mock.patch.object(zb, "validate_dataset_name", side_effect=lambda x, **kw: x),
+            mock.patch.object(zb, "validate_pool_name", side_effect=lambda x: x),
+            mock.patch.object(zb, "get_zvol_as_lv_info", return_value=existing),
+            mock.patch.object(zb, "list_zfs_snapshots", return_value=[]),
+            mock.patch.object(zb, "_run_zfs_cmd") as run_cmd,
+            mock.patch.object(nc, "run_capture") as capture,
+        ):
+            with self.assertRaises(zb.ZfsError) as ctx:
+                zb.recreate_zfs_clone(
+                    "zpool_games", "lv_game_master", "lv_game_pc1",
+                    snapshot_name="zpool_games/lv_game_master@does_not_exist",
+                )
+        self.assertEqual(ctx.exception.code, "SNAPSHOT_NOT_FOUND")
+        run_cmd.assert_not_called()
+        capture.assert_not_called()
+
+        with (
+            mock.patch.object(zb, "validate_dataset_name", side_effect=lambda x, **kw: x),
+            mock.patch.object(zb, "validate_pool_name", side_effect=lambda x: x),
+            mock.patch.object(zb, "get_zvol_as_lv_info", return_value=existing),
+            mock.patch.object(zb, "_run_zfs_cmd") as run_cmd,
+        ):
+            with self.assertRaises(zb.ZfsError) as ctx2:
+                zb.recreate_zfs_clone(
+                    "zpool_games", "lv_game_master", "lv_game_pc1",
+                    snapshot_name="other_pool/other_master@gen_1",
+                )
+        self.assertEqual(ctx2.exception.code, "VALIDATION_ERROR")
+        run_cmd.assert_not_called()
+
     def test_create_and_manage_zpool_reject_existing_pool_member_devices(self) -> None:
         disks = [
             {"name": "/dev/sdb", "kname": "sdb", "protected": False, "in_use": False, "reasons": [], "partitions": [], "size_bytes": 10**12},
