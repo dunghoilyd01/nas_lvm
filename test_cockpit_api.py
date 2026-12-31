@@ -1289,6 +1289,11 @@ class TestCockpitApi(unittest.TestCase):
         self.assertEqual(cat_payload["games"][0]["biz"], "nap_global")
         self.assertEqual(cat_payload["games"][0]["live_version"], "1.7.0")
 
+    def test_maintenance_config_uses_explicit_storage_backend(self) -> None:
+        paths = replace(self.paths, storage_backend="zfs", vg="zpool_games")
+        cfg = api._maintenance_config(paths)
+        self.assertEqual(cfg.storage_backend, "zfs")
+
     def test_call_cs_with_backend_checks_signature_without_swallowing_typeerror(self) -> None:
         calls: list[str | None] = []
 

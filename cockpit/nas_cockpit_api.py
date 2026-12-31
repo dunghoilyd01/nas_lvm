@@ -3476,6 +3476,7 @@ def _maintenance_config(paths: ApiPaths) -> mm.MaintenanceConfig:
         run_as_user=paths.run_as_user,
         lock_file=paths.lock_file,
         state_dir=paths.maintenance_state_dir,
+        storage_backend=paths.storage_backend,
     )
 
 
@@ -5442,6 +5443,7 @@ def cmd_set_master_expose(paths: ApiPaths, expose_raw: str) -> dict[str, Any]:
             mount_dir=paths.mount_dir,
             vm_name=paths.vm_name,
             run_as_user=paths.run_as_user,
+            storage_backend=paths.storage_backend,
         )
         silent_logger = _NullLogger(paths.log_dir)
         try:
@@ -5990,6 +5992,7 @@ def cmd_vm_power(paths: ApiPaths, action: str) -> dict[str, Any]:
                 mount_dir=paths.mount_dir,
                 vm_name=paths.vm_name,
                 run_as_user=paths.run_as_user,
+                storage_backend=paths.storage_backend,
             )
             try:
                 cs.verify_master_quiescent(serving_cfg)
@@ -9906,6 +9909,7 @@ def cmd_storage_setup_mode(paths: ApiPaths, args: argparse.Namespace) -> dict[st
                     mount_dir=paths.mount_dir,
                     vm_name=paths.vm_name,
                     run_as_user=paths.run_as_user,
+                    storage_backend=paths.storage_backend,
                 )
                 try:
                     u_res = cs.unexpose_master_lio(
