@@ -4722,6 +4722,9 @@ def main(argv: list[str] | None = None) -> int:
                 deduped_uninst.append(aid)
         uninstall_appids = deduped_uninst
 
+    if args.check_only and (install_ids is not None or uninstall_appids is not None):
+        parser.error("Cannot combine --check-only with --install or --uninstall.")
+
     beta_password = (
         args.beta_password
         if args.beta_password is not None

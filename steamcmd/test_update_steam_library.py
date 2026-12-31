@@ -2634,6 +2634,20 @@ class TestSteamLibraryUpdater(unittest.TestCase):
         assert info is not None
         self.assertEqual(info.buildid, "424242")
 
+    def test_cli_rejects_check_only_with_install_or_uninstall(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            lib = Path(td)
+            (lib / "steamapps" / "common").mkdir(parents=True)
+            (lib / "steamapps" / "appmanifest_570.acf").write_text(
+                '"AppState"\n{\n\t"appid"\t\t"570"\n\t"installdir"\t\t"Game"\n}\n',
+                encoding="utf-8",
+            )
+            for conflicting in (["--uninstall", "570"], ["--install", "570"]):
+                with self.assertRaises(SystemExit) as ctx:
+                    usl.main([str(lib), "--check-only", *conflicting, "--lock-file", str(lib / "x.lock")])
+                self.assertEqual(ctx.exception.code, 2)
+            self.assertTrue((lib / "steamapps" / "appmanifest_570.acf").exists())
+
     def test_cli_batch_uninstall_removes_multiple_and_continues_on_error(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             lib = Path(td)
