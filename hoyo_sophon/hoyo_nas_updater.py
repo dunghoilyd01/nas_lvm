@@ -210,6 +210,8 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.install and args.uninstall:
         parser.error("Cannot combine --install with --uninstall.")
+    if args.check_only and (args.install or args.uninstall):
+        parser.error("Cannot combine --check-only with --install or --uninstall.")
     if args.threads < 0:
         parser.error("--threads must be >= 0.")
     if args.changed_exit_code != 0 and (

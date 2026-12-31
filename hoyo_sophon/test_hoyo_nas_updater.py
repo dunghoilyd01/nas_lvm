@@ -894,6 +894,14 @@ print(json.dumps({"download": {"current": 1024 * 1024, "total": 1024 * 1024}}), 
             hoyo_nas_updater.main(["--tui", "--check-only", str(self.root)])
         self.assertEqual(ctx.exception.code, 2)
 
+        # Reject --check-only combined with destructive --install/--uninstall modes
+        for conflicting in (["--install", "genshin"], ["--uninstall", "genshin"]):
+            with self.assertRaises(SystemExit) as ctx_conflict:
+                hoyo_nas_updater.main(
+                    ["--check-only", *conflicting, "--yes", str(self.root)]
+                )
+            self.assertEqual(ctx_conflict.exception.code, 2)
+
         # Reject invalid --regions
         with self.assertRaises(SystemExit) as ctx2:
             hoyo_nas_updater.main(["--cli", "--regions", "GLOBAL", str(self.root)])
