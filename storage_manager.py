@@ -6275,6 +6275,18 @@ def attach_lvm_cache(
                 for p in (target_fast["info"].get("partitions") or [])
                 if p.get("name")
             ]
+        if fast_child_parts and not wipe_signatures:
+            raise StorageError(
+                "DEVICE_HAS_PARTITIONS",
+                f"Disk {fast_dev} contains existing partition(s) ({', '.join(fast_child_parts)}); "
+                "select a partition instead or enable 'Wipe existing signatures'.",
+            )
+        if wipe_signatures and not shutil.which("wipefs") and not dry_run:
+            raise StorageError(
+                "TOOL_MISSING",
+                "Required wipe utility 'wipefs' is not installed.",
+                "Install util-linux or disable signature wiping.",
+            )
         needs_pvcreate = True
         needs_vgextend = True
 
@@ -6383,7 +6395,9 @@ def attach_lvm_cache(
         )
 
     if needs_pvcreate:
-        if wipe_signatures and shutil.which("wipefs"):
+        if wipe_signatures:
+            if not shutil.which("wipefs"):
+                raise StorageError("TOOL_MISSING", "Required wipe utility 'wipefs' is not installed.")
             for cp in fast_child_parts:
                 nc.run_capture(["wipefs", "-a", cp], timeout=30)
             _run_checked(["wipefs", "-a", fast_dev], error_code="WIPEFS_FAILED")
