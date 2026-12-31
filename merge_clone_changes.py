@@ -3300,6 +3300,9 @@ def ai_triage_clone(
     compiled_whitelist = _compile_whitelist(wl_info["entries"])
     vendor_hashes = _load_vendor_hashes(cfg.state_dir_path)
     smart_opts = dict(wl_info.get("smart_options") or default_smart_options())
+    first_winner_enabled = bool(smart_opts.get("first_winner_enabled", True))
+    incomplete_guard = bool(smart_opts.get("incomplete_download_guard", True))
+    binary_guard = bool(smart_opts.get("binary_consistency_guard", True))
     exclude_dirs = frozenset(str(d).casefold() for d in (smart_opts.get("exclude_dirs") or ()))
     exclude_globs = tuple(str(g).casefold() for g in (smart_opts.get("exclude_globs") or ()))
 
@@ -3332,6 +3335,7 @@ def ai_triage_clone(
     ai_res: dict[str, Any] = {"mode": ai_mode, "decisions": [], "merge_approved_paths": []}
     merged: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
+    skipped_scopes: list[dict[str, Any]] = []
     awaiting_scopes: list[str] = []
     pending_advisory_eval: dict[str, Any] | None = None
 
@@ -3394,6 +3398,10 @@ def ai_triage_clone(
                             extra_roots, awaiting_scopes = _collect_ai_extra_roots(
                                 clone_root, (), cfg.state_dir_path
                             )
+                            incomplete_markers: dict[str, list[str]] = {}
+                            if incomplete_guard:
+                                for gsc, reason_txt in _detect_incomplete_steam_games(clone_root).items():
+                                    incomplete_markers.setdefault(gsc, []).append(reason_txt)
                             changed_records: list[dict[str, Any]] = []
                             if extra_roots:
                                 scan_cfg = replace(cfg, scan_roots=tuple(extra_roots))
@@ -3411,6 +3419,7 @@ def ai_triage_clone(
                                     exclude_dirs=exclude_dirs,
                                     exclude_globs=exclude_globs,
                                     dedup_identical=True,
+                                    incomplete_markers=(incomplete_markers if incomplete_guard else None),
                                     explicit_roots=extra_roots,
                                 )
                             report["files"] = changed_records
@@ -3461,6 +3470,63 @@ def ai_triage_clone(
                                 approved_paths = list(ai_res.get("merge_approved_paths") or [])
                                 redirects_added = list(ai_res.get("redirects_added") or [])
                                 merge_dec_map = dict(ai_res.get("merge_decision_id_by_path") or {})
+                                guarded_scopes: set[str] = set()
+                                records_by_scope: dict[str, list[dict[str, Any]]] = {}
+                                for rec in changed_records:
+                                    rp = str(rec.get("path") or "")
+                                    esc = str(rec.get("scope") or resolve_game_scope(rp)[1])
+                                    records_by_scope.setdefault(esc, []).append(rec)
+                                for esc, recs in records_by_scope.items():
+                                    sample_path = str(recs[0].get("path") or "")
+                                    gscope = str(
+                                        recs[0].get("game_scope")
+                                        or resolve_game_scope(sample_path)[0]
+                                    )
+                                    if first_winner_enabled:
+                                        eff_gen, _eff_by = scope_effective_gen(master_state, esc, sample_path)
+                                        if clone_base_gen is not None and eff_gen > clone_base_gen:
+                                            guarded_scopes.add(esc)
+                                            continue
+                                        if clone_base_gen is None and eff_gen > 0:
+                                            sc_meta = (master_state.get("scopes") or {}).get(esc) or {}
+                                            last_ts = sc_meta.get("last_updated_at")
+                                            if isinstance(last_ts, (int, float)) and all(
+                                                (int(r.get("mtime_ns") or 0) / 1e9) < float(last_ts)
+                                                for r in recs
+                                            ):
+                                                guarded_scopes.add(esc)
+                                                continue
+                                    if incomplete_guard and gscope in incomplete_markers:
+                                        guarded_scopes.add(esc)
+                                        continue
+                                    if binary_guard and any(_is_binary_consistency_blocker(r) for r in recs):
+                                        guarded_scopes.add(esc)
+                                        continue
+                                if guarded_scopes:
+                                    for gs in sorted(guarded_scopes):
+                                        if not any(e.get("scope") == gs for e in skipped_scopes):
+                                            skipped_scopes.append(
+                                                {"scope": gs, "reason": "deferred by deterministic AI triage guard"}
+                                            )
+                                    filtered_approved: list[str] = []
+                                    for p in approved_paths:
+                                        if _is_binary_consistency_blocker(
+                                            {"path": p, "status": "blocked"} if _extension(p) in _BINARY_CONSISTENCY_EXTENSIONS else {}
+                                        ):
+                                            continue
+                                        p_scope = resolve_game_scope(p)[1]
+                                        if p_scope in guarded_scopes:
+                                            continue
+                                        filtered_approved.append(p)
+                                    removed = set(approved_paths) - set(filtered_approved)
+                                    for rec in changed_records:
+                                        if rec.get("path") in removed or (
+                                            str(rec.get("scope") or resolve_game_scope(str(rec.get("path") or ""))[1])
+                                            in guarded_scopes
+                                        ):
+                                            rec["status"] = "skipped"
+                                            rec["reason"] = "deferred by deterministic AI triage guard"
+                                    approved_paths = filtered_approved
                                 if ai_mode == "on" and (approved_paths or redirects_added) and not cfg.dry_run:
                                     compiled_whitelist = _compile_whitelist(
                                         get_whitelist(cfg.state_dir_path)["entries"]
@@ -3560,6 +3626,7 @@ def ai_triage_clone(
         "merged": merged,
         "failed": failed,
         "skipped": not bool(merged),
+        "skipped_scopes": skipped_scopes,
         "master_gen_before": int(master_state["master_gen"]),
     }
     if pending_advisory_eval and defer_advisory_ai:
@@ -4729,11 +4796,15 @@ def main(argv: list[str] | None = None) -> int:
             result = auto_merge_clone(cfg, args.clone, logger, defer_advisory_ai=not cfg.dry_run)
             if isinstance(result, Mapping) and result.get("pending_advisory_ai"):
                 deferred_advisory.append(dict(result["pending_advisory_ai"]))
+            if isinstance(result, Mapping) and result.get("skipped_scopes"):
+                return False
             return not result.get("failed")
         if args.command == "ai-triage":
             result = ai_triage_clone(cfg, args.clone, logger, defer_advisory_ai=not cfg.dry_run)
             if isinstance(result, Mapping) and result.get("pending_advisory_ai"):
                 deferred_advisory.append(dict(result["pending_advisory_ai"]))
+            if isinstance(result, Mapping) and result.get("skipped_scopes"):
+                return False
             return not result.get("failed")
         return False
 
