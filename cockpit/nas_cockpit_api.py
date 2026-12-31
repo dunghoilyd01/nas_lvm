@@ -9868,6 +9868,27 @@ def cmd_storage_setup_mode(paths: ApiPaths, args: argparse.Namespace) -> dict[st
         deactivated_vgs: list[str] = list(prev_state.get("deactivated_vgs") or []) if prev_state.get("active") else []
         stopped_mds: list[str] = list(prev_state.get("stopped_md_arrays") or []) if prev_state.get("active") else []
 
+        state_written = False
+
+        def _build_setup_state() -> dict[str, Any]:
+            watcher_stopped_flag = bool(
+                (saved_units.get(WATCHER_SERVICE_UNIT) or {}).get("was_running")
+                or (saved_units.get(WATCHER_SERVICE_UNIT) or {}).get("was_enabled")
+                or watcher_to_stop
+            )
+            return {
+                "active": True,
+                "entered_at_iso": datetime.now().astimezone().isoformat(timespec="seconds"),
+                "saved_units": saved_units,
+                "stopped_timers": stopped_units_actual,
+                "stopped_watcher": watcher_stopped_flag,
+                "unmounted_paths": unmounted_paths,
+                "unexposed_targets": unexposed_targets,
+                "deactivated_vgs": deactivated_vgs,
+                "stopped_md_arrays": stopped_mds,
+                "warnings": warnings,
+            }
+
         try:
             # A. Stop & disable timers + watcher first so nothing re-triggers mid-teardown
             for u_name, is_enabled, _is_running in units_to_stop:
@@ -9994,25 +10015,24 @@ def cmd_storage_setup_mode(paths: ApiPaths, args: argparse.Namespace) -> dict[st
                         warnings.append(f"mdadm --stop {mdn}: {(r_md.stderr or r_md.stdout).strip()}")
                 nc.udev_settle()
 
-            watcher_stopped_flag = bool(
-                (saved_units.get(WATCHER_SERVICE_UNIT) or {}).get("was_running")
-                or (saved_units.get(WATCHER_SERVICE_UNIT) or {}).get("was_enabled")
-                or watcher_to_stop
-            )
-            new_state = {
-                "active": True,
-                "entered_at_iso": datetime.now().astimezone().isoformat(timespec="seconds"),
-                "saved_units": saved_units,
-                "stopped_timers": stopped_units_actual,
-                "stopped_watcher": watcher_stopped_flag,
-                "unmounted_paths": unmounted_paths,
-                "unexposed_targets": unexposed_targets,
-                "deactivated_vgs": deactivated_vgs,
-                "stopped_md_arrays": stopped_mds,
-                "warnings": warnings,
-            }
+            new_state = _build_setup_state()
             _write_setup_mode_state(paths, new_state)
+            state_written = True
+        except BaseException as exc:
+            if not state_written:
+                warnings.append(f"Setup Mode enter interrupted: {exc}")
+                try:
+                    _write_setup_mode_state(paths, _build_setup_state())
+                    state_written = True
+                except OSError:
+                    pass
+            raise
         finally:
+            if not state_written:
+                try:
+                    _write_setup_mode_state(paths, _build_setup_state())
+                except OSError:
+                    pass
             logger.close()
 
     return {
