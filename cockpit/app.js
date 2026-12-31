@@ -151,6 +151,7 @@
         queueAutoStarting: false,
         cloneChangesReports: Object.create(null),
         cloneChangesFetching: Object.create(null),
+        cloneChangesReportErrors: Object.create(null),
         cloneChangesSelected: Object.create(null),
         cloneChangesExpanded: Object.create(null),
         cloneChangesStates: [],
@@ -821,6 +822,7 @@
             // Release large per-clone file arrays when leaving the Clone Changes tab;
             // compact summaries remain in state.cloneChangesStates.
             state.cloneChangesReports = Object.create(null);
+            state.cloneChangesReportErrors = Object.create(null);
             state.cloneChangesReportQueue = [];
         }
         if (state.status) {
@@ -2626,6 +2628,13 @@
         }
     }
 
+    function cloneChangeReportSignature(summary) {
+        if (!summary) {
+            return "";
+        }
+        return `${summary.scanned_at || ""}:${summary.last_merge_at || ""}`;
+    }
+
     function drainCloneChangesReportQueue() {
         if (state.cloneChangesQueueDraining) {
             return;
@@ -2644,10 +2653,13 @@
         }
         state.cloneChangesQueueDraining = true;
         state.cloneChangesFetching[nextClone] = true;
+        const item = (state.cloneChangesStates || []).find((it) => it && it.clone === nextClone);
+        const requestSignature = cloneChangeReportSignature(item && item.report);
         runApi(["clone-changes-report", "--clone", nextClone], { requireAdmin: false })
             .then((payload) => {
                 if (state.activeTab === "clone-changes") {
                     state.cloneChangesReports[nextClone] = payload.report || null;
+                    delete state.cloneChangesReportErrors[nextClone];
                     if (state.status) {
                         renderTabCloneChanges(state.status);
                     }
@@ -2655,6 +2667,15 @@
             })
             .catch((err) => {
                 console.warn(`Unable to load clone change report for ${nextClone}:`, err);
+                if (state.activeTab === "clone-changes") {
+                    state.cloneChangesReportErrors[nextClone] = {
+                        message: H.formatCockpitError(err),
+                        signature: requestSignature,
+                    };
+                    if (state.status) {
+                        renderTabCloneChanges(state.status);
+                    }
+                }
             })
             .finally(() => {
                 state.cloneChangesFetching[nextClone] = false;
@@ -2671,6 +2692,7 @@
         const summary = item.report || null;
         if (!summary) {
             delete state.cloneChangesReports[clone];
+            delete state.cloneChangesReportErrors[clone];
             return;
         }
         const loaded = state.cloneChangesReports[clone];
@@ -2679,6 +2701,11 @@
             loaded.scanned_at === summary.scanned_at &&
             (loaded.last_merge_at || null) === (summary.last_merge_at || null)
         ) {
+            delete state.cloneChangesReportErrors[clone];
+            return;
+        }
+        const errMark = state.cloneChangesReportErrors[clone];
+        if (errMark && errMark.signature === cloneChangeReportSignature(summary)) {
             return;
         }
         if (state.cloneChangesFetching[clone] || state.cloneChangesReportQueue.includes(clone)) {
@@ -3260,10 +3287,29 @@
             empty.textContent = "No scan report yet. Disconnect the client and click Scan Changes.";
             body.appendChild(empty);
         } else if (!report) {
-            const loading = document.createElement("p");
-            loading.className = "muted";
-            loading.textContent = "Loading changed-file details...";
-            body.appendChild(loading);
+            const errMark = state.cloneChangesReportErrors[clone];
+            if (errMark && errMark.signature === cloneChangeReportSignature(summary)) {
+                const errBox = document.createElement("div");
+                errBox.className = "alert alert-warning";
+                errBox.textContent = `Could not load changed-file details: ${errMark.message || "request failed"}`;
+                const retryBtn = document.createElement("button");
+                retryBtn.type = "button";
+                retryBtn.className = "btn btn-sm btn-secondary";
+                retryBtn.textContent = "Retry";
+                retryBtn.disabled = !canEdit || busy;
+                retryBtn.addEventListener("click", () => {
+                    delete state.cloneChangesReportErrors[clone];
+                    maybeFetchCloneChangesReport(item);
+                });
+                errBox.appendChild(document.createTextNode(" "));
+                errBox.appendChild(retryBtn);
+                body.appendChild(errBox);
+            } else {
+                const loading = document.createElement("p");
+                loading.className = "muted";
+                loading.textContent = "Loading changed-file details...";
+                body.appendChild(loading);
+            }
         } else if (!(report.files || []).length) {
             const empty = document.createElement("p");
             empty.className = "muted";
@@ -17214,6 +17260,7 @@
         dom["btn-clone-changes-reload"].addEventListener("click", async () => {
             state.cloneChangesReports = Object.create(null);
             state.cloneChangesFetching = Object.create(null);
+            state.cloneChangesReportErrors = Object.create(null);
             state.cloneWhitelistLoaded = false;
             state.winRedirectsLoaded = false;
             await refreshStatus({ quiet: false });
