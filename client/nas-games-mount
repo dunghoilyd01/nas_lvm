@@ -65,7 +65,8 @@ BLOCKED_TOP = {
     "windows", "program files", "program files (x86)", "programdata",
     "$recycle.bin", "system volume information", "boot", "efi",
     "recovery", ".git", ".nas_winlinks", ".nas_winlinks_client",
-    ".nas_defaults", ".nas_redirects.json", ".nas_client_local_paths.txt",
+    ".nas_defaults", ".nas_ai_backups", ".nas_redirects.json",
+    ".nas_client_local_paths.txt", ".gpipe",
 }
 
 def is_safe_id(val: str) -> bool:
@@ -379,6 +380,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 
 mnt = Path(sys.argv[1])
 stash_name = sys.argv[2]
@@ -391,7 +393,8 @@ BLOCKED_TOP = {
     "windows", "program files", "program files (x86)", "programdata",
     "$recycle.bin", "system volume information", "boot", "efi",
     "recovery", ".git", ".nas_winlinks", ".nas_winlinks_client",
-    ".nas_defaults", ".nas_redirects.json", ".nas_client_local_paths.txt",
+    ".nas_defaults", ".nas_ai_backups", ".nas_redirects.json",
+    ".nas_client_local_paths.txt", ".gpipe",
 }
 
 def safe_under_mnt(raw_rel: str) -> Path | None:
@@ -455,7 +458,15 @@ for rec in ordered:
                 os.unlink(link_path)
         elif os.path.lexists(link_path) and os.path.lexists(stash_path):
             if link_path.is_dir() and not link_path.is_symlink():
-                shutil.rmtree(link_path)
+                backup = stash_dir / f"{entry_id}.recreated-{int(time.time())}"
+                try:
+                    os.rename(link_path, backup)
+                    print(
+                        f"[nas-games] preserved recreated directory {rel_path} as {backup}",
+                        file=sys.stderr,
+                    )
+                except OSError:
+                    shutil.rmtree(link_path)
             else:
                 link_path.unlink()
 
