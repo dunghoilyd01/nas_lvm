@@ -5676,20 +5676,6 @@ def _list_fco_recordings(recordings_dir: Path) -> list[dict[str, Any]]:
     return [item[2] for item in rows[:30]]
 
 
-def _is_pid_alive(pid: Any) -> bool:
-    if not isinstance(pid, int) or pid <= 1:
-        return False
-    if Path(f"/proc/{pid}").is_dir():
-        return True
-    try:
-        os.kill(pid, 0)
-        return True
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-
-
 def _collect_fco_status(paths: ApiPaths) -> dict[str, Any]:
     fco_backend = nc.resolve_default_fco_backend(env_file=paths.env_file)
     wine_runtime = nc.resolve_env_value("FCO_WINE_RUNTIME", "auto", env_file=paths.env_file)

@@ -1289,6 +1289,13 @@ class TestCockpitApi(unittest.TestCase):
         self.assertEqual(cat_payload["games"][0]["biz"], "nap_global")
         self.assertEqual(cat_payload["games"][0]["live_version"], "1.7.0")
 
+    def test_is_pid_alive_rejects_booleans_and_recognizes_current_pid(self) -> None:
+        self.assertFalse(api._is_pid_alive(True))
+        self.assertFalse(api._is_pid_alive(False))
+        self.assertFalse(api._is_pid_alive(0))
+        self.assertFalse(api._is_pid_alive(-5))
+        self.assertTrue(api._is_pid_alive(os.getpid()))
+
     def test_maintenance_config_uses_explicit_storage_backend(self) -> None:
         paths = replace(self.paths, storage_backend="zfs", vg="zpool_games")
         cfg = api._maintenance_config(paths)
