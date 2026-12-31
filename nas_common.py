@@ -2100,6 +2100,7 @@ def run_streaming(
     env: dict[str, str] | None = None,
     line_callback: Callable[[str], None] | None = None,
     term_grace_sec: float = 10.0,
+    termination_info: dict[str, Any] | None = None,
 ) -> int:
     """Run subprocess while streaming combined stdout/stderr lines to logger."""
     proc = subprocess.Popen(
@@ -2125,16 +2126,21 @@ def run_streaming(
                     pass
         return proc.wait()
     except BaseException:
+        killed = False
         if proc.poll() is None:
             try:
                 proc.terminate()
                 proc.wait(timeout=term_grace_sec)
             except (subprocess.TimeoutExpired, OSError):
+                killed = True
                 try:
                     proc.kill()
-                    proc.wait()
-                except OSError:
+                    proc.wait(timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
                     pass
+        if termination_info is not None:
+            termination_info["killed"] = killed
+            termination_info["returncode"] = proc.returncode
         raise
     finally:
         proc.stdout.close()

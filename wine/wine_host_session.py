@@ -263,16 +263,41 @@ def run_host_session(args: argparse.Namespace, logger: nc.RunLogger) -> int:
                 run_as_user=cfg.run_as_user,
                 extra_env=extra_env,
             )
-            grace = 30.0 if args.mode == "setup" else 20.0
+            grace = 240.0 if args.mode == "setup" else 120.0
+            term_info: dict[str, object] = {}
             try:
-                rc = nc.run_streaming(cmd, logger, prefix="[FCO]", env=env, term_grace_sec=grace)
+                rc = nc.run_streaming(
+                    cmd,
+                    logger,
+                    prefix="[FCO]",
+                    env=env,
+                    term_grace_sec=grace,
+                    termination_info=term_info,
+                )
             except (SystemExit, KeyboardInterrupt) as exc:
                 if args.mode != "setup":
                     raise
                 if isinstance(exc, SystemExit) and isinstance(exc.code, int) and exc.code < 128 and exc.code != 0:
                     raise
-                logger.log("[*] Setup session interrupted; saving flushed changes and unmounting cleanly...")
-                rc = 0
+                if term_info.get("killed"):
+                    logger.log(
+                        "[WARN] Setup session had to be killed before its cleanup finished; "
+                        "skipping successful generation bump."
+                    )
+                    rc = 143
+                else:
+                    child_rc = term_info.get("returncode")
+                    if isinstance(child_rc, int) and child_rc != 0:
+                        logger.log(
+                            f"[WARN] Setup session exited with code {child_rc} during interrupt; "
+                            "not marking cleanup as successful."
+                        )
+                        rc = child_rc
+                    else:
+                        logger.log(
+                            "[*] Setup session interrupted; saving flushed changes and unmounting cleanly..."
+                        )
+                        rc = 0
             if rc == uag.CHANGED_EXIT_CODE or (args.mode in ("setup", "export") and rc == 0):
                 changed = True
                 try:
