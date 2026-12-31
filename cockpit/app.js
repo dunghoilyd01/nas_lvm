@@ -15518,8 +15518,9 @@
                 }
 
                 if (canApprove) {
-                    primaryActions.push({
+                    overflowItems.unshift({
                         label: "Approve",
+                        desc: "Apply the AI recommendation now",
                         variant: "primary",
                         disabled: state.aiBulkReevaluating,
                         tip: "Approve & Apply AI Decision\n\nApproves this recommendation and applies it right away (updates the auto-merge whitelist, adds a local SSD redirect, or merges safe game assets into the master drive).",

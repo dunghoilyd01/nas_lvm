@@ -2569,6 +2569,56 @@ details.sub-details[open] > summary .sub-details-label::before {
   flex: 1 1 180px;
 }
 
+.ai-decisions-table {
+  table-layout: fixed;
+}
+
+.ai-decisions-table .col-ai-time {
+  width: 14%;
+}
+
+.ai-decisions-table .col-ai-game {
+  width: 18%;
+}
+
+.ai-decisions-table .col-ai-decision {
+  width: 12%;
+}
+
+.ai-decisions-table .col-ai-reason {
+  width: 32%;
+}
+
+.ai-decisions-table .col-ai-status {
+  width: 9%;
+}
+
+.ai-decisions-table .col-ai-actions {
+  width: 15%;
+}
+
+.ai-decisions-table th {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.ai-decisions-table td {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.ai-decisions-table th.col-actions,
+.ai-decisions-table td.col-actions {
+  white-space: normal;
+  width: 15%;
+}
+
+.ai-decisions-table .row-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  white-space: normal;
+}
+
 .ai-decision-path {
   display: block;
   word-break: break-all;
