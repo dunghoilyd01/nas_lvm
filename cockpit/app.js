@@ -198,6 +198,9 @@
         aiAvailableModels: [],
         aiModelsConnected: null,
         aiModelsLoading: false,
+        aiModelsPendingOpts: null,
+        aiModelsReqId: 0,
+        aiSaving: false,
         aiModelSelectSignature: "",
         aiReevaluatingIds: new Set(),
         aiRevertingIds: new Set(),
@@ -14865,6 +14868,24 @@
     // AI Decisions & Mode Tab
     // -----------------------------------------------------------------------
 
+    function currentSavedAiMode() {
+        const cfgMode = state.aiData && state.aiData.config && state.aiData.config.mode;
+        if (cfgMode) {
+            return H.normalizeAiMode(cfgMode);
+        }
+        const statusMode = state.status && state.status.ai && state.status.ai.mode;
+        return H.normalizeAiMode(statusMode || "off");
+    }
+
+    function setAiSaving(saving) {
+        state.aiSaving = Boolean(saving);
+        for (const id of ["btn-ai-mode-off", "btn-ai-mode-advisory", "btn-ai-mode-on", "btn-ai-save-config"]) {
+            if (dom[id]) {
+                dom[id].disabled = Boolean(saving) || !hasAdminAccess();
+            }
+        }
+    }
+
     function updateAiModeSwitchVisual(mode) {
         const norm = H.normalizeAiMode(mode);
         state.aiDraftMode = norm;
@@ -15522,6 +15543,7 @@
             if (dom[id]) {
                 dom[id].disabled =
                     !canEdit ||
+                    (state.aiSaving && ["btn-ai-mode-off", "btn-ai-mode-advisory", "btn-ai-mode-on", "btn-ai-save-config"].includes(id)) ||
                     (id === "btn-ai-warmup" && Boolean(state.aiWarmingUp)) ||
                     (id === "btn-ai-process-pending" && Boolean(state.aiProcessingPending));
             }
@@ -15690,16 +15712,21 @@
     async function saveAiConfig(overrideUpdates, quietToast) {
         if (!hasAdminAccess()) {
             showToast("Enable Administrative Access in Cockpit to change AI settings.", "warn");
-            return;
+            return false;
+        }
+        if (state.aiSaving) {
+            return false;
         }
         const draft = { ...collectAiConfigDraft(), ...(overrideUpdates || {}) };
         try {
             H.validateAiConfigDraft(draft);
         } catch (err) {
+            updateAiModeSwitchVisual(currentSavedAiMode());
             setValidationMessage(dom["ai-config-msg"], err.message, "error");
-            return;
+            return false;
         }
         setValidationMessage(dom["ai-config-msg"], "", "");
+        setAiSaving(true);
         try {
             const payload = await runApi(["ai-set-config", "--config-stdin"], {
                 requireAdmin: true,
@@ -15711,16 +15738,24 @@
             }
             await loadAiStatus({ quiet: true, forceForm: true });
             await refreshStatus({ quiet: true });
+            return true;
         } catch (err) {
+            updateAiModeSwitchVisual(currentSavedAiMode());
             const msg = H.formatCockpitError(err);
             setValidationMessage(dom["ai-config-msg"], msg, "error");
             showToast(`Failed to save AI settings: ${msg}`, "error");
+            return false;
+        } finally {
+            setAiSaving(false);
         }
     }
 
     function handleAiModeSwitchClick(targetMode) {
         if (!hasAdminAccess()) {
             showToast("Enable Administrative Access in Cockpit to switch AI Mode.", "warn");
+            return;
+        }
+        if (state.aiSaving) {
             return;
         }
         const norm = H.normalizeAiMode(targetMode);
@@ -15746,9 +15781,16 @@
     async function loadAvailableAiModels(opts) {
         const options = opts || {};
         if (state.aiModelsLoading) {
+            const prev = state.aiModelsPendingOpts || { quiet: true };
+            state.aiModelsPendingOpts = {
+                quiet: Boolean(prev.quiet) && Boolean(options.quiet),
+            };
             return;
         }
         state.aiModelsLoading = true;
+        const reqId = ++state.aiModelsReqId;
+        const provider = dom["ai-provider"] ? dom["ai-provider"].value || "ollama" : "ollama";
+        const llmUrl = dom["ai-llm-url"] ? dom["ai-llm-url"].value.trim() : "";
         const refreshBtn = dom["btn-ai-refresh-models"];
         if (refreshBtn) {
             refreshBtn.disabled = true;
@@ -15761,12 +15803,21 @@
                 [
                     "ai-models",
                     "--provider",
-                    dom["ai-provider"].value || "ollama",
+                    provider,
                     "--llm-url",
-                    dom["ai-llm-url"].value.trim(),
+                    llmUrl,
                 ],
                 { requireAdmin: false }
             );
+            if (reqId !== state.aiModelsReqId) {
+                return;
+            }
+            const currentProvider = dom["ai-provider"] ? dom["ai-provider"].value || "ollama" : "ollama";
+            const currentUrl = dom["ai-llm-url"] ? dom["ai-llm-url"].value.trim() : "";
+            if (provider !== currentProvider || llmUrl !== currentUrl) {
+                state.aiModelsPendingOpts = state.aiModelsPendingOpts || { quiet: true };
+                return;
+            }
             state.aiModelsConnected = Boolean(payload.connected);
             if (!payload.connected) {
                 state.aiAvailableModels = [];
@@ -15794,15 +15845,25 @@
                 }
             }
         } catch (err) {
+            if (reqId !== state.aiModelsReqId) {
+                return;
+            }
             state.aiModelsConnected = false;
             renderAiModelSelect();
             if (!options.quiet) {
                 showToast(`Refresh models failed: ${H.formatCockpitError(err)}`, "error");
             }
         } finally {
-            state.aiModelsLoading = false;
-            if (refreshBtn) {
-                refreshBtn.disabled = false;
+            if (reqId === state.aiModelsReqId) {
+                state.aiModelsLoading = false;
+                if (refreshBtn) {
+                    refreshBtn.disabled = false;
+                }
+                const pending = state.aiModelsPendingOpts;
+                state.aiModelsPendingOpts = null;
+                if (pending) {
+                    loadAvailableAiModels(pending);
+                }
             }
         }
     }
