@@ -533,9 +533,13 @@ bind_games() {
 }
 
 unbind_games() {
+    rc=0
     for d in "$AGL_PERSIST"/*/*_game_files; do
-        [ -d "$d" ] && mountpoint -q "$d" && umount "$d"
+        if [ -d "$d" ] && mountpoint -q "$d"; then
+            timeout 30 umount "$d" || { log "umount failed: $d"; rc=1; }
+        fi
     done
+    return $rc
 }
 
 bind_steam_compat() {
@@ -682,8 +686,9 @@ PYEOF
 
 unbind_steam_compat() {
     if [ -d "$STEAM_COMPAT_NAS" ] && [ ! -L "$STEAM_COMPAT_NAS" ] && mountpoint -q "$STEAM_COMPAT_NAS"; then
-        umount "$STEAM_COMPAT_NAS" || log "umount failed: $STEAM_COMPAT_NAS"
+        timeout 30 umount "$STEAM_COMPAT_NAS" || { log "umount failed: $STEAM_COMPAT_NAS"; return 1; }
     fi
+    return 0
 }
 
 do_mount() {
@@ -695,10 +700,16 @@ do_mount() {
             exit 0
         fi
         log "stale mount detected at $MNT (I/O error); unmounting and reconnecting..."
-        unbind_games
-        unbind_steam_compat
-        umount "$MNT" 2>/dev/null || umount -l "$MNT" 2>/dev/null || true
-        iscsiadm -m node -T "$TARGET" -p "$PORTAL" --logout >/dev/null 2>&1 || true
+        if ! unbind_games || ! unbind_steam_compat; then
+            log "failed to detach bind mounts under $MNT; refusing to log out iSCSI"
+            exit 1
+        fi
+        timeout 30 umount "$MNT" 2>/dev/null || timeout 20 umount -l "$MNT" 2>/dev/null || true
+        if mountpoint -q "$MNT"; then
+            log "stale mount $MNT is still mounted; refusing to log out iSCSI"
+            exit 1
+        fi
+        timeout 30 iscsiadm -m node -T "$TARGET" -p "$PORTAL" --logout >/dev/null 2>&1 || true
         sleep 1
     fi
 
@@ -753,17 +764,23 @@ do_mount() {
 }
 
 do_unmount() {
-    unbind_games
-    unbind_steam_compat
+    if ! unbind_games; then
+        log "failed to unmount AGL bind mount(s); skipping iSCSI logout"
+        return 1
+    fi
+    if ! unbind_steam_compat; then
+        log "failed to unmount compatdata bind mount; skipping iSCSI logout"
+        return 1
+    fi
     if mountpoint -q "$MNT"; then
         restore_win_links || log "win link restore warning"
-        sync -f "$MNT" 2>/dev/null || sync
-        if ! umount "$MNT" || mountpoint -q "$MNT"; then
+        timeout 60 sync -f "$MNT" 2>/dev/null || timeout 60 sync || true
+        if ! timeout 60 umount "$MNT" || mountpoint -q "$MNT"; then
             log "umount $MNT failed; skipping iSCSI logout to protect mounted filesystem"
             return 1
         fi
     fi
-    iscsiadm -m node -T "$TARGET" -p "$PORTAL" --logout >/dev/null 2>&1 || true
+    timeout 30 iscsiadm -m node -T "$TARGET" -p "$PORTAL" --logout >/dev/null 2>&1 || true
 }
 
 do_status() {
