@@ -1759,3 +1759,28 @@ test("dashboard_ui.js uses valid storage-raid-setup JSON schema, real telemetry 
     }
     assert.deepEqual(missingIds, [], "All static element IDs in dashboard_ui.js must exist in index.html");
 });
+
+test("app.js renderMasterIscsiControls calls cannot recurse or use undefined st", () => {
+    const src = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+    const lines = src.split(/\r?\n/);
+    let currentFn = "";
+    let currentParams = "";
+    const errors = [];
+
+    for (const line of lines) {
+        const fnMatch = line.match(/^\s*(?:async\s+)?function\s+(\w+)\s*\(([^)]*)\)/);
+        if (fnMatch) {
+            currentFn = fnMatch[1];
+            currentParams = fnMatch[2];
+            continue;
+        }
+        if (!line.includes("renderMasterIscsiControls(")) continue;
+        if (currentFn === "renderMasterIscsiControls") {
+            errors.push(`recursive call inside renderMasterIscsiControls: ${line.trim()}`);
+        }
+        if (/\brenderMasterIscsiControls\s*\(\s*st\s*\)/.test(line) && !/\bst\b/.test(currentParams)) {
+            errors.push(`${currentFn || "<top-level>"} references undefined st: ${line.trim()}`);
+        }
+    }
+    assert.deepEqual(errors, []);
+});

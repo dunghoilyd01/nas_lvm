@@ -127,7 +127,7 @@ DEFAULT_LOG_MAX_BYTES = 256 * 1024
 DEFAULT_LOG_LIST_LIMIT = 50
 
 _CLONE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
-_STEAM_BRANCH_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
+_STEAM_BRANCH_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _HOYO_BIZ_RE = re.compile(r"^[A-Za-z0-9_+-]{2,64}$")
 _HOYO_AUDIO_RE = re.compile(r"^[a-z]{2,3}-[a-z]{2,4}$")
 _ENV_LINE_RE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$")
@@ -420,7 +420,7 @@ def validate_steam_branch(raw: str) -> str:
     if not _STEAM_BRANCH_RE.match(cleaned):
         raise ApiError(
             "VALIDATION_ERROR",
-            f"Invalid Steam branch {raw!r}. Use 1-64 characters matching [A-Za-z0-9._+-].",
+            f"Invalid Steam branch {raw!r}. Use 1-64 characters matching [A-Za-z0-9._-].",
             exit_code=2,
         )
     return cleaned
@@ -430,10 +430,10 @@ def validate_steam_beta_password(raw: str) -> str:
     cleaned = (raw or "").strip()
     if not cleaned:
         return ""
-    if len(cleaned) > 128 or any(ch in cleaned for ch in ('"', "\n", "\r", "\x00")):
+    if len(cleaned) > 128 or any(ch in cleaned for ch in ('"', "\\", "\n", "\r", "\t", "\x00")):
         raise ApiError(
             "VALIDATION_ERROR",
-            "Invalid Steam beta password (must be <= 128 chars without quotes or newlines).",
+            "Invalid Steam beta password (must be <= 128 chars without quotes, backslashes, tabs, or newlines).",
             exit_code=2,
         )
     return cleaned
@@ -1029,19 +1029,25 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
 
     raw_clones = watch_env.get("WATCH_CLONES") or watch_env.get("CLONES") or ""
     if raw_clones:
-        try:
-            clones = validate_clone_names(raw_clones)
-        except ApiError as exc:
-            config_warnings.append(f"Invalid WATCH_CLONES in {paths.watcher_config}: {exc.message}")
-            clones = nc.DEFAULT_CLONES
+        if raw_clones.strip().lower() == "none":
+            clones = ()
+        else:
+            try:
+                clones = validate_clone_names(raw_clones)
+            except ApiError as exc:
+                config_warnings.append(f"Invalid WATCH_CLONES in {paths.watcher_config}: {exc.message}")
+                clones = nc.DEFAULT_CLONES
     else:
         env_clones = nc.resolve_env_value("NAS_CLONES", "", env_file=paths.env_file)
         if env_clones:
-            try:
-                clones = validate_clone_names(env_clones)
-            except ApiError as exc:
-                config_warnings.append(f"Invalid NAS_CLONES in .env: {exc.message}")
-                clones = nc.DEFAULT_CLONES
+            if env_clones.strip().lower() == "none":
+                clones = ()
+            else:
+                try:
+                    clones = validate_clone_names(env_clones)
+                except ApiError as exc:
+                    config_warnings.append(f"Invalid NAS_CLONES in .env: {exc.message}")
+                    clones = nc.DEFAULT_CLONES
         else:
             clones = nc.DEFAULT_CLONES
 
@@ -1191,9 +1197,11 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
         storage_backend=paths.storage_backend,
     )
     try:
-        master_iscsi = cs.get_master_iscsi_status(
+        master_iscsi = _call_cs_with_backend(
+            cs.get_master_iscsi_status,
             paths.vg,
             paths.master_lv,
+            storage_backend=paths.storage_backend,
             backup_file=paths.master_lio_backup,
         )
     except Exception as exc:
@@ -1286,10 +1294,15 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
     try:
         if cs.get_clone_serving_statuses is cs._ORIG_GET_CLONE_SERVING_STATUSES:
             clone_statuses = cs.get_clone_serving_statuses(
-                paths.vg, clones, lv_infos=all_lvs
+                paths.vg, clones, lv_infos=all_lvs, backend=paths.storage_backend
             )
         else:
-            clone_statuses = cs.get_clone_serving_statuses(paths.vg, clones)
+            clone_statuses = _call_cs_with_backend(
+                cs.get_clone_serving_statuses,
+                paths.vg,
+                clones,
+                storage_backend=paths.storage_backend,
+            )
     except (OSError, subprocess.TimeoutExpired) as exc:
         config_warnings.append(f"Unable to query clone serving status: {exc}")
         clone_statuses = {
@@ -3434,12 +3447,16 @@ def _configured_clones(paths: ApiPaths) -> tuple[str, ...]:
     watch_env = read_env_file(paths.watcher_config)
     raw_clones = watch_env.get("WATCH_CLONES") or watch_env.get("CLONES") or ""
     if raw_clones:
+        if raw_clones.strip().lower() == "none":
+            return ()
         try:
             return validate_clone_names(raw_clones)
         except ApiError:
             pass
     env_clones = nc.resolve_env_value("NAS_CLONES", "", env_file=paths.env_file)
     if env_clones:
+        if env_clones.strip().lower() == "none":
+            return ()
         try:
             return validate_clone_names(env_clones)
         except ApiError:
@@ -3628,6 +3645,18 @@ def _scan_steam_games_mounted(mnt: Path, steam_subdir: str) -> list[dict[str, An
     return rows
 
 
+def _call_cs_with_backend(
+    fn: Any, *args: Any, storage_backend: str | None, **kwargs: Any
+) -> Any:
+    """Forward `backend=storage_backend` for ZFS while staying compatible with fixed-signature mocks."""
+    if nc.is_zfs_backend(storage_backend):
+        try:
+            return fn(*args, backend=storage_backend, **kwargs)
+        except TypeError:
+            pass
+    return fn(*args, **kwargs)
+
+
 def _scan_hoyo_games_mounted(
     mnt: Path,
     hoyo_subdir: str,
@@ -3699,7 +3728,10 @@ def _scan_hoyo_games_mounted(
     rows: list[dict[str, Any]] = []
     for cand in hoyo_scanner._candidate_game_dirs(hoyo_dir):
         cfg_path = cand / "config.ini"
-        ini_data = hoyo_scanner.parse_ini_simple(cfg_path) if cfg_path.is_file() else {}
+        try:
+            ini_data = hoyo_scanner.parse_ini_simple(cfg_path) if cfg_path.is_file() else {}
+        except OSError:
+            ini_data = {}
         meta = hoyo_scanner.read_game_meta(cand)
         general = ini_data.get("general") or ini_data.get("") or {}
         local_ver = general.get("game_version") or str(meta.get("game_version") or "")
@@ -4941,6 +4973,20 @@ def _query_active_job(paths: ApiPaths) -> dict[str, Any]:
     return detect_active_job(units, lock_busy, lock_pid)
 
 
+def _is_pid_alive(pid: Any) -> bool:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
 def cmd_queue_add(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
     require_privileged("queue game install/remove operations")
     _maintenance_guard(paths, "queue game install/remove operations")
@@ -4955,7 +5001,7 @@ def cmd_queue_add(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
     if (
         active_job["running"]
         and active_job.get("unit") == MANAGER_MANUAL_UNIT
-        and active_job.get("active_state") in {"active", "activating"}
+        and active_job.get("active_state") in {"active", "activating", "deactivating"}
         and existing_queue.get("worker_state") == "idle"
         and isinstance(exiting_at, (int, float))
         and (now_pre - float(exiting_at)) < 15.0
@@ -5008,17 +5054,21 @@ def cmd_queue_add(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
             }
             data["items"].append(new_item)
 
+            worker_running_alive = (
+                data.get("worker_state") == "running"
+                and _is_pid_alive(data.get("worker_pid"))
+            )
             recent_starting = (
                 data.get("worker_state") == "starting"
                 and isinstance(data.get("worker_starting_at"), (int, float))
-                and (now - float(data["worker_starting_at"])) < 5.0
+                and (now - float(data["worker_starting_at"])) < 15.0
             )
             mgr_queue_active = (
                 active_job["running"]
                 and active_job.get("unit") == MANAGER_MANUAL_UNIT
                 and active_job.get("active_state") in {"active", "activating"}
                 and data.get("worker_state") in {"starting", "running"}
-            )
+            ) or worker_running_alive
             if mgr_queue_active or recent_starting:
                 return {
                     "deduplicated": False,
@@ -5194,13 +5244,22 @@ def cmd_queue_start(paths: ApiPaths, _args: argparse.Namespace) -> dict[str, Any
 
     def _mut(data: dict[str, Any]) -> dict[str, Any]:
         now = time.time()
+        worker_running_alive = (
+            data.get("worker_state") == "running"
+            and _is_pid_alive(data.get("worker_pid"))
+        )
+        recent_starting = (
+            data.get("worker_state") == "starting"
+            and isinstance(data.get("worker_starting_at"), (int, float))
+            and (now - float(data["worker_starting_at"])) < 15.0
+        )
         mgr_queue_active = (
             active_job["running"]
             and active_job.get("unit") == MANAGER_MANUAL_UNIT
             and active_job.get("active_state") in {"active", "activating"}
             and data.get("worker_state") in {"starting", "running"}
-        )
-        if mgr_queue_active:
+        ) or worker_running_alive
+        if mgr_queue_active or recent_starting:
             return {"status": "already_running", "seed": None, "token": ""}
         if active_job["running"]:
             unit = active_job.get("unit")
@@ -5396,9 +5455,11 @@ def cmd_set_master_expose(paths: ApiPaths, expose_raw: str) -> dict[str, Any]:
         except (RuntimeError, OSError, ValueError) as exc:
             raise ApiError("ISCSI_ERROR", str(exc)) from exc
 
-        iscsi_status = cs.get_master_iscsi_status(
+        iscsi_status = _call_cs_with_backend(
+            cs.get_master_iscsi_status,
             paths.vg,
             paths.master_lv,
+            storage_backend=paths.storage_backend,
             backup_file=paths.master_lio_backup,
         )
         return {
@@ -6643,21 +6704,21 @@ def _sync_configured_clones_list(
 ) -> dict[str, Any]:
     """Persist updated clone list to `.env` (`NAS_CLONES`) and watcher config (`WATCH_CLONES`)."""
     csv_val = ",".join(clones_tuple)
+    persisted_val = csv_val if csv_val else "none"
     restarted_watcher = False
     watcher_output = ""
 
     if paths.env_file is not None:
         nc.upsert_env_file(
             paths.env_file,
-            {"NAS_CLONES": csv_val},
+            {"NAS_CLONES": persisted_val},
             default_mode=0o600,
             owner_user=paths.run_as_user,
         )
 
     script = paths.repo_dir / "install_watcher.sh"
     if (
-        csv_val
-        and script.is_file()
+        script.is_file()
         and (
             paths.watcher_config.is_file()
             or (paths.systemd_dir / WATCHER_SERVICE_UNIT).is_file()
@@ -6674,7 +6735,7 @@ def _sync_configured_clones_list(
             }
         )
         watcher_output = _run_helper_command(
-            ["bash", str(script), "--config-only", "--clones", csv_val],
+            ["bash", str(script), "--config-only", "--clones", persisted_val],
             env=env,
         )
         restarted_watcher = f"Restarted {WATCHER_SERVICE_UNIT}" in watcher_output
@@ -6715,8 +6776,12 @@ def cmd_storage_status(
         pass
     if not existing_targets:
         try:
-            m_st = cs.get_master_iscsi_status(
-                paths.vg, paths.master_lv, backup_file=paths.master_lio_backup
+            m_st = _call_cs_with_backend(
+                cs.get_master_iscsi_status,
+                paths.vg,
+                paths.master_lv,
+                storage_backend=paths.storage_backend,
+                backup_file=paths.master_lio_backup,
             )
             existing_targets.extend(m_st.get("targets") or m_st.get("saved_targets") or [])
         except Exception:
@@ -7981,11 +8046,13 @@ def cmd_add_clone(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
 
         if serve_iscsi:
             try:
-                provision_info = cs.provision_lio_clone_target(
+                provision_info = _call_cs_with_backend(
+                    cs.provision_lio_clone_target,
                     paths.vg,
                     clone_lv,
                     target_iqn,
                     logger,
+                    storage_backend=paths.storage_backend,
                     backstore_name=backstore_name,
                     portal_ip=args.portal_ip,
                     portal_port=args.portal_port,
@@ -8171,11 +8238,13 @@ def cmd_set_target_iqn(paths: ApiPaths, args: argparse.Namespace) -> dict[str, A
     lock = _acquire_exclusive_lock_or_raise(paths)
     logger = _NullLogger(paths.log_dir)
     try:
-        res = cs.change_lv_target_iqn(
+        res = _call_cs_with_backend(
+            cs.change_lv_target_iqn,
             paths.vg,
             lv_name,
             norm_new_iqn,
             logger,
+            storage_backend=paths.storage_backend,
             old_iqn=norm_old_iqn,
             disconnect_clients=bool(args.disconnect_clients),
             backup_file=paths.master_lio_backup if is_master else None,
@@ -8260,12 +8329,14 @@ def cmd_provision_master_iscsi(paths: ApiPaths, args: argparse.Namespace) -> dic
     lock = _acquire_exclusive_lock_or_raise(paths)
     logger = _NullLogger(paths.log_dir)
     try:
-        res = cs.provision_master_lio_target(
+        res = _call_cs_with_backend(
+            cs.provision_master_lio_target,
             paths.vg,
             paths.master_lv,
             target_iqn,
             paths.master_lio_backup,
             logger,
+            storage_backend=paths.storage_backend,
             backstore_name=backstore_name,
             portal_ip=args.portal_ip,
             portal_port=args.portal_port,
@@ -8323,11 +8394,13 @@ def cmd_set_master_initiator(paths: ApiPaths, args: argparse.Namespace) -> dict[
     lock = _acquire_exclusive_lock_or_raise(paths)
     logger = _NullLogger(paths.log_dir)
     try:
-        res = cs.set_master_initiator_acls(
+        res = _call_cs_with_backend(
+            cs.set_master_initiator_acls,
             paths.vg,
             paths.master_lv,
             acl_mode,
             logger,
+            storage_backend=paths.storage_backend,
             initiator_iqns=initiators,
             target_iqn=target_iqn,
             disconnect_clients=bool(args.disconnect_clients),
@@ -8385,11 +8458,13 @@ def cmd_set_clone_initiator(paths: ApiPaths, args: argparse.Namespace) -> dict[s
     lock = _acquire_exclusive_lock_or_raise(paths)
     logger = _NullLogger(paths.log_dir)
     try:
-        res = cs.set_clone_initiator_acls(
+        res = _call_cs_with_backend(
+            cs.set_clone_initiator_acls,
             paths.vg,
             clone_lv,
             acl_mode,
             logger,
+            storage_backend=paths.storage_backend,
             initiator_iqns=initiators,
             target_iqn=target_iqn,
             disconnect_clients=bool(args.disconnect_clients),
@@ -8906,11 +8981,13 @@ def cmd_storage_zfs_clone_create(paths: ApiPaths, args: argparse.Namespace) -> d
             initiators = _parse_csv_arg(args.initiators)
             logger = _NullLogger(paths.log_dir)
             try:
-                iscsi_info = cs.provision_lio_clone_target(
+                iscsi_info = _call_cs_with_backend(
+                    cs.provision_lio_clone_target,
                     container,
                     leaf,
                     iqn,
                     logger,
+                    storage_backend=paths.storage_backend,
                     backstore_name=bs,
                     portal_ip=args.portal_ip,
                     portal_port=args.portal_port,
@@ -9646,15 +9723,24 @@ def cmd_storage_setup_mode(paths: ApiPaths, args: argparse.Namespace) -> dict[st
 
     warnings: list[str] = []
     try:
-        master_iscsi = cs.get_master_iscsi_status(
-            paths.vg, paths.master_lv, backup_file=paths.master_lio_backup
+        master_iscsi = _call_cs_with_backend(
+            cs.get_master_iscsi_status,
+            paths.vg,
+            paths.master_lv,
+            storage_backend=paths.storage_backend,
+            backup_file=paths.master_lio_backup,
         )
     except Exception as exc:
         warnings.append(f"Could not inspect master iSCSI status: {exc}")
         master_iscsi = {"exposed": False, "active_sessions": [], "targets": []}
 
     try:
-        clone_statuses = cs.get_clone_serving_statuses(paths.vg, clones)
+        clone_statuses = _call_cs_with_backend(
+            cs.get_clone_serving_statuses,
+            paths.vg,
+            clones,
+            storage_backend=paths.storage_backend,
+        )
     except Exception as exc:
         warnings.append(f"Could not inspect clone iSCSI status: {exc}")
         clone_statuses = {}
