@@ -3608,6 +3608,7 @@ def _migrate_single_lio_target_iqn(
     new_iqn: str,
     *,
     filter_storage_objects: set[tuple[str, str]] | None = None,
+    tpg_enable_override: Mapping[int, bool] | None = None,
 ) -> None:
     """
     Recreate `old_target` under `new_iqn`, preserving TPG tags, portals, attributes,
@@ -3625,13 +3626,16 @@ def _migrate_single_lio_target_iqn(
         for old_tpg in list(getattr(old_target, "tpgs", [])):
             tag = int(getattr(old_tpg, "tag", 1))
             old_tpg_dump = old_tpg.dump() if hasattr(old_tpg, "dump") else {}
-            was_enabled = bool(
-                getattr(
-                    old_tpg,
-                    "enable",
-                    old_tpg_dump.get("enable", True) if isinstance(old_tpg_dump, Mapping) else True,
+            if tpg_enable_override is not None and tag in tpg_enable_override:
+                was_enabled = bool(tpg_enable_override[tag])
+            else:
+                was_enabled = bool(
+                    getattr(
+                        old_tpg,
+                        "enable",
+                        old_tpg_dump.get("enable", True) if isinstance(old_tpg_dump, Mapping) else True,
+                    )
                 )
-            )
 
             all_old_luns = list(getattr(old_tpg, "luns", []))
             luns_to_move: list[Any] = []
@@ -3858,6 +3862,21 @@ def change_lv_target_iqn(
             if old_target_obj is None:
                 raise RuntimeError(f"LIO target {chosen_old_iqn!r} not found in RTSRoot.")
 
+            original_tpg_enabled: dict[int, bool] = {}
+            for old_tpg in list(getattr(old_target_obj, "tpgs", [])):
+                try:
+                    tag = int(getattr(old_tpg, "tag", 1))
+                except (TypeError, ValueError):
+                    continue
+                dump = old_tpg.dump() if hasattr(old_tpg, "dump") else {}
+                original_tpg_enabled[tag] = bool(
+                    getattr(
+                        old_tpg,
+                        "enable",
+                        dump.get("enable", True) if isinstance(dump, Mapping) else True,
+                    )
+                )
+
             disconnect_cm: Any = (
                 CloneClientDisconnect(
                     vg,
@@ -3878,6 +3897,7 @@ def change_lv_target_iqn(
                     old_target_obj,
                     norm_new_iqn,
                     filter_storage_objects=so_keys,
+                    tpg_enable_override=original_tpg_enabled,
                 )
                 if disconnect_cm is not None:
                     disconnect_cm._lio_enable_paths = [

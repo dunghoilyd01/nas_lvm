@@ -1024,6 +1024,21 @@ Target 2: iqn.2026-01.lan.nas-host:game-pc2
         self.assertEqual(new_tpg.node_acls[0].node_wwn, "iqn.1991-05.com.microsoft:client-pc4")
         self.assertEqual(len(new_tpg.node_acls[0].mapped_luns), 1)
 
+        # 3b. Migration preserves original TPG enable state even if old TPG was disabled
+        old_t = create_target(fake_rtslib.FabricModule("iscsi"), "iqn.2026-01.lan.my-nas:old-disabled")
+        old_tpg = create_tpg(old_t, tag=1)
+        old_tpg.enable = False
+        old_tpg.set_attribute = lambda k, v: old_tpg.attributes.__setitem__(k, v)
+        cs._migrate_single_lio_target_iqn(
+            fake_rtslib,
+            old_t,
+            "iqn.2026-01.lan.my-nas:new-enabled",
+            tpg_enable_override={1: True},
+        )
+        migrated = next(t for t in targets if t.wwn == "iqn.2026-01.lan.my-nas:new-enabled")
+        self.assertTrue(migrated.tpgs[0].enable)
+        targets.remove(migrated)
+
         # 4. Change IQN on unexposed master updates both shell target and master_lio_backup.json
         backup_file = self.tmp_path / "master_lio_backup.json"
         shell_tgt = create_target(FakeFabric("iscsi"), "iqn.2026-01.lan.my-nas:game-master")
