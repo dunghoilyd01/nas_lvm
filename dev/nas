@@ -52,15 +52,38 @@ DEFAULT_TEST_MODULES=(
 log() { printf '==> %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
-remote() { ssh -o BatchMode=yes "$NAS_HOST" "$@"; }
+remote() {
+  ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 \
+    -o ServerAliveCountMax=3 "$NAS_HOST" "$@"
+}
+
+validate_remote_paths() {
+  local name val
+  for name in NAS_DEV_DIR NAS_TEST_HOME NAS_TEST_LIB; do
+    val="${!name}"
+    [[ -n "$val" ]] || die "$name must not be empty"
+    [[ "$val" =~ ^/[A-Za-z0-9._/-]+$ ]] || die "$name contains unsupported characters: '$val'"
+    [[ "$val" != "/" && "$val" != "/home" && "$val" != "/tmp" && "$val" != "/home/$NAS_USER" ]] \
+      || die "refusing unsafe $name='$val'"
+  done
+  [[ "$NAS_DEV_DIR" == */nas_updater-dev ]] \
+    || die "NAS_DEV_DIR must end with /nas_updater-dev (got '$NAS_DEV_DIR')"
+  [[ "$NAS_TEST_HOME" == */steam-test-home ]] \
+    || die "NAS_TEST_HOME must end with /steam-test-home (got '$NAS_TEST_HOME')"
+  [[ "$NAS_TEST_LIB" == */steam-test-library ]] \
+    || die "NAS_TEST_LIB must end with /steam-test-library (got '$NAS_TEST_LIB')"
+  [[ "$NAS_DEV_DIR" != "$NAS_TEST_LIB" && "$NAS_DEV_DIR" != "$NAS_TEST_HOME" && "$NAS_TEST_LIB" != "$NAS_TEST_HOME" ]] \
+    || die "dev checkout, isolated HOME, and scratch library must be distinct paths"
+}
 
 sync_code() {
+  validate_remote_paths
   local dry=()
   if [[ "${DRY_RUN:-0}" == "1" ]]; then
     dry=(--dry-run)
   fi
   log "Syncing $REPO_DIR -> $NAS_HOST:$NAS_DEV_DIR"
-  remote "mkdir -p '$NAS_DEV_DIR' && rm -f '$NAS_DEV_DIR/remote_server' '$NAS_DEV_DIR/remote_server.pub'"
+  remote "if [[ -L '$NAS_DEV_DIR' ]]; then echo 'error: refusing symlinked NAS_DEV_DIR' >&2; exit 1; fi; [[ '$NAS_DEV_DIR' == */nas_updater-dev ]] || { echo 'error: refusing unsafe NAS_DEV_DIR' >&2; exit 1; }; mkdir -p '$NAS_DEV_DIR' && rm -f '$NAS_DEV_DIR/remote_server' '$NAS_DEV_DIR/remote_server.pub'"
   rsync -az --delete "${dry[@]}" \
     --include '/.env.example' \
     --include '/dev/nas.env.example' \
@@ -133,6 +156,7 @@ cmd_repro() {
     esac
   done
 
+  validate_remote_paths
   require_reachable
   sync_code
 
@@ -163,15 +187,26 @@ set -uo pipefail
 DEV="$1"; TEST_HOME="$2"; TEST_LIB="$3"; PYTHON="$4"; SECONDS_TO_RUN="$5"; RESET="$6"
 shift 6
 
-if [[ "$RESET" == "1" ]]; then
-  if [[ -z "$TEST_LIB" || "$TEST_LIB" == "/" || "$TEST_LIB" == "$HOME" ]]; then
-    echo "error: refusing unsafe TEST_LIB path '$TEST_LIB'" >&2
-    exit 1
-  fi
-  echo "==> Removing old test library: $TEST_LIB"
-  rm -rf "$TEST_LIB"
+if [[ "$DEV" != */nas_updater-dev || "$DEV" == */nas_updater || -L "$DEV" ]]; then
+  echo "error: refusing unsafe dev checkout path '$DEV'" >&2
+  exit 1
 fi
-mkdir -p "$TEST_LIB"
+if [[ "$TEST_HOME" != */steam-test-home || "$TEST_HOME" == */nas_updater* || -L "$TEST_HOME" ]]; then
+  echo "error: refusing unsafe TEST_HOME path '$TEST_HOME'" >&2
+  exit 1
+fi
+if [[ -z "$TEST_LIB" || "$TEST_LIB" != */steam-test-library || "$TEST_LIB" == "/" || "$TEST_LIB" == "$HOME" || -L "$TEST_LIB" ]]; then
+  echo "error: refusing unsafe TEST_LIB path '$TEST_LIB'" >&2
+  exit 1
+fi
+if [[ "$RESET" == "1" ]]; then
+  real_lib="$(realpath -m "$TEST_LIB")"
+  [[ "$real_lib" == */steam-test-library && "$real_lib" != */nas_updater && "$real_lib" != */nas_updater-dev ]] \
+    || { echo "error: refusing unsafe resolved TEST_LIB path '$real_lib'" >&2; exit 1; }
+  echo "==> Removing old test library: $TEST_LIB"
+  rm -rf -- "$TEST_LIB"
+fi
+mkdir -p -- "$TEST_LIB"
 
 free_kb_before=$(df -Pk "$TEST_LIB" | awk 'NR==2 {print $4}')
 echo "==> NAS dev copy:   $DEV"
@@ -218,6 +253,7 @@ cmd_status() {
 }
 
 cmd_shell() {
+  validate_remote_paths
   require_reachable
   remote "mkdir -p '$NAS_DEV_DIR'"
   exec ssh -t "$NAS_HOST" "cd '$NAS_DEV_DIR' && exec bash -l"
