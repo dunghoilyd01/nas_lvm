@@ -2050,8 +2050,11 @@ def _scan_mounted_roots(
                         child_dst_exists = True
                     except FileNotFoundError:
                         child_dst_exists = False
-                    except OSError:
+                    except OSError as exc:
                         dst_unusable = True
+                        report["error"] = (
+                            f"Cannot inspect master directory '{rel_dir}': {exc}"
+                        )
                 else:
                     try:
                         dst_dir_st = os.lstat(dst_dir_str)
@@ -2059,10 +2062,16 @@ def _scan_mounted_roots(
                             child_dst_exists = True
                         else:
                             dst_unusable = True
+                            report["error"] = (
+                                f"Master path '{rel_dir}' is not a directory"
+                            )
                     except FileNotFoundError:
                         child_dst_exists = False
-                    except OSError:
+                    except OSError as exc:
                         dst_unusable = True
+                        report["error"] = (
+                            f"Cannot inspect master directory '{rel_dir}': {exc}"
+                        )
 
             subdirs: list[tuple[str, str, str]] = []
             file_batch: list[tuple[int, str, str, os.DirEntry[str]]] = []
@@ -2194,7 +2203,8 @@ def _scan_mounted_roots(
                                             return
                             except OSError:
                                 continue
-                except OSError:
+                except OSError as exc:
+                    report["error"] = f"Cannot read clone directory '{rel_dir}': {exc}"
                     file_batch.clear()
                     continue
 
@@ -3460,6 +3470,8 @@ def ai_triage_clone(
                             report["files"] = changed_records
                             report["scanned_at"] = _now()
 
+                        if report.get("error"):
+                            raise CloneChangesError(f"AI triage scan failed: {report['error']}")
                         if changed_records and not report.get("cancelled"):
                             trigger_name = "first_play_watch" if awaiting_scopes else "auto_merge"
                             if ai_mode == "advisory":
@@ -4065,6 +4077,8 @@ def auto_merge_clone(
                         else:
                             report["roots"] = []
 
+                        if report.get("error"):
+                            raise CloneChangesError(f"Scan failed: {report['error']}")
                         changed_records.sort(key=lambda item: item["path"])
 
                         # Group records by effective scope and apply smart guards.
