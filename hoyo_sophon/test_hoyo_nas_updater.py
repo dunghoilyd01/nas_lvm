@@ -1895,5 +1895,39 @@ comp = args[args.index("--component") + 1]
         self.assertIn("timed out", str(ctx2.exception))
 
 
+    def test_ambiguous_cn_global_same_exe_and_dir_is_not_guessed_as_global(self) -> None:
+        cn_entry = RemoteGameCatalogEntry(
+            region="CNREL",
+            game_id="nap_cn_id",
+            biz="nap_cn",
+            name="Zenless Zone Zero CN",
+            exe_file_name="ZenlessZoneZero.exe",
+            default_install_dir="ZenlessZoneZero Game",
+            audio_pkg_scan_dir="",
+            main_branch=BranchInfo("main", "p", "pw", "1.7.0", ["1.6.0"]),
+        )
+        catalog = [
+            RemoteGameCatalogEntry(
+                region="OSREL",
+                game_id="nap_global_id",
+                biz="nap_global",
+                name="Zenless Zone Zero",
+                exe_file_name="ZenlessZoneZero.exe",
+                default_install_dir="ZenlessZoneZero Game",
+                audio_pkg_scan_dir="",
+                main_branch=BranchInfo("main", "p", "pw", "1.7.0", ["1.6.0"]),
+            ),
+            cn_entry,
+        ]
+        gdir = self.root / "ZenlessZoneZero Game"
+        gdir.mkdir(parents=True)
+        (gdir / "ZenlessZoneZero.exe").write_bytes(b"MZ")
+        (gdir / "config.ini").write_bytes(
+            b"[General]\r\nchannel=1\r\ncps=mihoyo\r\ngame_version=1.7.0\r\n"
+        )
+        installed = scan_installed_games(self.root, catalog)
+        self.assertEqual(installed, {})
+
+
 if __name__ == "__main__":
     unittest.main()

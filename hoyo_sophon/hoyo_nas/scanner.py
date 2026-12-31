@@ -596,11 +596,9 @@ def _match_dir_to_catalog(
         dir_matches = [m for m in exe_matches if m.default_install_dir.lower() == folder_lower]
         if len(dir_matches) == 1:
             return dir_matches[0]
-        # Prefer OSREL if present, else first
-        for m in exe_matches:
-            if m.region == "OSREL":
-                return m
-        return exe_matches[0]
+        # Ambiguous CN/Global entries sharing the same exe and folder: never guess
+        # OSREL blindly; leaving it unmatched is safer than patching with the wrong region.
+        return None
 
     # 3. Match by folder name == default_install_dir
     for entry in catalog:
