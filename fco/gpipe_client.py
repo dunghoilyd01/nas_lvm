@@ -324,10 +324,12 @@ def read_gpipe_file(path: Path) -> bytes:
     return gpipe_decrypt_bytes(path.read_bytes())
 
 
-def write_gpipe_file(path: Path, data: bytes, *, encrypt: bool = True) -> None:
+def write_gpipe_file(
+    path: Path, data: bytes, *, encrypt: bool = True, root_dir: Path | None = None
+) -> None:
     """Atomically write a `.gpipe` file (encrypted with `GpipeEncrypt` by default)."""
     payload = gpipe_encrypt_bytes(data) if encrypt else data
-    _atomic_write_bytes(path, payload)
+    _atomic_write_bytes(path, payload, root_dir=root_dir)
 
 
 # ==============================================================================
@@ -620,9 +622,13 @@ class ProgressSnapshot:
 # ==============================================================================
 
 
-def _atomic_write_bytes(path: Path, data: bytes, mode: int = 0o644) -> None:
+def _atomic_write_bytes(
+    path: Path, data: bytes, mode: int = 0o644, *, root_dir: Path | None = None
+) -> None:
     if path.is_symlink():
         raise GPipeError(f"Refusing to overwrite symlinked metadata file: {path}")
+    if root_dir is not None:
+        _ensure_safe_target_file(root_dir, path, action="overwrite")
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
@@ -740,23 +746,62 @@ def _resolve_ci_rel(base_dir: Path, rel: Path | str, *, is_dir: bool = False) ->
     return cur
 
 
-def _cleanup_case_siblings(target_dir: Path, dest: Path) -> None:
+def _cleanup_case_siblings(
+    target_dir: Path, dest: Path, *, cache: dict[Path, list[Path]] | None = None
+) -> None:
     """Remove duplicate case-variant sibling regular files in `dest.parent`."""
     parent = dest.parent
     if not parent.is_dir():
         return
     target_lower = dest.name.lower()
+    candidates: list[Path] | None = None
+    if cache is not None:
+        candidates = cache.get(parent)
+    if candidates is None:
+        candidates = []
+        try:
+            with os.scandir(parent) as it:
+                for entry in it:
+                    candidates.append(Path(entry.path))
+        except OSError:
+            candidates = []
+        if cache is not None:
+            cache[parent] = candidates
+    for cand in list(candidates):
+        if cand.name == dest.name or cand.name.lower() != target_lower:
+            continue
+        try:
+            if cand.is_file() and not cand.is_symlink():
+                _ensure_safe_target_file(target_dir, cand, action="delete")
+                cand.unlink(missing_ok=True)
+                if cache is not None:
+                    try:
+                        candidates.remove(cand)
+                    except ValueError:
+                        pass
+        except OSError:
+            pass
+
+
+def _ensure_safe_dir_under(target_dir: Path, dir_path: Path, *, action: str = "write") -> None:
+    """Ensure `dir_path` (and existing ancestors under target_dir) contain no symlink escape."""
+    root_resolved = target_dir.resolve()
     try:
-        with os.scandir(parent) as it:
-            for entry in it:
-                if entry.name == dest.name or entry.name.lower() != target_lower:
-                    continue
-                cand = Path(entry.path)
-                if cand.is_file() and not cand.is_symlink():
-                    _ensure_safe_target_file(target_dir, cand, action="delete")
-                    cand.unlink(missing_ok=True)
-    except OSError:
-        pass
+        rel = dir_path.relative_to(target_dir)
+    except ValueError as exc:
+        raise GPipeError(
+            f"Refusing to {action} directory outside target directory ({target_dir}): {dir_path}"
+        ) from exc
+    cur = target_dir
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise GPipeError(f"Refusing to {action} through symlinked directory: {cur}")
+    resolved = dir_path.resolve()
+    if resolved != root_resolved and root_resolved not in resolved.parents:
+        raise GPipeError(
+            f"Refusing to {action} directory outside target directory ({target_dir}): {dir_path}"
+        )
 
 
 def _is_mojitodata_symlink(path: Path) -> bool:
@@ -1765,6 +1810,8 @@ class GPipeClient:
         target_dir.mkdir(parents=True, exist_ok=True)
         cache_dir = _resolve_ci_rel(target_dir, GPIPE_CACHE_REL_DIR, is_dir=True)
         tmp_dir = _resolve_ci_rel(target_dir, GPIPE_TMP_REL_DIR, is_dir=True)
+        _ensure_safe_dir_under(target_dir, cache_dir)
+        _ensure_safe_dir_under(target_dir, tmp_dir)
         cache_dir.mkdir(parents=True, exist_ok=True)
         tmp_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1889,12 +1936,13 @@ class GPipeClient:
                     )
                 work_items.append((span, group))
 
+            case_sibling_cache: dict[Path, list[Path]] = {}
             # Handle zero-byte files immediately
             for zentry in zero_byte_entries:
                 dest = resolve_game_file_path(target_dir, zentry.rel_path)
                 _ensure_safe_target_file(target_dir, dest, action="overwrite")
-                _atomic_write_bytes(dest, b"")
-                _cleanup_case_siblings(target_dir, dest)
+                _atomic_write_bytes(dest, b"", root_dir=target_dir)
+                _cleanup_case_siblings(target_dir, dest, cache=case_sibling_cache)
                 downloaded_count += 1
 
             # Sort work items by torrent byte offset so adjacent small files share cached boundary pieces!
@@ -2061,19 +2109,19 @@ class GPipeClient:
 
                             # Atomically place primary destination; copy for any duplicate-SHA1 aliases
                             primary_dest = resolve_game_file_path(target_dir, primary.rel_path)
-                            primary_dest.parent.mkdir(parents=True, exist_ok=True)
                             _ensure_safe_target_file(target_dir, primary_dest, action="overwrite")
+                            primary_dest.parent.mkdir(parents=True, exist_ok=True)
                             os.replace(tmp_file, primary_dest)
-                            _cleanup_case_siblings(target_dir, primary_dest)
+                            _cleanup_case_siblings(target_dir, primary_dest, cache=case_sibling_cache)
                             for extra_entry in group[1:]:
                                 extra_dest = resolve_game_file_path(target_dir, extra_entry.rel_path)
-                                extra_dest.parent.mkdir(parents=True, exist_ok=True)
                                 _ensure_safe_target_file(target_dir, extra_dest, action="overwrite")
+                                extra_dest.parent.mkdir(parents=True, exist_ok=True)
                                 extra_tmp = extra_dest.with_name(f".{extra_dest.name}.{os.getpid()}.tmp")
                                 extra_tmps.append(extra_tmp)
                                 shutil.copy2(primary_dest, extra_tmp)
                                 os.replace(extra_tmp, extra_dest)
-                                _cleanup_case_siblings(target_dir, extra_dest)
+                                _cleanup_case_siblings(target_dir, extra_dest, cache=case_sibling_cache)
 
                             with stats_lock:
                                 files_done_ref[0] += len(group)
@@ -2200,6 +2248,7 @@ class GPipeClient:
     ) -> None:
         """Write Windows-Garena-compatible `.gpipe/index/`, `.gpipe/manifest/.manifest`, and `.gpipe/appinfo.gpipe`."""
         index_dir = _resolve_ci_rel(target_dir, GPIPE_INDEX_REL_DIR, is_dir=True)
+        _ensure_safe_dir_under(target_dir, index_dir)
         index_dir.mkdir(parents=True, exist_ok=True)
 
         # Remove old depot_<id>.*.txt files for updated depots and write new ones (lowercase hash filename matches Windows Garena)
@@ -2227,6 +2276,7 @@ class GPipeClient:
                     _resolve_ci_segment(index_dir, new_name),
                     depot_bytes,
                     encrypt=self.encrypt_gpipe_meta,
+                    root_dir=target_dir,
                 )
 
         # Write `.gpipe/index/.index` (UTF-16LE: `<depot_id>.<INDEX_HASH>.\r\n`)
@@ -2236,6 +2286,7 @@ class GPipeClient:
                 _resolve_ci_segment(index_dir, ".index"),
                 dot_index_bytes,
                 encrypt=self.encrypt_gpipe_meta,
+                root_dir=target_dir,
             )
 
         # Write `.gpipe/manifest/.manifest` matching real Windows Garena 6-column UTF-16LE CSV:
@@ -2245,10 +2296,13 @@ class GPipeClient:
             for e in depot_entries
         ]
         manifest_bytes = ("\r\n".join(manifest_lines) + "\r\n").encode("utf-16le")
+        manifest_path = _resolve_ci_rel(target_dir, GPIPE_MANIFEST_REL)
+        _ensure_safe_dir_under(target_dir, manifest_path.parent)
         write_gpipe_file(
-            _resolve_ci_rel(target_dir, GPIPE_MANIFEST_REL),
+            manifest_path,
             manifest_bytes,
             encrypt=self.encrypt_gpipe_meta,
+            root_dir=target_dir,
         )
 
         # Build unit -> depots grouping matching Windows Garena's appinfo.gpipe
@@ -2298,10 +2352,12 @@ class GPipeClient:
                 "update_time": remote.update_time,
             }
         }
+        _ensure_safe_dir_under(target_dir, appinfo_path.parent)
         write_gpipe_file(
             appinfo_path,
             (json.dumps(appinfo, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8"),
             encrypt=self.encrypt_gpipe_meta,
+            root_dir=target_dir,
         )
 
 
