@@ -279,6 +279,15 @@ class TestMutations(unittest.TestCase):
         self.assertFalse(data_to["ok"])
         self.assertIn("timed out", data_to["error"].lower())
 
+        # argparse errors also return structured JSON (and exit 0 in --cockpit mode)
+        rc_bad_cli, data_bad_cli = _run_main(["service-action", "--action", "bogus"])
+        self.assertEqual(rc_bad_cli, 2)
+        self.assertFalse(data_bad_cli["ok"])
+        rc_bad_ckpt, data_bad_ckpt = _run_main(["--cockpit", "service-action", "--action", "bogus"])
+        self.assertEqual(rc_bad_ckpt, 0)
+        self.assertFalse(data_bad_ckpt["ok"])
+        self.assertIn("invalid choice", data_bad_ckpt["error"].lower())
+
         # Verify cockpit-incus/app.js spawnApi passes --cockpit and uses .done(...).fail(...)
         app_js = (MODULE_PATH.parent / "app.js").read_text(encoding="utf-8")
         self.assertIn('"--cockpit"', app_js)

@@ -608,8 +608,17 @@ def cmd_service_action(args: argparse.Namespace) -> int:
     return _ok({"action": action, "service_state": _systemctl_state("incus.service")})
 
 
+class _CockpitArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that routes parse failures through the JSON API error path."""
+
+    def error(self, message: str) -> None:
+        exc = ApiError(message)
+        exc.exit_code = 2
+        raise exc
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Backend API for the standalone Incus Cockpit plugin.")
+    parser = _CockpitArgumentParser(description="Backend API for the standalone Incus Cockpit plugin.")
     parser.add_argument(
         "--cockpit",
         action="store_true",
@@ -668,7 +677,7 @@ def main(argv: list[str] | None = None) -> int:
         cockpit_mode = bool(getattr(args, "cockpit", False))
         return args.func(args)
     except ApiError as exc:
-        return _err(str(exc), 0 if cockpit_mode else 1)
+        return _err(str(exc), 0 if cockpit_mode else int(getattr(exc, "exit_code", 1)))
     except SystemExit as exc:
         code = exc.code if isinstance(exc.code, int) else 1
         return code
