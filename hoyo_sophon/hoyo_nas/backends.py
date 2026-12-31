@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+import select
 import shlex
 import shutil
 import signal
@@ -178,12 +179,36 @@ class _SophonJsonProgressAdapter:
         self._log_cb(f"{label} {self._package}: {pct:.1f}% ({detail})")
 
 
+def _env_timeout_seconds(name: str, default: float | None) -> float | None:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else None
+
+
 def run_streaming_command(
     cmd: list[str],
     log_cb: LogCallback,
     cwd: Path | None = None,
+    *,
+    timeout_sec: float | None = None,
+    idle_timeout_sec: float | None = None,
 ) -> None:
-    """Run subprocess and stream stdout/stderr lines (splitting CR/LF progress updates)."""
+    """Run subprocess and stream stdout/stderr lines (splitting CR/LF progress updates).
+
+    Optional total/idle timeouts prevent a stalled backend process from blocking the
+    updater lock forever. Defaults can be tuned with HOYO_STREAM_TIMEOUT_SEC and
+    HOYO_STREAM_IDLE_TIMEOUT_SEC (set to 0 to disable); idle defaults to 900s.
+    """
+    if timeout_sec is None:
+        timeout_sec = _env_timeout_seconds("HOYO_STREAM_TIMEOUT_SEC", None)
+    if idle_timeout_sec is None:
+        idle_timeout_sec = _env_timeout_seconds("HOYO_STREAM_IDLE_TIMEOUT_SEC", 900.0)
+
     log_cb(f"$ {shlex.join(cmd)}")
     try:
         proc = subprocess.Popen(
@@ -201,12 +226,57 @@ def run_streaming_command(
         _ACTIVE_PROCS.add(proc)
     try:
         assert proc.stdout is not None
+        out_fd = proc.stdout.fileno()
         decoder_tail = b""
         text_tail = ""
+        start_mono = time.monotonic()
+        last_activity = start_mono
         while True:
-            chunk = proc.stdout.read(4096)
+            now_mono = time.monotonic()
+            wait_timeout = 1.0
+            if timeout_sec is not None and timeout_sec > 0:
+                remaining = timeout_sec - (now_mono - start_mono)
+                if remaining <= 0:
+                    raise BackendError(
+                        f"Command timed out after {timeout_sec:g}s: {shlex.join(cmd)}"
+                    )
+                wait_timeout = min(wait_timeout, remaining)
+            if idle_timeout_sec is not None and idle_timeout_sec > 0:
+                idle_remaining = idle_timeout_sec - (now_mono - last_activity)
+                if idle_remaining <= 0:
+                    raise BackendError(
+                        f"Command produced no output for {idle_timeout_sec:g}s "
+                        f"(possible network stall): {shlex.join(cmd)}"
+                    )
+                wait_timeout = min(wait_timeout, idle_remaining)
+
+            try:
+                ready, _, _ = select.select([out_fd], [], [], wait_timeout)
+            except OSError as exc:
+                if exc.errno == errno.EINTR:
+                    continue
+                raise
+            if not ready:
+                if proc.poll() is not None:
+                    try:
+                        drain, _, _ = select.select([out_fd], [], [], 0.05)
+                    except OSError:
+                        drain = []
+                    if not drain:
+                        break
+                else:
+                    continue
+            try:
+                chunk = os.read(out_fd, 4096)
+            except OSError as exc:
+                if exc.errno == errno.EINTR:
+                    continue
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    continue
+                raise
             if not chunk:
                 break
+            last_activity = time.monotonic()
             raw = decoder_tail + chunk
             # Hold back incomplete trailing UTF-8 multibyte sequence (up to 3 bytes)
             decoded = ""
@@ -251,8 +321,14 @@ def run_streaming_command(
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
                 except OSError:
-                    proc.kill()
-                proc.wait()
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                try:
+                    proc.wait(timeout=5)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
             except OSError:
                 try:
                     proc.terminate()

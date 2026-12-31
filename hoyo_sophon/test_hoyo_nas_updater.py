@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any
 import unittest
 from unittest.mock import patch
@@ -28,6 +29,7 @@ from hoyo_nas.backends import (
     SophonToolsBackend,
     apply_deletefiles_and_hdiff,
     resolve_backend,
+    run_streaming_command,
 )
 from hoyo_nas.engine import EXIT_ACTION_NEEDED, EXIT_ERROR, EXIT_OK, GameAction, HoyoNasEngine
 from hoyo_nas.scanner import (
@@ -1864,6 +1866,33 @@ comp = args[args.index("--component") + 1]
         self.assertEqual(rc, EXIT_OK)
         self.assertIsNone(load_predownload_state(self.root, "hk4e_global"))
         self.assertFalse((self.root / CACHE_DIRNAME / ARMED_MARKER_FILENAME).exists())
+
+    def test_run_streaming_command_enforces_idle_and_total_timeouts(self) -> None:
+        lines: list[str] = []
+        started = time.monotonic()
+        with self.assertRaises(BackendError) as ctx:
+            run_streaming_command(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                lines.append,
+                idle_timeout_sec=0.25,
+            )
+        self.assertLess(time.monotonic() - started, 5.0)
+        self.assertIn("no output", str(ctx.exception))
+
+        started = time.monotonic()
+        with self.assertRaises(BackendError) as ctx2:
+            run_streaming_command(
+                [
+                    sys.executable,
+                    "-u",
+                    "-c",
+                    "import time\nfor _ in range(30):\n print('tick', flush=True); time.sleep(0.1)",
+                ],
+                lambda _line: None,
+                timeout_sec=0.45,
+            )
+        self.assertLess(time.monotonic() - started, 5.0)
+        self.assertIn("timed out", str(ctx2.exception))
 
 
 if __name__ == "__main__":
