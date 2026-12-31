@@ -880,5 +880,19 @@ class TestSteamStore(unittest.TestCase):
         self.assertEqual(info["dlc_depots"], {"7301": frozenset({"1001"})})
 
 
+    def test_fetch_store_dlc_ajax_paginates_past_300_entries(self) -> None:
+        offsets: list[int] = []
+
+        def fake_page(base: str, offset: int, timeout_sec: int):
+            offsets.append(offset)
+            return {str(offset): {"name": f"dlc-{offset}"}}, 350, True
+
+        with patch.object(ss, "_fetch_store_dlc_ajax_page", side_effect=fake_page):
+            res = ss._fetch_store_dlc_ajax("730", 5)
+        self.assertEqual(sorted(offsets), [0, 100, 200, 300])
+        self.assertEqual(len(res["page_items"]), 4)
+        self.assertEqual(res["warnings"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

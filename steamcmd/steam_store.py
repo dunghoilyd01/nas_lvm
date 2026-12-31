@@ -417,7 +417,7 @@ def _http_get_json_via_urllib(url: str, timeout_sec: int) -> Any:
     )
     try:
         with urllib.request.urlopen(
-            req, timeout=timeout_sec, context=_HTTP_POOL._ssl_ctx
+            req, timeout=timeout_sec, context=_HTTP_POOL._get_ssl_ctx()
         ) as resp:
             raw_bytes = resp.read(_MAX_STORE_RAW_BYTES + 1)
             if len(raw_bytes) > _MAX_STORE_RAW_BYTES:
@@ -495,15 +495,9 @@ def _http_get_json(url: str, timeout_sec: int = 12) -> Any:
                 if status in _REDIRECT_STATUSES:
                     loc = resp.getheader("Location")
                     if loc:
-                        resp.read(65536)
-                        if (
-                            resp.will_close
-                            or not resp.isclosed()
-                            or (resp.getheader("Connection") or "").lower() == "close"
-                        ):
-                            _close_quietly(conn)
-                        else:
-                            _HTTP_POOL.release(scheme, host, port, conn)
+                        # Close instead of pooling: redirect bodies may be larger than
+                        # the bytes read and would corrupt the next pooled response.
+                        _close_quietly(conn)
                         redirect_target = urllib.parse.urljoin(current_url, loc)
                         break
                 if status == 429:
@@ -1514,6 +1508,7 @@ def _fetch_store_dlc_ajax(cleaned_appid: str, timeout_sec: int) -> dict[str, Any
     if not items0 or (ajax_total and 100 >= ajax_total):
         return {"page_items": page_items, "warnings": warnings, "source_error": None}
 
+    max_pages = 100
     if ajax_total > 200:
         def _safe_page(offset: int) -> tuple[dict[str, dict[str, Any]], bool, SteamStoreError | None]:
             try:
@@ -1522,8 +1517,14 @@ def _fetch_store_dlc_ajax(cleaned_appid: str, timeout_sec: int) -> dict[str, Any
             except SteamStoreError as exc:
                 return {}, False, exc
 
+        offsets = list(range(100, ajax_total, 100))
+        if len(offsets) > max_pages:
+            warnings.append(
+                f"Steam Store DLC catalog truncated at {max_pages} pages ({max_pages * 100} entries)."
+            )
+            offsets = offsets[:max_pages]
         with ThreadPoolExecutor(max_workers=2) as pool:
-            rem_pages = list(pool.map(_safe_page, (100, 200)))
+            rem_pages = list(pool.map(_safe_page, offsets))
         for items_n, valid_n, err_n in rem_pages:
             if err_n is not None:
                 warnings.append(f"Steam Store DLC catalog unavailable: {err_n}")
@@ -1535,8 +1536,9 @@ def _fetch_store_dlc_ajax(cleaned_appid: str, timeout_sec: int) -> dict[str, Any
                 break
         return {"page_items": page_items, "warnings": warnings, "source_error": None}
 
-    for page_idx in (1, 2):
-        start_offset = page_idx * 100
+    start_offset = 100
+    pages_fetched = 1
+    while pages_fetched < max_pages:
         try:
             items_n, total_n, valid_n = _fetch_store_dlc_ajax_page(
                 ajax_base, start_offset, timeout_sec
@@ -1547,9 +1549,15 @@ def _fetch_store_dlc_ajax(cleaned_appid: str, timeout_sec: int) -> dict[str, Any
         if not valid_n:
             break
         page_items.append(items_n)
+        pages_fetched += 1
         effective_total = total_n or ajax_total
         if not items_n or (effective_total and start_offset + 100 >= effective_total):
             break
+        start_offset += 100
+    else:
+        warnings.append(
+            f"Steam Store DLC catalog truncated at {max_pages} pages ({max_pages * 100} entries)."
+        )
 
     return {"page_items": page_items, "warnings": warnings, "source_error": None}
 
