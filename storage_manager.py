@@ -4998,6 +4998,10 @@ def remove_lvm_volume(
     assume_unexported_for_dry_run: bool = False,
     dry_run: bool = False,
     lvs: Sequence[Mapping[str, Any]] | None = None,
+    vgs: Sequence[Mapping[str, Any]] | None = None,
+    pvs: Sequence[Mapping[str, Any]] | None = None,
+    disks: Sequence[Mapping[str, Any]] | None = None,
+    proc_mounts: Sequence[Mapping[str, str]] | None = None,
 ) -> dict[str, Any]:
     """Safely remove an unused, closed LVM Logical Volume (auto-detaching cache when requested)."""
     norm_vg = validate_lvm_name(vg_name, "Volume Group")
@@ -5017,6 +5021,32 @@ def remove_lvm_volume(
     )
     if entry is None:
         raise StorageError("LV_NOT_FOUND", f"Logical Volume {norm_vg}/{norm_lv} was not found.")
+    if entry.get("protected"):
+        raise StorageError(
+            "PROTECTED_DEVICE",
+            f"Refusing to delete protected Logical Volume {norm_vg}/{norm_lv}.",
+            "; ".join(str(r) for r in (entry.get("reasons") or [])),
+        )
+
+    vg_list = list(vgs) if vgs is not None else query_vgs()
+    pv_list = list(pvs) if pvs is not None else query_pvs()
+    disk_list = list(disks) if disks is not None else query_block_devices(pvs=pv_list)
+    vg_entry = next((v for v in vg_list if v.get("vg_name") == norm_vg), None)
+    if vg_entry is not None and vg_entry.get("protected"):
+        raise StorageError(
+            "PROTECTED_DEVICE",
+            f"Refusing to delete {norm_vg}/{norm_lv}: Volume Group {norm_vg!r} is protected.",
+            "; ".join(str(v) for v in (vg_entry.get("system_mounts") or [])),
+        )
+    vg_mount_info = _find_vg_mounts(
+        norm_vg, lv_list, pv_list, disk_list, proc_mounts=proc_mounts
+    )
+    if vg_mount_info.get("system_mounts"):
+        raise StorageError(
+            "PROTECTED_DEVICE",
+            f"Refusing to delete {norm_vg}/{norm_lv}: VG {norm_vg!r} contains OS/system mount(s) "
+            f"({', '.join(vg_mount_info['system_mounts'])}).",
+        )
 
     if entry.get("role") == "thin-pool":
         thin_children = [

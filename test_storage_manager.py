@@ -2620,6 +2620,15 @@ class TestDiskActivityAndHealth(unittest.TestCase):
         self.assertTrue(cinfo["metadata_on_hdd"])
         self.assertEqual(cinfo["hdd_devices"], ["/dev/sdb"])
 
+    def test_remove_lvm_volume_refuses_protected_vg(self) -> None:
+        lvs = [{"vg_name": "vg_sys", "lv_name": "lv_data", "dev_path": "/dev/vg_sys/lv_data", "role": "thick", "is_open": False}]
+        vgs = [{"vg_name": "vg_sys", "protected": True, "system_mounts": ["/"]}]
+        with self.assertRaises(sm.StorageError) as ctx:
+            sm.remove_lvm_volume(
+                "vg_sys", "lv_data", dry_run=True, lvs=lvs, vgs=vgs, pvs=[], disks=[], proc_mounts=[]
+            )
+        self.assertEqual(ctx.exception.code, "PROTECTED_DEVICE")
+
     def test_parse_proc_mounts_fails_closed_when_unreadable(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             missing = Path(td) / "missing_mounts"
