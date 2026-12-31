@@ -20,7 +20,14 @@ fi
 
 # 2. Locate newest gxxupdate.exe (same version-sort logic as fco/fco_update.py)
 GARENA_ROOT="$WINEPREFIX/drive_c/Program Files (x86)/Garena/Garena"
-EXE_LINUX="$(ls -1v "$GARENA_ROOT"/*/gxxupdate.exe | tail -n 1)"
+mapfile -t GXX_MATCHES < <(
+  find "$GARENA_ROOT" -mindepth 2 -maxdepth 2 -type f -iname 'gxxupdate.exe' -print 2>/dev/null | sort -V
+)
+if ((${#GXX_MATCHES[@]} == 0)); then
+  echo "ERROR: gxxupdate.exe not found under $GARENA_ROOT" >&2
+  exit 1
+fi
+EXE_LINUX="${GXX_MATCHES[${#GXX_MATCHES[@]}-1]}"
 VER_DIR_LINUX="$(dirname "$EXE_LINUX")"
 echo "Using: $EXE_LINUX"
 
