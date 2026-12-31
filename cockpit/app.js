@@ -15501,16 +15501,16 @@
                 const isPending = String(item.status || "") === "pending_llm";
 
                 if (canManualChoose) {
-                    primaryActions.push({
+                    overflowItems.push({
                         label: "Add to Local folder",
-                        variant: "secondary",
+                        desc: "Add path to client local paths (C:\\GameData on client)",
                         disabled: state.aiBulkReevaluating,
                         tip: "Add to Local folder\n\nAdds this path to client_local_paths.txt / win_redirects.json so each client PC stores it locally on C:\\GameData instead of merging it to master.",
                         onClick: () => handleAiDecisionAction(item.id, "local_folder"),
                     });
-                    primaryActions.push({
+                    overflowItems.push({
                         label: "Merge",
-                        variant: "secondary",
+                        desc: "Add path to clone_whitelist.json for auto merge",
                         disabled: state.aiBulkReevaluating,
                         tip: "Merge (Auto Merge)\n\nAdds this path to clone_whitelist.json so changes in this folder are automatically merged into the master drive.",
                         onClick: () => handleAiDecisionAction(item.id, "merge"),
@@ -15570,30 +15570,19 @@
                     });
                 }
                 if (canDismiss) {
-                    if (primaryActions.length === 0) {
-                        primaryActions.push({
-                            label: "Dismiss",
-                            variant: "ghost",
-                            disabled: isReevalRow || state.aiBulkReevaluating,
-                            tip: "Dismiss Suggestion\n\nMarks this folder decision as dismissed so it is cleared from your pending review queue without applying any changes.",
-                            onClick: () => handleAiDecisionAction(item.id, "dismiss"),
-                        });
-                    } else {
-                        overflowItems.push({
-                            label: "Dismiss",
-                            desc: "Ignore this suggestion without applying changes",
-                            separatorBefore: overflowItems.length > 0,
-                            disabled: isReevalRow || state.aiBulkReevaluating,
-                            tip: "Dismiss Suggestion\n\nMarks this suggestion as dismissed so it no longer appears as pending review.",
-                            onClick: () => handleAiDecisionAction(item.id, "dismiss"),
-                        });
-                    }
+                    primaryActions.push({
+                        label: "Dismiss",
+                        variant: "ghost",
+                        disabled: isReevalRow || state.aiBulkReevaluating,
+                        tip: "Dismiss Suggestion\n\nMarks this folder decision as dismissed so it is cleared from your pending review queue without applying any changes.",
+                        onClick: () => handleAiDecisionAction(item.id, "dismiss"),
+                    });
                 }
 
                 tdAct.appendChild(
                     createRowActions(primaryActions, overflowItems, {
                         ariaLabel: "More actions for AI decision",
-                        tip: "More Decision Actions\n\nRetry classification, revert an applied rule, or dismiss this entry.",
+                        tip: "More Decision Actions\n\nAdd to Local folder, Merge, retry classification, or revert an applied rule.",
                     })
                 );
             } else {
