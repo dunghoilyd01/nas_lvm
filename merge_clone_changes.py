@@ -32,6 +32,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+import bisect
 import fcntl
 import fnmatch
 import hashlib
@@ -2759,10 +2760,14 @@ def _expand_selection(
 
     files = [item for item in (report.get("files") or []) if isinstance(item, Mapping)]
     by_path: dict[str, Mapping[str, Any]] = {}
+    sorted_files: list[tuple[str, Mapping[str, Any]]] = []
     for item in files:
         path = str(item.get("path") or "")
         if path:
             by_path[path] = item
+            sorted_files.append((path, item))
+    sorted_files.sort(key=lambda pair: pair[0])
+    sorted_paths = [pair[0] for pair in sorted_files]
 
     chosen: dict[str, dict[str, Any]] = {}
     for rel in wanted:
@@ -2777,12 +2782,13 @@ def _expand_selection(
 
         prefix = rel.rstrip("/") + "/"
         matched_any_child = False
-        for item in files:
-            path = str(item.get("path") or "")
-            if path.startswith(prefix):
-                matched_any_child = True
-                if item.get("status") == "eligible":
-                    chosen[path] = dict(item)
+        idx = bisect.bisect_left(sorted_paths, prefix)
+        while idx < len(sorted_paths) and sorted_paths[idx].startswith(prefix):
+            path, item = sorted_files[idx]
+            matched_any_child = True
+            if item.get("status") == "eligible":
+                chosen[path] = dict(item)
+            idx += 1
         if not matched_any_child:
             raise CloneChangesError(f"Selected path {rel!r} was not part of the last scan.")
     if not chosen:
@@ -2816,6 +2822,26 @@ def _merge_mounted_selection(
     verified_dest_dirs: set[Path] = set()
     verified_src_dirs: set[Path] = set()
     dir_case_cache: dict[Path, dict[str, str] | None] = {}
+
+    wanted_folds_by_parent: dict[Path, set[str]] = {}
+    for item in chosen:
+        rel = str(item["path"])
+        dest = master_root / rel
+        wanted_folds_by_parent.setdefault(dest.parent, set()).add(dest.name.casefold())
+    precomputed_conflicts: dict[Path, dict[str, str]] = {}
+    for parent, wanted_folds in wanted_folds_by_parent.items():
+        if not parent.is_dir() or parent.is_symlink():
+            continue
+        found: dict[str, str] = {}
+        try:
+            with os.scandir(parent) as it:
+                for entry in it:
+                    folded = entry.name.casefold()
+                    if folded in wanted_folds:
+                        found[folded] = entry.name
+        except OSError:
+            continue
+        precomputed_conflicts[parent] = found
 
     # Pre-stat in bulk and sort by source NTFS MFT record (st_ino) for sequential HDD reads.
     ordered: list[tuple[int, os.stat_result | None, OSError | None, dict[str, Any]]] = []
@@ -2866,11 +2892,20 @@ def _merge_mounted_selection(
                     verified_dirs=verified_dest_dirs,
                     dir_case_cache=dir_case_cache,
                 )
-                conflict = _case_insensitive_conflict(
-                    destination.parent,
-                    destination.name,
-                    dir_case_cache=dir_case_cache,
-                )
+                pre_map = precomputed_conflicts.get(destination.parent)
+                if pre_map is not None:
+                    existing_name = pre_map.get(destination.name.casefold())
+                    conflict = (
+                        existing_name
+                        if existing_name is not None and existing_name != destination.name
+                        else None
+                    )
+                else:
+                    conflict = _case_insensitive_conflict(
+                        destination.parent,
+                        destination.name,
+                        dir_case_cache=dir_case_cache,
+                    )
                 if conflict is not None:
                     raise CloneChangesError(
                         "case-insensitive filename conflict with existing "
