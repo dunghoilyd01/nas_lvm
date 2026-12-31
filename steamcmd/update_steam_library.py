@@ -3997,7 +3997,7 @@ def update_outdated_apps(
             canonical_libfolders.unlink(missing_ok=True)
 
         for item in outdated:
-            if not item.app.had_platform_override and platform.lower() == "windows":
+            if platform.lower() == "windows":
                 manifest_path = _resolve_post_update_manifest(steamapps_dir, item)
                 strip_injected_platform_override(manifest_path)
 
