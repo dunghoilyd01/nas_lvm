@@ -565,6 +565,7 @@
             if (!payload.permission_denied) {
                 const startBtn = document.createElement("button");
                 startBtn.type = "button";
+                startBtn.setAttribute("data-admin-only", "true");
                 startBtn.className = "btn btn-primary";
                 startBtn.textContent = "Start incus.service";
                 startBtn.disabled = !state.adminAllowed || state.busy;
@@ -583,6 +584,7 @@
             els["setup-card-title"].textContent = "Enable the Incus Web UI listener";
             const enableBtn = document.createElement("button");
             enableBtn.type = "button";
+            enableBtn.setAttribute("data-admin-only", "true");
             enableBtn.className = "btn btn-primary";
             enableBtn.textContent = "Enable Web UI on :8443";
             enableBtn.disabled = !state.adminAllowed || state.busy;
@@ -606,6 +608,7 @@
 
             const restartBtn = document.createElement("button");
             restartBtn.type = "button";
+            restartBtn.setAttribute("data-admin-only", "true");
             restartBtn.className = "btn btn-secondary";
             restartBtn.textContent = "Restart incus.service";
             restartBtn.disabled = !state.adminAllowed || state.busy;
@@ -706,6 +709,9 @@
     }
 
     async function runMutation(label, args, stdinText, onSuccess) {
+        if (state.busy) {
+            return;
+        }
         if (!state.adminAllowed) {
             showToast("Enable Administrative Access in Cockpit first.", "warn");
             return;
