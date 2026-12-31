@@ -1049,6 +1049,7 @@ def restore_out_mounted(
         if not _ID_RE.fullmatch(entry_id):
             err_msg = f"Refusing unsafe stash entry id {entry_id!r}"
             errors.append(err_msg)
+            remaining[entry_id or f"invalid:{len(remaining)}"] = dict(rec)
             _log(logger, f"[WINLINK] ERROR: {err_msg}")
             continue
         try:
@@ -1056,6 +1057,7 @@ def restore_out_mounted(
         except WinRedirectError as exc:
             err_msg = f"{entry_id} ({rel_path}): {exc}"
             errors.append(err_msg)
+            remaining[entry_id] = dict(rec)
             _log(logger, f"[WINLINK] ERROR: {err_msg}")
             continue
 

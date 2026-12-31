@@ -490,7 +490,7 @@ def _restore_exports(state: dict[str, Any], logger: Any) -> None:
             if payload.get("scsi_sn"):
                 params.append(f"scsi_sn={payload['scsi_sn']}")
             if params:
-                nc.run_capture(
+                upd_res = nc.run_capture(
                     [
                         "tgtadm",
                         "--lld",
@@ -508,6 +508,11 @@ def _restore_exports(state: dict[str, Any], logger: Any) -> None:
                     ],
                     timeout=30,
                 )
+                if upd_res.returncode != 0:
+                    errors.append(
+                        f"tid={tid}/lun={lun} update: "
+                        f"{(upd_res.stderr or upd_res.stdout or f'exit {upd_res.returncode}').strip()}"
+                    )
 
     if errors:
         raise MaintenanceMountError(
@@ -1412,6 +1417,20 @@ def _teardown_state(
                     msg, mount_dir=mount_dir, busy_processes=busy
                 )
             raise MaintenanceMountError(msg)
+
+    if not read_only and str(state.get("kind") or "") == MASTER_TARGET and not nc.is_mountpoint(mount_dir):
+        try:
+            import win_redirects as wr
+
+            recovery_pending = wr.needs_recovery(getattr(cfg, "clone_state_dir", None))
+        except Exception:
+            recovery_pending = False
+        if recovery_pending:
+            raise MaintenanceMountError(
+                f"Cannot release {cfg.vg}/{lv}: Windows junction crash recovery is still pending "
+                "but the master volume is not mounted. Re-mount the master maintenance mount and "
+                "unmount again so original Windows junctions are restored.",
+            )
 
     if force:
         umount_killed = _umount(
