@@ -5732,7 +5732,14 @@ def _collect_fco_status(paths: ApiPaths) -> dict[str, Any]:
         shutil.which("websockify", path=search_path)
         and any(Path(d, "vnc.html").is_file() for d in ("/usr/share/novnc", "/usr/share/webapps/novnc"))
     )
-    home_bin = Path(prefix_base.parent.parent.parent / ".local" / "bin" / "umu-run")
+    home_dir = ""
+    if paths.run_as_user:
+        try:
+            _uid, _gid, home_dir = nc.lookup_user_info(paths.run_as_user)
+        except KeyError:
+            home_dir = ""
+    run_home = Path(home_dir) if home_dir else Path.home()
+    home_bin = run_home / ".local" / "bin" / "umu-run"
     has_umu = bool(
         shutil.which("umu-run", path=search_path)
         or Path("/usr/local/bin/umu-run").is_file()

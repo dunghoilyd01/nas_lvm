@@ -1289,6 +1289,24 @@ class TestCockpitApi(unittest.TestCase):
         self.assertEqual(cat_payload["games"][0]["biz"], "nap_global")
         self.assertEqual(cat_payload["games"][0]["live_version"], "1.7.0")
 
+    def test_fco_status_detects_umu_run_in_run_as_user_home(self) -> None:
+        fake_home = self.tmp_path / "home"
+        umu_bin = fake_home / ".local" / "bin" / "umu-run"
+        umu_bin.parent.mkdir(parents=True)
+        umu_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        env_file = self.tmp_path / "empty.env"
+        env_file.write_text("", encoding="utf-8")
+        paths = replace(self.paths, env_file=env_file, run_as_user="nasuser")
+        with (
+            patch.object(api.nc, "lookup_user_info", return_value=(1000, 1000, str(fake_home))),
+            patch.object(api.shutil, "which", return_value=None),
+            patch.object(api.nc, "build_base_env", return_value={"PATH": ""}),
+            patch.dict(os.environ, {"FCO_WINE_RUNTIME": "auto", "FCO_WINE_PREFIX": ""}, clear=False),
+        ):
+            st = api._collect_fco_status(paths)
+        self.assertTrue(st["wine"]["tools"]["umu"])
+        self.assertTrue(st["wine"]["runtime_ready"])
+
     def test_single_clone_commands_reject_multiple_clone_names(self) -> None:
         cases = [
             ["add-clone", "--clone", "lv_game_pc1,lv_game_pc2"],
