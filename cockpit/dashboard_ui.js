@@ -673,6 +673,8 @@
         if (servingPill) {
             if (!clones.length) {
                 ctx.setPill(servingPill, "No clones", "neutral");
+            } else if (existingClones.length === 0) {
+                ctx.setPill(servingPill, "No clone volumes", "warn");
             } else if (unservedClones.length > 0) {
                 ctx.setPill(
                     servingPill,

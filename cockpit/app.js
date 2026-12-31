@@ -1919,6 +1919,8 @@
         if (pill) {
             if (!clones.length) {
                 setPill(pill, "No clones", "neutral");
+            } else if (existing.length === 0) {
+                setPill(pill, "No clone volumes", "warn");
             } else if (missing.length > 0) {
                 setPill(pill, `${missing.length} not served`, "warn");
             } else if (unknown.length > 0) {
