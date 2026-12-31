@@ -1321,6 +1321,42 @@ class TestUpdateAllGames(unittest.TestCase):
         self.assertIn("0 */1 * * *", cron_text)
         self.assertIn("AUTO_REFRESH_CLONES=false", cron_text)
 
+        # --cron --set-vm-times must actually write VM cron lines even without --enable-vm
+        subprocess.run(
+            ["bash", str(installer), "--cron", "--set-vm-times", "03:00,07:00"],
+            env=mock_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        cron_text_vm = cron_store.read_text(encoding="utf-8")
+        self.assertIn("0 3,7 * * *", cron_text_vm)
+
+        # --cron --update-schedule must apply CONFIG_PATH edits to existing cron targets
+        cfg_path.write_text(
+            "VM_UPDATE_TIMES=01:00,09:00\n"
+            "STEAM_UPDATE_INTERVAL_MIN=15\n"
+            "HOYO_UPDATE_INTERVAL_MIN=20\n"
+            "GARENA_SCHEDULE_MODE=daily\n"
+            "GARENA_UPDATE_TIMES=04:30\n"
+            "GARENA_UPDATE_INTERVAL_MIN=30\n"
+            "AUTO_REFRESH_CLONES=false\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            ["bash", str(installer), "--cron", "--update-schedule"],
+            env=mock_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        cron_text_cfg = cron_store.read_text(encoding="utf-8")
+        self.assertIn("0 1,9 * * *", cron_text_cfg)
+        self.assertIn("*/15 * * * *", cron_text_cfg)
+        self.assertIn("*/20 * * * *", cron_text_cfg)
+        self.assertIn("30 4 * * *", cron_text_cfg)
+        self.assertIn("AUTO_REFRESH_CLONES=false", cron_text_cfg)
+
         # --remove removes all 3 targets + legacy
         subprocess.run(
             ["bash", str(installer), "--remove"],

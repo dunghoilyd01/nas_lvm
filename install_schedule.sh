@@ -600,11 +600,17 @@ elif [[ "$MODE" != "print" && "$MODE" != "remove" && -f "$CONFIG_PATH" ]]; then
   if [[ -n "$existing_vm_times" ]]; then
     VM_UPDATE_TIMES="$(normalize_times "$existing_vm_times")"
     VM_SOURCE="$CONFIG_PATH"
+    if [[ "$MODE" == "update-schedule" && "$BACKEND" == "cron" ]]; then
+      VM_TIMES_EXPLICIT="true"
+    fi
   else
     legacy_times="$(read_config_key "$CONFIG_PATH" "UPDATE_TIMES" || true)"
     if [[ -n "$legacy_times" ]]; then
       VM_UPDATE_TIMES="$(normalize_times "$legacy_times")"
       VM_SOURCE="${CONFIG_PATH} (UPDATE_TIMES)"
+      if [[ "$MODE" == "update-schedule" && "$BACKEND" == "cron" ]]; then
+        VM_TIMES_EXPLICIT="true"
+      fi
     fi
   fi
 fi
@@ -620,6 +626,9 @@ elif [[ "$MODE" != "print" && "$MODE" != "remove" && -f "$CONFIG_PATH" ]]; then
   if [[ -n "$existing_steam" ]]; then
     STEAM_INTERVAL_MIN="$(normalize_interval "$existing_steam")"
     STEAM_SOURCE="$CONFIG_PATH"
+    if [[ "$MODE" == "update-schedule" && "$BACKEND" == "cron" ]]; then
+      STEAM_INTERVAL_EXPLICIT="true"
+    fi
   fi
 fi
 
@@ -634,6 +643,9 @@ elif [[ "$MODE" != "print" && "$MODE" != "remove" && -f "$CONFIG_PATH" ]]; then
   if [[ -n "$existing_hoyo" ]]; then
     HOYO_INTERVAL_MIN="$(normalize_interval "$existing_hoyo")"
     HOYO_SOURCE="$CONFIG_PATH"
+    if [[ "$MODE" == "update-schedule" && "$BACKEND" == "cron" ]]; then
+      HOYO_INTERVAL_EXPLICIT="true"
+    fi
   fi
 fi
 
@@ -650,6 +662,9 @@ elif [[ "$MODE" != "print" && "$MODE" != "remove" && -f "$CONFIG_PATH" ]]; then
   if [[ -n "$existing_g_mode" ]]; then
     GARENA_MODE="$(normalize_garena_mode "$existing_g_mode")"
     GARENA_SOURCE="$CONFIG_PATH"
+    if [[ "$MODE" == "update-schedule" && "$BACKEND" == "cron" ]]; then
+      GARENA_MODE_EXPLICIT="true"
+    fi
   fi
 fi
 
@@ -664,6 +679,9 @@ elif [[ "$MODE" != "print" && "$MODE" != "remove" && -f "$CONFIG_PATH" ]]; then
   if [[ -n "$existing_g_times" ]]; then
     GARENA_UPDATE_TIMES="$(normalize_times "$existing_g_times")"
     GARENA_SOURCE="$CONFIG_PATH"
+    if [[ "$MODE" == "update-schedule" && "$BACKEND" == "cron" ]]; then
+      GARENA_TIMES_EXPLICIT="true"
+    fi
   fi
 fi
 
@@ -678,6 +696,19 @@ elif [[ "$MODE" != "print" && "$MODE" != "remove" && -f "$CONFIG_PATH" ]]; then
   if [[ -n "$existing_g_int" ]]; then
     GARENA_INTERVAL_MIN="$(normalize_custom_interval "$existing_g_int")"
     GARENA_SOURCE="$CONFIG_PATH"
+    if [[ "$MODE" == "update-schedule" && "$BACKEND" == "cron" ]]; then
+      GARENA_INTERVAL_EXPLICIT="true"
+    fi
+  fi
+fi
+
+if [[ "$AUTO_REFRESH_EXPLICIT" != "true" && "$MODE" != "print" && "$MODE" != "remove" && -f "$CONFIG_PATH" ]]; then
+  existing_auto_refresh="$(read_config_key "$CONFIG_PATH" "AUTO_REFRESH_CLONES" || true)"
+  if [[ -n "$existing_auto_refresh" ]]; then
+    AUTO_REFRESH_CLONES="$(normalize_bool "$existing_auto_refresh" "$CONFIG_PATH")"
+    if [[ "$MODE" == "update-schedule" && "$BACKEND" == "cron" ]]; then
+      AUTO_REFRESH_EXPLICIT="true"
+    fi
   fi
 fi
 
@@ -1114,7 +1145,9 @@ render_cron_block() {
   local cron_lines=""
   local t sched args
   for t in "${SELECTED_TARGETS[@]}"; do
-    if [[ "$t" == "vm" && "$TARGETS_EXPLICIT" == "false" && "$ENABLE_VM" == "false" ]]; then
+    if [[ "$t" == "vm" && "$TARGETS_EXPLICIT" == "false" && "$ENABLE_VM" == "false" \
+          && "$VM_TIMES_EXPLICIT" != "true" && "$USE_RAW_CRON_SCHEDULE" != "true" \
+          && "$CLI_VM_TIMES_SET" != "true" ]]; then
       continue
     fi
     args="$(target_args_for "$t")"
