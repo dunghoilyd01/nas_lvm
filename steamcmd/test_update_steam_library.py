@@ -363,6 +363,41 @@ class TestSteamLibraryUpdater(unittest.TestCase):
         self.assertFalse(usl._is_post_update_build_ok(item_rb, "200"))
         self.assertTrue(usl._is_post_update_build_ok(item_rb, "190"))
 
+    def test_evaluate_updates_does_not_fallback_missing_beta_branch_to_public(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            acf = Path(tmp) / "appmanifest_730.acf"
+            acf.write_text(
+                '"AppState"\n{\n\t"appid"\t\t"730"\n\t"name"\t\t"CS2"\n'
+                '\t"installdir"\t\t"CS2"\n\t"StateFlags"\t\t"4"\n'
+                '\t"buildid"\t\t"100"\n\t"SizeOnDisk"\t\t"1024"\n}\n',
+                encoding="utf-8",
+            )
+            app = usl.parse_manifest_file(acf)
+            assert app is not None
+            app.branch = "removed_beta"
+            info = usl.RemoteAppInfo(
+                appid="730",
+                name="CS2",
+                app_type="Game",
+                buildid=None,
+                parent_appid=None,
+                is_optional_dlc=False,
+                oslist=("windows",),
+                dlc_depots_by_dlc={},
+                source="steamcmd",
+                branches=({"name": "public", "buildid": "200", "pwdrequired": False},),
+            )
+            with patch.object(usl, "fetch_appinfo_via_steamcmd", return_value={"730": info}) as mock_fetch:
+                results = usl.evaluate_updates(
+                    [app],
+                    check_method="steamcmd",
+                    steamcmd_bin=Path("/bin/true"),
+                    steam_user="u",
+                    platform="windows",
+                )
+            self.assertFalse(mock_fetch.call_args.kwargs.get("fallback_to_public", True))
+            self.assertIsNone(results[0].remote_buildid)
+
     def test_auto_check_falls_back_to_webapi_and_fails_on_total_outage(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

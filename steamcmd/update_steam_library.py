@@ -2422,6 +2422,7 @@ def evaluate_updates(
                     apps=unfetched,
                     steam_user=steam_user,
                     platform=platform,
+                    fallback_to_public=False,
                 )
                 for appid, info in sc_infos.items():
                     info_map[appid] = info
@@ -2451,7 +2452,9 @@ def evaluate_updates(
                 if idx > 0:
                     time.sleep(0.2)  # Polite pacing
                 if fetch_buildid_via_webapi is _ORIG_FETCH_BUILDID_VIA_WEBAPI:
-                    info = fetch_appinfo_via_webapi(app.appid, app.branch, platform=platform)
+                    info = fetch_appinfo_via_webapi(
+                        app.appid, app.branch, platform=platform, fallback_to_public=False
+                    )
                     if info is not None:
                         info_map[app.appid] = info
                         if info.buildid:
