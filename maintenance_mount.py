@@ -1184,11 +1184,14 @@ def mount_target(
                     "message": f"{cfg.vg}/{lv} is already maintenance-mounted at "
                     f"{existing.get('mount_dir')}.",
                 }
-            logger.log(
-                f"[MAINT] Recovering stale state for {cfg.vg}/{lv} before mounting..."
-            )
-            _teardown_state(target, cfg, existing, logger)
-            existing = None
+            if cfg.dry_run:
+                existing = None
+            else:
+                logger.log(
+                    f"[MAINT] Recovering stale state for {cfg.vg}/{lv} before mounting..."
+                )
+                _teardown_state(target, cfg, existing, logger)
+                existing = None
 
         if nc.is_mountpoint(mount_dir):
             raise MaintenanceMountError(
