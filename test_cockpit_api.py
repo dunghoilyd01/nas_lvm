@@ -1289,6 +1289,18 @@ class TestCockpitApi(unittest.TestCase):
         self.assertEqual(cat_payload["games"][0]["biz"], "nap_global")
         self.assertEqual(cat_payload["games"][0]["live_version"], "1.7.0")
 
+    def test_single_clone_commands_reject_multiple_clone_names(self) -> None:
+        cases = [
+            ["add-clone", "--clone", "lv_game_pc1,lv_game_pc2"],
+            ["remove-clone", "--clone", "lv_game_pc1,lv_game_pc2"],
+            ["set-target-iqn", "--target", "lv_game_pc1,lv_game_pc2", "--iqn", "iqn.2026-01.lan.nas:pc"],
+            ["set-clone-initiator", "--clone", "lv_game_pc1,lv_game_pc2"],
+        ]
+        for argv in cases:
+            rc, payload = self._run_cli(argv)
+            self.assertEqual(rc, 2, msg=(argv, payload))
+            self.assertEqual(payload.get("code"), "VALIDATION_ERROR", msg=(argv, payload))
+
     def test_sync_master_redirects_uses_orchestrator_config_with_env(self) -> None:
         env_file = self.tmp_path / ".env"
         env_file.write_text(

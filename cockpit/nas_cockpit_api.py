@@ -7921,7 +7921,7 @@ def cmd_storage_setup_staging(paths: ApiPaths, args: argparse.Namespace) -> dict
 
 
 def cmd_add_clone(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
-    (clone_lv,) = validate_clone_names(args.clone)
+    clone_lv = _single_clone(args.clone)
     cur_clones = _configured_clones(paths)
     replace_clones = bool(getattr(args, "replace_clones", False))
     create_lv = not bool(args.no_create_lv)
@@ -8102,7 +8102,7 @@ def cmd_add_clone(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
 
 
 def cmd_remove_clone(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
-    (clone_lv,) = validate_clone_names(args.clone)
+    clone_lv = _single_clone(args.clone)
     cur_clones = _configured_clones(paths)
     if clone_lv not in cur_clones:
         raise ApiError(
@@ -8206,7 +8206,7 @@ def cmd_set_target_iqn(paths: ApiPaths, args: argparse.Namespace) -> dict[str, A
         lv_name = paths.master_lv
         maint_key = mm.MASTER_TARGET
     else:
-        (lv_name,) = validate_clone_names(raw_target)
+        lv_name = _single_clone(raw_target)
         if lv_name not in cur_clones:
             raise ApiError(
                 "VALIDATION_ERROR",
@@ -8420,7 +8420,7 @@ def cmd_set_master_initiator(paths: ApiPaths, args: argparse.Namespace) -> dict[
 
 
 def cmd_set_clone_initiator(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
-    (clone_lv,) = validate_clone_names(args.clone)
+    clone_lv = _single_clone(args.clone)
     cur_clones = _configured_clones(paths)
     if clone_lv not in cur_clones:
         raise ApiError(
