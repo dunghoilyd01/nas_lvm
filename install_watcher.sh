@@ -559,11 +559,11 @@ mv -f "$tmp_svc" "$SERVICE_PATH"
 
 systemctl daemon-reload
 
+was_active="false"
+if systemctl is-active --quiet "${UNIT_NAME}.service" 2>/dev/null; then
+  was_active="true"
+fi
 if [[ "$ENABLE_NOW" == "true" ]]; then
-  was_active="false"
-  if systemctl is-active --quiet "${UNIT_NAME}.service" 2>/dev/null; then
-    was_active="true"
-  fi
   systemctl enable --now "${UNIT_NAME}.service"
   if [[ "$was_active" == "true" ]]; then
     systemctl restart "${UNIT_NAME}.service"
@@ -575,6 +575,11 @@ if [[ "$ENABLE_NOW" == "true" ]]; then
   echo "[*] Follow logs:   journalctl -u ${UNIT_NAME}.service -f"
   echo "[*] Disable later: sudo systemctl disable --now ${UNIT_NAME}.service"
 else
-  echo "[+] Installed ${SERVICE_PATH} (disabled) and ${CONFIG_PATH}."
-  echo "[*] Enable when ready: sudo systemctl enable --now ${UNIT_NAME}.service"
+  if [[ "$was_active" == "true" ]]; then
+    systemctl restart "${UNIT_NAME}.service"
+    echo "[+] Installed ${SERVICE_PATH} and restarted active ${UNIT_NAME}.service with the updated config."
+  else
+    echo "[+] Installed ${SERVICE_PATH} (disabled) and ${CONFIG_PATH}."
+    echo "[*] Enable when ready: sudo systemctl enable --now ${UNIT_NAME}.service"
+  fi
 fi
