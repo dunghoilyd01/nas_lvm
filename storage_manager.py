@@ -7075,21 +7075,20 @@ def create_md_array(
     nc.udev_settle()
 
     md_uuid = ""
-    if persist_mdadm_conf:
-        brief_res = nc.run_capture(["mdadm", "--detail", "--brief", md_dev], timeout=15)
-        if brief_res.returncode == 0 and brief_res.stdout.strip():
-            first_line = next(
-                (ln.strip() for ln in brief_res.stdout.splitlines() if ln.strip().startswith("ARRAY ")),
-                "",
-            )
-            um = re.search(r"UUID=(\S+)", first_line)
-            if um:
-                md_uuid = um.group(1)
-            if first_line:
-                _upsert_mdadm_conf_entry(mdadm_conf_path, first_line, md_dev, uuid=md_uuid)
-
     upper_result: dict[str, Any] | None = None
     try:
+        if persist_mdadm_conf:
+            brief_res = nc.run_capture(["mdadm", "--detail", "--brief", md_dev], timeout=15)
+            if brief_res.returncode == 0 and brief_res.stdout.strip():
+                first_line = next(
+                    (ln.strip() for ln in brief_res.stdout.splitlines() if ln.strip().startswith("ARRAY ")),
+                    "",
+                )
+                um = re.search(r"UUID=(\S+)", first_line)
+                if um:
+                    md_uuid = um.group(1)
+                if first_line:
+                    _upsert_mdadm_conf_entry(mdadm_conf_path, first_line, md_dev, uuid=md_uuid)
         if norm_upper == "pv_only":
             _require_tool("pvcreate", "lvm2")
             _run_checked(["pvcreate", "-y", md_dev], error_code="PVCREATE_FAILED")
@@ -7130,10 +7129,15 @@ def create_md_array(
                 md_arrays=fresh_mds or [synthetic_md],
             )
     except BaseException:
-        # Roll back the newly created MD array if upper LVM provisioning fails before use
+        # Roll back the newly created MD array if upper LVM provisioning fails before use.
+        # Never zero superblocks of pre-existing nested MD arrays used as members.
         nc.run_capture(["mdadm", "--stop", md_dev], timeout=30)
-        for mem in all_selected:
-            nc.run_capture(["mdadm", "--zero-superblock", mem], timeout=30)
+        for t in resolved_targets:
+            if t.get("kind") == "md":
+                continue
+            mem = str(t.get("device") or "")
+            if mem:
+                nc.run_capture(["mdadm", "--zero-superblock", mem], timeout=30)
         if persist_mdadm_conf:
             _remove_mdadm_conf_entry(mdadm_conf_path, md_dev, uuid=md_uuid)
         nc.udev_settle()
