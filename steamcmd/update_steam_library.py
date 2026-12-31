@@ -3796,6 +3796,10 @@ def update_outdated_apps(
             idle_timeout_sec=1800.0,
             compact_progress=True,
         )
+        # SteamCMD has now run and may have updated game files/manifests. Never
+        # wholesale-restore pre-run manifests from the finally block after this point;
+        # later failures are handled per item so files and metadata stay consistent.
+        steamcmd_finished_normally = True
 
         cleaned_out = strip_ansi(raw_output)
         pass1_outcome = _parse_steamcmd_pass_outcome(pass1_ret, cleaned_out)
@@ -3970,7 +3974,6 @@ def update_outdated_apps(
                     login_err = pass2_outcome.login_err
                 license_states.update(_extract_app_license_states(retry_cleaned))
                 license_requests.update(_extract_license_request_results(retry_cleaned))
-        steamcmd_finished_normally = True
     finally:
         # If interrupted mid-run (SIGINT/SIGTERM/timeout), restore pre-patched manifests so
         # UserConfig does not remain permanently desynchronized on disk.
