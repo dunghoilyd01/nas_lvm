@@ -1206,21 +1206,22 @@ def inspect_disk_segments(disk: Mapping[str, Any]) -> dict[str, Any]:
                 str(p.get("name") or ""),
             ),
         )
-        cursor = 0
-        for idx, p in enumerate(ordered_parts, start=1):
-            sz = max(0, int(p.get("size_bytes") or 0))
-            pname = str(p.get("name") or "").strip()
-            pnum = _extract_part_number(pname, p.get("partn")) or idx
-            segments.append(
-                _build_part_seg(cursor, sz, name=pname, partn=pnum, part_meta=p)
-            )
-            cursor += sz
-        if total_bytes - cursor >= _MIN_FREE_GAP_BYTES:
+        if ordered_parts:
+            # Without real partition offsets we must not fabricate free gaps on a
+            # partitioned disk; keep the size summary only and refuse new partitions.
+            for idx, p in enumerate(ordered_parts, start=1):
+                sz = max(0, int(p.get("size_bytes") or 0))
+                pname = str(p.get("name") or "").strip()
+                pnum = _extract_part_number(pname, p.get("partn")) or idx
+                segments.append(
+                    _build_part_seg(0, sz, name=pname, partn=pnum, part_meta=p)
+                )
+        elif total_bytes >= _MIN_FREE_GAP_BYTES:
             segments.append(
                 {
                     "kind": "free",
-                    "start_bytes": cursor,
-                    "size_bytes": total_bytes - cursor,
+                    "start_bytes": 0,
+                    "size_bytes": total_bytes,
                     "end_bytes": total_bytes,
                     "usable": True,
                 }

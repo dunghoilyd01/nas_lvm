@@ -1110,7 +1110,10 @@ class TestStorageManager(unittest.TestCase):
         self.assertTrue(p3["can_pvcreate"])
         self.assertTrue(p3["can_delete"])
 
-        with patch.object(sm.shutil, "which", side_effect=lambda c: f"/usr/sbin/{c}"):
+        with (
+            patch.object(sm.shutil, "which", side_effect=lambda c: f"/usr/sbin/{c}"),
+            patch.object(nc, "run_capture", side_effect=fake_run),
+        ):
             # Adding a partition in unallocated free space on OS SSD succeeds
             add_plan = sm.add_disk_partition(
                 "/dev/nvme0n1", role="lvm", size="80G", dry_run=True, disks=disks
@@ -1514,7 +1517,7 @@ class TestStorageManager(unittest.TestCase):
 
         by_name = {d["name"]: d for d in inv["disks"]}
         self.assertTrue(by_name["/dev/sda"]["protected"])
-        self.assertTrue(by_name["/dev/sda"]["can_add_partition"])
+        self.assertFalse(by_name["/dev/sda"]["can_add_partition"])
         self.assertFalse(by_name["/dev/sda"]["can_delete_ptable"])
 
         # sdb/sdc are raw mdraid members with NO partition table -> must NOT advertise can_add_partition
