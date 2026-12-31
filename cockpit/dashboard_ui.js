@@ -1266,9 +1266,16 @@
         if (!getInv() && ctx && typeof ctx.loadStorageStatus === "function") {
             ctx.loadStorageStatus({ quiet: true }).then(() => {
                 if (dState.tourOpen && !dState.tourRunning) {
-                    if (dState.tourStep === 1) renderTourStep1();
-                    else if (dState.tourStep === 2) renderTourStep2();
-                    else if (dState.tourStep === 3) renderTourStep3();
+                    if (!dState.tourBackendUserChosen) {
+                        const loadedInv = getInv();
+                        const loadedTools = (loadedInv && loadedInv.tools) || {};
+                        const zfsAvail = Boolean(
+                            (loadedInv && loadedInv.zfs && loadedInv.zfs.available) ||
+                            (loadedTools.zpool && loadedTools.zfs)
+                        );
+                        dState.tourBackend = zfsAvail ? "zfs" : "lvm";
+                    }
+                    renderTourStep(dState.tourStep);
                 }
             });
         }
