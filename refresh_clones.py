@@ -184,6 +184,7 @@ def refresh_single_clone(
             logger,
             rtslib_mod=resolved_rtslib,
             configfs_root=configfs_root,
+            storage_backend=backend,
         )
 
     lvm_err: Exception | None = None

@@ -341,12 +341,14 @@ class TestRefreshClones(unittest.TestCase):
             clones=("lv_game_pc1",),
             log_dir=self.tmp_path / "logs",
             disconnect_clients=True,
+            storage_backend="zfs",
         )
         events: list[str] = []
+        disconnect_kwargs: list[dict] = []
 
         class FakeDisconnect:
             def __init__(self, *args, **kwargs) -> None:
-                pass
+                disconnect_kwargs.append(kwargs)
 
             def __enter__(self):
                 events.append("disconnect-enter")
@@ -382,6 +384,7 @@ class TestRefreshClones(unittest.TestCase):
 
         self.assertEqual(result.status, "OK")
         mock_snapshot.assert_called_once()
+        self.assertEqual(disconnect_kwargs[0].get("storage_backend"), "zfs")
         self.assertEqual(
             events,
             ["disconnect-enter", "lease-enter", "lease-exit", "disconnect-exit"],
