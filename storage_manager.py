@@ -4111,14 +4111,17 @@ def _seed_ntfs_game_directories(ntfs_dev: str, *, run_as_user: str = "") -> None
     if extra_opt:
         opts = f"{opts},{extra_opt}"
 
-    with tempfile.TemporaryDirectory(prefix="nas-ntfs-init-") as tmp_mnt:
+    tmp_mnt = Path(tempfile.mkdtemp(prefix="nas-ntfs-init-"))
+    mounted = False
+    try:
         _run_checked(
-            ["mount", "-t", fs_driver, "-o", opts, ntfs_dev, tmp_mnt],
+            ["mount", "-t", fs_driver, "-o", opts, ntfs_dev, str(tmp_mnt)],
             timeout=60,
             error_code="MOUNT_ERROR",
         )
+        mounted = True
         try:
-            base = Path(tmp_mnt)
+            base = tmp_mnt
             for sub in (
                 nc.resolve_default_steam_subdir(),
                 nc.resolve_default_hoyo_subdir(),
@@ -4126,7 +4129,20 @@ def _seed_ntfs_game_directories(ntfs_dev: str, *, run_as_user: str = "") -> None
                 (base / sub).mkdir(parents=True, exist_ok=True)
             nc.run_capture(["sync"], timeout=30)
         finally:
-            nc.run_capture(["umount", tmp_mnt], timeout=60)
+            um = nc.run_capture(["umount", str(tmp_mnt)], timeout=60)
+            if um.returncode != 0:
+                um2 = nc.run_capture(["umount", "-l", str(tmp_mnt)], timeout=30)
+                if um2.returncode != 0:
+                    raise StorageError(
+                        "UMOUNT_FAILED",
+                        f"Unable to unmount temporary NTFS init mount {tmp_mnt}: "
+                        f"{(um.stderr or um.stdout or 'umount failed').strip()}",
+                        "Leaving the mountpoint intact to avoid deleting files on a live filesystem.",
+                    )
+            mounted = False
+    finally:
+        if not mounted:
+            shutil.rmtree(tmp_mnt, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
