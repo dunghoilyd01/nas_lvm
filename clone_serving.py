@@ -1278,6 +1278,7 @@ def restore_lio_storage_object(
             dev=spec.dev,
             wwn=spec.wwn,
             write_back=spec.write_back,
+            readonly=spec.readonly,
         )
     else:
         raise RuntimeError(f"Unsupported LIO backstore plugin '{spec.plugin}' for {spec.name}")
@@ -1288,6 +1289,14 @@ def restore_lio_storage_object(
                 so.wwn = spec.wwn
             except Exception:
                 pass
+        if spec.readonly and not bool(getattr(so, "readonly", False)):
+            try:
+                so.readonly = True
+            except Exception:
+                try:
+                    so.set_attribute("readonly", "1")
+                except Exception:
+                    pass
 
         for attr_name, attr_val in spec.attributes.items():
             try:

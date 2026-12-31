@@ -175,6 +175,42 @@ class TestCloneServing(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
+    def test_restore_fileio_backstore_preserves_readonly(self) -> None:
+        created: dict[str, object] = {}
+
+        class FakeFileIO:
+            def __init__(self, name: str, dev: str, wwn=None, write_back: bool = False) -> None:
+                self.name = name
+                self.udev_path = dev
+                self.wwn = wwn
+                self.write_back = write_back
+                self.readonly = False
+                self.attributes: dict[str, str] = {}
+                created["so"] = self
+
+            def set_attribute(self, key: str, value: str) -> None:
+                self.attributes[key] = value
+
+        class FakeRoot:
+            targets: list[object] = []
+
+        mod = types.SimpleNamespace(
+            FileIOStorageObject=FakeFileIO,
+            RTSRoot=lambda: FakeRoot(),
+        )
+        spec = cs.LioStorageBackup(
+            plugin="fileio",
+            name="game_ro",
+            dev="/dev/disk/ro",
+            wwn=None,
+            readonly=True,
+            write_back=False,
+            luns=[],
+        )
+        cs.restore_lio_storage_object(mod, spec, self.logger)
+        so = created["so"]
+        self.assertTrue(getattr(so, "readonly", False))
+
     def test_lio_session_detection_all_mechanisms(self) -> None:
         cfgfs = self.tmp_path / "configfs"
         iqn = "iqn.2026-01.lan.nas-host:game-pc1"
