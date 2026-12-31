@@ -846,6 +846,7 @@ def stop_wineserver(
     env = runtime.build_env(prefix_root)
     if ws and Path(ws).is_file():
         need_force_kill = False
+        ws_usable = True
         for args in (["-k"], ["-w"]):
             try:
                 subprocess.run(
@@ -859,9 +860,10 @@ def stop_wineserver(
                 need_force_kill = True
                 break
             except OSError as exc:
+                ws_usable = False
                 if logger:
-                    logger.log(f"[!] wineserver {args[0]} warning: {exc}")
-                return
+                    logger.log(f"[!] wineserver {args[0]} warning: {exc}; trying wineboot fallback")
+                break
 
         if need_force_kill:
             if logger:
@@ -878,7 +880,8 @@ def stop_wineserver(
                 except (OSError, subprocess.TimeoutExpired) as exc:
                     if logger:
                         logger.log(f"[!] wineserver {args[0]} warning: {exc}")
-        return
+        if ws_usable:
+            return
 
     # Fallback when wineserver path isn't known (e.g. UMU-Proton cached in non-standard location)
     try:

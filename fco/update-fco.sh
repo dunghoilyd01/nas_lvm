@@ -170,7 +170,7 @@ stop_vm_safely() {
     return 0
   fi
   log "WARN: Stopping VM '$VM_NAME' (${reason}; current state: '${cur_state}') so raw master LV is released safely..."
-  run_logged incus stop "$VM_NAME" --timeout 60 || run_logged incus stop --force "$VM_NAME" || true
+  run_logged timeout 120 incus stop "$VM_NAME" --timeout 60 || run_logged timeout 90 incus stop --force "$VM_NAME" || true
   local w
   for w in $(seq 1 30); do
     cur_state="$(get_incus_vm_state)"
@@ -194,7 +194,7 @@ trap on_signal_abort INT TERM HUP
 # Return the Incus instance state ("STOPPED", "RUNNING", etc., or "UNKNOWN").
 get_incus_vm_state() {
   local st=""
-  st=$(LC_ALL=C incus list "^${VM_NAME}$" --format csv --columns s 2>/dev/null | head -n 1 || true)
+  st=$(LC_ALL=C timeout 30 incus list "^${VM_NAME}$" --format csv --columns s 2>/dev/null | head -n 1 || true)
   echo "${st:-UNKNOWN}"
 }
 
@@ -213,7 +213,7 @@ ensure_host_unmounted() {
   fi
 
   local incus_cfg=""
-  if ! incus_cfg=$(LC_ALL=C incus config show "$VM_NAME" --expanded 2>/dev/null); then
+  if ! incus_cfg=$(LC_ALL=C timeout 30 incus config show "$VM_NAME" --expanded 2>/dev/null); then
     log "ERROR: Failed to inspect Incus config for '$VM_NAME'; refusing to start VM without verifying host unmount safety."
     exit 1
   fi
@@ -395,7 +395,7 @@ if [[ -L "$STATUS_FILE" ]]; then
 fi
 log "Starting Windows Updater VM '$VM_NAME'..."
 VM_STARTED_BY_US=1
-if ! run_logged incus start "$VM_NAME"; then
+if ! run_logged timeout 120 incus start "$VM_NAME"; then
   if [[ "$(get_incus_vm_state)" == "STOPPED" ]]; then
     VM_STARTED_BY_US=0
   else

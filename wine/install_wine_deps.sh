@@ -168,7 +168,7 @@ install_umu_run() {
   tmp_dir="$(mktemp -d)"
   CLEANUP_TMP_DIR="$tmp_dir"
 
-  api_json="$(curl -fsSL "https://api.github.com/repos/Open-Wine-Components/umu-launcher/releases/latest")"
+  api_json="$(curl -fsSL --connect-timeout 10 --max-time 120 "https://api.github.com/repos/Open-Wine-Components/umu-launcher/releases/latest")"
   dl_url="$("$PYTHON_BIN" -c '
 import json, sys
 data = json.load(sys.stdin)
@@ -188,7 +188,7 @@ for asset in data.get("assets", []):
   fi
 
   archive_path="${tmp_dir}/umu-zipapp.tar"
-  curl -fL --retry 3 -o "$archive_path" "$dl_url"
+  curl -fL --retry 3 --connect-timeout 10 --max-time 600 -o "$archive_path" "$dl_url"
   tar -xf "$archive_path" -C "$tmp_dir"
   local extracted
   extracted="$(find "$tmp_dir" -type f -name 'umu-run' | head -n 1 || true)"
