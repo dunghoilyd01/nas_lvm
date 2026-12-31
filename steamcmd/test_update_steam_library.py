@@ -1309,6 +1309,43 @@ class TestSteamLibraryUpdater(unittest.TestCase):
             self.assertFalse((steamapps / "downloading").is_symlink())
             self.assertFalse(staging.exists())
 
+    def test_download_staging_cleans_succeeded_apps_on_partial_batch_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            steamapps = root / "SteamLibrary" / "steamapps"
+            (steamapps / "downloading").mkdir(parents=True)
+            (steamapps / "temp").mkdir()
+            staging = root / "ext4" / "steam-staging"
+            ctl = usl.DownloadStaging(steamapps, staging)
+            ctl.prepare()
+            ok_dir = staging / "downloading" / "730"
+            fail_dir = staging / "downloading" / "570"
+            ok_dir.mkdir(parents=True)
+            fail_dir.mkdir(parents=True)
+            (ok_dir / "chunk.bin").write_text("done", encoding="utf-8")
+            (fail_dir / "chunk.bin").write_text("partial", encoding="utf-8")
+            ctl.finalize(success=False, appids=["730"])
+            self.assertFalse(ok_dir.exists())
+            self.assertTrue((fail_dir / "chunk.bin").is_file())
+            self.assertFalse((steamapps / "downloading").is_symlink())
+            self.assertTrue((steamapps / "downloading").is_dir())
+
+    def test_download_staging_migration_rolls_back_on_mid_move_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "downloading"
+            dst = root / "staging" / "downloading"
+            (src / "a").mkdir(parents=True)
+            (src / "b").mkdir()
+            (src / "a" / "data.bin").write_text("A", encoding="utf-8")
+            (src / "b" / "data.bin").write_text("B", encoding="utf-8")
+            (dst / "b").mkdir(parents=True)
+            (dst / "b" / "existing.bin").write_text("X", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                usl.DownloadStaging._migrate_existing(src, dst)
+            self.assertTrue((src / "a" / "data.bin").is_file())
+            self.assertTrue((src / "b" / "data.bin").is_file())
+
     def test_download_staging_migrates_existing_partial_data(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -2795,17 +2795,33 @@ class DownloadStaging:
 
     @classmethod
     def _migrate_existing(cls, source: Path, target: Path) -> int:
-        moved = 0
-        for entry in list(source.iterdir()):
+        entries = list(source.iterdir())
+        for entry in entries:
             dest = target / entry.name
             if dest.exists() or dest.is_symlink():
                 raise RuntimeError(
                     f"Cannot migrate {entry} to {dest}: destination already exists. "
                     "Clean the staging directory and retry."
                 )
-            shutil.move(str(entry), str(dest), copy_function=cls._copy_file_pagecache_friendly)
-            moved += 1
-        return moved
+        moved: list[tuple[Path, Path]] = []
+        try:
+            for entry in entries:
+                dest = target / entry.name
+                shutil.move(str(entry), str(dest), copy_function=cls._copy_file_pagecache_friendly)
+                moved.append((entry, dest))
+        except BaseException:
+            for entry, dest in reversed(moved):
+                try:
+                    if dest.exists() or dest.is_symlink():
+                        shutil.move(
+                            str(dest),
+                            str(entry),
+                            copy_function=cls._copy_file_pagecache_friendly,
+                        )
+                except OSError:
+                    pass
+            raise
+        return len(moved)
 
     def finalize(self, *, success: bool, appids: Iterable[str] = ()) -> None:
         """Detach the staging links after a run, deleting data only when it is safe.
@@ -2838,7 +2854,7 @@ class DownloadStaging:
             # After a fully successful run, drop any residual artifacts for the
             # apps that completed. Anything left belongs to another app (for
             # example a partial download from an earlier failed run).
-            if success and target.is_dir():
+            if target.is_dir():
                 for appid in cleaned_ids:
                     app_entry = target / appid
                     if app_entry.is_symlink():
