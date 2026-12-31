@@ -11896,6 +11896,9 @@
     }
 
     async function runStorageFormat(dryRun) {
+        if (state.busyAction) {
+            return;
+        }
         const dev = dom["storage-fmt-device"].value;
         const scheme = dom["storage-fmt-scheme"].value;
         const isNtfs = scheme === "gpt-ntfs" || scheme === "mbr-ntfs" || scheme === "raw-ntfs";
@@ -12046,6 +12049,9 @@
     }
 
     async function runStorageVg(dryRun) {
+        if (state.busyAction) {
+            return;
+        }
         const action = dom["storage-vg-action"].value;
         const vgName = String(dom["storage-vg-name"].value || "").trim();
         const selected = Array.from(
@@ -12177,6 +12183,9 @@
     }
 
     async function runStorageLvCreate(dryRun) {
+        if (state.busyAction) {
+            return;
+        }
         const kind = dom["storage-lv-kind"].value;
         const vg = dom["storage-lv-vg"].value;
         const lv = String(dom["storage-lv-name"].value || "").trim();
@@ -12871,6 +12880,9 @@
     }
 
     async function runStorageRaidWizard(dryRun) {
+        if (state.busyAction) {
+            return;
+        }
         const mode = dom["storage-rw-mode"].value;
         const vg = mode === "existing_vg"
             ? dom["storage-rw-vg-existing"].value
@@ -13183,6 +13195,9 @@
     }
 
     async function runStorageCacheAttach(dryRun) {
+        if (state.busyAction) {
+            return;
+        }
         const targetRaw = dom["storage-cache-target"].value || "";
         const [vg, targetLv] = targetRaw.split("/");
         const fastDev = dom["storage-cache-fast-dev"].value || "";
@@ -13338,6 +13353,9 @@
     }
 
     async function runStorageCacheTune(dryRun) {
+        if (state.busyAction) {
+            return;
+        }
         const tgt = state.cacheTuneTarget;
         if (!tgt) {
             return;
@@ -13475,6 +13493,9 @@
     }
 
     async function submitStorageMount() {
+        if (state.busyAction) {
+            return;
+        }
         const dev = dom["storage-mnt-device"].value;
         const mp = String(dom["storage-mnt-point"].value || "").trim();
         if (!dev || !mp) {
@@ -13857,6 +13878,9 @@
     }
 
     async function runStoragePartAdd(dryRun) {
+        if (state.busyAction) {
+            return;
+        }
         const dev = dom["storage-pa-device"].value || "";
         const role = dom["storage-pa-role"].value || "lvm";
         const size = String(dom["storage-pa-size"].value || "").trim();
@@ -14034,6 +14058,9 @@
     }
 
     async function runStorageStagingSetup(dryRun) {
+        if (state.busyAction) {
+            return;
+        }
         const src = dom["storage-stg-source"].value || "vg_lv";
         const args = ["storage-setup-staging", "--source-kind", src];
         if (src === "vg_lv") {
@@ -14316,6 +14343,9 @@
     }
 
     async function runStorageCreateRaid(dryRun) {
+        if (state.busyAction) {
+            return;
+        }
         const backend = dom["storage-cr-backend"].value || "mdraid";
         const level = dom["storage-cr-level"].value;
         const selectedDevs = Array.from(
@@ -14520,6 +14550,9 @@
     }
 
     async function runStorageMdManage(dryRun) {
+        if (state.busyAction) {
+            return;
+        }
         const md = state.mdManageTarget;
         if (!md) {
             return;
@@ -14774,6 +14807,9 @@
     }
 
     async function runStorageSetupMode(dryRun) {
+        if (state.busyAction) {
+            return;
+        }
         const action = state.setupModeAction || "enter";
         const args = ["storage-setup-mode", "--action", action];
         if (action === "enter") {
