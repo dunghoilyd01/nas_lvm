@@ -10665,7 +10665,7 @@
             const td = document.createElement("td");
             td.colSpan = 6;
             td.className = "empty-cell";
-            td.textContent = "No non-system host mounts active (configure Jellyfin/Torrents or ext4 Steam staging above).";
+            td.textContent = "No non-system host mounts active (configure ext4 Steam staging above).";
             tr.appendChild(td);
             tbody.replaceChildren(tr);
             return;
@@ -10703,7 +10703,7 @@
                 } else if (m.is_master_mount) {
                     tdRole.appendChild(createPill("NAS_MOUNT_DIR", "info"));
                 } else {
-                    tdRole.appendChild(createPill("Data / Spare", "neutral"));
+                    tdRole.appendChild(createPill("Host Mount", "neutral"));
                 }
                 if (m.in_fstab) {
                     const fsp = createPill("fstab", "ok");

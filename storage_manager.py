@@ -2362,7 +2362,7 @@ def collect_host_data_mounts(
     mount_dir_cfg: str = "",
     staging_cfg: str = "",
 ) -> list[dict[str, Any]]:
-    """Summarize mounted non-system host filesystems (media, torrents, Steam staging, master)."""
+    """Summarize mounted non-system host filesystems (Steam staging, master, host mounts)."""
     lv_by_canon: dict[str, Mapping[str, Any]] = {}
     for lv in lvs:
         for alias in nc.clone_dev_identities(str(lv.get("vg_name") or ""), str(lv.get("lv_name") or "")):

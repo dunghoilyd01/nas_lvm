@@ -3683,13 +3683,13 @@
           </div>
         </article>
 
-        <!-- Card 5: Host Filesystem Mounts (Media, Torrents, Transcode & Steam Staging) -->
+        <!-- Card 5: Host Filesystem Mounts (Steam Staging & Host Maintenance) -->
         <article class="card card-full">
           <div class="card-header">
             <div>
               <h2>
                 Host Mounts
-                <span class="info-tip" tabindex="0" role="note" data-tip="Active Linux host mounts for extra data volumes (like Jellyfin media, torrents, transcoding) and your fast ext4 SteamCMD download staging directory.">?</span>
+                <span class="info-tip" tabindex="0" role="note" data-tip="Active Linux host mounts for the ext4 SteamCMD download staging directory and other host maintenance mounts.">?</span>
               </h2>
             </div>
           </div>
@@ -4850,7 +4850,7 @@
       <div class="modal-header">
         <h3 id="storage-lv-title">
           Create Volume
-          <span class="info-tip" tabindex="0" role="note" data-tip="Create a new LVM Thin Pool (for master + instant PC clones), a Thin LV inside an existing pool, or a Thick/RAID LV (for ext4 staging or media).">?</span>
+          <span class="info-tip" tabindex="0" role="note" data-tip="Create a new LVM Thin Pool (for master + instant PC clones), a Thin LV inside an existing pool, or a Thick/RAID LV (for ext4 staging or extra game data).">?</span>
         </h3>
       </div>
       <div class="modal-body">
@@ -5635,7 +5635,7 @@
             <label for="storage-pa-role" class="form-label">Format As</label>
             <select id="storage-pa-role" class="form-control">
               <option value="lvm">LVM PV (Cache / VG)</option>
-              <option value="ext4">ext4 (Staging / Media)</option>
+              <option value="ext4">ext4 (Staging / Game Data)</option>
               <option value="ntfs">NTFS</option>
               <option value="empty">Unformatted</option>
             </select>
@@ -6664,7 +6664,7 @@
               <label for="zfs-ds-rec" class="form-label">recordsize</label>
               <select id="zfs-ds-rec" class="form-control">
                 <option value="128k" selected>128k (Default)</option>
-                <option value="1m">1m (Large media/game blobs)</option>
+                <option value="1m">1m (Large game files)</option>
                 <option value="64k">64k</option>
                 <option value="16k">16k</option>
               </select>
