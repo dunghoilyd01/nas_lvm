@@ -3894,3 +3894,116 @@ a.btn {
     padding: 14px 12px 24px;
   }
 }
+
+/* Dashboard L2ARC meters (mirrors L1 ARC presentation) */
+.dash-cache-l2-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-color);
+}
+
+/* Per-client / all-client disk activity telemetry */
+.dash-clone-io-card,
+.clones-io-card {
+  margin-bottom: 16px;
+}
+
+.clone-io-cache-strip {
+  margin: 0 0 10px;
+  padding: 7px 10px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  color: var(--fg-secondary);
+  font-size: 12.5px;
+}
+
+.clone-io-table td {
+  vertical-align: top;
+}
+
+.clone-io-line {
+  display: flex;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  line-height: 1.45;
+}
+
+.clone-io-line > span:first-child {
+  color: var(--fg-secondary);
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.02em;
+}
+
+.clone-io-line.clone-io-read > span:last-child {
+  color: var(--accent);
+}
+
+.clone-io-line.clone-io-write > span:last-child {
+  color: var(--warn-accent);
+}
+
+.clone-io-main {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.clone-io-sub {
+  color: var(--fg-secondary);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.clone-io-suggestions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.clone-io-suggestion {
+  padding: 8px 10px;
+  border: 1px solid var(--border-color);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  font-size: 12.5px;
+}
+
+.clone-io-suggestion.is-warn {
+  border-left-color: var(--warn-accent);
+}
+
+.clone-io-suggestion.is-info {
+  border-left-color: var(--accent);
+}
+
+.clone-io-suggestion.is-ok {
+  border-left-color: var(--ok-fg);
+  color: var(--fg-secondary);
+}
+
+.clone-io-suggestion-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.clone-io-suggestion p {
+  margin: 4px 0 0;
+}
+
+@media (max-width: 900px) {
+  .clone-io-table {
+    min-width: 760px;
+  }
+}

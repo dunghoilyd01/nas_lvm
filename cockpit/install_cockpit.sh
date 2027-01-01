@@ -182,6 +182,7 @@ if command -v python3 >/dev/null 2>&1; then
     "${REPO_DIR}/refresh_clones.py"
     "${REPO_DIR}/update_all_games.py"
     "${REPO_DIR}/manage_games.py"
+    "${REPO_DIR}/io_telemetry.py"
     "${API_SCRIPT}"
   )
   EXISTING_PY=()

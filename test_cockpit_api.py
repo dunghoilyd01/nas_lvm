@@ -3736,6 +3736,48 @@ class TestCockpitApi(unittest.TestCase):
             self.assertGreater(sda["read_bytes_per_sec"], 0)
             self.assertGreater(p3["totals"]["total_iops"], 0)
 
+    def test_clone_activity_endpoint_uses_read_only_monitor(self) -> None:
+        sample = {
+            "ok": True,
+            "interval_sec": 1.0,
+            "clones": [
+                {
+                    "clone_lv": "lv_game_pc1",
+                    "available": True,
+                    "read_bytes_per_sec": 1024.0,
+                    "write_bytes_per_sec": 512.0,
+                    "total_iops": 12.0,
+                    "avg_total_latency_ms": 3.5,
+                }
+            ],
+            "all_clients": {"total_iops": 12.0, "avg_total_latency_ms": 3.5},
+            "cache": {"backend": "zfs-arc", "available": True, "read_hit_percent": 95.0},
+            "suggestions": [],
+        }
+        calls: list[dict[str, Any]] = []
+
+        class FakeMonitor:
+            def __init__(self, **kwargs: Any) -> None:
+                calls.append(kwargs)
+
+            def sample(self) -> dict[str, Any]:
+                return sample
+
+        with (
+            patch.object(api.iotel, "CloneActivityMonitor", FakeMonitor),
+            patch.object(api.time, "sleep") as sleep_mock,
+        ):
+            rc, payload = self._run_cli(
+                ["--cockpit", "clone-activity", "--interval", "0.25"]
+            )
+        self.assertEqual(rc, 0)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["clones"][0]["clone_lv"], "lv_game_pc1")
+        self.assertEqual(calls[0]["vg"], "vg_raid0")
+        self.assertEqual(calls[0]["backend"], "lvm")
+        self.assertEqual(calls[0]["cache_interval_sec"], 5.0)
+        sleep_mock.assert_called_once_with(0.25)
+
     def test_fco_wine_backend_status_setup_live_frame_and_recordings(self) -> None:
         fake_repo = self.tmp_path / "repo_wine"
         wine_dir = fake_repo / "wine"

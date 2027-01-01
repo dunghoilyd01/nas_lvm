@@ -175,6 +175,10 @@
         storageIoVgFilter: "",
         storageIoVgInitialized: false,
         storageIoLastSample: null,
+        cloneIoStream: null,
+        cloneIoBuffer: "",
+        cloneIoPaused: false,
+        cloneIoLastSample: null,
         addCloneCustomIqn: false,
         addCloneCustomInitiator: false,
         addCloneCustomBackstore: false,
@@ -374,6 +378,8 @@
             "btn-watcher-card-apply", "watcher-card-validation-msg",
             "btn-watcher-card-primary", "btn-watcher-card-restart", "btn-watcher-card-settings",
             "btn-clones-force-refresh", "btn-clones-dry-refresh", "clones-tbody", "clones-serving-pill", "clones-serving-notice",
+            "clones-io-live-badge", "btn-clones-io-pause", "clones-io-read-now", "clones-io-write-now",
+            "clones-io-iops-now", "clones-io-latency-now", "clones-io-cache", "clones-io-avg", "clones-io-suggestions",
             "phase-hoyo", "phase-steam", "phase-garena", "phase-fco", "phase-fco-wrap", "opt-clone-refresh-mode",
             "opt-dry-run", "opt-no-fstrim", "btn-force-update-now", "btn-dry-run-update",
             "sched-sum-tbody", "sched-sum-autorefresh-badge", "btn-sched-sum-edit",
@@ -809,6 +815,9 @@
         if (resolved !== "storage" && resolved !== "dashboard") {
             stopStorageIoStream();
         }
+        if (resolved !== "dashboard" && resolved !== "clones") {
+            stopCloneIoStream();
+        }
         if (resolved !== "updates") {
             stopJournalStream();
         }
@@ -827,6 +836,10 @@
         }
         if (resolved === "dashboard") {
             onDashboardTabActivated();
+        } else if (resolved === "clones") {
+            if (!state.cloneIoPaused) {
+                startCloneIoStream();
+            }
         } else if (resolved === "steam") {
             onSteamTabActivated();
         } else if (resolved === "hoyo") {
@@ -1381,7 +1394,30 @@
         return state.statusInFlight;
     }
 
+    function syncCloneIoStreamToStatus(st) {
+        if (!st || (state.activeTab !== "dashboard" && state.activeTab !== "clones")) {
+            return;
+        }
+        if (!state.cloneIoStream || state.cloneIoPaused || !state.cloneIoLastSample) {
+            return;
+        }
+        const statusNames = (Array.isArray(st.clones) ? st.clones : [])
+            .map((c) => c && c.clone_lv)
+            .filter(Boolean)
+            .join(",");
+        const sampleNames = (Array.isArray(state.cloneIoLastSample.clones) ? state.cloneIoLastSample.clones : [])
+            .map((c) => c && c.clone_lv)
+            .filter(Boolean)
+            .join(",");
+        if (statusNames !== sampleNames) {
+            // Clone list added/removed: restart stream so the new set is sampled.
+            state.cloneIoLastSample = null;
+            startCloneIoStream();
+        }
+    }
+
     function renderTabDashboard(st) {
+        syncCloneIoStreamToStatus(st);
         if (window.NasDashboardUi && typeof window.NasDashboardUi.renderDashboard === "function") {
             window.NasDashboardUi.renderDashboard(st, state.storageData, state.storageHealthData);
         }
@@ -1741,6 +1777,7 @@
     }
 
     function renderTabClones(st) {
+        syncCloneIoStreamToStatus(st);
         const m = st.master;
         const canEdit = hasAdminAccess();
         renderMasterIscsiControls(st);
@@ -1979,6 +2016,154 @@
         textEl.textContent = `${val.toFixed(2)}%`;
     }
 
+    function makeCloneIoLine(label, value, cls) {
+        const div = document.createElement("div");
+        div.className = `clone-io-line${cls ? ` ${cls}` : ""}`;
+        const l = document.createElement("span");
+        l.textContent = label;
+        const v = document.createElement("span");
+        v.textContent = value;
+        div.append(l, v);
+        return div;
+    }
+
+    function fillCloneIoRwCell(td, rec) {
+        if (!td) return;
+        td.replaceChildren();
+        td.removeAttribute("title");
+        if (!rec) {
+            td.textContent = "—";
+            return;
+        }
+        const disp = H.buildCloneIoDisplay(rec);
+        if (!rec.available) {
+            td.textContent = "—";
+            td.title = (disp && disp.error) || "I/O statistics unavailable";
+            return;
+        }
+        td.append(
+            makeCloneIoLine("Read", H.formatThroughput(rec.read_bytes_per_sec), "clone-io-read"),
+            makeCloneIoLine("Write", H.formatThroughput(rec.write_bytes_per_sec), "clone-io-write")
+        );
+    }
+
+    function fillCloneIoIopsCell(td, rec) {
+        if (!td) return;
+        td.replaceChildren();
+        td.removeAttribute("title");
+        if (!rec) {
+            td.textContent = "—";
+            return;
+        }
+        const disp = H.buildCloneIoDisplay(rec);
+        if (!rec.available) {
+            td.textContent = "—";
+            td.title = (disp && disp.error) || "I/O statistics unavailable";
+            return;
+        }
+        const main = document.createElement("div");
+        main.className = "clone-io-main";
+        main.textContent = disp.iopsText;
+        const sub = document.createElement("div");
+        sub.className = "clone-io-sub";
+        sub.textContent = disp.iopsBreakdown;
+        td.append(main, sub);
+    }
+
+    function fillCloneIoLatencyCell(td, rec) {
+        if (!td) return;
+        td.replaceChildren();
+        td.removeAttribute("title");
+        if (!rec) {
+            td.textContent = "—";
+            return;
+        }
+        const disp = H.buildCloneIoDisplay(rec);
+        if (!rec.available) {
+            td.textContent = "—";
+            td.title = (disp && disp.error) || "I/O statistics unavailable";
+            return;
+        }
+        const main = document.createElement("div");
+        main.className = "clone-io-main";
+        main.textContent = disp.latencyText;
+        const sub = document.createElement("div");
+        sub.className = "clone-io-sub";
+        sub.textContent = disp.latencyBreakdown;
+        td.append(main, sub);
+    }
+
+    function fillCloneIoRecordCells(tr, rec) {
+        if (!tr) return;
+        fillCloneIoRwCell(tr.querySelector('[data-clone-io="rw"]'), rec);
+        fillCloneIoIopsCell(tr.querySelector('[data-clone-io="iops"]'), rec);
+        fillCloneIoLatencyCell(tr.querySelector('[data-clone-io="latency"]'), rec);
+    }
+
+    function updateClonesIoTable(sample) {
+        const tbody = dom["clones-tbody"];
+        if (!tbody || !sample || !Array.isArray(sample.clones)) {
+            return;
+        }
+        const byLv = Object.create(null);
+        for (const rec of sample.clones) {
+            if (rec && rec.clone_lv) byLv[rec.clone_lv] = rec;
+        }
+        for (const tr of tbody.querySelectorAll("tr[data-clone-lv]")) {
+            fillCloneIoRecordCells(tr, byLv[tr.dataset.cloneLv] || null);
+        }
+    }
+
+    function updateCloneIoStatusBadge() {
+        const live = state.cloneIoStream ? "Live · 1s" : (state.cloneIoPaused ? "Paused" : "Stopped");
+        const pillClass = state.cloneIoPaused && !state.cloneIoStream ? "pill pill-warn pill-ml" : state.cloneIoStream ? "pill pill-ok pill-ml" : "pill pill-neutral pill-ml";
+        const badge = dom["clones-io-live-badge"];
+        if (badge) {
+            badge.className = pillClass;
+            badge.textContent = live;
+        }
+        const dashBadge = document.getElementById("dash-clone-io-live-badge");
+        if (dashBadge) {
+            dashBadge.className = pillClass;
+            dashBadge.textContent = live;
+        }
+        const pauseClones = dom["btn-clones-io-pause"];
+        if (pauseClones) pauseClones.textContent = state.cloneIoPaused ? "Resume" : "Pause";
+        const pauseDash = document.getElementById("btn-dash-clone-io-pause");
+        if (pauseDash) pauseDash.textContent = state.cloneIoPaused ? "Resume" : "Pause";
+    }
+
+    function renderClonesIoSummary(sample) {
+        if (!sample || !sample.ok) return;
+        const all = sample.all_clients || {};
+        const set = (id, text) => {
+            const node = dom[id];
+            if (node) node.textContent = text;
+        };
+        set("clones-io-read-now", H.formatThroughput(all.read_bytes_per_sec));
+        set("clones-io-write-now", H.formatThroughput(all.write_bytes_per_sec));
+        set("clones-io-iops-now", H.formatIops(all.total_iops));
+        set("clones-io-latency-now", H.formatLatencyMs(all.avg_total_latency_ms));
+        if (dom["clones-io-cache"]) {
+            dom["clones-io-cache"].textContent = H.formatSharedCacheTelemetry(sample.cache);
+        }
+        if (dom["clones-io-avg"]) {
+            const avg = all.avg_1m && typeof all.avg_1m === "object" ? all.avg_1m : null;
+            dom["clones-io-avg"].textContent = avg
+                ? `All-clients ${Number(avg.window_sec) >= 55 ? "1m" : "rolling"} average: R ${H.formatThroughput(avg.read_bytes_per_sec)} · W ${H.formatThroughput(avg.write_bytes_per_sec)} · latency ${H.formatLatencyMs(avg.avg_total_latency_ms)}`
+                : "All-clients 1m average: collecting samples...";
+        }
+        if (window.NasDashboardUi && typeof window.NasDashboardUi.renderCloneSuggestions === "function") {
+            window.NasDashboardUi.renderCloneSuggestions(dom["clones-io-suggestions"], sample.suggestions, all);
+        }
+    }
+
+    function showClonesIoError(message) {
+        const text = message || "Per-client I/O stream disconnected.";
+        if (dom["clones-io-cache"]) dom["clones-io-cache"].textContent = text;
+        if (dom["clones-io-suggestions"]) dom["clones-io-suggestions"].hidden = true;
+    }
+
     function renderClonesTable(st, canEdit, busy) {
         const tbody = dom["clones-tbody"];
         const clones = (st && st.clones) || [];
@@ -1988,10 +2173,14 @@
                 maintenanceByClone[entry.target] = entry;
             }
         }
+        const cloneIoByLv = Object.create(null);
+        for (const rec of ((state.cloneIoLastSample && state.cloneIoLastSample.clones) || [])) {
+            if (rec && rec.clone_lv) cloneIoByLv[rec.clone_lv] = rec;
+        }
         if (!clones.length) {
             const tr = document.createElement("tr");
             const td = document.createElement("td");
-            td.colSpan = 6;
+            td.colSpan = 9;
             td.className = "empty-cell";
             td.textContent = "No clones configured.";
             tr.replaceChildren(td);
@@ -2001,6 +2190,7 @@
 
         const rows = clones.map((clone) => {
             const tr = document.createElement("tr");
+            tr.dataset.cloneLv = clone.clone_lv;
 
             const tdName = document.createElement("td");
             const codeName = document.createElement("code");
@@ -2048,6 +2238,25 @@
                 tdState.appendChild(pill);
             }
             tr.appendChild(tdState);
+
+            const ioRec = cloneIoByLv[clone.clone_lv] || null;
+            const tdRw = document.createElement("td");
+            tdRw.className = "col-num";
+            tdRw.dataset.cloneIo = "rw";
+            fillCloneIoRwCell(tdRw, ioRec);
+            tr.appendChild(tdRw);
+
+            const tdIops = document.createElement("td");
+            tdIops.className = "col-num";
+            tdIops.dataset.cloneIo = "iops";
+            fillCloneIoIopsCell(tdIops, ioRec);
+            tr.appendChild(tdIops);
+
+            const tdLatency = document.createElement("td");
+            tdLatency.className = "col-num";
+            tdLatency.dataset.cloneIo = "latency";
+            fillCloneIoLatencyCell(tdLatency, ioRec);
+            tr.appendChild(tdLatency);
 
             const tdTargets = document.createElement("td");
             const isServed = H.isCloneServed(clone);
@@ -6020,6 +6229,9 @@
         if (!state.storageIoPaused) {
             startStorageIoStream();
         }
+        if (!state.cloneIoPaused) {
+            startCloneIoStream();
+        }
     }
 
     function onVmTabActivated() {
@@ -9888,6 +10100,109 @@
                 }
                 if (window.NasDashboardUi && typeof window.NasDashboardUi.showDiskIoError === "function") {
                     window.NasDashboardUi.showDiskIoError(errText);
+                }
+            }
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // Per-Client / All-Client Disk I/O & Shared Cache Stream
+    // -----------------------------------------------------------------------
+
+    function toggleCloneIoPause() {
+        state.cloneIoPaused = !state.cloneIoPaused;
+        if (state.cloneIoPaused) {
+            stopCloneIoStream();
+        } else {
+            startCloneIoStream();
+        }
+        updateCloneIoStatusBadge();
+    }
+
+    function stopCloneIoStream() {
+        if (state.cloneIoStream) {
+            const proc = state.cloneIoStream;
+            state.cloneIoStream = null;
+            try {
+                proc.close("terminated");
+            } catch (_err) {
+                // ignore
+            }
+        }
+        state.cloneIoBuffer = "";
+        updateCloneIoStatusBadge();
+    }
+
+    function startCloneIoStream() {
+        if ((state.activeTab !== "dashboard" && state.activeTab !== "clones") || state.cloneIoPaused || document.hidden) {
+            return;
+        }
+        if (typeof cockpit === "undefined") {
+            return;
+        }
+        stopCloneIoStream();
+
+        const args = [
+            state.config.pythonBin,
+            state.config.apiScript,
+            "--cockpit",
+            "clone-activity",
+            "--stream",
+            "--interval",
+            "1.0",
+        ];
+        const proc = cockpit.spawn(args, {
+            superuser: "try",
+            err: "message",
+            environ: ["PYTHONDONTWRITEBYTECODE=1", "PYTHONUNBUFFERED=1"],
+        });
+        state.cloneIoStream = proc;
+        state.cloneIoBuffer = "";
+        updateCloneIoStatusBadge();
+
+        proc.stream((chunk) => {
+            if (state.cloneIoStream !== proc) {
+                return;
+            }
+            state.cloneIoBuffer += chunk;
+            if (state.cloneIoBuffer.length > 262144) {
+                state.cloneIoBuffer = state.cloneIoBuffer.slice(-65536);
+            }
+            let nlIdx = state.cloneIoBuffer.indexOf("\n");
+            while (nlIdx !== -1) {
+                const line = state.cloneIoBuffer.slice(0, nlIdx).trim();
+                state.cloneIoBuffer = state.cloneIoBuffer.slice(nlIdx + 1);
+                if (line) {
+                    try {
+                        const parsed = JSON.parse(line);
+                        if (parsed && parsed.ok) {
+                            state.cloneIoLastSample = parsed;
+                            renderClonesIoSummary(parsed);
+                            updateClonesIoTable(parsed);
+                            if (window.NasDashboardUi && typeof window.NasDashboardUi.pushCloneIoSample === "function") {
+                                window.NasDashboardUi.pushCloneIoSample(parsed);
+                            }
+                        }
+                    } catch (_parseErr) {
+                        // ignore partial/non-JSON lines
+                    }
+                }
+                nlIdx = state.cloneIoBuffer.indexOf("\n");
+            }
+        });
+
+        proc.catch((err) => {
+            if (state.cloneIoStream !== proc) {
+                return;
+            }
+            state.cloneIoStream = null;
+            state.cloneIoBuffer = "";
+            updateCloneIoStatusBadge();
+            if (err && err.problem !== "terminated") {
+                const msg = `Per-client I/O stream stopped: ${H.formatCockpitError(err)}`;
+                showClonesIoError(msg);
+                if (window.NasDashboardUi && typeof window.NasDashboardUi.showCloneIoError === "function") {
+                    window.NasDashboardUi.showCloneIoError(msg);
                 }
             }
         });
@@ -18002,6 +18317,11 @@
                 toggleStorageIoPause();
             });
         }
+        if (dom["btn-clones-io-pause"]) {
+            dom["btn-clones-io-pause"].addEventListener("click", () => {
+                toggleCloneIoPause();
+            });
+        }
         if (dom["storage-io-vg-select"]) {
             dom["storage-io-vg-select"].addEventListener("change", () => {
                 const chosen = dom["storage-io-vg-select"].value || "";
@@ -18147,11 +18467,15 @@
                     state.pollTimer = null;
                 }
                 stopStorageIoStream();
+                stopCloneIoStream();
                 stopJournalStream();
             } else {
                 refreshStatus({ quiet: true });
                 if ((state.activeTab === "storage" || state.activeTab === "dashboard") && !state.storageIoPaused) {
                     startStorageIoStream();
+                }
+                if ((state.activeTab === "dashboard" || state.activeTab === "clones") && !state.cloneIoPaused) {
+                    startCloneIoStream();
                 }
                 if (state.activeTab === "updates") {
                     syncActiveLogFollowState();
@@ -18161,6 +18485,7 @@
         window.addEventListener("beforeunload", () => {
             stopJournalStream();
             stopStorageIoStream();
+            stopCloneIoStream();
             revokeAllPreparedFcoRecs();
             if (state.aiPullProc) {
                 try {
@@ -18346,6 +18671,8 @@
                 refreshStatus,
                 loadStorageStatus,
                 restartStorageIoStream: startStorageIoStream,
+                restartCloneIoStream: startCloneIoStream,
+                toggleCloneIoPause,
                 switchTab,
                 openCloneServeModal: openAddCloneModal,
                 toggleStorageIoPause,
@@ -18385,6 +18712,10 @@
             await refreshStatus({ quiet: false });
             if (state.activeTab === "dashboard") {
                 onDashboardTabActivated();
+            } else if (state.activeTab === "clones") {
+                if (!state.cloneIoPaused) {
+                    startCloneIoStream();
+                }
             } else if (state.activeTab === "steam") {
                 onSteamTabActivated();
             } else if (state.activeTab === "hoyo") {

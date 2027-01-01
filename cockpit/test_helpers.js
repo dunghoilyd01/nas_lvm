@@ -1755,6 +1755,73 @@ test("dashboard_ui.js uses valid storage-raid-setup JSON schema, real telemetry 
     assert.deepEqual(missingIds, [], "All static element IDs in dashboard_ui.js must exist in index.html");
 });
 
+test("per-client I/O display and shared cache summaries are consistent", () => {
+    assert.equal(H.formatLatencyMs(null), "—");
+    assert.equal(H.formatLatencyMs(0), "0.000 ms");
+    assert.equal(H.formatLatencyMs(0.42), "0.420 ms");
+    assert.equal(H.formatLatencyMs(4.2), "4.20 ms");
+    assert.equal(H.formatLatencyMs(42), "42.0 ms");
+    assert.equal(H.formatLatencyMs(1200), "1.20 s");
+    assert.equal(H.formatLatencyPair(3.2, null), "R 3.20 ms · W —");
+
+    const disp = H.buildCloneIoDisplay({
+        available: true,
+        read_bytes_per_sec: 1024 * 1024,
+        write_bytes_per_sec: 512 * 1024,
+        read_iops: 120,
+        write_iops: 30,
+        total_iops: 150,
+        avg_read_latency_ms: 2.5,
+        avg_write_latency_ms: 8,
+        avg_total_latency_ms: 3.6,
+        queue_depth: 4,
+        avg_1m: {
+            read_bytes_per_sec: 1024,
+            write_bytes_per_sec: 2048,
+            window_sec: 42,
+        },
+    });
+    assert.match(disp.rwText, /R 1\.00 MB\/s/);
+    assert.match(disp.rwText, /W 512 KB\/s/);
+    assert.equal(disp.iopsText, "150");
+    assert.equal(disp.latencyText, "3.60 ms");
+    assert.match(disp.avg1mText, /R 1\.00 KB\/s/);
+    assert.equal(disp.queueText, "4");
+
+    const missing = H.buildCloneIoDisplay({ available: false, error: "missing" });
+    assert.equal(missing.available, false);
+    assert.equal(missing.rwText, "—");
+    assert.equal(missing.error, "missing");
+
+    assert.match(
+        H.formatSharedCacheTelemetry({
+            backend: "zfs-arc",
+            available: true,
+            read_hit_percent: 93.2,
+            read_misses: 1200,
+            l2_present: true,
+            l2_hit_percent: 42.5,
+            interval_ready: true,
+        }),
+        /L2ARC hit 42\.5%/
+    );
+    assert.match(
+        H.formatSharedCacheTelemetry({ backend: "none", available: false }),
+        /No shared read cache/
+    );
+    assert.match(
+        H.formatSharedCacheTelemetry({
+            backend: "lvm-dm-cache",
+            available: true,
+            mode: "writethrough",
+            read_hit_percent: 88.0,
+            write_hit_percent: 10.0,
+            dirty_blocks: 0,
+        }),
+        /LVM dm-cache \(writethrough\)/
+    );
+});
+
 test("app.js renderMasterIscsiControls calls cannot recurse or use undefined st", () => {
     const src = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
     const lines = src.split(/\r?\n/);

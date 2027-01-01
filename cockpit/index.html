@@ -695,6 +695,23 @@
                   </div>
                   <progress id="dash-cache-bar-2" class="meter-progress meter-ok" max="100" value="0"></progress>
                 </div>
+                <div id="dash-cache-l2-wrap" class="dash-cache-l2-wrap" hidden>
+                  <div class="meter-block">
+                    <div class="meter-label">
+                      <span id="dash-cache-label-3">L2ARC Hit Rate</span>
+                      <strong id="dash-cache-val-3">-</strong>
+                    </div>
+                    <progress id="dash-cache-bar-3" class="meter-progress meter-ok" max="100" value="0"></progress>
+                  </div>
+                  <div class="meter-block">
+                    <div class="meter-label">
+                      <span id="dash-cache-label-4">L2ARC SSD</span>
+                      <strong id="dash-cache-val-4">-</strong>
+                    </div>
+                    <progress id="dash-cache-bar-4" class="meter-progress meter-ok" max="100" value="0"></progress>
+                  </div>
+                  <p id="dash-cache-l2-detail" class="helper-text">-</p>
+                </div>
                 <p id="dash-cache-detail" class="helper-text">-</p>
               </div>
 
@@ -711,6 +728,66 @@
             </div>
           </article>
         </div>
+
+        <!-- Dashboard Row 1.5: Per-Client Disk Activity, Latency & Shared Cache -->
+        <article id="dash-clone-io-card" class="card card-full dash-clone-io-card">
+          <div class="card-header">
+            <div>
+              <h2>
+                Per-Client Disk Activity
+                <span id="dash-clone-io-live-badge" class="pill pill-neutral pill-ml">Connecting...</span>
+                <span class="info-tip" tabindex="0" role="note" data-tip="Block-device I/O for each PC clone (LVM dm-N or ZFS ZVOL zdN).&#10;Read/Write throughput and IOPS come from /proc/diskstats; average latency is block-layer await (queue + service), excluding iSCSI network and Windows initiator time.&#10;Latency is shown as — when no I/O completed in the interval.">?</span>
+              </h2>
+            </div>
+            <div class="btn-row">
+              <button id="btn-dash-clone-io-pause" type="button" class="btn btn-sm btn-secondary">Pause</button>
+              <button id="btn-dash-clone-io-open-clones" type="button" class="btn btn-sm btn-ghost">Clones &rarr;</button>
+            </div>
+          </div>
+          <div class="card-body">
+            <div class="dash-io-kpis">
+              <div class="dash-io-kpi">
+                <span class="dash-io-dot dot-read"></span>
+                <span class="muted">All Clients Read</span>
+                <strong id="dash-clone-io-read-now">0 B/s</strong>
+              </div>
+              <div class="dash-io-kpi">
+                <span class="dash-io-dot dot-write"></span>
+                <span class="muted">All Clients Write</span>
+                <strong id="dash-clone-io-write-now">0 B/s</strong>
+              </div>
+              <div class="dash-io-kpi">
+                <span class="muted">All Clients IOPS</span>
+                <strong id="dash-clone-io-iops-now">0</strong>
+              </div>
+              <div class="dash-io-kpi">
+                <span class="muted">Avg Latency</span>
+                <strong id="dash-clone-io-latency-now">—</strong>
+              </div>
+            </div>
+            <p id="dash-clone-io-cache" class="clone-io-cache-strip">Shared cache telemetry connecting...</p>
+            <div class="table-wrap">
+              <table class="data-table clone-io-table">
+                <thead>
+                  <tr>
+                    <th>Client</th>
+                    <th class="col-num" data-tip="Current block-device read/write throughput for this clone.">Read / Write</th>
+                    <th class="col-num" data-tip="Completed block requests per second, with Read / Write breakdown.">IOPS (R/W)</th>
+                    <th class="col-num" data-tip="I/O-weighted average block-layer latency (queue + service). Excludes network and Windows initiator time.">Avg Latency (R/W)</th>
+                    <th class="col-num" data-tip="Rolling average read/write throughput over up to the last 60 seconds.">1m Avg R/W</th>
+                    <th class="col-num" data-tip="Requests currently in flight at the clone block device.">Queue</th>
+                  </tr>
+                </thead>
+                <tbody id="dash-clone-io-tbody">
+                  <tr>
+                    <td colspan="6" class="empty-cell">Connecting to per-client I/O stream...</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div id="dash-clone-io-suggestions" class="clone-io-suggestions" hidden></div>
+          </div>
+        </article>
 
         <!-- Dashboard Row 2: Current Running Task + Master / Clones / Automation -->
         <div class="cards-grid cards-grid-2">
@@ -1066,6 +1143,47 @@
           </article>
         </div>
 
+        <article id="clones-io-card" class="card card-full clones-io-card">
+          <div class="card-header">
+            <div>
+              <h2>
+                Clone Disk Activity, Latency &amp; Shared Cache
+                <span id="clones-io-live-badge" class="pill pill-neutral pill-ml">Connecting...</span>
+                <span class="info-tip" tabindex="0" role="note" data-tip="Aggregate block I/O across all configured PC clones and shared cache hit/miss telemetry.&#10;Per-client rows are in the PC Clones table below. Shared LVM dm-cache / OpenZFS ARC hit rates apply to the whole pool and cannot be attributed to one PC.">?</span>
+              </h2>
+            </div>
+            <div class="btn-row">
+              <button id="btn-clones-io-pause" type="button" class="btn btn-sm btn-secondary">Pause</button>
+              <span class="helper-text">Per-client I/O columns are in the table below</span>
+            </div>
+          </div>
+          <div class="card-body">
+            <div class="dash-io-kpis">
+              <div class="dash-io-kpi">
+                <span class="dash-io-dot dot-read"></span>
+                <span class="muted">All Clients Read</span>
+                <strong id="clones-io-read-now">0 B/s</strong>
+              </div>
+              <div class="dash-io-kpi">
+                <span class="dash-io-dot dot-write"></span>
+                <span class="muted">All Clients Write</span>
+                <strong id="clones-io-write-now">0 B/s</strong>
+              </div>
+              <div class="dash-io-kpi">
+                <span class="muted">All Clients IOPS</span>
+                <strong id="clones-io-iops-now">0</strong>
+              </div>
+              <div class="dash-io-kpi">
+                <span class="muted">Avg Latency</span>
+                <strong id="clones-io-latency-now">—</strong>
+              </div>
+            </div>
+            <p id="clones-io-cache" class="clone-io-cache-strip">Shared cache telemetry connecting...</p>
+            <p id="clones-io-avg" class="helper-text">All-clients 1m average: —</p>
+            <div id="clones-io-suggestions" class="clone-io-suggestions" hidden></div>
+          </div>
+        </article>
+
         <article class="card card-full">
           <div class="card-header">
             <div>
@@ -1109,6 +1227,9 @@
                 <tr>
                   <th data-tip="Clone Volume&#10;&#10;The LVM thin snapshot volume name assigned to this PC, along with its iSCSI backend and LVM state flags underneath.">Clone</th>
                   <th data-tip="Connection State&#10;&#10;IDLE means no PC is logged in (safe to refresh anytime). ACTIVE means a PC is currently connected over iSCSI. MISSING means the LV needs to be created.">State</th>
+                  <th class="col-num" data-tip="Live block-device read/write throughput for this clone, from /proc/diskstats.">Read / Write</th>
+                  <th class="col-num" data-tip="Completed block requests per second, with Read / Write breakdown.">IOPS (R/W)</th>
+                  <th class="col-num" data-tip="Average block-layer latency (queue + service) for completed I/O, with Read / Write breakdown. Excludes iSCSI network and Windows initiator time.">Avg Latency (R/W)</th>
                   <th data-tip="iSCSI Target IQN&#10;&#10;The unique iSCSI target address that this gaming PC's Windows iSCSI Initiator connects to.">Target IQN</th>
                   <th data-tip="Active PC Sessions&#10;&#10;Lists any client PCs currently logged into this clone's iSCSI target.">Sessions</th>
                   <th data-tip="Host Maintenance Mount&#10;&#10;Temporarily mounts this PC's clone directly on the Linux NAS so you can browse or fix its files. Automatically pauses its iSCSI share while mounted and restores it when turned off.">Host Mount</th>
@@ -1117,7 +1238,7 @@
               </thead>
               <tbody id="clones-tbody">
                 <tr>
-                  <td colspan="6" class="empty-cell">Loading...</td>
+                  <td colspan="9" class="empty-cell">Loading...</td>
                 </tr>
               </tbody>
             </table>

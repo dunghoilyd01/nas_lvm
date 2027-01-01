@@ -8476,6 +8476,8 @@ def compute_disk_io_rates(
         d_writes = max(0, int(curr.get("writes_completed", 0)) - int(prev.get("writes_completed", 0)))
         d_sec_r = max(0, int(curr.get("sectors_read", 0)) - int(prev.get("sectors_read", 0)))
         d_sec_w = max(0, int(curr.get("sectors_written", 0)) - int(prev.get("sectors_written", 0)))
+        d_read_ms = max(0, int(curr.get("read_ms", 0)) - int(prev.get("read_ms", 0)))
+        d_write_ms = max(0, int(curr.get("write_ms", 0)) - int(prev.get("write_ms", 0)))
         d_io_ms = max(0, int(curr.get("io_ms", 0)) - int(prev.get("io_ms", 0)))
 
         read_bps = (d_sec_r * DISKSTATS_SECTOR_BYTES) / dt
@@ -8483,12 +8485,21 @@ def compute_disk_io_rates(
         read_iops = d_reads / dt
         write_iops = d_writes / dt
         util_pct = min(100.0, (d_io_ms / (dt * 1000.0)) * 100.0)
+        # Average block-layer wait (queue + service), equivalent to iostat r_await/w_await.
+        # Undefined when no requests completed in the interval (idle devices are not 0 ms).
+        read_lat = (d_read_ms / d_reads) if d_reads > 0 else None
+        write_lat = (d_write_ms / d_writes) if d_writes > 0 else None
+        total_ops = d_reads + d_writes
+        total_lat = ((d_read_ms + d_write_ms) / total_ops) if total_ops > 0 else None
         rates[kname] = {
             "read_bytes_per_sec": round(read_bps, 1),
             "write_bytes_per_sec": round(write_bps, 1),
             "read_iops": round(read_iops, 1),
             "write_iops": round(write_iops, 1),
             "total_iops": round(read_iops + write_iops, 1),
+            "avg_read_latency_ms": round(read_lat, 3) if read_lat is not None else None,
+            "avg_write_latency_ms": round(write_lat, 3) if write_lat is not None else None,
+            "avg_total_latency_ms": round(total_lat, 3) if total_lat is not None else None,
             "util_percent": round(util_pct, 1),
             "queue_depth": max(0, int(curr.get("io_in_progress", 0))),
         }

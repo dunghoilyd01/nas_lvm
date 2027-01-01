@@ -28,6 +28,7 @@
         tourLastPoolSummary: "",
         taskSparkHistory: [],
         taskSparkJobId: "",
+        cloneIoSample: null,
     };
 
     function el(id) {
@@ -207,6 +208,14 @@
         const val2 = el("dash-cache-val-2");
         const bar2 = el("dash-cache-bar-2");
         const detailEl = el("dash-cache-detail");
+        const l2Wrap = el("dash-cache-l2-wrap");
+        const lbl3 = el("dash-cache-label-3");
+        const val3 = el("dash-cache-val-3");
+        const bar3 = el("dash-cache-bar-3");
+        const lbl4 = el("dash-cache-label-4");
+        const val4 = el("dash-cache-val-4");
+        const bar4 = el("dash-cache-bar-4");
+        const l2DetailEl = el("dash-cache-l2-detail");
 
         if (isZfs) {
             const zfsArc = (st && st.zfs && st.zfs.arc_stats) || (inv && inv.zfs && inv.zfs.arc_stats) || {};
@@ -228,13 +237,46 @@
             }
             if (bar2) bar2.value = arcPct;
 
+            const l2Present = Boolean(zfsArc.l2_present);
+            const l2HitPct = typeof zfsArc.l2_hit_ratio_percent === "number" ? zfsArc.l2_hit_ratio_percent : null;
+            if (l2Wrap) l2Wrap.hidden = false;
+            if (lbl3) lbl3.textContent = "L2ARC Hit Rate";
+            if (val3) {
+                if (!zfsArc.available) val3.textContent = "-";
+                else if (!l2Present) val3.textContent = "Not attached";
+                else val3.textContent = l2HitPct === null ? "Warming" : `${l2HitPct.toFixed(1)}%`;
+            }
+            if (bar3) bar3.value = l2Present && l2HitPct !== null ? l2HitPct : 0;
+            if (lbl4) lbl4.textContent = "L2ARC SSD";
+            if (val4) {
+                if (!zfsArc.available) val4.textContent = "Unavailable";
+                else if (!l2Present) val4.textContent = "Not attached";
+                else val4.textContent = H.formatBytes(zfsArc.l2_size_bytes || 0);
+            }
+            if (bar4) bar4.value = l2Present ? 100 : 0;
+            if (l2DetailEl) {
+                if (!zfsArc.available) {
+                    l2DetailEl.textContent = "Waiting for OpenZFS L2ARC statistics.";
+                } else if (!l2Present) {
+                    l2DetailEl.textContent = "No L2ARC SSD attached. Optional persistent read cache for large game files (Storage → ZFS Pool Manage).";
+                } else {
+                    const l2Parts = [];
+                    l2Parts.push(`Allocated ${H.formatBytes(zfsArc.l2_asize_bytes || 0)}`);
+                    if (zfsArc.l2_hdr_size_bytes) {
+                        l2Parts.push(`header ${H.formatBytes(zfsArc.l2_hdr_size_bytes)}`);
+                    }
+                    if (zfsArc.l2_read_bytes || zfsArc.l2_write_bytes) {
+                        l2Parts.push(`read ${H.formatBytes(zfsArc.l2_read_bytes || 0)} · written ${H.formatBytes(zfsArc.l2_write_bytes || 0)}`);
+                    }
+                    l2DetailEl.textContent = l2Parts.join(" · ");
+                }
+            }
+
             if (detailEl) {
-                if (zfsArc.l2_present) {
+                if (zfsArc.available && zfsArc.l2_present) {
                     const l2Hit =
-                        typeof zfsArc.l2_hit_ratio_percent === "number"
-                            ? `${zfsArc.l2_hit_ratio_percent.toFixed(1)}% hit`
-                            : "warming";
-                    detailEl.textContent = `L2ARC SSD: ${H.formatBytes(zfsArc.l2_size_bytes || 0)} (${l2Hit})`;
+                        l2HitPct === null ? "warming" : `${l2HitPct.toFixed(1)}% hit`;
+                    detailEl.textContent = `L1 RAM ARC + L2ARC SSD active across all PC clones (${H.formatBytes(zfsArc.l2_size_bytes || 0)}, ${l2Hit}).`;
                 } else {
                     detailEl.textContent = zfsArc.available
                         ? "L1 RAM ARC active across all PC clones (no L2ARC SSD attached)."
@@ -242,6 +284,7 @@
                 }
             }
         } else {
+            if (l2Wrap) l2Wrap.hidden = true;
             if (titleEl) titleEl.textContent = "Thin Pool Metadata & SSD Cache";
             const metaPct = typeof tp.metadata_percent === "number" ? tp.metadata_percent : null;
             if (lbl1) lbl1.textContent = "Thin Metadata";
@@ -985,6 +1028,210 @@
             return tr;
         });
         tbody.replaceChildren(...rows);
+    }
+
+    // -----------------------------------------------------------------------
+    // Per-Client Disk Activity, Latency, Shared Cache & Suggestions
+    // -----------------------------------------------------------------------
+
+    function makeCloneIoLine(label, value, cls) {
+        const div = document.createElement("div");
+        div.className = `clone-io-line${cls ? ` ${cls}` : ""}`;
+        const r = document.createElement("span");
+        r.textContent = label;
+        const v = document.createElement("span");
+        v.textContent = value;
+        div.append(r, v);
+        return div;
+    }
+
+    function renderCloneSuggestions(container, suggestions, allClients) {
+        if (!container) {
+            return;
+        }
+        container.hidden = false;
+        container.replaceChildren();
+        const items = Array.isArray(suggestions) ? suggestions : [];
+        if (!items.length) {
+            const ok = document.createElement("div");
+            ok.className = "clone-io-suggestion is-ok";
+            const totalIops = Number(allClients && allClients.total_iops) || 0;
+            ok.textContent = totalIops > 0
+                ? "No performance concerns detected in the current averaging window."
+                : "No active client I/O. Performance suggestions appear when load is observed.";
+            container.appendChild(ok);
+            return;
+        }
+        for (const item of items) {
+            const box = document.createElement("div");
+            box.className = `clone-io-suggestion ${item.severity === "warn" ? "is-warn" : "is-info"}`;
+            const head = document.createElement("div");
+            head.className = "clone-io-suggestion-head";
+            const title = document.createElement("strong");
+            title.textContent = item.title || "Performance suggestion";
+            head.appendChild(title);
+            if (item.action_tab) {
+                const btn = document.createElement("button");
+                btn.type = "button";
+                btn.className = "btn btn-xs btn-ghost";
+                btn.textContent = item.action_label || "Open";
+                btn.addEventListener("click", () => {
+                    if (ctx && typeof ctx.switchTab === "function") {
+                        ctx.switchTab(item.action_tab, true);
+                    }
+                });
+                head.appendChild(btn);
+            }
+            const detail = document.createElement("p");
+            detail.className = "helper-text";
+            detail.textContent = item.detail || "";
+            box.append(head, detail);
+            container.appendChild(box);
+        }
+    }
+
+    function fillDashboardCloneIoRow(tr, rec) {
+        const disp = H.buildCloneIoDisplay(rec);
+        const tdClient = document.createElement("td");
+        const code = document.createElement("code");
+        code.textContent = rec.clone_lv || "-";
+        tdClient.appendChild(code);
+        const sub = document.createElement("div");
+        sub.className = "game-cell-sub";
+        if (!rec.available) {
+            sub.textContent = rec.error || "I/O statistics unavailable";
+            sub.dataset.tip = rec.error || "I/O statistics unavailable";
+        } else {
+            sub.textContent = rec.kname ? `${rec.kname}${rec.major_minor ? ` · ${rec.major_minor}` : ""}` : "diskstats";
+        }
+        tdClient.appendChild(sub);
+        tr.appendChild(tdClient);
+
+        const tdRw = document.createElement("td");
+        tdRw.className = "col-num";
+        if (rec.available) {
+            tdRw.append(
+                makeCloneIoLine("Read", H.formatThroughput(rec.read_bytes_per_sec), "clone-io-read"),
+                makeCloneIoLine("Write", H.formatThroughput(rec.write_bytes_per_sec), "clone-io-write")
+            );
+        } else {
+            tdRw.textContent = "—";
+        }
+        tr.appendChild(tdRw);
+
+        const tdIops = document.createElement("td");
+        tdIops.className = "col-num";
+        const iopsMain = document.createElement("div");
+        iopsMain.className = "clone-io-main";
+        iopsMain.textContent = disp ? disp.iopsText : "—";
+        const iopsSub = document.createElement("div");
+        iopsSub.className = "clone-io-sub";
+        iopsSub.textContent = disp && disp.iopsBreakdown ? disp.iopsBreakdown : "";
+        tdIops.append(iopsMain, iopsSub);
+        tr.appendChild(tdIops);
+
+        const tdLat = document.createElement("td");
+        tdLat.className = "col-num";
+        const latMain = document.createElement("div");
+        latMain.className = "clone-io-main";
+        latMain.textContent = disp ? disp.latencyText : "—";
+        const latSub = document.createElement("div");
+        latSub.className = "clone-io-sub";
+        latSub.textContent = disp && disp.latencyBreakdown ? disp.latencyBreakdown : "";
+        tdLat.append(latMain, latSub);
+        tr.appendChild(tdLat);
+
+        const tdAvg = document.createElement("td");
+        tdAvg.className = "col-num";
+        if (rec.available && rec.avg_1m) {
+            tdAvg.append(
+                makeCloneIoLine("Read", H.formatThroughput(rec.avg_1m.read_bytes_per_sec), "clone-io-read"),
+                makeCloneIoLine("Write", H.formatThroughput(rec.avg_1m.write_bytes_per_sec), "clone-io-write")
+            );
+            const win = Number(rec.avg_1m.window_sec);
+            if (Number.isFinite(win)) {
+                tdAvg.dataset.tip = `Rolling average over the last ${win.toFixed(0)}s of available samples.`;
+            }
+        } else {
+            tdAvg.textContent = "—";
+        }
+        tr.appendChild(tdAvg);
+
+        const tdQueue = document.createElement("td");
+        tdQueue.className = "col-num";
+        tdQueue.textContent = disp ? disp.queueText : "—";
+        tr.appendChild(tdQueue);
+    }
+
+    function pushCloneIoSample(sample) {
+        if (!sample || !sample.ok) {
+            return;
+        }
+        dState.cloneIoSample = sample;
+        const all = sample.all_clients || {};
+        const setText = (id, value) => {
+            const node = el(id);
+            if (node) node.textContent = value;
+        };
+        setText("dash-clone-io-read-now", H.formatThroughput(all.read_bytes_per_sec));
+        setText("dash-clone-io-write-now", H.formatThroughput(all.write_bytes_per_sec));
+        setText("dash-clone-io-iops-now", H.formatIops(all.total_iops));
+        setText("dash-clone-io-latency-now", H.formatLatencyMs(all.avg_total_latency_ms));
+        const cacheEl = el("dash-clone-io-cache");
+        if (cacheEl) cacheEl.textContent = H.formatSharedCacheTelemetry(sample.cache);
+
+        const tbody = el("dash-clone-io-tbody");
+        if (tbody) {
+            const clones = Array.isArray(sample.clones) ? sample.clones : [];
+            if (!clones.length) {
+                const tr = document.createElement("tr");
+                const td = document.createElement("td");
+                td.colSpan = 6;
+                td.className = "empty-cell";
+                td.textContent = "No PC clones configured yet. Create clones to see per-client I/O.";
+                tr.appendChild(td);
+                tbody.replaceChildren(tr);
+            } else {
+                const rows = clones.map((rec) => {
+                    const tr = document.createElement("tr");
+                    fillDashboardCloneIoRow(tr, rec);
+                    return tr;
+                });
+                tbody.replaceChildren(...rows);
+            }
+        }
+        renderCloneSuggestions(el("dash-clone-io-suggestions"), sample.suggestions, all);
+    }
+
+    function showCloneIoError(message) {
+        const errText = message || "Per-client I/O stream disconnected.";
+        const tbody = el("dash-clone-io-tbody");
+        if (tbody) {
+            const tr = document.createElement("tr");
+            const td = document.createElement("td");
+            td.colSpan = 6;
+            td.className = "empty-cell";
+            const span = document.createElement("span");
+            span.textContent = errText;
+            td.appendChild(span);
+            if (ctx && typeof ctx.restartCloneIoStream === "function") {
+                const retryBtn = document.createElement("button");
+                retryBtn.type = "button";
+                retryBtn.className = "btn btn-xs btn-secondary pill-ml";
+                retryBtn.textContent = "Retry";
+                retryBtn.addEventListener("click", () => {
+                    ctx.state.cloneIoPaused = false;
+                    ctx.restartCloneIoStream();
+                });
+                td.appendChild(retryBtn);
+            }
+            tr.appendChild(td);
+            tbody.replaceChildren(tr);
+        }
+        const cacheEl = el("dash-clone-io-cache");
+        if (cacheEl) cacheEl.textContent = "Shared cache telemetry unavailable.";
+        const sug = el("dash-clone-io-suggestions");
+        if (sug) sug.hidden = true;
     }
 
     function drawDiskIoChart() {
@@ -2605,6 +2852,22 @@
                 updateDiskIoHeaderBadges();
             });
         }
+        const cloneIoToggle = el("btn-dash-clone-io-pause");
+        if (cloneIoToggle) {
+            cloneIoToggle.addEventListener("click", () => {
+                if (ctx && typeof ctx.toggleCloneIoPause === "function") {
+                    ctx.toggleCloneIoPause();
+                }
+            });
+        }
+        const cloneIoClonesBtn = el("btn-dash-clone-io-open-clones");
+        if (cloneIoClonesBtn) {
+            cloneIoClonesBtn.addEventListener("click", () => {
+                if (ctx && typeof ctx.switchTab === "function") {
+                    ctx.switchTab("clones", true);
+                }
+            });
+        }
 
         // Task & quick action buttons
         const dashUpdateBtn = el("btn-dash-update-now");
@@ -2657,6 +2920,9 @@
         pushDiskIoSample,
         showDiskIoError,
         updateDiskIoHeaderBadges,
+        pushCloneIoSample,
+        showCloneIoError,
+        renderCloneSuggestions,
         openTour,
         closeTour,
         resetIoHistory() {

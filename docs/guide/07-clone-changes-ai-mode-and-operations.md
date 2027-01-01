@@ -208,7 +208,8 @@ sudo ./ai_advisor.py revert --id <decision_id>
 In **Cockpit -> Storage & Disks**:
 - **RAID Array Health:** Monitors `mdadm` MD RAID and LVM RAID arrays for degraded disks, sync/rebuild progress, and mismatches.
 - **Predictive Disk Health (SMART / NVMe):** Queries `smartctl` (cached for 30 minutes in `/var/lib/nas-game-updater/smart_health_cache.json`) to surface temperature, wear/spare percentages, reallocated/pending sectors, and SMART health warnings early.
-- **Live VG Disk Activity:** Shows real-time read/write throughput per Volume Group.
+- **Live Disk Activity:** Shows real-time read/write throughput and IOPS per physical backing disk and per served PC clone, including average block-layer latency, queue depth, and rolling 1m/5m averages.
+- **Per-Client Telemetry & Shared Cache:** Dashboard and Clones tabs show each clone's read/write/IOPS/latency plus shared LVM `dm-cache` / OpenZFS ARC/L2ARC hit and miss rates. Cache hit/miss is shared by the pool and is not attributed to an individual PC. The dashboard also shows L2ARC hit rate and SSD status alongside L1 ARC. Deterministic, advisory-only suggestions flag sustained latency/cache issues without changing storage settings.
 - **LVM SSD/NVMe Cache (`dm-cache` / `dm-writecache`):** Attach or detach an SSD cache volume onto `thinpool_game` or RAID LVs to accelerate multi-PC reads without migrating data.
 - **NAS Setup Mode:** Whenever you add/replace disks or reshape RAID/LVM arrays later, enter **Setup Mode** to cleanly pause timers and release game volumes, perform storage changes safely, then exit Setup Mode to restore all schedules automatically.
 

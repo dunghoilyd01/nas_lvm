@@ -48,6 +48,7 @@ gpipe: Any = nc.LazyModuleProxy("fco.gpipe_client")
 _hoyo_api: Any = nc.LazyModuleProxy("hoyo_nas.api")
 _hoyo_engine: Any = nc.LazyModuleProxy("hoyo_nas.engine")
 hoyo_scanner: Any = nc.LazyModuleProxy("hoyo_nas.scanner")
+iotel: Any = nc.LazyModuleProxy("io_telemetry")
 mg: Any = nc.LazyModuleProxy("manage_games")
 mm: Any = nc.LazyModuleProxy("maintenance_mount")
 mcc: Any = nc.LazyModuleProxy("merge_clone_changes")
@@ -7011,6 +7012,66 @@ def cmd_storage_disk_activity(
     return None
 
 
+def _clone_activity_cache_provider(paths: ApiPaths) -> Any:
+    if nc.is_zfs_backend(paths.storage_backend):
+        return lambda: iotel.collect_zfs_arc_snapshot()
+    return lambda: iotel.collect_lvm_cache_snapshot(
+        vg=paths.vg,
+        preferred_lvs=(paths.thinpool_lv, paths.master_lv),
+    )
+
+
+def cmd_clone_activity(
+    paths: ApiPaths,
+    args: argparse.Namespace,
+) -> dict[str, Any] | None:
+    """
+    Read-only per-clone / all-client I/O, latency, shared cache hit/miss, and
+    advisory suggestions stream. Uses only /proc/diskstats + existing cache
+    counters; never requires elevation.
+    """
+    raw_clone = str(getattr(args, "clone", "") or "").strip()
+    if raw_clone:
+        clones = validate_clone_names(raw_clone)
+    else:
+        clones = _configured_clones(paths)
+    interval = float(getattr(args, "interval", 1.0) or 1.0)
+    interval = max(0.25, min(10.0, interval))
+    backend = paths.storage_backend
+    raw_cache_int = getattr(args, "cache_interval", None)
+    if raw_cache_int is None:
+        cache_interval = 1.0 if nc.is_zfs_backend(backend) else iotel.DEFAULT_CACHE_INTERVAL_SEC
+    else:
+        cache_interval = max(0.25, min(60.0, float(raw_cache_int)))
+    stream_mode = bool(getattr(args, "stream", False))
+    count = int(getattr(args, "count", 0 if stream_mode else 1) or 0)
+
+    monitor = iotel.CloneActivityMonitor(
+        vg=paths.vg,
+        clones=clones,
+        backend=backend,
+        cache_provider=_clone_activity_cache_provider(paths),
+        cache_interval_sec=cache_interval,
+    )
+
+    if not stream_mode:
+        monitor.sample()  # baseline snapshot
+        time.sleep(interval)
+        return monitor.sample()
+
+    emitted = 0
+    try:
+        # Immediate baseline row (zero rates) so the UI connects instantly.
+        print(json.dumps(monitor.sample(), separators=(",", ":")), flush=True)
+        while count == 0 or emitted < count:
+            time.sleep(interval)
+            print(json.dumps(monitor.sample(), separators=(",", ":")), flush=True)
+            emitted += 1
+    except (BrokenPipeError, KeyboardInterrupt):
+        pass
+    return None
+
+
 def cmd_save_storage_paths(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
     require_privileged("save storage paths and mount points")
     if paths.env_file is None:
@@ -11053,6 +11114,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_io.add_argument("--interval", type=float, default=1.0, help="Sampling interval in seconds (0.25..10)")
     p_io.add_argument("--stream", action="store_true", help="Stream NDJSON lines continuously")
     p_io.add_argument("--count", type=int, default=0, help="Number of samples in stream mode (0 = unlimited)")
+
+    p_clone_io = subparsers.add_parser(
+        "clone-activity",
+        help="Sample or stream per-clone read/write throughput, IOPS, average latency, shared cache hit/miss, and suggestions",
+    )
+    p_clone_io.add_argument("--clone", default="", help="Optional comma-separated clone names (default: all configured clones)")
+    p_clone_io.add_argument("--interval", type=float, default=1.0, help="Sampling interval in seconds (0.25..10)")
+    p_clone_io.add_argument("--cache-interval", type=float, default=None, help="Shared cache counter sampling interval (default: 1s ZFS, 5s LVM)")
+    p_clone_io.add_argument("--stream", action="store_true", help="Stream NDJSON lines continuously")
+    p_clone_io.add_argument("--count", type=int, default=0, help="Number of samples in stream mode (0 = unlimited)")
     p_setup_mode.add_argument("--restore-arrays", action="store_true")
     p_setup_mode.add_argument("--dry-run", action="store_true")
 
@@ -11480,6 +11551,8 @@ def dispatch(args: argparse.Namespace, paths: ApiPaths) -> dict[str, Any]:
         return cmd_storage_health(paths, args)
     if cmd == "storage-disk-activity":
         return cmd_storage_disk_activity(paths, args)
+    if cmd == "clone-activity":
+        return cmd_clone_activity(paths, args)
     if cmd == "storage-zfs-pool-create":
         return cmd_storage_zfs_pool_create(paths, args)
     if cmd == "storage-zfs-pool-manage":

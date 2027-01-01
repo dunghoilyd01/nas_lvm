@@ -2507,6 +2507,120 @@
         return num >= 10 ? num.toFixed(0) : num.toFixed(1);
     }
 
+    function formatLatencyMs(ms) {
+        if (ms === null || ms === undefined || ms === "") {
+            return "—";
+        }
+        const num = Number(ms);
+        if (!Number.isFinite(num)) {
+            return "—";
+        }
+        const val = Math.max(0, num);
+        if (val >= 1000) {
+            return `${(val / 1000).toFixed(2)} s`;
+        }
+        if (val >= 100) {
+            return `${val.toFixed(0)} ms`;
+        }
+        if (val >= 10) {
+            return `${val.toFixed(1)} ms`;
+        }
+        if (val >= 1) {
+            return `${val.toFixed(2)} ms`;
+        }
+        return `${val.toFixed(3)} ms`;
+    }
+
+    function formatLatencyPair(readMs, writeMs) {
+        return `R ${formatLatencyMs(readMs)} · W ${formatLatencyMs(writeMs)}`;
+    }
+
+    function buildCloneIoDisplay(rec) {
+        if (!rec || typeof rec !== "object") {
+            return null;
+        }
+        if (rec.available === false) {
+            return {
+                available: false,
+                error: rec.error || "I/O statistics unavailable",
+                rwText: "—",
+                iopsText: "—",
+                iopsBreakdown: "",
+                latencyText: "—",
+                latencyBreakdown: "",
+                avg1mText: "—",
+                queueText: "—",
+            };
+        }
+        const avg = rec.avg_1m && typeof rec.avg_1m === "object" ? rec.avg_1m : null;
+        return {
+            available: true,
+            error: "",
+            rwText: `R ${formatThroughput(rec.read_bytes_per_sec)} · W ${formatThroughput(rec.write_bytes_per_sec)}`,
+            iopsText: formatIops(rec.total_iops),
+            iopsBreakdown: `R ${formatIops(rec.read_iops)} · W ${formatIops(rec.write_iops)}`,
+            latencyText: formatLatencyMs(rec.avg_total_latency_ms),
+            latencyBreakdown: formatLatencyPair(rec.avg_read_latency_ms, rec.avg_write_latency_ms),
+            avg1mText: avg
+                ? `R ${formatThroughput(avg.read_bytes_per_sec)} · W ${formatThroughput(avg.write_bytes_per_sec)}`
+                : "—",
+            queueText: String(Math.max(0, Number(rec.queue_depth) || 0)),
+        };
+    }
+
+    function formatSharedCacheTelemetry(cache) {
+        if (!cache || typeof cache !== "object") {
+            return "Shared cache telemetry unavailable.";
+        }
+        const backend = String(cache.backend || "none");
+        const intervalReady = Boolean(cache.interval_ready);
+        const scopeNote = "Shared by all clients — not attributable to one PC.";
+        if (backend === "none") {
+            return "No shared read cache attached. " + scopeNote;
+        }
+        if (cache.available === false) {
+            const label = cache.label ? `${cache.label}. ` : "";
+            const err = cache.error ? ` (${cache.error})` : "";
+            return `${label}Cache telemetry unavailable${err}.`;
+        }
+        const hit = (v) => (typeof v === "number" && Number.isFinite(v) ? `${v.toFixed(1)}%` : "—");
+        const count = (v) => {
+            const n = Number(v);
+            return Number.isFinite(n) ? Math.max(0, Math.round(n)).toLocaleString("en-US") : "—";
+        };
+        const parts = [];
+        if (backend === "zfs-arc") {
+            parts.push(`L1 ARC read hit ${hit(cache.read_hit_percent)}`);
+            if (typeof cache.demand_data_hit_percent === "number") {
+                parts.push(`demand-data ${hit(cache.demand_data_hit_percent)}`);
+            }
+            parts.push(`misses ${count(cache.read_misses)}`);
+            if (cache.l2_present) {
+                parts.push(`L2ARC hit ${hit(cache.l2_hit_percent)}`);
+            } else {
+                parts.push("no L2ARC attached");
+            }
+        } else if (backend === "lvm-dm-cache") {
+            const mode = cache.mode ? `${cache.mode} ` : "";
+            parts.push(`LVM dm-cache (${mode.trim() || "active"})`);
+            parts.push(`read hit ${hit(cache.read_hit_percent)}`);
+            parts.push(`write hit ${hit(cache.write_hit_percent)}`);
+            if (cache.dirty_blocks !== null && cache.dirty_blocks !== undefined) {
+                parts.push(`${count(cache.dirty_blocks)} dirty blocks`);
+            }
+        } else if (backend === "lvm-writecache") {
+            parts.push(`LVM dm-writecache (${cache.mode || "writeback"})`);
+            parts.push("write-only cache — no read hit rate");
+            if (cache.dirty_blocks !== null && cache.dirty_blocks !== undefined) {
+                parts.push(`${count(cache.dirty_blocks)} dirty blocks`);
+            }
+        } else {
+            parts.push(cache.label || backend);
+        }
+        const source = intervalReady ? "live interval" : "cumulative";
+        return `${parts.join(" · ")} · ${source}. ${scopeNote}`;
+    }
+
     function classifyRaidHealthPillVariant(status) {
         const s = String(status || "").toLowerCase();
         if (s === "healthy") {
@@ -4021,6 +4135,10 @@
         isStorageMdLockedByGameJob,
         formatThroughput,
         formatIops,
+        formatLatencyMs,
+        formatLatencyPair,
+        formatSharedCacheTelemetry,
+        buildCloneIoDisplay,
         classifyRaidHealthPillVariant,
         classifySmartHealthPillVariant,
         formatSmartCacheSummary,
