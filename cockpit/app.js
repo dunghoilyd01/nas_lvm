@@ -188,7 +188,6 @@
         delPtableDisk: null,
         setupModeAction: "enter",
         partPlanRows: [{ role: "lvm", size: "remaining", label: "" }],
-        raidWizardExtras: [],
         provisionMasterCustomIqn: false,
         provisionMasterCustomBs: false,
         aiLoaded: false,
@@ -507,9 +506,6 @@
             "storage-cache-wipe",
             "storage-rw-mirrors-row", "storage-rw-mirrors",
             "storage-rw-space-bar", "storage-rw-space-legend",
-            "btn-storage-rw-add-jellyfin", "btn-storage-rw-add-torrent",
-            "btn-storage-rw-add-transcode", "btn-storage-rw-add-extra",
-            "storage-rw-extras-list",
             "storage-rw-cache-enable", "storage-rw-cache-fields",
             "storage-rw-cache-dev", "storage-rw-cache-size",
             "storage-rw-cache-type", "storage-rw-cache-mode", "storage-rw-cache-wipe",
@@ -12584,7 +12580,6 @@
         const jobRunning = isJobRunning();
         dom["storage-rw-update-env"].checked = !jobRunning;
         dom["storage-rw-update-env"].disabled = jobRunning;
-        state.raidWizardExtras = [];
         dom["storage-rw-cache-enable"].checked = false;
         dom["storage-rw-cache-size"].value = "80%PVS";
         dom["storage-rw-cache-type"].value = "cache";
@@ -12602,7 +12597,6 @@
 
         populateStorageRaidWizardDevices();
         populateRaidWizardFastAndStagingDevices();
-        renderRaidWizardExtras();
         syncStorageRaidWizardState();
         dom["storage-raid-wizard-modal"].hidden = false;
     }
@@ -12673,139 +12667,6 @@
                 o.value = c.value;
                 o.textContent = c.label;
                 return o;
-            })
-        );
-    }
-
-    function addRaidWizardExtraPreset(presetKey) {
-        const curNames = new Set(state.raidWizardExtras.map((e) => e.lv_name));
-        let entry;
-        if (presetKey === "jellyfin") {
-            entry = { lv_name: "lv_jellyfin", size: "1T", raid_type: "raid5", filesystem: "ext4", mount_point: "/mnt/jellyfin", persist_fstab: true };
-        } else if (presetKey === "torrent") {
-            entry = { lv_name: "lv_torrents", size: "500G", raid_type: "linear", filesystem: "ext4", mount_point: "/mnt/torrents", persist_fstab: true };
-        } else if (presetKey === "transcode") {
-            entry = { lv_name: "lv_transcode", size: "100G", raid_type: "linear", filesystem: "ext4", mount_point: "/mnt/transcode", persist_fstab: true };
-        } else {
-            let n = state.raidWizardExtras.length + 1;
-            while (curNames.has(`lv_extra_${n}`)) {
-                n += 1;
-            }
-            entry = { lv_name: `lv_extra_${n}`, size: "200G", raid_type: "linear", filesystem: "ext4", mount_point: `/mnt/data${n}`, persist_fstab: true };
-        }
-        if (curNames.has(entry.lv_name)) {
-            entry.lv_name = `${entry.lv_name}_${state.raidWizardExtras.length + 1}`;
-        }
-        state.raidWizardExtras.push(entry);
-        renderRaidWizardExtras();
-        syncStorageRaidWizardState();
-    }
-
-    function renderRaidWizardExtras() {
-        const container = dom["storage-rw-extras-list"];
-        if (!state.raidWizardExtras.length) {
-            const p = document.createElement("p");
-            p.className = "helper-text";
-            p.textContent = "No extra spare volumes configured (click a preset button above to carve out Jellyfin/Torrents/Transcoding volumes on remaining VG space).";
-            container.replaceChildren(p);
-            return;
-        }
-        container.replaceChildren(
-            ...state.raidWizardExtras.map((item, idx) => {
-                const row = document.createElement("div");
-                row.className = "plan-row-grid";
-
-                const fName = document.createElement("div");
-                const l1 = document.createElement("label");
-                l1.className = "form-label";
-                l1.textContent = "LV Name";
-                const iName = document.createElement("input");
-                iName.type = "text";
-                iName.className = "form-control";
-                iName.value = item.lv_name;
-                iName.addEventListener("input", () => {
-                    item.lv_name = iName.value.trim();
-                    syncStorageRaidWizardState();
-                });
-                fName.append(l1, iName);
-
-                const fSize = document.createElement("div");
-                const l2 = document.createElement("label");
-                l2.className = "form-label";
-                l2.textContent = "Size";
-                const iSize = document.createElement("input");
-                iSize.type = "text";
-                iSize.className = "form-control";
-                iSize.value = item.size;
-                iSize.addEventListener("input", () => {
-                    item.size = iSize.value.trim();
-                    syncStorageRaidWizardState();
-                });
-                fSize.append(l2, iSize);
-
-                const fRaid = document.createElement("div");
-                const l3 = document.createElement("label");
-                l3.className = "form-label";
-                l3.textContent = "RAID";
-                const sRaid = document.createElement("select");
-                sRaid.className = "form-control";
-                for (const rt of ["linear", "raid5", "raid1", "raid0", "raid6", "raid10"]) {
-                    const o = document.createElement("option");
-                    o.value = rt;
-                    o.textContent = rt;
-                    sRaid.appendChild(o);
-                }
-                sRaid.value = item.raid_type || "linear";
-                sRaid.addEventListener("change", () => {
-                    item.raid_type = sRaid.value;
-                    syncStorageRaidWizardState();
-                });
-                fRaid.append(l3, sRaid);
-
-                const fFs = document.createElement("div");
-                const l4 = document.createElement("label");
-                l4.className = "form-label";
-                l4.textContent = "FS";
-                const sFs = document.createElement("select");
-                sFs.className = "form-control";
-                for (const fsOpt of ["ext4", "ntfs", "none"]) {
-                    const o = document.createElement("option");
-                    o.value = fsOpt;
-                    o.textContent = fsOpt;
-                    sFs.appendChild(o);
-                }
-                sFs.value = item.filesystem || "ext4";
-                sFs.addEventListener("change", () => {
-                    item.filesystem = sFs.value;
-                });
-                fFs.append(l4, sFs);
-
-                const fMp = document.createElement("div");
-                const l5 = document.createElement("label");
-                l5.className = "form-label";
-                l5.textContent = "Mount Point (optional)";
-                const iMp = document.createElement("input");
-                iMp.type = "text";
-                iMp.className = "form-control";
-                iMp.value = item.mount_point || "";
-                iMp.placeholder = "/mnt/jellyfin";
-                iMp.addEventListener("input", () => {
-                    item.mount_point = iMp.value.trim();
-                });
-                fMp.append(l5, iMp);
-
-                const rmBtn = document.createElement("button");
-                rmBtn.type = "button";
-                rmBtn.className = "btn btn-sm btn-danger";
-                rmBtn.textContent = "Remove";
-                rmBtn.addEventListener("click", () => {
-                    state.raidWizardExtras.splice(idx, 1);
-                    renderRaidWizardExtras();
-                    syncStorageRaidWizardState();
-                });
-
-                row.append(fName, fSize, fRaid, fFs, fMp, rmBtn);
-                return row;
             })
         );
     }
@@ -12925,7 +12786,6 @@
             poolSize: dom["storage-rw-pool-size"].value,
             metaSize: dom["storage-rw-meta-size"].value,
             lvSize: dom["storage-rw-lv-size"].value,
-            extraVolumes: state.raidWizardExtras,
             stagingOnVg: dom["storage-rw-staging-enable"].checked && stgSource === "vg_lv",
             stagingSize: dom["storage-rw-staging-size"].value,
         });
@@ -12995,18 +12855,6 @@
         }
 
         const planObj = {};
-        if (state.raidWizardExtras.length) {
-            planObj.extra_volumes = state.raidWizardExtras
-                .filter((e) => e && e.lv_name)
-                .map((e) => ({
-                    lv_name: e.lv_name,
-                    size: e.size,
-                    raid_type: e.raid_type || "linear",
-                    filesystem: e.filesystem || "ext4",
-                    mount_point: e.mount_point || "",
-                    persist_fstab: e.persist_fstab !== false,
-                }));
-        }
         if (dom["storage-rw-cache-enable"].checked) {
             const fastDev = dom["storage-rw-cache-dev"].value;
             if (!fastDev) {
@@ -17983,10 +17831,6 @@
         dom["storage-rw-staging-enable"].addEventListener("change", syncStorageRaidWizardState);
         dom["storage-rw-staging-source"].addEventListener("change", syncStorageRaidWizardState);
         dom["storage-rw-staging-size"].addEventListener("input", syncStorageRaidWizardState);
-        dom["btn-storage-rw-add-jellyfin"].addEventListener("click", () => addRaidWizardExtraPreset("jellyfin"));
-        dom["btn-storage-rw-add-torrent"].addEventListener("click", () => addRaidWizardExtraPreset("torrent"));
-        dom["btn-storage-rw-add-transcode"].addEventListener("click", () => addRaidWizardExtraPreset("transcode"));
-        dom["btn-storage-rw-add-extra"].addEventListener("click", () => addRaidWizardExtraPreset("custom"));
         dom["btn-storage-rw-preview"].addEventListener("click", () => {
             runStorageRaidWizard(true);
         });

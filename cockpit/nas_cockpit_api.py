@@ -7486,7 +7486,6 @@ def cmd_storage_raid_setup(paths: ApiPaths, args: argparse.Namespace) -> dict[st
                 init_game_dirs=bool(args.init_game_dirs),
                 run_as_user=paths.run_as_user,
                 cache_config=plan_payload.get("cache_config"),
-                extra_volumes=plan_payload.get("extra_volumes") or (),
                 staging_config=plan_payload.get("staging_config"),
                 save_env_paths=False,
                 env_file=paths.env_file,
@@ -7544,7 +7543,6 @@ def cmd_storage_raid_setup(paths: ApiPaths, args: argparse.Namespace) -> dict[st
                 init_game_dirs=bool(args.init_game_dirs),
                 run_as_user=paths.run_as_user,
                 cache_config=plan_payload.get("cache_config"),
-                extra_volumes=plan_payload.get("extra_volumes") or (),
                 staging_config=plan_payload.get("staging_config"),
                 save_env_paths=False,
                 env_file=paths.env_file,
@@ -10755,7 +10753,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_raid_setup.add_argument("--raid-type", default="raid5")
     p_raid_setup.add_argument("--stripe-size-kb", type=int, default=None)
     p_raid_setup.add_argument("--mirrors", type=int, default=None)
-    p_raid_setup.add_argument("--plan-json", default="", help="Optional JSON object for cache_config, extra_volumes, staging_config")
+    p_raid_setup.add_argument("--plan-json", default="", help="Optional JSON object for cache_config and staging_config")
     p_raid_setup.add_argument("--layout", default="thinpool_master", choices=("thinpool_master", "direct_lv"))
     p_raid_setup.add_argument("--pool-name", default="thinpool_game")
     p_raid_setup.add_argument("--pool-size", default="90%FREE")

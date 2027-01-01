@@ -620,7 +620,7 @@ test("parseSizeInputToBytes, formatStorageSize, and computeDiskPartitionPreview 
     assert.equal(overflowPlan.valid, false);
 });
 
-test("computeNasSpacePlan accurately models RAID capacity, spare LVs, and overcommit", () => {
+test("computeNasSpacePlan accurately models RAID capacity and overcommit", () => {
     const tib = 1024 ** 4;
     const gib = 1024 ** 3;
     const plan = H.computeNasSpacePlan({
@@ -630,10 +630,6 @@ test("computeNasSpacePlan accurately models RAID capacity, spare LVs, and overco
         poolSize: "8T",
         metaSize: "1G",
         lvSize: "4T",
-        extraVolumes: [
-            { lv_name: "lv_jellyfin", size: "1T", raid_type: "raid5" },
-            { lv_name: "lv_torrents", size: "500G", raid_type: "linear" },
-        ],
         stagingOnVg: true,
         stagingSize: "120G",
     });
@@ -653,8 +649,7 @@ test("computeNasSpacePlan accurately models RAID capacity, spare LVs, and overco
         disks: [1000 * gib, 1000 * gib, 1000 * gib],
         raidType: "raid5",
         layout: "thinpool_master",
-        poolSize: "1800G",
-        extraVolumes: [{ lv_name: "lv_extra", size: "500G", raid_type: "linear" }],
+        poolSize: "2500G",
     });
     assert.equal(overcommit.valid, false);
     assert.equal(overcommit.overflow, true);

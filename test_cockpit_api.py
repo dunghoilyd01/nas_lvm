@@ -2988,7 +2988,7 @@ class TestCockpitApi(unittest.TestCase):
         # 1. Regression test for Mapping import fix in storage-raid-setup --plan-json
         plan_payload = {
             "cache_config": {"fast_device": "/dev/nvme0n1p3", "cache_size": "80%PVS", "wipe_signatures": True},
-            "extra_volumes": [{"lv_name": "lv_jellyfin", "raid_type": "raid5", "size": "1T", "filesystem": "ext4"}],
+            "staging_config": {"source_kind": "vg_lv", "mount_point": "/mnt/steam-staging"},
         }
         with (
             patch.object(api, "query_systemd_units", return_value={u: api._default_unit_dict(u) for u in api.ALL_STATUS_UNITS}),
@@ -3009,7 +3009,7 @@ class TestCockpitApi(unittest.TestCase):
         self.assertEqual(rc_pj, 0)
         self.assertTrue(p_pj["ok"])
         self.assertEqual(mock_stack.call_args.kwargs["cache_config"], plan_payload["cache_config"])
-        self.assertEqual(mock_stack.call_args.kwargs["extra_volumes"], plan_payload["extra_volumes"])
+        self.assertEqual(mock_stack.call_args.kwargs["staging_config"], plan_payload["staging_config"])
 
         # 2. storage-md-create / storage-md-manage / storage-md-delete / storage-delete-ptable dispatch & master backup cleanup
         backup_file = self.tmp_path / "master_lio_backup.json"

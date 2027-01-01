@@ -109,7 +109,7 @@ At the top of **Storage & Disks**, the **From-Scratch NAS Setup Checklist** trac
    - For a blank drive or SSD you want to split (for example, one NVMe split into an LVM Cache partition + an `ext4` Steam Staging partition), click **Partition & Format** or **Interactive Disk Partitioner** and pick a preset (Whole LVM, Split Cache + Staging, etc.).
    - Always review the generated command list in the dry-run preview before confirming.
 3. **Create RAID + LVM Thin Pool + Master Volume:**
-   - Option 1 (LVM RAID all-in-one): Click **Quick Setup New RAID LVM Storage** to build a VG (`vg_raid0`), RAID thin pool (`thinpool_game`), master GPT+NTFS volume (`lv_game_master` with `SteamLibrary/` and `hoyo/` pre-seeded), optional SSD/NVMe `dm-cache` or `dm-writecache`, optional extra media LVs, and optional `ext4` Steam staging LV in one guided Space Planner modal.
+   - Option 1 (LVM RAID all-in-one): Click **Quick Setup New RAID LVM Storage** to build a VG (`vg_raid0`), RAID thin pool (`thinpool_game`), master GPT+NTFS volume (`lv_game_master` with `SteamLibrary/` and `hoyo/` pre-seeded), optional SSD/NVMe `dm-cache` or `dm-writecache`, and optional `ext4` Steam staging LV in one guided Space Planner modal.
    - Option 2 (Linux `mdadm` Software RAID): Use **Create RAID Array** under **Software RAID Arrays (`mdadm`)** first (supports RAID0/1/5/6/10 and nested RAID), then create the VG and thin pool on `/dev/md0`.
 4. **Configure `ext4` Steam Download Staging:**
    Click **Setup ext4 Steam Staging...** to create/format/mount a dedicated `ext4` volume at `/mnt/steam-staging`, persist it to `/etc/fstab`, and save `STEAM_DOWNLOAD_STAGING=/mnt/steam-staging` into `.env`.

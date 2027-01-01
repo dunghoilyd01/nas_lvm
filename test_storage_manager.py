@@ -1161,7 +1161,7 @@ class TestStorageManager(unittest.TestCase):
             self.assertIn("pvcreate -y /dev/nvme0n1p3", cache_plan["commands"])
             self.assertIn("vgextend -y vg_raid0 /dev/nvme0n1p3", cache_plan["commands"])
 
-    def test_disk_partition_plan_and_raid_space_wizard_extras_cache_staging(self) -> None:
+    def test_disk_partition_plan_and_raid_space_wizard_cache_staging(self) -> None:
         os_disk = {"name": "/dev/nvme0n1", "size_bytes": 500 * 1024**3, "protected": True, "in_use": True, "reasons": ["OS/system mount (/)"], "partitions": []}
         blank_disks = [
             {"name": "/dev/sdb", "size_bytes": 4 * 1024**4, "protected": False, "in_use": False, "reasons": [], "partitions": []},
@@ -1232,7 +1232,7 @@ class TestStorageManager(unittest.TestCase):
             )
             self.assertIn("--type raid1 -m 2", "\n".join(r1_plan["commands"]))
 
-            # All-in-one RAID5 + spare LVs (Jellyfin, Torrents) + NVMe cache + ext4 staging on shared NVMe PV
+            # All-in-one RAID5 + NVMe cache + ext4 staging on shared NVMe PV
             with tempfile.TemporaryDirectory() as td:
                 env_p = Path(td) / ".env"
                 env_p.write_text("NAS_MOUNT_DIR=/mnt/game_master\n", encoding="utf-8")
@@ -1252,22 +1252,6 @@ class TestStorageManager(unittest.TestCase):
                         "cache_mode": "writethrough",
                         "wipe_signatures": True,
                     },
-                    extra_volumes=[
-                        {
-                            "lv_name": "lv_jellyfin",
-                            "size": "1T",
-                            "raid_type": "raid5",
-                            "filesystem": "ext4",
-                            "mount_point": "/mnt/jellyfin",
-                        },
-                        {
-                            "lv_name": "lv_torrents",
-                            "size": "300G",
-                            "raid_type": "linear",
-                            "filesystem": "ext4",
-                            "mount_point": "/mnt/torrents",
-                        },
-                    ],
                     staging_config={
                         "source_kind": "vg_lv",
                         "lv_name": "lv_steam_staging",
@@ -1285,12 +1269,9 @@ class TestStorageManager(unittest.TestCase):
                 )
             joined = "\n".join(wiz["commands"])
             self.assertIn("vgcreate -y vg_nas /dev/sdb /dev/sdc /dev/sdd", joined)
-            self.assertIn("-n lv_jellyfin vg_nas /dev/sdb /dev/sdc /dev/sdd", joined)
-            self.assertIn("-n lv_torrents vg_nas /dev/sdb /dev/sdc /dev/sdd", joined)
             self.assertIn("vgextend -y vg_nas /dev/nvme1n1", joined)
             self.assertIn("--type cache --cachevol vg_nas/cache_thinpool_game", joined)
             self.assertIn("-n lv_steam_staging vg_nas /dev/nvme1n1", joined)
-            self.assertIn("mount -t ext4 -o noatime /dev/vg_nas/lv_jellyfin /mnt/jellyfin", joined)
             self.assertIn("mount -t ext4 -o noatime /dev/vg_nas/lv_steam_staging /mnt/steam-staging", joined)
 
     def test_cache_thinpool_fallback_staging_unmount_and_pool_cached_rollup(self) -> None:
@@ -2850,25 +2831,20 @@ class TestDiskActivityAndHealth(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "FORMAT_FAILED")
         self.assertEqual(removed_cmds, [["lvremove", "-y", "vg_test/lv_test"]])
 
-    def test_setup_raid_lvm_stack_rollback_removes_fstab_when_persist_fstab_true(self) -> None:
+    def test_setup_raid_lvm_stack_rollback_removes_created_lv_on_cache_failure(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             fstab = Path(td) / "fstab"
             fstab.write_text("# header\n", encoding="utf-8")
             disks = [{"name": "/dev/sdb", "size_bytes": 500 * 1024**3, "protected": False, "in_use": False, "partitions": []}]
             pvs = [{"pv_name": "/dev/sdb", "vg_name": "vg_test", "pv_size_bytes": 500 * 1024**3, "pv_free_bytes": 500 * 1024**3}]
             vgs = [{"vg_name": "vg_test", "pv_count": 1, "vg_size_bytes": 500 * 1024**3, "vg_free_bytes": 500 * 1024**3, "extent_size_bytes": 4 * 1024**2}]
-            umount_calls: list[str] = []
-            remove_fstab_calls: list[str] = []
+            run_cmds: list[list[str]] = []
 
             def fake_lv_create(vg, lv, **kwargs):
                 return {"dev_path": f"/dev/{vg}/{lv}", "commands": [f"lvcreate {vg}/{lv}"]}
 
-            def fake_mount(dev, mp, **kwargs):
-                return {"commands": [f"mount {dev} {mp}"]}
-
             def fake_run_capture(cmd, env=None, timeout=None):
-                if cmd[0] == "umount":
-                    umount_calls.append(cmd[1])
+                run_cmds.append(list(cmd))
                 return _cp(0, "")
 
             with (
@@ -2878,14 +2854,12 @@ class TestDiskActivityAndHealth(unittest.TestCase):
                 patch.object(sm, "query_vgs", return_value=vgs),
                 patch.object(sm, "query_lvs", return_value=[]),
                 patch.object(sm, "create_lvm_volume", side_effect=fake_lv_create),
-                patch.object(sm, "mount_host_filesystem", side_effect=fake_mount),
                 patch.object(
                     sm,
                     "attach_lvm_cache",
                     side_effect=sm.StorageError("CACHE_FAILED", "cache attach failed"),
                 ),
                 patch.object(nc, "run_capture", side_effect=fake_run_capture),
-                patch.object(sm, "_remove_fstab_entry", side_effect=lambda _p, mp: remove_fstab_calls.append(mp) or True),
             ):
                 with self.assertRaises(sm.StorageError):
                     sm.setup_raid_lvm_stack(
@@ -2896,22 +2870,11 @@ class TestDiskActivityAndHealth(unittest.TestCase):
                         raid_type="linear",
                         lv_name="lv_game_master",
                         lv_size="100G",
-                        extra_volumes=[
-                            {
-                                "lv_name": "lv_media",
-                                "size": "50G",
-                                "raid_type": "linear",
-                                "filesystem": "ext4",
-                                "mount_point": "/mnt/media",
-                                "persist_fstab": True,
-                            }
-                        ],
                         cache_config={"fast_device": "/dev/nvme0n1", "cache_size": "20G"},
                         dry_run=False,
                         fstab_path=fstab,
                     )
-            self.assertEqual(umount_calls, ["/mnt/media"])
-            self.assertEqual(remove_fstab_calls, ["/mnt/media"])
+            self.assertIn(["lvremove", "-y", "vg_test/lv_game_master"], run_cmds)
 
 
 if __name__ == "__main__":

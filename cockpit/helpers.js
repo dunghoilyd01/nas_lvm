@@ -2254,37 +2254,6 @@
         }
 
         let usedRaw = metaRawBytes + primaryRawBytes;
-        const extraItems = [];
-        for (const rawEx of (Array.isArray(opts.extraVolumes) ? opts.extraVolumes : [])) {
-            if (!rawEx || !String(rawEx.lv_name || "").trim()) {
-                continue;
-            }
-            const exRaid = String(rawEx.raid_type || "linear").trim().toLowerCase();
-            const exMult = _raidPhysicalMultiplier(exRaid, pvCount, 1);
-            const remRaw = Math.max(0, rawBytes - usedRaw);
-            const exPctMatch = PCT_PARSE_RE.exec(String(rawEx.size || ""));
-            let exLogicalBytes = 0;
-            let exRawBytes = 0;
-            if (exPctMatch) {
-                const exPct = Number(exPctMatch[1]);
-                const availForEx = exRaid === "linear"
-                    ? remRaw
-                    : Math.max(0, raidCapRawBytes - usedRaw);
-                exRawBytes = Math.floor((availForEx * exPct) / 100);
-                exLogicalBytes = Math.floor(exRawBytes / exMult);
-            } else {
-                exLogicalBytes = parseSizeInputToBytes(rawEx.size, remRaw) || 0;
-                exRawBytes = Math.round(exLogicalBytes * exMult);
-            }
-            usedRaw += exRawBytes;
-            extraItems.push({
-                lv_name: String(rawEx.lv_name).trim(),
-                raid_type: exRaid,
-                logicalBytes: exLogicalBytes,
-                rawBytes: exRawBytes,
-                mount_point: String(rawEx.mount_point || "").trim(),
-            });
-        }
 
         let stagingRawBytes = 0;
         let stagingLogicalBytes = 0;
@@ -2346,20 +2315,6 @@
                 pct: (metaRawBytes / denom) * 100,
             });
         }
-        for (const ex of extraItems) {
-            if (ex.rawBytes > 0) {
-                segments.push({
-                    kind: "extra",
-                    label: ex.lv_name,
-                    rawBytes: ex.rawBytes,
-                    logicalBytes: ex.logicalBytes,
-                    sizeText: ex.rawBytes !== ex.logicalBytes
-                        ? `${formatStorageSize(ex.logicalBytes)} usable (${formatStorageSize(ex.rawBytes)} raw)`
-                        : formatStorageSize(ex.rawBytes),
-                    pct: (ex.rawBytes / denom) * 100,
-                });
-            }
-        }
         if (stagingRawBytes > 0) {
             segments.push({
                 kind: "staging",
@@ -2393,7 +2348,6 @@
             primaryLogicalBytes,
             primaryRawBytes,
             thinVirtualBytes,
-            extraItems,
             stagingRawBytes,
             stagingLogicalBytes,
             usedRawBytes: usedRaw,

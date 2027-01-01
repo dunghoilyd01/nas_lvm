@@ -5184,7 +5184,7 @@
       <div class="modal-header">
         <h3 id="storage-rw-title">
           Quick RAID LVM
-          <span class="info-tip" tabindex="0" role="note" data-tip="All-in-one setup wizard: builds a Volume Group from physical disks, creates an LVM RAID Thin Pool &amp; Master LV, formats GPT + NTFS (or ext4), and optionally attaches SSD cache, extra media LVs, and ext4 Steam staging.">?</span>
+          <span class="info-tip" tabindex="0" role="note" data-tip="All-in-one setup wizard: builds a Volume Group from physical disks, creates an LVM RAID Thin Pool &amp; Master LV, formats GPT + NTFS (or ext4), and optionally attaches SSD cache and ext4 Steam staging.">?</span>
         </h3>
       </div>
       <div class="modal-body">
@@ -5321,23 +5321,6 @@
           <input id="storage-rw-update-env" type="checkbox" checked>
           <span>Save to .env</span>
         </label>
-
-        <!-- Spare VG Volumes Builder (Jellyfin, Torrents, Transcode, etc.) -->
-        <div class="plan-card">
-          <div class="plan-card-header">
-            <strong>
-              Extra LVs
-              <span class="info-tip" tabindex="0" role="note" data-tip="Optionally carve out extra ext4 volumes on the same Volume Group for Jellyfin media, torrents, transcoding, or custom shares.">?</span>
-            </strong>
-            <div class="preset-btn-row">
-              <button id="btn-storage-rw-add-jellyfin" type="button" class="btn btn-sm btn-secondary">+ Jellyfin</button>
-              <button id="btn-storage-rw-add-torrent" type="button" class="btn btn-sm btn-secondary">+ Torrents</button>
-              <button id="btn-storage-rw-add-transcode" type="button" class="btn btn-sm btn-secondary">+ Transcode</button>
-              <button id="btn-storage-rw-add-extra" type="button" class="btn btn-sm btn-ghost">+ Custom</button>
-            </div>
-          </div>
-          <div id="storage-rw-extras-list" class="plan-card-body"></div>
-        </div>
 
         <!-- Optional SSD Cache inside Wizard -->
         <div class="plan-card">

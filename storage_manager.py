@@ -5662,7 +5662,6 @@ def setup_raid_lvm_stack(
     init_game_dirs: bool = True,
     run_as_user: str = "",
     cache_config: Mapping[str, Any] | None = None,
-    extra_volumes: Sequence[Mapping[str, Any]] = (),
     staging_config: Mapping[str, Any] | None = None,
     save_env_paths: bool = False,
     env_file: Path | None = None,
@@ -5680,8 +5679,7 @@ def setup_raid_lvm_stack(
       2. Create either a RAID Thin Pool + formatted Thin LV (`layout='thinpool_master'`) OR
          a direct RAID Thick LV + filesystem (`layout='direct_lv'`).
       3. Optionally attach SSD/NVMe cache to the Thin Pool / LV (`cache_config`).
-      4. Optionally create additional spare LVs (`extra_volumes`, e.g. Jellyfin/Torrents) + mounts.
-      5. Optionally provision & mount ext4 SteamCMD staging (`staging_config`).
+      4. Optionally provision & mount ext4 SteamCMD staging (`staging_config`).
     """
     norm_vg = validate_lvm_name(vg_name, "Volume Group name")
     norm_layout = (layout or "thinpool_master").strip().lower()
@@ -5701,59 +5699,12 @@ def setup_raid_lvm_stack(
         )
     lv_fs = {"raw-ntfs": "ntfs", "raw-ext4": "ext4"}.get(norm_fs, norm_fs)
 
-    # Pre-validate extra volumes, cache config, and staging config before making any changes.
+    # Pre-validate cache config and staging config before making any changes.
     used_lv_names = {norm_lv}
     if norm_pool:
         used_lv_names.add(norm_pool)
         used_lv_names.add(f"{norm_pool}_meta")
     used_mounts: set[str] = set()
-    validated_extras: list[dict[str, Any]] = []
-    for idx, raw_ex in enumerate(extra_volumes or (), start=1):
-        if not isinstance(raw_ex, Mapping):
-            raise StorageError("VALIDATION_ERROR", f"Extra volume #{idx} must be a mapping.")
-        ex_name = validate_lvm_name(str(raw_ex.get("lv_name") or ""), f"Extra volume #{idx} LV name")
-        if ex_name in used_lv_names:
-            raise StorageError(
-                "VALIDATION_ERROR",
-                f"Duplicate LV name {ex_name!r} across primary and extra volumes.",
-            )
-        used_lv_names.add(ex_name)
-        ex_raid = str(raw_ex.get("raid_type") or "linear").strip().lower()
-        ex_size = str(raw_ex.get("size") or "").strip()
-        if not ex_size:
-            raise StorageError("VALIDATION_ERROR", f"Extra volume {ex_name!r} requires a size.")
-        ex_fs = str(raw_ex.get("filesystem") or "ext4").strip().lower()
-        if ex_fs not in {"none", "gpt-ntfs", "mbr-ntfs", "gpt-ext4", "ext4", "ntfs"}:
-            raise StorageError(
-                "VALIDATION_ERROR",
-                f"Unsupported filesystem {ex_fs!r} for extra volume {ex_name!r}.",
-            )
-        ex_label = validate_fs_label(str(raw_ex.get("fs_label") or ""))
-        ex_mp = str(raw_ex.get("mount_point") or "").strip()
-        norm_ex_mp = ""
-        if ex_mp:
-            if ex_fs in {"none", "gpt-ntfs", "mbr-ntfs", "gpt-ext4"}:
-                raise StorageError(
-                    "VALIDATION_ERROR",
-                    f"Host mount point {ex_mp!r} for {ex_name!r} requires direct 'ext4' or 'ntfs' filesystem (got {ex_fs!r}).",
-                )
-            norm_ex_mp = str(validate_mount_path(ex_mp, f"Mount point for {ex_name}"))
-            if norm_ex_mp in used_mounts:
-                raise StorageError("VALIDATION_ERROR", f"Duplicate mount point {norm_ex_mp!r}.")
-            used_mounts.add(norm_ex_mp)
-        validated_extras.append(
-            {
-                "lv_name": ex_name,
-                "raid_type": ex_raid,
-                "size": ex_size,
-                "filesystem": ex_fs,
-                "fs_label": ex_label,
-                "mount_point": norm_ex_mp,
-                "persist_fstab": bool(raw_ex.get("persist_fstab", True)),
-                "chown_user": str(raw_ex.get("chown_user") or run_as_user or ""),
-                "stripe_size_kb": raw_ex.get("stripe_size_kb"),
-            }
-        )
 
     pv_list = list(pvs) if pvs is not None else query_pvs()
     vg_list = list(vgs) if vgs is not None else query_vgs()
@@ -5911,7 +5862,6 @@ def setup_raid_lvm_stack(
             data_pv_filter = tuple(derived_pvs)
     created_lvs_in_stack: list[str] = []
     mounted_in_stack: list[tuple[str, bool]] = []
-    created_extras_summary: list[dict[str, Any]] = []
     cache_result: dict[str, Any] | None = None
     staging_result: dict[str, Any] | None = None
 
@@ -6023,65 +5973,7 @@ def setup_raid_lvm_stack(
                     },
                 ]
 
-        # Step 3: Extra spare LVs (Jellyfin, Torrents, Transcoding, etc.) BEFORE extending VG with cache SSD!
-        for ex in validated_extras:
-            ex_res = create_lvm_volume(
-                norm_vg,
-                ex["lv_name"],
-                kind="thick",
-                size=ex["size"],
-                raid_type=ex["raid_type"],
-                stripe_size_kb=ex["stripe_size_kb"],
-                pv_devices=data_pv_filter,
-                filesystem=ex["filesystem"],
-                fs_label=ex["fs_label"],
-                run_as_user=ex["chown_user"],
-                dry_run=dry_run,
-                pvs=eff_pvs,
-                vgs=eff_vgs,
-                lvs=eff_lvs,
-            )
-            commands.extend(ex_res["commands"])
-            if not dry_run:
-                created_lvs_in_stack.append(ex["lv_name"])
-                eff_pvs = query_pvs()
-                eff_vgs = query_vgs()
-                eff_lvs = query_lvs()
-            else:
-                eff_lvs = [
-                    *eff_lvs,
-                    {
-                        "vg_name": norm_vg,
-                        "lv_name": ex["lv_name"],
-                        "dev_path": ex_res["dev_path"],
-                        "role": "thick",
-                        "is_open": False,
-                        "is_active": True,
-                    },
-                ]
-            if ex["mount_point"]:
-                mnt_res = mount_host_filesystem(
-                    ex_res["dev_path"],
-                    ex["mount_point"],
-                    fstype=ex["filesystem"],
-                    persist_fstab=ex["persist_fstab"],
-                    chown_user=ex["chown_user"],
-                    dry_run=dry_run,
-                    fstab_path=fstab_path,
-                )
-                commands.extend(mnt_res["commands"])
-                if not dry_run:
-                    mounted_in_stack.append((ex["mount_point"], bool(ex["persist_fstab"])))
-            created_extras_summary.append(
-                {
-                    "lv_name": ex["lv_name"],
-                    "dev_path": ex_res["dev_path"],
-                    "filesystem": ex["filesystem"],
-                    "mount_point": ex["mount_point"] or None,
-                }
-            )
-
-        # Step 4: Attach SSD/NVMe Cache if requested
+        # Step 3: Attach SSD/NVMe Cache if requested
         if validated_cache is not None:
             cache_target = norm_pool if norm_layout == "thinpool_master" else norm_lv
             cache_result = attach_lvm_cache(
@@ -6123,7 +6015,7 @@ def setup_raid_lvm_stack(
                         },
                     ]
 
-        # Step 5: Optional ext4 Steam Staging setup
+        # Step 4: Optional ext4 Steam Staging setup
         if validated_staging is not None:
             st_kind = validated_staging["source_kind"]
             st_kwargs: dict[str, Any] = {
@@ -6211,14 +6103,12 @@ def setup_raid_lvm_stack(
         "dev_path": dev_path,
         "filesystem": norm_fs,
         "cache": cache_result,
-        "extra_volumes": created_extras_summary,
         "staging": staging_result,
         "commands": commands,
         "detail": (
             f"{'Dry-run preview for' if dry_run else 'Provisioned'} {raid_type.upper()} LVM "
             f"{norm_vg}/{norm_pool + ' -> ' if norm_pool else ''}{norm_lv}"
             + (f" ({norm_fs})" if norm_fs != "none" else "")
-            + (f" + {len(created_extras_summary)} spare LV(s)" if created_extras_summary else "")
             + (" + SSD cache" if cache_result else "")
             + (" + ext4 staging" if staging_result else "")
             + "."
