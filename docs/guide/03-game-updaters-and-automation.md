@@ -202,7 +202,7 @@ journalctl -u nas-clone-watcher.service -f
 # 1. NAS Game Updater (9-tab console) -> /usr/share/cockpit/nas-game-updater
 sudo ./cockpit/install_cockpit.sh
 
-# 2. Standalone Incus VM/Container WebUI -> /usr/share/cockpit/incus-ui
+# 2. Standalone Incus VM WebUI -> /usr/share/cockpit/incus-ui
 sudo ./cockpit-incus/install_incus_cockpit.sh
 ./cockpit-incus/install_incus_cockpit.sh --check
 ```
@@ -240,7 +240,7 @@ Across all tabs, the top header shows:
 
 Selecting **Incus** in Cockpit's left sidebar opens the embedded Incus Web UI alongside a **Settings & Setup** panel that lets you:
 - Check `incus.service`, `incus.socket`, and `incus-ui-canonical` readiness.
-- Enable `core.https_address` (e.g., `:8443`), trust browser client certificates or generate trust tokens, enable nesting on the default profile, and add OCI/Docker remotes.
+- Enable `core.https_address` (e.g., `:8443`) and trust browser client certificates or generate trust tokens.
 
 ---
 

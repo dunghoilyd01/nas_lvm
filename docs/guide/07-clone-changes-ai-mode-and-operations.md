@@ -170,7 +170,7 @@ sudo ./ai_advisor.py sync-ludusavi
 sudo ./ai_advisor.py set-mode --mode advisory --model qwen3.5:2b
 ```
 
-*(Optional: If you self-host SearXNG in Docker/Incus with `json` format enabled in `settings.yml` at `http://127.0.0.1:8080`, set `NAS_AI_SEARXNG_URL` or configure it in Cockpit **AI Decisions** -> Knowledge Grounding. AI Mode works fine even if SearXNG is disabled.)*
+*(Optional: If you self-host SearXNG with `json` format enabled in `settings.yml` at `http://127.0.0.1:8080`, set `NAS_AI_SEARXNG_URL` or configure it in Cockpit **AI Decisions** -> Knowledge Grounding. AI Mode works fine even if SearXNG is disabled.)*
 
 ### 4.4 Disconnect Auto-Triage, 30-Minute VM Pre-Start Guard & Nightly Batch
 
