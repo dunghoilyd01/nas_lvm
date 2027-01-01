@@ -88,6 +88,7 @@ class OrchestratorConfig:
     clones: tuple[str, ...] = DEFAULT_CLONES
     mount_dir: Path = Path(DEFAULT_MOUNT_DIR)
     hoyo_subdir: str = field(default_factory=nc.resolve_default_hoyo_subdir)
+    agl_subdir: str = field(default_factory=nc.resolve_default_agl_subdir)
     steam_subdir: str = field(default_factory=nc.resolve_default_steam_subdir)
     garena_subdir: str = field(default_factory=nc.resolve_default_garena_subdir)
     vm_name: str = DEFAULT_VM_NAME
@@ -101,6 +102,7 @@ class OrchestratorConfig:
     max_pool_data_pct: float = DEFAULT_MAX_POOL_DATA_PCT
     max_pool_meta_pct: float = DEFAULT_MAX_POOL_META_PCT
     run_hoyo: bool = True
+    run_agl: bool = False
     run_steam: bool = True
     run_garena: bool = False
     run_fco: bool = True
@@ -753,6 +755,36 @@ def run_hoyo_update(cfg: OrchestratorConfig, mount_dir: Path, logger: nc.RunLogg
     return nc.StepResult("HoYo", "FAILED", f"Exit code {rc} ({hoyo_dir})")
 
 
+def run_agl_update(cfg: OrchestratorConfig, mount_dir: Path, logger: nc.RunLogger) -> nc.StepResult:
+    updater = cfg.repo_dir / "agl_nas" / "agl_nas_updater.py"
+    if not updater.is_file():
+        return nc.StepResult("AGL", "FAILED", f"Missing updater script: {updater}")
+
+    agl_root = resolve_case_insensitive_subdir(mount_dir, cfg.agl_subdir)
+    if not agl_root.is_dir():
+        return nc.StepResult("AGL", "SKIPPED", f"AGL folder not found: {agl_root}")
+
+    logger.log(f"=== [Phase 1e] Updating AGL games in {agl_root} ===")
+    cmd, env = nc.build_user_command(
+        [
+            cfg.python_bin,
+            str(updater),
+            "--changed-exit-code",
+            str(CHANGED_EXIT_CODE),
+            "--cli",
+            str(agl_root),
+        ],
+        run_as_user=cfg.run_as_user,
+        extra_env={"PYTHONUNBUFFERED": "1"},
+    )
+    rc = nc.run_streaming(cmd, logger, prefix="[AGL]", env=env)
+    if rc == CHANGED_EXIT_CODE:
+        return nc.StepResult("AGL", "UPDATED", str(agl_root))
+    if rc == 0:
+        return nc.StepResult("AGL", "OK", str(agl_root))
+    return nc.StepResult("AGL", "FAILED", f"Exit code {rc} ({agl_root})")
+
+
 def run_steam_update(cfg: OrchestratorConfig, mount_dir: Path, logger: nc.RunLogger) -> nc.StepResult:
     updater = cfg.repo_dir / "steamcmd" / "update_steam_library.py"
     if not updater.is_file():
@@ -1054,7 +1086,7 @@ def run_fco_update(cfg: OrchestratorConfig, logger: nc.RunLogger) -> nc.StepResu
 def parse_only_phases(raw: str | None) -> set[str] | None:
     if not raw:
         return None
-    valid = {"hoyo", "steam", "garena", "fco", "clones"}
+    valid = {"hoyo", "agl", "steam", "garena", "fco", "clones"}
     chosen = {p.strip().lower() for p in raw.split(",") if p.strip()}
     unknown = chosen - valid
     if unknown:
@@ -1149,6 +1181,14 @@ def build_arg_parser():
         help=f"HoYo games folder inside master LV (default: NAS_HOYO_SUBDIR or {DEFAULT_HOYO_SUBDIR})",
     )
     parser.add_argument(
+        "--agl-subdir",
+        default=nc.resolve_default_agl_subdir(),
+        help=(
+            "Anime Games Launcher data root inside master LV "
+            f"(default: NAS_AGL_SUBDIR or {nc.DEFAULT_AGL_SUBDIR})"
+        ),
+    )
+    parser.add_argument(
         "--steam-subdir",
         default=nc.resolve_default_steam_subdir(),
         help=f"SteamLibrary folder inside master LV (default: NAS_STEAM_SUBDIR or {DEFAULT_STEAM_SUBDIR})",
@@ -1181,9 +1221,10 @@ def build_arg_parser():
     )
     parser.add_argument(
         "--only",
-        help="Run only comma-separated subset of phases: hoyo,steam,garena,fco,clones",
+        help="Run only comma-separated subset of phases: hoyo,agl,steam,garena,fco,clones",
     )
     parser.add_argument("--skip-hoyo", action="store_true", help="Skip HoYoPlay updates")
+    parser.add_argument("--skip-agl", action="store_true", help="Skip Anime Games Launcher updates")
     parser.add_argument("--skip-steam", action="store_true", help="Skip SteamLibrary updates")
     parser.add_argument("--skip-garena", action="store_true", help="Skip Garena GPipe FC Online updates")
     parser.add_argument("--skip-fco", action="store_true", help="Skip legacy FC Online VM/Wine update")
@@ -1295,7 +1336,8 @@ def orchestrate(cfg: OrchestratorConfig, logger: nc.RunLogger) -> int:
     """Execute the serialized game update workflow and delegate idle-clone refresh."""
     start_ts = time.monotonic()
     is_refresh_only = bool(
-        cfg.run_clones and not (cfg.run_hoyo or cfg.run_steam or cfg.run_garena or cfg.run_fco)
+        cfg.run_clones
+        and not (cfg.run_hoyo or cfg.run_agl or cfg.run_steam or cfg.run_garena or cfg.run_fco)
     )
     tracker = getattr(logger, "_progress_tracker", None)
     owns_tracker = tracker is None and not cfg.dry_run
@@ -1355,7 +1397,9 @@ def _orchestrate_inner(cfg: OrchestratorConfig, logger: nc.RunLogger, start_ts: 
 
     # Global pre-flight checks
     try:
-        if not cfg.dry_run and (cfg.run_hoyo or cfg.run_steam or cfg.run_garena or cfg.run_fco):
+        if not cfg.dry_run and (
+            cfg.run_hoyo or cfg.run_agl or cfg.run_steam or cfg.run_garena or cfg.run_fco
+        ):
             import maintenance_mount as mm
 
             if mm.is_managed(
@@ -1383,7 +1427,9 @@ def _orchestrate_inner(cfg: OrchestratorConfig, logger: nc.RunLogger, start_ts: 
     clone_results: list[nc.StepResult] = []
     had_fatal_error = False
 
-    any_phase = cfg.run_hoyo or cfg.run_steam or cfg.run_garena or cfg.run_fco or cfg.run_clones
+    any_phase = (
+        cfg.run_hoyo or cfg.run_agl or cfg.run_steam or cfg.run_garena or cfg.run_fco or cfg.run_clones
+    )
     if not any_phase:
         logger.log("[INFO] All phases are disabled; skipping master quiesce and update work.")
     else:
@@ -1391,7 +1437,9 @@ def _orchestrate_inner(cfg: OrchestratorConfig, logger: nc.RunLogger, start_ts: 
             with cs.MasterIscsiQuiesce(cfg, logger) as master_iscsi:
                 is_zfs = nc.is_zfs_backend(getattr(cfg, "storage_backend", None))
                 pre_snap_taken = False
-                if is_zfs and (cfg.run_hoyo or cfg.run_steam or cfg.run_garena or cfg.run_fco):
+                if is_zfs and (
+                    cfg.run_hoyo or cfg.run_agl or cfg.run_steam or cfg.run_garena or cfg.run_fco
+                ):
                     import zfs_backend as zb
 
                     master_ds = zb.zvol_dataset_name(cfg.vg, cfg.master_lv)
@@ -1403,8 +1451,10 @@ def _orchestrate_inner(cfg: OrchestratorConfig, logger: nc.RunLogger, start_ts: 
                 run_fco_in_mount = cfg.run_fco and cfg.fco_backend == "wine"
                 run_fco_in_vm = cfg.run_fco and cfg.fco_backend != "wine"
 
-                # Phase 1: Host-mounted updates (HoYo + Steam + Garena GPipe + optional Wine FCO in one mount cycle)
-                need_host_mount = cfg.run_hoyo or cfg.run_steam or cfg.run_garena or run_fco_in_mount
+                # Phase 1: Host-mounted updates (HoYo + AGL + Steam + Garena GPipe + optional Wine FCO in one mount cycle)
+                need_host_mount = (
+                    cfg.run_hoyo or cfg.run_agl or cfg.run_steam or cfg.run_garena or run_fco_in_mount
+                )
                 if need_host_mount:
                     if cfg.dry_run:
                         if cfg.run_hoyo:
@@ -1413,6 +1463,12 @@ def _orchestrate_inner(cfg: OrchestratorConfig, logger: nc.RunLogger, start_ts: 
                                 f"HoYo games in {cfg.mount_dir / cfg.hoyo_subdir}"
                             )
                             update_results.append(nc.StepResult("HoYo", "DRY_RUN", cfg.hoyo_subdir))
+                        if cfg.run_agl:
+                            logger.log(
+                                f"[DRY-RUN] Would update Anime Games Launcher games in "
+                                f"{cfg.mount_dir / cfg.agl_subdir}"
+                            )
+                            update_results.append(nc.StepResult("AGL", "DRY_RUN", cfg.agl_subdir))
                         if cfg.run_steam:
                             logger.log(
                                 f"[DRY-RUN] Would update Steam games in {cfg.mount_dir / cfg.steam_subdir} "
@@ -1445,6 +1501,18 @@ def _orchestrate_inner(cfg: OrchestratorConfig, logger: nc.RunLogger, start_ts: 
                                             )
                                         except Exception as exc:
                                             logger.log(f"[WARN] Could not bump master gen for HoYo: {exc}")
+                                if cfg.run_agl:
+                                    agl_res = run_agl_update(cfg, mnt, logger)
+                                    update_results.append(agl_res)
+                                    if agl_res.status == "UPDATED":
+                                        try:
+                                            mcc.bump_master_for_paths(
+                                                getattr(cfg, "clone_state_dir", None),
+                                                updated_by="updater:agl",
+                                                path_prefixes=(cfg.agl_subdir,),
+                                            )
+                                        except Exception as exc:
+                                            logger.log(f"[WARN] Could not bump master gen for AGL: {exc}")
                                 if cfg.run_steam:
                                     steam_res = run_steam_update(cfg, mnt, logger)
                                     update_results.append(steam_res)
@@ -1695,6 +1763,7 @@ def main(argv: list[str] | None = None) -> int:
         clones=clones,
         mount_dir=Path(args.mount_dir),
         hoyo_subdir=args.hoyo_subdir,
+        agl_subdir=getattr(args, "agl_subdir", nc.resolve_default_agl_subdir()),
         steam_subdir=args.steam_subdir,
         garena_subdir=args.garena_subdir,
         vm_name=args.vm_name,
@@ -1705,6 +1774,7 @@ def main(argv: list[str] | None = None) -> int:
         max_pool_data_pct=args.max_pool_data_pct,
         max_pool_meta_pct=args.max_pool_meta_pct,
         run_hoyo=phase_enabled("hoyo", args.skip_hoyo),
+        run_agl=phase_enabled("agl", getattr(args, "skip_agl", False)),
         run_steam=phase_enabled("steam", args.skip_steam),
         run_garena=phase_enabled("garena", args.skip_garena),
         run_fco=phase_enabled("fco", args.skip_fco),

@@ -933,19 +933,19 @@ class TestUpdateAllGames(unittest.TestCase):
         self.assertIn("OnCalendar=*-*-* *:00/30:00", res_sd.stdout)
         self.assertIn("Persistent=false", res_sd.stdout)
         self.assertIn(
-            "--skip-hoyo --skip-steam --skip-garena --lock-wait 14400 --log-prefix vm-update --run-as nasuser",
+            "--skip-hoyo --skip-agl --skip-steam --skip-garena --lock-wait 14400 --log-prefix vm-update --run-as nasuser",
             res_sd.stdout,
         )
         self.assertIn(
-            "--skip-hoyo --skip-fco --skip-garena --refresh-clones-if-changed --lock-wait 14400 --log-prefix steam-update --run-as nasuser",
+            "--skip-hoyo --skip-agl --skip-fco --skip-garena --refresh-clones-if-changed --lock-wait 14400 --log-prefix steam-update --run-as nasuser",
             res_sd.stdout,
         )
         self.assertIn(
-            "--skip-steam --skip-fco --skip-garena --refresh-clones-if-changed --lock-wait 14400 --log-prefix hoyo-update --run-as nasuser",
+            "--skip-agl --skip-steam --skip-fco --skip-garena --refresh-clones-if-changed --lock-wait 14400 --log-prefix hoyo-update --run-as nasuser",
             res_sd.stdout,
         )
         self.assertIn(
-            "--skip-hoyo --skip-steam --skip-fco --refresh-clones-if-changed --lock-wait 14400 --log-prefix garena-update --run-as nasuser",
+            "--skip-hoyo --skip-agl --skip-steam --skip-fco --refresh-clones-if-changed --lock-wait 14400 --log-prefix garena-update --run-as nasuser",
             res_sd.stdout,
         )
 

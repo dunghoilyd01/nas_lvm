@@ -30,6 +30,7 @@
         "ai-advisor",
         "steam",
         "hoyo",
+        "agl",
         "garena",
         "vm",
         "wine",
@@ -1216,6 +1217,10 @@
                 title = targetId ? `HoYo ${targetId}` : "HoYoPlay Install";
             } else if (action === "uninstall-hoyo") {
                 title = targetId ? `Remove HoYo ${targetId}` : "HoYoPlay Uninstall";
+            } else if (action === "install-agl") {
+                title = targetId ? `AGL ${targetId}` : "AGL Install";
+            } else if (action === "uninstall-agl") {
+                title = targetId ? `Remove AGL ${targetId}` : "AGL Uninstall";
             } else if (action === "garena-install") {
                 title = "Installing: FC Online (Garena)";
             } else if (action === "garena-update") {
@@ -1227,7 +1232,7 @@
             } else {
                 title = unit || "Job in progress";
             }
-        } else if (action === "install-steam" || action === "install-hoyo" || action === "garena-install") {
+        } else if (action === "install-steam" || action === "install-hoyo" || action === "install-agl" || action === "garena-install") {
             title = `${cancelling ? "Cancelling" : "Installing"}: ${targetName}`;
         } else if (action === "garena-update") {
             title = `${cancelling ? "Cancelling" : "Updating"}: ${targetName}`;
@@ -1235,7 +1240,7 @@
             title = `${cancelling ? "Cancelling" : "Verifying"}: ${targetName}`;
         } else if (action === "garena-repair") {
             title = `${cancelling ? "Cancelling" : "Repairing"}: ${targetName}`;
-        } else if (action === "uninstall-steam" || action === "uninstall-hoyo") {
+        } else if (action === "uninstall-steam" || action === "uninstall-hoyo" || action === "uninstall-agl") {
             title = `Removing: ${targetName}`;
         }
 

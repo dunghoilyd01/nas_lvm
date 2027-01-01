@@ -9,6 +9,7 @@ GUIDE.md
 logs/
 *.log
 hoyo_sophon/bin/
+agl_nas/bin/
 dev/nas.env
 /remote_server
 /remote_server.pub

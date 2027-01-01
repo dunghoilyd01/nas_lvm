@@ -211,6 +211,18 @@
         HoYoPlay
       </button>
       <button
+        id="tab-agl"
+        class="tab-btn"
+        type="button"
+        role="tab"
+        aria-selected="false"
+        aria-controls="panel-agl"
+        data-tab="agl"
+        data-tip="Anime Games Launcher (AGL) Integration&#10;&#10;Headless AGL runtime bridge for community game integrations published by the Anime Games Launcher team. HoYoPlay titles remain managed from the HoYoPlay tab."
+      >
+        AGL
+      </button>
+      <button
         id="tab-garena"
         class="tab-btn"
         type="button"
@@ -1993,6 +2005,64 @@
         </details>
       </section>
 
+      <!-- TAB 4.4: Anime Games Launcher (AGL) -->
+      <section id="panel-agl" class="tab-panel" role="tabpanel" aria-labelledby="tab-agl" hidden>
+        <article class="card card-full">
+          <div class="card-body games-toolbar">
+            <div class="games-toolbar-left">
+              <span id="agl-master-badge" class="pill pill-neutral" data-tip="Master Drive Lock State&#10;&#10;QUIESCENT means the master drive is free for AGL game installs and updates.">-</span>
+              <span class="muted" data-tip="Last AGL Scan&#10;&#10;When the NAS last scanned the AGL folder on the master drive for installed integrations.">Scan: <strong id="agl-last-scanned">Never</strong></span>
+              <label class="check-label" data-tip="Auto-Refresh Idle PC Clones&#10;&#10;When checked, idle gaming PC clones are refreshed automatically after installing, updating, or removing an AGL game.">
+                <input id="agl-refresh-clones" type="checkbox" checked>
+                <span>Auto-refresh clones</span>
+              </label>
+            </div>
+            <div class="games-toolbar-right btn-row">
+              <button id="btn-agl-reload-catalog" type="button" class="btn btn-sm btn-secondary" data-tip="Load AGL Catalog&#10;&#10;Fetch the community Anime Games Launcher game registry and manifests.">
+                Load Catalog
+              </button>
+              <button id="btn-agl-scan" type="button" class="btn btn-secondary" data-tip="Scan Installed AGL Games&#10;&#10;Mounts the master drive read-only and detects installed AGL game packages.">
+                Scan
+              </button>
+              <button id="btn-agl-update-all" type="button" class="btn btn-primary" data-tip="Update All AGL Games&#10;&#10;Runs the headless AGL runtime bridge for every installed non-HoYo AGL game on the master drive.">
+                Update All
+              </button>
+            </div>
+          </div>
+          <div id="agl-status-notice" class="log-status-bar muted" hidden></div>
+        </article>
+
+        <article class="card card-full">
+          <div class="card-header">
+            <div>
+              <h2>
+                Anime Games Launcher (AGL) Games
+                <span class="info-tip" tabindex="0" role="note" data-tip="AGL Headless Runtime Bridge&#10;&#10;Games are Luau integrations published in the community game-integrations registry. They run through the pinned headless AGL runner built from upstream launcher crates.&#10;&#10;HoYoPlay titles are intentionally routed to the HoYoPlay tab so the existing Sophon updater/predownload pipeline remains the single source of truth.">?</span>
+              </h2>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th data-tip="Game Title &amp; Integration ID&#10;&#10;Display name from the AGL manifest and the integration folder identifier.">Game</th>
+                  <th data-tip="Developer / Publisher&#10;&#10;Metadata from the AGL game manifest.">Publisher</th>
+                  <th data-tip="Game Editions&#10;&#10;Available editions reported by the integration (for example global/china or standard/space_age).">Editions</th>
+                  <th data-tip="Install Status&#10;&#10;Whether the game is available, installed on the master drive, or managed from the HoYoPlay tab.">Status</th>
+                  <th class="col-actions">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="agl-games-tbody">
+                <tr>
+                  <td colspan="5" class="empty-cell">Click "Load Catalog" or "Scan" to view AGL games.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </article>
+      </section>
+
       <!-- TAB 4.5: Garena (Native GPipe) -->
       <section id="panel-garena" class="tab-panel" role="tabpanel" aria-labelledby="tab-garena" hidden>
         <article class="card card-full">
@@ -2680,6 +2750,10 @@
                   <label class="check-label" data-tip="Check and update all installed HoYoPlay games via Sophon.">
                     <input id="phase-hoyo" type="checkbox" checked>
                     <span>HoYoPlay</span>
+                  </label>
+                  <label class="check-label" data-tip="Check and update all installed Anime Games Launcher games via the headless AGL runtime bridge.">
+                    <input id="phase-agl" type="checkbox" checked>
+                    <span>AGL</span>
                   </label>
                   <label class="check-label" data-tip="Check and update all installed Steam games via SteamCMD.">
                     <input id="phase-steam" type="checkbox" checked>

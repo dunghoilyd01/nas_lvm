@@ -1482,6 +1482,7 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
                 "NAS_MAINTENANCE_MOUNT_ROOT", "/mnt", env_file=paths.env_file
             ),
             "hoyo_subdir": nc.resolve_default_hoyo_subdir(env_file=paths.env_file),
+            "agl_subdir": nc.resolve_default_agl_subdir(env_file=paths.env_file),
             "steam_subdir": nc.resolve_default_steam_subdir(env_file=paths.env_file),
             "garena_subdir": nc.resolve_default_garena_subdir(env_file=paths.env_file),
             "storage_backend": paths.storage_backend,
@@ -2037,12 +2038,12 @@ def cmd_save_watcher(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any
 def _parse_only_phases_safe(raw: str | None) -> list[str] | None:
     if raw is None:
         return None
-    valid = ("hoyo", "steam", "garena", "fco", "clones")
+    valid = ("hoyo", "agl", "steam", "garena", "fco", "clones")
     chosen = [p.strip().lower() for p in raw.split(",") if p.strip()]
     if not chosen:
         raise ApiError(
             "VALIDATION_ERROR",
-            "--only requires at least one phase (hoyo, steam, garena, fco, clones).",
+            "--only requires at least one phase (hoyo, agl, steam, garena, fco, clones).",
             exit_code=2,
         )
     unknown = sorted(set(chosen) - set(valid))
@@ -3885,6 +3886,208 @@ def cmd_scan_games(paths: ApiPaths, raw_regions: str) -> dict[str, Any]:
         }
     finally:
         lock.release()
+
+
+# ---------------------------------------------------------------------------
+# Anime Games Launcher (AGL) catalog, scan, install/uninstall
+# ---------------------------------------------------------------------------
+
+
+_AGL_GAME_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_AGL_EDITION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def _agl_catalog_fetch(paths: ApiPaths, *, force_refresh: bool = False) -> tuple[list[Any], str]:
+    from agl_nas.catalog import AglCatalogError, fetch_catalog
+
+    cache_dir = paths.lock_file.parent / "agl-catalog-cache"
+    try:
+        return (
+            fetch_catalog(
+                cache_dir=cache_dir,
+                force_refresh=force_refresh,
+                timeout=15.0,
+            ),
+            "",
+        )
+    except AglCatalogError as exc:
+        return [], str(exc)
+
+
+def cmd_agl_catalog(paths: ApiPaths, force_refresh: bool = False) -> dict[str, Any]:
+    games, warning = _agl_catalog_fetch(paths, force_refresh=force_refresh)
+    if warning and not games:
+        raise ApiError("AGL_CATALOG_FAILED", f"Failed to load AGL catalog: {warning}")
+    return {
+        "ok": True,
+        "warning": warning,
+        "games": [g.to_dict() for g in games],
+    }
+
+
+def _scan_agl_games_mounted(
+    mnt: Path,
+    agl_subdir: str,
+    catalog: list[Any],
+    paths: ApiPaths,
+) -> list[dict[str, Any]]:
+    from agl_nas.engine import AglNasEngine
+
+    agl_root = uag.resolve_case_insensitive_subdir(mnt, agl_subdir)
+    engine = AglNasEngine(
+        agl_root,
+        catalog=catalog,
+        repo_dir=paths.repo_dir,
+        registry_url=None,
+        log_cb=lambda _msg: None,
+    )
+    return engine.scan()
+
+
+def cmd_agl_scan(paths: ApiPaths) -> dict[str, Any]:
+    require_privileged("scan installed AGL games on the master volume")
+
+    units = query_systemd_units(ALL_STATUS_UNITS, paths.systemd_dir)
+    _check_busy_or_raise(paths, units)
+    _maintenance_guard(paths, "scan installed AGL games on the master volume")
+
+    lock = nc.ExclusiveLock(paths.lock_file)
+    if not lock.acquire():
+        raise ApiError(
+            "LOCK_BUSY",
+            f"Updater lock {lock.active_path or paths.lock_file} is currently busy.",
+            "Wait for the running operation to finish.",
+        )
+
+    try:
+        vm_state = nc.get_incus_vm_state(paths.vm_name, paths.run_as_user)
+        if not nc.is_vm_quiescent_state(vm_state):
+            raise ApiError(
+                "MASTER_BUSY",
+                f"VM '{paths.vm_name}' is in state '{vm_state}' (expected 'STOPPED' or not present).",
+                "Stop tiny10 before scanning the master volume.",
+            )
+
+        catalog, catalog_warning = _agl_catalog_fetch(paths)
+        agl_subdir = nc.resolve_default_agl_subdir(env_file=paths.env_file)
+        clones = _configured_clones(paths)
+        cfg = uag.OrchestratorConfig(
+            repo_dir=paths.repo_dir,
+            vg=paths.vg,
+            master_lv=paths.master_lv,
+            thinpool_lv=paths.thinpool_lv,
+            clones=clones,
+            mount_dir=paths.mount_dir,
+            hoyo_subdir=nc.resolve_default_hoyo_subdir(env_file=paths.env_file),
+            agl_subdir=agl_subdir,
+            steam_subdir=nc.resolve_default_steam_subdir(env_file=paths.env_file),
+            garena_subdir=nc.resolve_default_garena_subdir(env_file=paths.env_file),
+            vm_name=paths.vm_name,
+            run_as_user=paths.run_as_user,
+            lock_file=paths.lock_file,
+            log_dir=paths.log_dir,
+            run_fstrim=False,
+            storage_backend=paths.storage_backend,
+        )
+        silent_logger = _NullLogger(paths.log_dir)
+
+        rows: list[dict[str, Any]] = []
+        try:
+            with cs.MasterIscsiQuiesce(cfg, silent_logger):
+                with uag.MasterVolumeMount(cfg, silent_logger, read_only=True) as mnt:
+                    rows = _scan_agl_games_mounted(mnt, agl_subdir, catalog, paths)
+        except nc.SafetyAbortError as exc:
+            raise ApiError("MASTER_BUSY", str(exc)) from exc
+        except ApiError:
+            raise
+        except Exception as exc:
+            raise ApiError("SCAN_FAILED", f"Failed to scan AGL games on master volume: {exc}") from exc
+
+        return {
+            "ok": True,
+            "scanned_at_iso": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "catalog_warning": catalog_warning,
+            "subdir": agl_subdir,
+            "games": rows,
+        }
+    finally:
+        lock.release()
+
+
+def validate_agl_game(raw: str) -> str:
+    cleaned = (raw or "").strip()
+    if not _AGL_GAME_ID_RE.fullmatch(cleaned):
+        raise ApiError(
+            "VALIDATION_ERROR",
+            f"Invalid AGL game identifier {raw!r}.",
+            exit_code=2,
+        )
+    from agl_nas.catalog import HOYO_GAMES
+
+    if cleaned.lower() in HOYO_GAMES or cleaned.lower() in {
+        str(meta.get("game_name", "")).lower() for meta in HOYO_GAMES.values()
+    }:
+        raise ApiError(
+            "VALIDATION_ERROR",
+            f"{cleaned} is a HoYo game and must be installed from the HoYoPlay tab.",
+            exit_code=2,
+        )
+    return cleaned
+
+
+def cmd_install_agl(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    game_id = validate_agl_game(args.game)
+    edition = str(getattr(args, "edition", "") or "").strip()
+    if edition and not _AGL_EDITION_RE.fullmatch(edition):
+        raise ApiError("VALIDATION_ERROR", f"Invalid AGL edition {edition!r}.", exit_code=2)
+    target = f"{game_id}:{edition}" if edition else game_id
+    game_name = str(getattr(args, "name", "") or "").strip()
+    refresh_flag = "--refresh-clones" if args.refresh_clones is True else "--no-refresh-clones"
+    extra = ["--install-agl", target, refresh_flag]
+    return _launch_manage_games(
+        paths,
+        extra,
+        f"NAS Game Manager (Install AGL {target})",
+        {
+            "action": "install-agl",
+            "game": game_id,
+            "edition": edition,
+            "refresh_clones": bool(args.refresh_clones is True),
+        },
+        action_label="install AGL game",
+        progress_seed={
+            "action": "install-agl",
+            "target_type": "agl",
+            "target_id": game_id,
+            "target_name": game_name or game_id,
+            "message": f"Installing {game_name or game_id}...",
+        },
+    )
+
+
+def cmd_uninstall_agl(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    game_id = validate_agl_game(args.game)
+    game_name = str(getattr(args, "name", "") or "").strip()
+    refresh_flag = "--refresh-clones" if args.refresh_clones is True else "--no-refresh-clones"
+    extra = ["--uninstall-agl", game_id, refresh_flag]
+    return _launch_manage_games(
+        paths,
+        extra,
+        f"NAS Game Manager (Uninstall AGL {game_id})",
+        {
+            "action": "uninstall-agl",
+            "game": game_id,
+            "refresh_clones": bool(args.refresh_clones is True),
+        },
+        action_label="uninstall AGL game",
+        progress_seed={
+            "action": "uninstall-agl",
+            "target_type": "agl",
+            "target_id": game_id,
+            "target_name": game_name or game_id,
+            "message": f"Removing {game_name or game_id}...",
+        },
+    )
 
 
 def _write_secret_file(secret_dir: Path, secret_value: str) -> Path:
@@ -10406,6 +10609,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_hoyo_cat = subparsers.add_parser("hoyo-catalog", help="Fetch the live HoYoPlay catalog")
     p_hoyo_cat.add_argument("--regions", default="OSREL", help="Comma-separated HoYo regions (default: OSREL)")
 
+    p_agl_cat = subparsers.add_parser("agl-catalog", help="Fetch the Anime Games Launcher game catalog")
+    p_agl_cat.add_argument("--refresh", action="store_true", help="Ignore cached catalog and fetch a fresh copy")
+
+    subparsers.add_parser("agl-scan", help="Read-only scan of installed AGL games on master LV")
+
     p_scan = subparsers.add_parser("scan-games", help="Read-only scan of installed Steam & HoYo games on master LV")
     p_scan.add_argument("--regions", default="OSREL", help="Comma-separated HoYo regions (default: OSREL)")
 
@@ -10426,6 +10634,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
             const=False,
             help="Do not refresh PC clones after completion",
         )
+
+    p_agl_inst = subparsers.add_parser("agl-install", help="Install/update an AGL game asynchronously")
+    p_agl_inst.add_argument("--game", required=True, help="AGL game id (e.g. silver-palace)")
+    p_agl_inst.add_argument("--edition", default="", help="Optional AGL game edition")
+    p_agl_inst.add_argument("--name", default="", help="Optional display name for progress banner")
+    _add_refresh_toggle(p_agl_inst)
+
+    p_agl_uninst = subparsers.add_parser("agl-uninstall", help="Uninstall an AGL game asynchronously")
+    p_agl_uninst.add_argument("--game", required=True, help="AGL game id")
+    p_agl_uninst.add_argument("--name", default="", help="Optional display name for progress banner")
+    _add_refresh_toggle(p_agl_uninst)
 
     p_inst_steam = subparsers.add_parser("install-steam", help="Install Steam AppID(s) asynchronously")
     p_inst_steam.add_argument("--appid", required=True, help="Steam AppID or comma-separated AppIDs")
@@ -11425,6 +11644,14 @@ def dispatch(args: argparse.Namespace, paths: ApiPaths) -> dict[str, Any]:
         return cmd_steam_branches(args)
     if cmd == "hoyo-catalog":
         return cmd_hoyo_catalog(args.regions)
+    if cmd == "agl-catalog":
+        return cmd_agl_catalog(paths, force_refresh=bool(getattr(args, "refresh", False)))
+    if cmd == "agl-scan":
+        return cmd_agl_scan(paths)
+    if cmd == "agl-install":
+        return cmd_install_agl(paths, args)
+    if cmd == "agl-uninstall":
+        return cmd_uninstall_agl(paths, args)
     if cmd == "scan-games":
         return cmd_scan_games(paths, args.regions)
     if cmd == "install-steam":

@@ -780,16 +780,16 @@ target_args_for() {
   local target="$1"
   case "$target" in
     vm)
-      printf '%s\n' "--skip-hoyo --skip-steam --skip-garena --lock-wait ${LOCK_WAIT_SEC} --log-prefix vm-update"
+      printf '%s\n' "--skip-hoyo --skip-agl --skip-steam --skip-garena --lock-wait ${LOCK_WAIT_SEC} --log-prefix vm-update"
       ;;
     steam)
-      printf '%s\n' "--skip-hoyo --skip-fco --skip-garena --refresh-clones-if-changed --lock-wait ${LOCK_WAIT_SEC} --log-prefix steam-update"
+      printf '%s\n' "--skip-hoyo --skip-agl --skip-fco --skip-garena --refresh-clones-if-changed --lock-wait ${LOCK_WAIT_SEC} --log-prefix steam-update"
       ;;
     hoyo)
-      printf '%s\n' "--skip-steam --skip-fco --skip-garena --refresh-clones-if-changed --lock-wait ${LOCK_WAIT_SEC} --log-prefix hoyo-update"
+      printf '%s\n' "--skip-agl --skip-steam --skip-fco --skip-garena --refresh-clones-if-changed --lock-wait ${LOCK_WAIT_SEC} --log-prefix hoyo-update"
       ;;
     garena)
-      printf '%s\n' "--skip-hoyo --skip-steam --skip-fco --refresh-clones-if-changed --lock-wait ${LOCK_WAIT_SEC} --log-prefix garena-update"
+      printf '%s\n' "--skip-hoyo --skip-agl --skip-steam --skip-fco --refresh-clones-if-changed --lock-wait ${LOCK_WAIT_SEC} --log-prefix garena-update"
       ;;
     *)
       echo "Error: Unknown target '$target'." >&2

@@ -127,6 +127,13 @@
         hoyoModalName: "",
         hoyoModalSupportsVoice: true,
         hoyoModalInstalled: false,
+        aglGames: [],
+        aglCatalogLoaded: false,
+        aglLoadingCatalog: false,
+        aglScannedOnce: false,
+        aglScanning: false,
+        aglLastScannedIso: null,
+        aglCatalogWarning: "",
         vmLogLoading: false,
         vmLogLoaded: false,
         vmLogReqId: 0,
@@ -238,8 +245,11 @@
             "banner-install-queue", "install-queue-summary", "btn-install-queue-start",
             "btn-install-queue-clear-finished", "btn-install-queue-clear-pending",
             "install-queue-list",
-            "tab-dashboard", "tab-clones", "tab-steam", "tab-hoyo", "tab-garena", "tab-vm", "tab-wine", "tab-updates", "tab-settings",
-            "panel-dashboard", "panel-clones", "panel-steam", "panel-hoyo", "panel-garena", "panel-vm", "panel-wine", "panel-updates", "panel-settings",
+            "tab-dashboard", "tab-clones", "tab-steam", "tab-hoyo", "tab-agl", "tab-garena", "tab-vm", "tab-wine", "tab-updates", "tab-settings",
+            "panel-dashboard", "panel-clones", "panel-steam", "panel-hoyo", "panel-agl", "panel-garena", "panel-vm", "panel-wine", "panel-updates", "panel-settings",
+            "agl-master-badge", "agl-last-scanned", "agl-refresh-clones",
+            "btn-agl-reload-catalog", "btn-agl-scan", "btn-agl-update-all",
+            "agl-status-notice", "agl-games-tbody",
             "tab-clone-changes", "panel-clone-changes", "clone-changes-sections",
             "clone-changes-notice", "btn-clone-changes-reload",
             "tab-ai-advisor", "tab-ai-badge", "panel-ai-advisor",
@@ -793,6 +803,7 @@
             ["ai-advisor", dom["tab-ai-advisor"], dom["panel-ai-advisor"]],
             ["steam", dom["tab-steam"], dom["panel-steam"]],
             ["hoyo", dom["tab-hoyo"], dom["panel-hoyo"]],
+            ["agl", dom["tab-agl"], dom["panel-agl"]],
             ["garena", dom["tab-garena"], dom["panel-garena"]],
             ["vm", dom["tab-vm"], dom["panel-vm"]],
             ["wine", dom["tab-wine"], dom["panel-wine"]],
@@ -844,6 +855,8 @@
             onSteamTabActivated();
         } else if (resolved === "hoyo") {
             onHoyoTabActivated();
+        } else if (resolved === "agl") {
+            onAglTabActivated();
         } else if (resolved === "garena") {
             onGarenaTabActivated();
         } else if (resolved === "clone-changes") {
@@ -1255,6 +1268,7 @@
                 const prevUpdRunning = state.prevUpdaterRunning;
                 if (prevMgrRunning && !mgrRunning) {
                     state.gamesStale = true;
+                    state.aglScannedOnce = false;
                     state.steamDlcCache = Object.create(null);
                     state.cancelInFlight = false;
                     if (lastProg && lastProg.state === "cancelled") {
@@ -1305,6 +1319,7 @@
                 );
                 if (prevUpdRunning && !updRunning) {
                     state.gamesStale = true;
+                    state.aglScannedOnce = false;
                     state.steamDlcCache = Object.create(null);
                     state.cancelInFlight = false;
                     if (!mgrRunning && lastProg) {
@@ -1367,6 +1382,17 @@
                     data.master.quiescent
                 ) {
                     scanGames({ quiet: true });
+                }
+                if (
+                    state.activeTab === "agl" &&
+                    state.gamesStale &&
+                    hasAdminAccess() &&
+                    !isJobRunning() &&
+                    !state.aglScanning &&
+                    data.master &&
+                    data.master.quiescent
+                ) {
+                    scanAglGames({ quiet: true });
                 }
                 const nextQueue = H.buildInstallQueueModel(data.install_queue);
                 if (
@@ -1434,6 +1460,7 @@
             "ai-advisor": () => renderTabAiAdvisor(st),
             steam: () => renderTabSteam(st),
             hoyo: () => renderTabHoyo(st),
+            agl: () => renderTabAgl(st),
             garena: () => renderTabGarena(st),
             vm: () => renderTabVm(st),
             wine: () => renderTabWine(st),
@@ -1568,6 +1595,8 @@
             "uninstall-steam": "Steam Remove",
             "install-hoyo": "HoYo Install",
             "uninstall-hoyo": "HoYo Remove",
+            "install-agl": "AGL Install",
+            "uninstall-agl": "AGL Remove",
             "batch-manage": "Combined Batch",
         };
         return map[String(kind || "")] || String(kind || "Job");
@@ -3601,6 +3630,7 @@
         for (const cb of [
             dom["steam-refresh-clones"],
             dom["hoyo-refresh-clones"],
+            dom["agl-refresh-clones"],
             dom["garena-refresh-clones"],
             dom["vm-refresh-clones"],
         ]) {
@@ -3716,6 +3746,35 @@
         renderIntervalScheduleCard(st, "hoyo");
         renderHoyoGamesTable(canEdit, busy);
         syncBatchActionBars(canEdit, busy);
+    }
+
+    function renderTabAgl(st) {
+        if (!st) {
+            return;
+        }
+        const canEdit = hasAdminAccess();
+        const busy = state.busyAction || isJobRunning();
+        const m = st.master || {};
+        setPill(
+            dom["agl-master-badge"],
+            m.quiescent ? "Master: QUIESCENT" : `Master: BUSY (${m.vm_state || "open"})`,
+            m.quiescent ? "ok" : "warn"
+        );
+        dom["agl-last-scanned"].textContent = state.aglScanning
+            ? "Scanning..."
+            : (state.aglLastScannedIso || "Not scanned yet");
+        const notices = collectMasterNotices(st);
+        if (state.aglCatalogWarning) {
+            notices.push(state.aglCatalogWarning);
+        }
+        dom["agl-status-notice"].textContent = notices.join(" | ");
+        dom["agl-status-notice"].hidden = notices.length === 0;
+
+        dom["btn-agl-reload-catalog"].disabled = state.aglLoadingCatalog || state.aglScanning;
+        dom["btn-agl-scan"].disabled = !canEdit || busy || state.aglScanning || !m.quiescent;
+        dom["btn-agl-scan"].textContent = state.aglScanning ? "Scanning..." : "Scan";
+        dom["btn-agl-update-all"].disabled = !canEdit || busy || state.aglScanning;
+        renderAglGamesTable(canEdit, busy);
     }
 
     // -----------------------------------------------------------------------
@@ -6086,6 +6145,285 @@
         tbody.replaceChildren(...rows);
     }
 
+    function renderAglGamesTable(canEdit, busy) {
+        const tbody = dom["agl-games-tbody"];
+        const games = state.aglGames || [];
+        const st = state.status || {};
+        const jobModel = H.buildJobProgressModel(st.active_job, st.job_progress);
+        if (!games.length) {
+            const tr = document.createElement("tr");
+            const td = document.createElement("td");
+            td.colSpan = 5;
+            td.className = "empty-cell";
+            td.textContent = state.aglLoadingCatalog || state.aglScanning
+                ? "Loading AGL catalog..."
+                : "Click \"Load Catalog\" or \"Scan\" to view Anime Games Launcher games.";
+            tr.replaceChildren(td);
+            tbody.replaceChildren(tr);
+            return;
+        }
+        const disabled = !canEdit || state.busyAction || state.aglScanning;
+        const rows = games.map((game) => {
+            const tr = document.createElement("tr");
+            const gameId = String(game.id || game.name || "");
+            const title = String(game.title || gameId);
+            const targeted = Boolean(
+                jobModel && jobModel.active &&
+                jobModel.targetType === "agl" &&
+                String(jobModel.targetId || "") === gameId
+            );
+            if (targeted) {
+                tr.className = "row-installing";
+            }
+
+            const tdName = document.createElement("td");
+            const strong = document.createElement("strong");
+            strong.textContent = title;
+            tdName.appendChild(strong);
+            const sub = document.createElement("div");
+            sub.className = "helper-text";
+            const idCode = document.createElement("code");
+            idCode.textContent = gameId;
+            sub.appendChild(idCode);
+            if (game.hoyo_managed) {
+                sub.appendChild(document.createTextNode(" · HoYoPlay managed"));
+            }
+            tdName.appendChild(sub);
+            if (targeted) {
+                tdName.appendChild(buildInlineJobProgressEl(jobModel));
+            }
+            tr.appendChild(tdName);
+
+            const tdPub = document.createElement("td");
+            tdPub.textContent = game.publisher || game.developer || "-";
+            tr.appendChild(tdPub);
+
+            const tdEd = document.createElement("td");
+            const editions = Array.isArray(game.editions) ? game.editions : [];
+            if (editions.length) {
+                const wrap = document.createElement("div");
+                wrap.className = "pill-group";
+                wrap.replaceChildren(...editions.map((ed) => createPill(String(ed), "neutral")));
+                tdEd.appendChild(wrap);
+            } else {
+                tdEd.textContent = "-";
+                tdEd.className = "muted";
+            }
+            tr.appendChild(tdEd);
+
+            const tdStatus = document.createElement("td");
+            if (game.hoyo_managed) {
+                tdStatus.appendChild(createPill("HoYoPlay Tab", "info"));
+            } else if (targeted) {
+                tdStatus.appendChild(createPill(jobModel.cancelling ? "Cancelling" : "Installing", "info"));
+            } else if (game.installed) {
+                tdStatus.appendChild(createPill("Installed", "ok"));
+            } else {
+                tdStatus.appendChild(createPill("Available", "neutral"));
+            }
+            tr.appendChild(tdStatus);
+
+            const tdAct = document.createElement("td");
+            tdAct.className = "col-actions";
+            const actionsWrap = document.createElement("div");
+            actionsWrap.className = "btn-row";
+
+            if (game.hoyo_managed) {
+                const btn = document.createElement("button");
+                btn.type = "button";
+                btn.className = "btn btn-sm btn-primary";
+                btn.textContent = "Install";
+                btn.dataset.tip = `Install ${title}\n\nHoYoPlay titles are installed from the HoYoPlay tab. Clicking this button opens the HoYoPlay tab.`;
+                btn.addEventListener("click", () => {
+                    switchTab("hoyo", true);
+                    showToast(`${title} is managed in the HoYoPlay tab. Use its Install button there.`, "info");
+                });
+                actionsWrap.appendChild(btn);
+            } else {
+                let edition = "";
+                if (editions.length > 1) {
+                    const select = document.createElement("select");
+                    select.className = "form-control form-control-sm";
+                    select.setAttribute("aria-label", `Edition for ${title}`);
+                    select.dataset.tip = `Game Edition for ${title}\n\nChoose which AGL integration edition to install or update.`;
+                    for (const ed of editions) {
+                        const opt = document.createElement("option");
+                        opt.value = String(ed);
+                        opt.textContent = String(ed);
+                        select.appendChild(opt);
+                    }
+                    edition = String(editions[0]);
+                    select.addEventListener("change", () => {
+                        edition = select.value;
+                    });
+                    actionsWrap.appendChild(select);
+                }
+                if (targeted) {
+                    actionsWrap.appendChild(createCancelJobButton(jobModel, canEdit));
+                } else if (game.installed) {
+                    const btn = document.createElement("button");
+                    btn.type = "button";
+                    btn.className = "btn btn-sm btn-danger";
+                    btn.textContent = "Uninstall";
+                    btn.disabled = disabled;
+                    btn.dataset.tip = `Uninstall ${title}\n\nRemove this AGL game's data from the master drive.`;
+                    btn.addEventListener("click", () => confirmUninstallAgl(game));
+                    actionsWrap.appendChild(btn);
+                } else {
+                    const btn = document.createElement("button");
+                    btn.type = "button";
+                    btn.className = "btn btn-sm btn-primary";
+                    btn.textContent = "Install";
+                    btn.disabled = disabled;
+                    btn.dataset.tip = `Install ${title}\n\nDownload and install ${title} through the headless AGL runtime bridge.`;
+                    btn.addEventListener("click", () => {
+                        if (editions.length === 1) {
+                            edition = String(editions[0]);
+                        }
+                        confirmInstallAgl(game, edition);
+                    });
+                    actionsWrap.appendChild(btn);
+                }
+            }
+            tdAct.appendChild(actionsWrap);
+            tr.appendChild(tdAct);
+            return tr;
+        });
+        tbody.replaceChildren(...rows);
+    }
+
+    async function loadAglCatalog(options) {
+        const opts = options || {};
+        if (state.aglLoadingCatalog) {
+            return;
+        }
+        state.aglLoadingCatalog = true;
+        if (state.status) {
+            renderTabAgl(state.status);
+        }
+        try {
+            const res = await runApi(["agl-catalog"], { requireAdmin: false });
+            const prevById = new Map(
+                (state.aglGames || []).map((g) => [String(g.id || ""), g])
+            );
+            state.aglGames = (res.games || []).map((entry) => {
+                const prev = prevById.get(String(entry.id || ""));
+                if (prev) {
+                    return Object.assign({}, entry, {
+                        installed: Boolean(prev.installed),
+                        edition: prev.edition || "",
+                        data_dir: prev.data_dir || "",
+                        status: prev.installed ? "installed" : (entry.hoyo_managed ? "hoyo_managed" : "available"),
+                    });
+                }
+                return Object.assign({}, entry, {
+                    installed: false,
+                    edition: "",
+                    data_dir: "",
+                    status: entry.hoyo_managed ? "hoyo_managed" : "available",
+                });
+            });
+            state.aglCatalogLoaded = true;
+            state.aglCatalogWarning = res.warning || "";
+        } catch (err) {
+            state.aglCatalogWarning = H.formatCockpitError(err);
+            if (!opts.quiet) {
+                showToast(`Failed to load AGL catalog: ${state.aglCatalogWarning}`, "error");
+            }
+        } finally {
+            state.aglLoadingCatalog = false;
+            if (state.status) {
+                renderTabAgl(state.status);
+            }
+        }
+    }
+
+    async function scanAglGames(options) {
+        const opts = options || {};
+        if (state.aglScanning) {
+            return;
+        }
+        state.aglScanning = true;
+        if (state.status) {
+            renderTabAgl(state.status);
+        }
+        try {
+            const res = await runApi(["agl-scan"], { requireAdmin: true });
+            state.aglGames = Array.isArray(res.games) ? res.games : [];
+            state.aglLastScannedIso = res.scanned_at_iso || new Date().toISOString();
+            state.aglCatalogWarning = res.catalog_warning || "";
+            state.aglCatalogLoaded = true;
+            state.aglScannedOnce = true;
+            state.gamesStale = false;
+            if (!opts.quiet) {
+                const installedCount = state.aglGames.filter((g) => g.installed && !g.hoyo_managed).length;
+                showToast(`Scanned AGL catalog: ${installedCount} installed game(s).`, "ok");
+            }
+        } catch (err) {
+            const msg = H.formatCockpitError(err);
+            state.aglCatalogWarning = msg;
+            if (!opts.quiet) {
+                showToast(`AGL scan failed: ${msg}`, "error");
+            }
+        } finally {
+            state.aglScanning = false;
+            if (state.status) {
+                renderTabAgl(state.status);
+            }
+        }
+    }
+
+    function confirmInstallAgl(game, edition) {
+        const title = game.title || game.id;
+        const refreshAfter = state.refreshClonesAfterOp;
+        const editionText = edition ? ` (${edition})` : "";
+        const args = [
+            "agl-install",
+            "--game",
+            game.id,
+            refreshAfter ? "--refresh-clones" : "--no-refresh-clones",
+            "--name",
+            title,
+        ];
+        if (edition) {
+            args.push("--edition", edition);
+        }
+        openConfirmModal(
+            "Install AGL Game",
+            `Download and install "${title}"${editionText} into AnimeGames/ on the master drive using the headless AGL runtime bridge?\n\nRefresh idle clones afterward: ${refreshAfter ? "Yes" : "No"}`,
+            "Start Install",
+            () => {
+                runMutatingAction("AGL Install", args, (payload) => {
+                    showToast(payload.message || `Started installing ${title}.`, "ok");
+                });
+            }
+        );
+    }
+
+    function confirmUninstallAgl(game) {
+        const title = game.title || game.id;
+        const refreshAfter = state.refreshClonesAfterOp;
+        const args = [
+            "agl-uninstall",
+            "--game",
+            game.id,
+            refreshAfter ? "--refresh-clones" : "--no-refresh-clones",
+            "--name",
+            title,
+        ];
+        openConfirmModal(
+            "Uninstall AGL Game",
+            `Permanently delete "${title}" from AnimeGames/ on the master drive?\n\nRefresh idle clones afterward: ${refreshAfter ? "Yes" : "No"}`,
+            "Uninstall Game",
+            () => {
+                runMutatingAction("AGL Uninstall", args, (payload) => {
+                    showToast(payload.message || `Started removing ${title}.`, "ok");
+                });
+            },
+            true
+        );
+    }
+
     async function loadHoyoCatalog(options) {
         const opts = options || {};
         if (state.hoyoLoadingCatalog) {
@@ -6217,6 +6555,24 @@
             scanGames({ quiet: true });
         } else if (!state.hoyoCatalogLoaded) {
             loadHoyoCatalog({ quiet: true });
+        }
+    }
+
+    function onAglTabActivated() {
+        const canEdit = hasAdminAccess();
+        const m = state.status && state.status.master;
+        if (!state.aglCatalogLoaded && !state.aglLoadingCatalog) {
+            loadAglCatalog({ quiet: true });
+        }
+        if (
+            canEdit &&
+            !isJobRunning() &&
+            m &&
+            m.quiescent &&
+            (!state.aglScannedOnce || state.gamesStale) &&
+            !state.aglScanning
+        ) {
+            scanAglGames({ quiet: true });
         }
     }
 
@@ -8454,6 +8810,9 @@
         if (dom["phase-hoyo"].checked) {
             phases.push("hoyo");
         }
+        if (dom["phase-agl"] && dom["phase-agl"].checked) {
+            phases.push("agl");
+        }
         if (dom["phase-steam"].checked) {
             phases.push("steam");
         }
@@ -8471,14 +8830,15 @@
 
     function buildForceUpdateArgs(opts) {
         const args = ["force-update"];
-        const allFour =
-            opts.phases.length === 4 &&
+        const allPhases =
+            opts.phases.length === 5 &&
             opts.phases.includes("hoyo") &&
+            opts.phases.includes("agl") &&
             opts.phases.includes("steam") &&
             opts.phases.includes("garena") &&
             opts.phases.includes("fco");
 
-        if (!allFour) {
+        if (!allPhases) {
             args.push("--only", opts.phases.join(","));
         }
         if (opts.fcoBackend) {
@@ -8488,7 +8848,7 @@
             args.push("--refresh-clones");
         } else if (opts.cloneMode === "skip") {
             args.push("--no-refresh-clones");
-        } else if (!allFour && state.status && state.status.schedule && state.status.schedule.auto_refresh_clones) {
+        } else if (!allPhases && state.status && state.status.schedule && state.status.schedule.auto_refresh_clones) {
             args.push("--refresh-clones");
         }
         if (opts.dryRun) {
@@ -16836,6 +17196,7 @@
         for (const cb of [
             dom["steam-refresh-clones"],
             dom["hoyo-refresh-clones"],
+            dom["agl-refresh-clones"],
             dom["garena-refresh-clones"],
             dom["vm-refresh-clones"],
         ]) {
@@ -16869,6 +17230,28 @@
                 cloneMode: state.refreshClonesAfterOp ? "refresh" : "skip",
             });
         });
+
+        // Anime Games Launcher (AGL) Tab toolbar actions
+        if (dom["btn-agl-reload-catalog"]) {
+            dom["btn-agl-reload-catalog"].addEventListener("click", () => {
+                loadAglCatalog({ quiet: false });
+            });
+        }
+        if (dom["btn-agl-scan"]) {
+            dom["btn-agl-scan"].addEventListener("click", () => {
+                scanAglGames({ quiet: false });
+            });
+        }
+        if (dom["btn-agl-update-all"]) {
+            dom["btn-agl-update-all"].addEventListener("click", () => {
+                triggerForceUpdate({
+                    phases: ["agl"],
+                    dryRun: false,
+                    noFstrim: false,
+                    cloneMode: state.refreshClonesAfterOp ? "refresh" : "skip",
+                });
+            });
+        }
 
         // Wine Tab (Standalone Legacy) Controls
         if (dom["btn-wine-goto-garena"]) {
@@ -17440,7 +17823,7 @@
         });
         dom["btn-hdr-force-update"].addEventListener("click", () => {
             triggerForceUpdate({
-                phases: ["hoyo", "steam", "garena"],
+                phases: ["hoyo", "agl", "steam", "garena"],
                 dryRun: false,
                 noFstrim: false,
                 cloneMode: "follow",
@@ -18720,6 +19103,8 @@
                 onSteamTabActivated();
             } else if (state.activeTab === "hoyo") {
                 onHoyoTabActivated();
+            } else if (state.activeTab === "agl") {
+                onAglTabActivated();
             } else if (state.activeTab === "vm") {
                 onVmTabActivated();
             } else if (state.activeTab === "wine") {

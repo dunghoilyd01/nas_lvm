@@ -1093,6 +1093,116 @@ def run_hoyo_uninstall_cli(
     return run_user_interactive(cmd, run_as_user=cfg.run_as_user)
 
 
+def run_agl_install_cli(
+    cfg: uag.OrchestratorConfig,
+    mnt: Path,
+    game_spec: str,
+) -> int:
+    updater = cfg.repo_dir / "agl_nas" / "agl_nas_updater.py"
+    agl_root = uag.resolve_case_insensitive_subdir(mnt, cfg.agl_subdir)
+    ensure_user_writable_dir(agl_root, cfg.run_as_user)
+    cmd = [
+        cfg.python_bin,
+        str(updater),
+        str(agl_root),
+        "--install",
+        game_spec,
+    ]
+    return run_user_interactive(cmd, run_as_user=cfg.run_as_user)
+
+
+def run_agl_uninstall_cli(
+    cfg: uag.OrchestratorConfig,
+    mnt: Path,
+    game_spec: str,
+) -> int:
+    updater = cfg.repo_dir / "agl_nas" / "agl_nas_updater.py"
+    agl_root = uag.resolve_case_insensitive_subdir(mnt, cfg.agl_subdir)
+    cmd = [
+        cfg.python_bin,
+        str(updater),
+        str(agl_root),
+        "--uninstall",
+        game_spec,
+        "--yes",
+    ]
+    return run_user_interactive(cmd, run_as_user=cfg.run_as_user)
+
+
+def _normalize_agl_target_list(raw: str) -> str | None:
+    from agl_nas.engine import AglEngineError, normalize_game_spec
+
+    parts = [p.strip() for p in str(raw or "").split(",") if p.strip()]
+    if not parts:
+        return None
+    normalized: list[str] = []
+    try:
+        for part in parts:
+            game_id, edition = normalize_game_spec(part)
+            normalized.append(f"{game_id}:{edition}" if edition else game_id)
+    except AglEngineError:
+        return None
+    return ",".join(normalized)
+
+
+def agl_menu(
+    cfg: uag.OrchestratorConfig,
+    mnt: Path,
+    *,
+    session_state: dict[str, bool] | None = None,
+) -> bool:
+    """Interactive Anime Games Launcher management submenu."""
+    agl_root = uag.resolve_case_insensitive_subdir(mnt, cfg.agl_subdir)
+    updater = cfg.repo_dir / "agl_nas" / "agl_nas_updater.py"
+    changed = False
+
+    while True:
+        print(f"\n--- Anime Games Launcher (AGL) Manager ({agl_root}) ---")
+        print(
+            "  1) Install / update an AGL game (game_id[:edition])\n"
+            "  2) Update / sync all installed AGL games\n"
+            "  3) List / check AGL games (read-only)\n"
+            "  0) Back to main menu"
+        )
+        choice = prompt_input("Select option [0-3]: ")
+        if choice in ("0", "q", "back"):
+            return changed
+        if choice == "1":
+            target = prompt_input(
+                "Enter AGL game id (e.g. silver-palace or factorio:standard), or blank to cancel: "
+            )
+            if not target.strip():
+                continue
+            spec = _normalize_agl_target_list(target)
+            if not spec:
+                print("[ERROR] Invalid AGL game/edition identifier.")
+                continue
+            rc = run_agl_install_cli(cfg, mnt, spec)
+            if rc == 0:
+                changed = True
+                _record_session_change(session_state)
+        elif choice == "2":
+            if not agl_root.is_dir():
+                print(f"AGL directory does not exist yet: {agl_root}")
+                continue
+            rc = run_user_interactive(
+                [cfg.python_bin, str(updater), "--cli", str(agl_root)],
+                run_as_user=cfg.run_as_user,
+            )
+            if rc == 0:
+                changed = True
+                _record_session_change(session_state)
+        elif choice == "3":
+            rc = run_user_interactive(
+                [cfg.python_bin, str(updater), "--list"],
+                run_as_user=cfg.run_as_user,
+            )
+            if rc != 0:
+                print(f"[WARN] AGL catalog check exited with status {rc}.")
+        else:
+            print("Unknown option.")
+
+
 def hoyo_menu(
     cfg: uag.OrchestratorConfig,
     mnt: Path,
@@ -1220,6 +1330,8 @@ def interactive_main_menu(
         changed |= steam_menu(cfg, mnt, session_state=session_state)
     elif initial_area == "hoyo":
         changed |= hoyo_menu(cfg, mnt, session_state=session_state)
+    elif initial_area == "agl":
+        changed |= agl_menu(cfg, mnt, session_state=session_state)
     elif initial_area == "fco":
         changed |= fco_gpipe_menu(cfg, mnt, session_state=session_state)
 
@@ -1257,9 +1369,10 @@ def interactive_main_menu(
             f"  2) HoYoPlay Games  ({mnt / cfg.hoyo_subdir})\n"
             "  3) Update All Steam + HoYo Games\n"
             "  4) FC Online (GPipe Torrent/CDN TUI — Testing)\n"
+            f"  5) Anime Games Launcher / AGL ({mnt / cfg.agl_subdir})\n"
             "  0) Exit & Safely Unmount Drive"
         )
-        choice = prompt_input("Select option [0-4]: ")
+        choice = prompt_input("Select option [0-5]: ")
 
         if choice in ("0", "q", "quit", "exit"):
             break
@@ -1277,6 +1390,8 @@ def interactive_main_menu(
                 _record_session_change(session_state)
         elif choice == "4":
             changed |= fco_gpipe_menu(cfg, mnt, session_state=session_state)
+        elif choice == "5":
+            changed |= agl_menu(cfg, mnt, session_state=session_state)
         else:
             print("Unknown option.")
 
@@ -1328,6 +1443,14 @@ def build_arg_parser():
         help=f"HoYo folder inside master LV (default: NAS_HOYO_SUBDIR or {nc.DEFAULT_HOYO_SUBDIR})",
     )
     parser.add_argument(
+        "--agl-subdir",
+        default=nc.resolve_default_agl_subdir(),
+        help=(
+            "Anime Games Launcher data root inside master LV "
+            f"(default: NAS_AGL_SUBDIR or {nc.DEFAULT_AGL_SUBDIR})"
+        ),
+    )
+    parser.add_argument(
         "--steam-subdir",
         default=nc.resolve_default_steam_subdir(),
         help=f"SteamLibrary folder inside master LV (default: NAS_STEAM_SUBDIR or {nc.DEFAULT_STEAM_SUBDIR})",
@@ -1374,6 +1497,11 @@ def build_arg_parser():
         help="Jump straight to the HoYoPlay management menu after mounting",
     )
     mode_group.add_argument(
+        "--agl",
+        action="store_true",
+        help="Jump straight to the Anime Games Launcher (AGL) management menu after mounting",
+    )
+    mode_group.add_argument(
         "--fco",
         action="store_true",
         help="Jump straight to the FC Online GPipe TUI (testing) after mounting",
@@ -1412,6 +1540,16 @@ def build_arg_parser():
         "--uninstall-hoyo",
         metavar="BIZ_OR_ID",
         help="Non-interactively uninstall HoYo game(s) (comma-separated, e.g. nap_global,hkrpg_global)",
+    )
+    parser.add_argument(
+        "--install-agl",
+        metavar="GAME[:EDITION]",
+        help="Non-interactively install/update AGL game(s) (comma-separated, e.g. silver-palace,arknights:global)",
+    )
+    parser.add_argument(
+        "--uninstall-agl",
+        metavar="GAME",
+        help="Non-interactively uninstall AGL game(s) (comma-separated)",
     )
     parser.add_argument(
         "--garena-action",
@@ -1604,6 +1742,8 @@ def _execute_selected_ops(
         elif op_name == "uninstall-hoyo":
             hoyo_dir = uag.resolve_case_insensitive_subdir(mnt, cfg.hoyo_subdir)
             phase_rc = run_hoyo_uninstall_cli(cfg, hoyo_dir, op_ids, regions=hoyo_regions)
+        elif op_name == "uninstall-agl":
+            phase_rc = run_agl_uninstall_cli(cfg, mnt, op_ids)
         elif op_name == "install-steam":
             steam_dir = uag.resolve_case_insensitive_subdir(mnt, cfg.steam_subdir)
             install_kwargs: dict[str, Any] = {
@@ -1614,6 +1754,8 @@ def _execute_selected_ops(
             if steam_language:
                 install_kwargs["language"] = steam_language
             phase_rc = run_steam_install_cli(cfg, steam_dir, op_ids, **install_kwargs)
+        elif op_name == "install-agl":
+            phase_rc = run_agl_install_cli(cfg, mnt, op_ids)
         else:  # install-hoyo
             hoyo_dir = uag.resolve_case_insensitive_subdir(mnt, cfg.hoyo_subdir)
             phase_rc = run_hoyo_install_cli(
@@ -1681,6 +1823,12 @@ def _build_ops_for_queue_item(
         if not norm:
             return [], {}, f"Invalid HoYoPlay game ID(s): {raw_biz!r}"
         selected_ops.append(("uninstall-hoyo", "hoyo", norm))
+    elif kind in ("install-agl", "uninstall-agl"):
+        raw_agl = _join_list(params.get("agl_games")) or _join_list(params.get("game")) or target_id
+        norm = _normalize_agl_target_list(raw_agl)
+        if not norm:
+            return [], {}, f"Invalid AGL game/edition spec: {raw_agl!r}"
+        selected_ops.append((kind, "agl", norm))
     elif kind == "batch-manage":
         raw_us = _join_list(params.get("uninstall_steam"))
         if raw_us:
@@ -2155,6 +2303,8 @@ def run_manager(
 
     uninstall_steam_arg = getattr(args, "uninstall_steam", None)
     uninstall_hoyo_arg = getattr(args, "uninstall_hoyo", None)
+    install_agl_arg = getattr(args, "install_agl", None)
+    uninstall_agl_arg = getattr(args, "uninstall_agl", None)
     garena_action = getattr(args, "garena_action", None)
     garena_subdir_raw = getattr(args, "garena_subdir", None) or getattr(
         cfg, "garena_subdir", nc.DEFAULT_GARENA_SUBDIR
@@ -2166,12 +2316,15 @@ def run_manager(
         or uninstall_steam_arg
         or args.install_hoyo
         or uninstall_hoyo_arg
+        or install_agl_arg
+        or uninstall_agl_arg
         or garena_action
     )
     if process_queue and (
         has_non_interactive
         or getattr(args, "steam", False)
         or getattr(args, "hoyo", False)
+        or getattr(args, "agl", False)
         or getattr(args, "fco", False)
         or getattr(args, "list_steam_branches", None)
     ):
@@ -2182,6 +2335,7 @@ def run_manager(
     if has_non_interactive and (
         getattr(args, "steam", False)
         or getattr(args, "hoyo", False)
+        or getattr(args, "agl", False)
         or getattr(args, "fco", False)
         or getattr(args, "list_steam_branches", None)
     ):
@@ -2228,12 +2382,21 @@ def run_manager(
             signal.signal(signal.SIGTERM, prev_sigterm)
             if install_sighup and prev_sighup is not None:
                 signal.signal(signal.SIGHUP, prev_sighup)
-    is_uninstall_only = bool(uninstall_steam_arg or uninstall_hoyo_arg) and not bool(
-        args.install_steam or args.install_hoyo or garena_action
+    is_uninstall_only = bool(
+        uninstall_steam_arg or uninstall_hoyo_arg or uninstall_agl_arg
+    ) and not bool(
+        args.install_steam or args.install_hoyo or install_agl_arg or garena_action
     )
     is_read_only_garena = bool(
         garena_action == "verify"
-        and not (args.install_steam or uninstall_steam_arg or args.install_hoyo or uninstall_hoyo_arg)
+        and not (
+            args.install_steam
+            or uninstall_steam_arg
+            or args.install_hoyo
+            or uninstall_hoyo_arg
+            or install_agl_arg
+            or uninstall_agl_arg
+        )
     )
 
     try:
@@ -2309,6 +2472,20 @@ def run_manager(
             logger.log("[ERROR] --uninstall-hoyo game ID(s) must not be empty.")
             return 1
 
+    normalized_install_agl: str | None = None
+    if install_agl_arg:
+        normalized_install_agl = _normalize_agl_target_list(str(install_agl_arg))
+        if normalized_install_agl is None:
+            logger.log(f"[ERROR] Invalid --install-agl game/edition spec: '{install_agl_arg}'.")
+            return 1
+
+    normalized_uninstall_agl: str | None = None
+    if uninstall_agl_arg:
+        normalized_uninstall_agl = _normalize_agl_target_list(str(uninstall_agl_arg))
+        if normalized_uninstall_agl is None:
+            logger.log(f"[ERROR] Invalid --uninstall-agl game/edition spec: '{uninstall_agl_arg}'.")
+            return 1
+
     normalized_garena_subdir: str | None = None
     if garena_action:
         try:
@@ -2339,10 +2516,14 @@ def run_manager(
         selected_ops.append(("uninstall-steam", "steam", normalized_uninstall_steam))
     if normalized_uninstall_hoyo:
         selected_ops.append(("uninstall-hoyo", "hoyo", normalized_uninstall_hoyo))
+    if normalized_uninstall_agl:
+        selected_ops.append(("uninstall-agl", "agl", normalized_uninstall_agl))
     if normalized_install_steam:
         selected_ops.append(("install-steam", "steam", normalized_install_steam))
     if normalized_install_hoyo:
         selected_ops.append(("install-hoyo", "hoyo", normalized_install_hoyo))
+    if normalized_install_agl:
+        selected_ops.append(("install-agl", "agl", normalized_install_agl))
     if garena_action and normalized_garena_subdir:
         selected_ops.append((f"garena-{garena_action}", "garena", normalized_garena_subdir))
 
@@ -2381,7 +2562,7 @@ def run_manager(
     changed = False
     finished_progress = False
     session_state: dict[str, bool] = {"changed": False}
-    prefixes = [cfg.hoyo_subdir, cfg.steam_subdir]
+    prefixes = [cfg.hoyo_subdir, cfg.agl_subdir, cfg.steam_subdir]
     if normalized_garena_subdir:
         prefixes.append(normalized_garena_subdir)
     try:
@@ -2432,7 +2613,11 @@ def run_manager(
                             else (
                                 "hoyo"
                                 if args.hoyo
-                                else ("fco" if getattr(args, "fco", False) else None)
+                                else (
+                                    "agl"
+                                    if getattr(args, "agl", False)
+                                    else ("fco" if getattr(args, "fco", False) else None)
+                                )
                             )
                         )
                         changed = interactive_main_menu(
@@ -2563,6 +2748,7 @@ def main(argv: list[str] | None = None) -> int:
         clones=clones,
         mount_dir=Path(args.mount_dir),
         hoyo_subdir=args.hoyo_subdir,
+        agl_subdir=getattr(args, "agl_subdir", nc.resolve_default_agl_subdir()),
         steam_subdir=args.steam_subdir,
         garena_subdir=getattr(args, "garena_subdir", nc.resolve_default_garena_subdir()),
         vm_name=args.vm_name,

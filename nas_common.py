@@ -86,6 +86,7 @@ DEFAULT_CLONES = ("lv_game_pc1", "lv_game_pc2", "lv_game_pc3")
 EMPTY_CLONES_SENTINEL = "none"
 DEFAULT_MOUNT_DIR = "/mnt/game_master"
 DEFAULT_HOYO_SUBDIR = "hoyo"
+DEFAULT_AGL_SUBDIR = "AnimeGames"
 DEFAULT_STEAM_SUBDIR = "SteamLibrary"
 DEFAULT_GARENA_SUBDIR = "32837"
 DEFAULT_VM_NAME = "tiny10"
@@ -875,6 +876,9 @@ _STEAM_SUCCESS_APP_RE = re.compile(
 _HOYO_PROGRESS_RE = re.compile(
     r"^\[PROGRESS\]\s+hoyo\s+(\d+)/(\d+)\s+(?:pkg=(\S+)\s+)?biz=(\S+)\s+name=(.+)$"
 )
+_AGL_PROGRESS_RE = re.compile(
+    r"^\[PROGRESS\]\s+agl\s+(\d+)/(\d+)\s+game=(\S+)\s+name=(.+)$"
+)
 _STEAM_PROGRESS_RE = re.compile(
     r"^\[PROGRESS\]\s+steam\s+(\d+)/(\d+)\s+appid=(\S+)(?:\s+expected_bytes=(\d+))?\s+name=(.+)$"
 )
@@ -926,6 +930,7 @@ def _strip_log_prefix(line: str) -> tuple[str, str]:
         for prefix, phase in (
             ("[HoYo]", "hoyo"),
             ("[Steam]", "steam"),
+            ("[AGL]", "agl"),
             ("[Garena]", "garena"),
             ("[FCO]", "fco"),
             ("[CLONE]", "clones"),
@@ -1309,6 +1314,29 @@ class ProgressTracker:
             self._maybe_write(significant=True)
             return
 
+        m_agl = _AGL_PROGRESS_RE.match(text)
+        if m_agl:
+            cur, tot, game_id, name = (
+                int(m_agl.group(1)),
+                max(1, int(m_agl.group(2))),
+                m_agl.group(3),
+                m_agl.group(4).strip(),
+            )
+            self.data["phase"] = "agl"
+            self.data["target_type"] = self.data.get("target_type") or "agl"
+            self.data["target_id"] = game_id
+            if name:
+                self.data["target_name"] = name
+            self.data["items_done"] = max(0, cur)
+            self.data["items_total"] = tot
+            self.data["bytes_done"] = None
+            self.data["bytes_total"] = None
+            self.data["stage"] = "downloading"
+            self.data["percent"] = round(min(100.0, max(0.0, (cur / tot) * 100.0)), 1)
+            self.data["message"] = f"{name} ({cur}/{tot})"
+            self._maybe_write(significant=True)
+            return
+
         m_steam = _STEAM_PROGRESS_RE.match(text)
         if m_steam:
             idx, total, appid, exp_bytes_raw, name = (
@@ -1449,6 +1477,8 @@ class ProgressTracker:
             milestone = ("hoyo", "checking", "Checking HoYoPlay updates...", None)
         elif "=== [phase 1b] updating steam" in low:
             milestone = ("steam", "checking", "Checking SteamLibrary updates...", None)
+        elif "=== [phase 1e] updating agl" in low:
+            milestone = ("agl", "checking", "Checking Anime Games Launcher updates...", None)
         elif "=== [phase 1d] updating garena" in low or "=== [garena]" in low:
             milestone = ("garena", "checking", "Checking Garena FC Online updates...", None)
         elif "=== [phase 2] updating fc online" in low:
@@ -1765,6 +1795,14 @@ def resolve_default_hoyo_subdir(*, env_file: Path | None = None) -> str:
     return resolve_env_value("NAS_HOYO_SUBDIR", DEFAULT_HOYO_SUBDIR, env_file=env_file)
 
 
+def resolve_default_agl_subdir(*, env_file: Path | None = None) -> str:
+    raw = resolve_env_value("NAS_AGL_SUBDIR", DEFAULT_AGL_SUBDIR, env_file=env_file)
+    try:
+        return validate_relative_subdir(raw, label="NAS_AGL_SUBDIR")
+    except ValueError:
+        return DEFAULT_AGL_SUBDIR
+
+
 def resolve_default_steam_subdir(*, env_file: Path | None = None) -> str:
     return resolve_env_value("NAS_STEAM_SUBDIR", DEFAULT_STEAM_SUBDIR, env_file=env_file)
 
@@ -2005,6 +2043,8 @@ _USER_ENV_PASSTHROUGH_KEYS: tuple[str, ...] = (
     "SOPHON_TOOLS_DOWNLOAD_CMD",
     "SOPHON_TOOLS_UPDATE_CMD",
     "SOPHON_TOOLS_PREDOWNLOAD_CMD",
+    "AGL_NAS_RUNNER_BIN",
+    "AGL_REGISTRY_URL",
     "DOTNET_GCHeapHardLimit",
     "DOTNET_gcServer",
     "DOTNET_GCConserveMemory",

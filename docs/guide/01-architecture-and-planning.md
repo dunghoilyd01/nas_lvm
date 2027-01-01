@@ -12,7 +12,7 @@ This guide walks you through designing, building, and operating a **shared multi
 - Refreshes each PC's thin clone automatically **5 seconds after it disconnects** so it starts fresh from the updated master on its next boot.
 - Keeps per-PC configs & GPU shader caches on each client's local SSD (`C:\GameData` on Windows, `~/.local/share/nas-game-data` on Linux) — even on dual-boot Windows/Linux PCs.
 - Safely captures client-side downloads (like Wuthering Waves / PGR voice packs or in-game hotfixes) back into the master via **Smart Multi-Clone Auto-Merge** and an optional **local AI Advisor** (`ai_advisor.py`).
-- Provides a 9-tab **Cockpit WebUI** (`NAS Game Updater`) plus a standalone **Incus** Cockpit plugin so you can manage storage, RAID, disks, VMs, games, clones, and schedules from a browser.
+- Provides a **Cockpit WebUI** (`NAS Game Updater`) plus a standalone **Incus** Cockpit plugin so you can manage storage, RAID, disks, VMs, games, clones, and schedules from a browser.
 
 ---
 
@@ -23,7 +23,7 @@ flowchart TB
     subgraph NAS["Linux NAS Host (Ubuntu / Debian)"]
         RAID["Physical Disks -> MD RAID or LVM RAID + Optional SSD/NVMe Cache"]
         TP["LVM Thin Pool (vg_raid0/thinpool_game)"]
-        MASTER["Master Thin LV (vg_raid0/lv_game_master)\nGPT + NTFS: SteamLibrary/, hoyo/, Windows games"]
+        MASTER["Master Thin LV (vg_raid0/lv_game_master)\nGPT + NTFS: SteamLibrary/, hoyo/, AnimeGames/, Windows games"]
         STAGE["Optional ext4 Steam Staging LV (/mnt/steam-staging)\nFast case-sensitive temp dir for SteamCMD"]
 
         subgraph Clones["Per-PC Copy-on-Write Thin Snapshots"]
@@ -33,7 +33,7 @@ flowchart TB
         end
 
         subgraph Updaters["Serialized Updaters (/run/lock/nas-game-updater.lock)"]
-            U1["Phase 1: Host Linux Mount (ntfs3)\nHoYoPlay Sophon + SteamCMD"]
+            U1["Phase 1: Host Linux Mount (ntfs3)\nHoYoPlay Sophon + AGL + SteamCMD"]
             U2["Phase 2: Incus Windows VM (tiny10)\nCOM1 serial log -> /tmp/fco_vm_status.log"]
             U3["Phase 3: Refresh Idle Clones\n(refresh_clones.py)"]
         end
@@ -82,14 +82,15 @@ NTFS is **not** a cluster filesystem. If two kernels (for example, Linux `ntfs3`
 | `clone_serving.py` | Auto-discovers LIO (`targetcli-fb`) and `tgt` (`tgtadm`) targets; reports `IDLE` / `ACTIVE` sessions; quiesces/restores LUNs preserving WWNs & ACLs. |
 | `refresh_clones.py` | Recreates idle thin snapshots (`lvremove -y` + `lvcreate --snapshot --setactivationskip n`) while safely skipping `ACTIVE` or held clones. |
 | `watch_clones.py` | Systemd daemon (`nas-clone-watcher.service`) watching iSCSI sessions; runs Smart Auto-Merge, AI triage, review holds, and post-disconnect refreshes. |
-| `update_all_games.py` | Serialized multi-phase updater: Phase 1 (HoYoPlay + Steam on Linux `ntfs3`), Phase 2 (`tiny10` Windows VM via `fco/update-fco.sh`), Phase 3 (refresh idle clones). |
-| `manage_games.py` | Interactive TUI + CLI + install queue processor for installing/uninstalling/modifying Steam and HoYoPlay games safely on `lv_game_master`. |
+| `update_all_games.py` | Serialized multi-phase updater: Phase 1 (HoYoPlay + AGL headless bridge + Steam on Linux `ntfs3`), Phase 2 (`tiny10` Windows VM via `fco/update-fco.sh`), Phase 3 (refresh idle clones). |
+| `manage_games.py` | Interactive TUI + CLI + install queue processor for installing/uninstalling/modifying Steam, HoYoPlay, and AGL games safely on `lv_game_master`. |
+| `agl_nas/` | Headless Anime Games Launcher runtime bridge: pinned Rust runner (`setup_backend.sh`), Python engine/CLI (`agl_nas_updater.py`), registry catalog, and tests. |
 | `maintenance_mount.py` | Persistent host read-write maintenance mounts for `master` or one clone (detaches idle iSCSI export on ON, restores on OFF). |
 | `merge_clone_changes.py` | Read-only clone change scanner, cherry-pick merger, Smart Multi-Clone Auto-Merge (`master_gen` watermarks), and review hold state manager. |
 | `win_redirects.py` | Manages per-PC local config & shader-cache redirects (`mklink /J` <-> Linux symlink swapper) and generates Windows setup/client PowerShell scripts. |
 | `ai_advisor.py` | Optional 3-mode (`off`/`advisory`/`on`) local AI engine using 2-pass scanning (rules + Ludusavi manifest -> SearXNG + Ollama LLM), 30-min VM pre-start guard, and full decision rollback. |
 | `storage_manager.py` | Disk/partition/MD RAID/LVM RAID/thin-pool/LVM cache/ext4 staging/SMART health management backend for Cockpit. |
-| `cockpit/` | 9-tab **NAS Game Updater** Cockpit WebUI plugin (`nas_cockpit_api.py`). |
+| `cockpit/` | **NAS Game Updater** Cockpit WebUI plugin (`nas_cockpit_api.py`), including the AGL game library tab. |
 | `cockpit-incus/` | Standalone **Incus** Cockpit WebUI plugin (`incus_cockpit_api.py`). |
 | `client/` | Ready-to-deploy Windows PowerShell scripts and Linux OpenRC/mount scripts for client gaming PCs. |
 | `fco/` | Host wrapper (`update-fco.sh`) and Windows VM updater (`fco_update.py`) for Garena FC Online — also the reference implementation for custom VM updaters. |
@@ -143,6 +144,7 @@ Physical Data Disks (e.g., /dev/sdb, /dev/sdc, /dev/sdd)
          │   ├─ Master LV:  lv_game_master  (virtual size e.g. 2T–4T, GPT + NTFS)
          │   │    ├─ SteamLibrary/
          │   │    ├─ hoyo/
+         │   │    ├─ AnimeGames/       (headless AGL packages/persistent games)
          │   │    └─ (Windows VM games, e.g. Garena FC Online + _garena_pdata/)
          │   ├─ Thin Clone: lv_game_pc1  (snapshot of lv_game_master) -> LIO target game-pc1
          │   ├─ Thin Clone: lv_game_pc2  (snapshot of lv_game_master) -> LIO target game-pc2
@@ -182,6 +184,7 @@ Write down the values you plan to use before installing. You can keep the defaul
 | Thin Clones (`NAS_CLONES`) | `lv_game_pc1,lv_game_pc2,lv_game_pc3` | `lv_game_pc1,lv_game_pc2` |
 | Master Host Mount (`NAS_MOUNT_DIR`) | `/mnt/game_master` | `/mnt/game_master` |
 | HoYo Subfolder (`NAS_HOYO_SUBDIR`) | `hoyo` | `hoyo` |
+| AGL Data Root (`NAS_AGL_SUBDIR`) | `AnimeGames` | `AnimeGames` |
 | Steam Subfolder (`NAS_STEAM_SUBDIR`) | `SteamLibrary` | `SteamLibrary` |
 | Windows Updater VM (`NAS_VM_NAME`) | `tiny10` | `tiny10` |
 | Steam Staging (`STEAM_DOWNLOAD_STAGING`) | *(unset / disabled)* | `/mnt/steam-staging` |

@@ -1,0 +1,454 @@
+#!/usr/bin/env python3
+"""Unit tests for the headless Anime Games Launcher (AGL) NAS integration."""
+
+from __future__ import annotations
+
+from contextlib import redirect_stdout
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import nas_common as nc
+from agl_nas import catalog as agl_catalog
+from agl_nas.engine import AglEngineError, AglNasEngine, normalize_game_spec
+from agl_nas.runner import AglLayout, AglRunner, AglRunnerError, normalize_key
+
+
+def uag_config(mnt: Path):
+    import update_all_games as uag
+
+    return uag.OrchestratorConfig(mount_dir=mnt, log_dir=mnt.parent / "logs", run_as_user="nasuser")
+
+
+class _FakeRunner:
+    def __init__(self, *, check_result=None, sync_result=None):
+        self.check_result = check_result or {"event": "result", "ok": True, "had_pipeline": False}
+        self.sync_result = sync_result or {
+            "event": "result",
+            "ok": True,
+            "had_pipeline": True,
+            "pipeline_title": "Install game",
+            "edition": "global",
+            "data_dir": "",
+        }
+        self.calls: list[str] = []
+
+    def inspect(self, **kwargs):
+        self.calls.append("inspect")
+        return {"event": "result", "ok": True, "op": "inspect", "editions": [], "data_dir": ""}
+
+    def check(self, **kwargs):
+        self.calls.append("check")
+        return dict(self.check_result)
+
+    def sync(self, **kwargs):
+        self.calls.append("sync")
+        payload = dict(self.sync_result)
+        if not payload.get("data_dir"):
+            # Emulate upstream runner returning the derived data dir.
+            layout = AglLayout(kwargs.get("_root", Path("/tmp")))
+            payload["data_dir"] = str(layout.persistent_dir)
+        if kwargs.get("on_event"):
+            kwargs["on_event"](
+                {
+                    "event": "action_start",
+                    "index": 1,
+                    "count": 1,
+                    "title": "Download game files",
+                }
+            )
+        return payload
+
+    def set_setting(self, **kwargs):
+        self.calls.append("set-setting")
+        return {"event": "result", "ok": True, "op": "set-setting"}
+
+
+class TestAglCatalog(unittest.TestCase):
+    def test_fetch_catalog_parses_hoyo_and_non_hoyo_manifests(self) -> None:
+        registry_url = "https://example.test/games/registry.json"
+        payloads = {
+            registry_url: {
+                "format": 1,
+                "games": [
+                    {"url": "https://example.test/games/zenless-zone-zero/manifest.json", "featured": True},
+                    {"url": "https://example.test/games/silver-palace/manifest.json", "featured": True},
+                ],
+            },
+            "https://example.test/games/zenless-zone-zero/manifest.json": {
+                "format": 1,
+                "game": {
+                    "name": "zenless_zone_zero",
+                    "title": {"en": "Zenless Zone Zero"},
+                    "developer": "HoYoverse",
+                    "publisher": "COGNOSPHERE",
+                    "tags": ["free-to-play"],
+                },
+                "package": {
+                    "url": "https://example.test/games/zenless-zone-zero/package.json",
+                    "output": "integration",
+                },
+            },
+            "https://example.test/games/silver-palace/manifest.json": {
+                "format": 1,
+                "game": {
+                    "name": "silver_palace",
+                    "title": {"en": "Silver Palace"},
+                    "developer": "Silver Studio",
+                    "publisher": "Elementa",
+                },
+                "package": {
+                    "url": "https://example.test/games/silver-palace/package.json",
+                    "output": "integration",
+                },
+            },
+        }
+
+        with patch.object(agl_catalog, "_fetch_json", side_effect=lambda url, timeout=20.0: payloads[url]):
+            games = agl_catalog.fetch_catalog(registry_url)
+
+        by_id = {g.id: g for g in games}
+        self.assertEqual(set(by_id), {"zenless-zone-zero", "silver-palace"})
+        self.assertTrue(by_id["zenless-zone-zero"].hoyo_managed)
+        self.assertEqual(by_id["zenless-zone-zero"].hoyo_biz["OSREL"], "nap_global")
+        self.assertEqual(by_id["zenless-zone-zero"].editions, ("global", "china"))
+        self.assertFalse(by_id["silver-palace"].hoyo_managed)
+        self.assertEqual(by_id["silver-palace"].publisher, "Elementa")
+        self.assertEqual(by_id["silver-palace"].package_output, "integration")
+
+    def test_find_game_and_normalize_spec(self) -> None:
+        game = agl_catalog.AglGame(
+            id="silver-palace",
+            name="silver_palace",
+            title="Silver Palace",
+            manifest_url="https://example.test/manifest.json",
+            package_url="https://example.test/package.json",
+        )
+        self.assertIs(agl_catalog.find_agl_game([game], "Silver Palace"), game)
+        self.assertIs(agl_catalog.find_agl_game([game], "silver_palace"), game)
+        self.assertEqual(normalize_game_spec("factorio:space_age"), ("factorio", "space_age"))
+        self.assertEqual(normalize_game_spec("silver-palace"), ("silver-palace", None))
+        with self.assertRaises(AglEngineError):
+            normalize_game_spec("../bad")
+        with self.assertRaises(AglEngineError):
+            normalize_game_spec("silver-palace:bad edition")
+
+    def test_cache_fallback_returns_stale_copy(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cache_dir = Path(td)
+            cache_file = cache_dir / "agl_catalog_cache.json"
+            cache_file.write_text(
+                json.dumps(
+                    {
+                        "fetched_at": 0,
+                        "games": [
+                            {
+                                "id": "arknights",
+                                "name": "arknights",
+                                "title": "Arknights",
+                                "manifest_url": "https://example.test/manifest.json",
+                                "package_url": "https://example.test/package.json",
+                                "editions": ["global", "japan", "korea"],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with patch.object(
+                agl_catalog, "_fetch_json", side_effect=agl_catalog.AglCatalogError("offline")
+            ):
+                games = agl_catalog.fetch_catalog("https://example.test/registry.json", cache_dir=cache_dir)
+            self.assertEqual([g.id for g in games], ["arknights"])
+            self.assertEqual(games[0].editions, ("global", "japan", "korea"))
+
+
+class TestAglEngine(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "AnimeGames"
+        self.registry_url = "https://example.test/registry.json"
+        self.games = [
+            agl_catalog.AglGame(
+                id="silver-palace",
+                name="silver_palace",
+                title="Silver Palace",
+                manifest_url="https://example.test/silver/manifest.json",
+                package_url="https://example.test/silver/package.json",
+                publisher="Elementa",
+                editions=("global",),
+            ),
+            agl_catalog.AglGame(
+                id="genshin-impact",
+                name="genshin_impact",
+                title="Genshin Impact",
+                manifest_url="https://example.test/genshin/manifest.json",
+                package_url="https://example.test/genshin/package.json",
+                hoyo_managed=True,
+                hoyo_biz={"OSREL": "hk4e_global", "CNREL": "hk4e_cn"},
+                editions=("global", "china"),
+            ),
+        ]
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _engine(self, runner=None) -> AglNasEngine:
+        return AglNasEngine(
+            self.root,
+            catalog=self.games,
+            runner=runner or _FakeRunner(),
+            repo_dir=Path(__file__).resolve().parent,
+            registry_url=self.registry_url,
+        )
+
+    def test_sync_records_installation_and_scan_detects_it(self) -> None:
+        runner = _FakeRunner()
+        engine = self._engine(runner)
+        layout = AglLayout(self.root)
+        expected_data_dir = layout.persistent_dir / f"1234-silver_palace"
+        runner.sync_result["data_dir"] = str(expected_data_dir)
+
+        result = engine.sync_game("silver-palace", edition="global", perform=True)
+        self.assertTrue(result.had_pipeline)
+        self.assertTrue(result.changed)
+        self.assertEqual(result.data_dir, str(expected_data_dir))
+        expected_data_dir.mkdir(parents=True)
+        (expected_data_dir / "marker").write_text("x", encoding="utf-8")
+
+        rows = {row["id"]: row for row in engine.scan()}
+        self.assertTrue(rows["silver-palace"]["installed"])
+        self.assertEqual(rows["silver-palace"]["status"], "installed")
+        self.assertEqual(rows["genshin-impact"]["status"], "hoyo_managed")
+        self.assertTrue(rows["genshin-impact"]["hoyo_managed"])
+
+    def test_hoyo_game_install_is_rejected(self) -> None:
+        engine = self._engine()
+        with self.assertRaises(AglEngineError) as ctx:
+            engine.sync_game("genshin-impact", perform=True)
+        self.assertIn("HoYoPlay", str(ctx.exception))
+
+    def test_uninstall_removes_only_game_data(self) -> None:
+        engine = self._engine()
+        layout = AglLayout(self.root)
+        layout.ensure()
+        game_dir = layout.persistent_dir / "abcd-silver_palace"
+        game_dir.mkdir()
+        (game_dir / "file.txt").write_text("data", encoding="utf-8")
+        other_dir = layout.persistent_dir / "abcd-other_game"
+        other_dir.mkdir()
+
+        result = engine.uninstall_game("silver-palace")
+        self.assertTrue(result.changed)
+        self.assertFalse(game_dir.exists())
+        self.assertTrue(other_dir.exists())
+
+    def test_sync_installed_skips_hoyo_and_reports_updates(self) -> None:
+        runner = _FakeRunner()
+        engine = self._engine(runner)
+        layout = AglLayout(self.root)
+        layout.ensure()
+        game_dir = layout.persistent_dir / "abcd-silver_palace"
+        game_dir.mkdir()
+        (game_dir / "marker").write_text("x", encoding="utf-8")
+        runner.sync_result["data_dir"] = str(game_dir)
+
+        results = engine.sync_installed(perform=True)
+        self.assertEqual([r.game.id for r in results], ["silver-palace"])
+        self.assertTrue(results[0].changed)
+        self.assertIn("sync", runner.calls)
+
+    def test_runner_command_and_layout_helpers(self) -> None:
+        layout = AglLayout(self.root)
+        layout.ensure()
+        self.assertTrue(layout.persistent_dir.is_dir())
+        self.assertTrue(layout.state_file.parent == self.root)
+        self.assertEqual(normalize_key("silver_palace"), "silver_palace")
+        self.assertEqual(normalize_key("honkai-star-rail"), "honkai_star_rail")
+
+        fake_bin = self.root / "fake-runner"
+        fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+        runner = AglRunner(layout, runner_bin=fake_bin)
+        cmd = runner._base_command(
+            package_url="https://example.test/package.json",
+            game_name="silver_palace",
+        )
+        self.assertIn("--persistent-dir", cmd)
+        self.assertIn(str(layout.persistent_dir), cmd)
+        self.assertIn("--allow-process", cmd)
+        self.assertIn("true", cmd)
+
+        missing = AglRunner(layout, runner_bin=self.root / "does-not-exist")
+        with self.assertRaises(AglRunnerError):
+            _ = missing.runner_bin
+
+    def test_cli_list_json(self) -> None:
+        import agl_nas.agl_nas_updater as cli
+
+        with patch.object(cli, "fetch_catalog", return_value=self.games):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = cli.main(["--list", "--json"])
+        self.assertEqual(rc, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertTrue(payload["ok"])
+        rows = {row["id"]: row for row in payload["games"]}
+        self.assertEqual(rows["genshin-impact"]["status"], "hoyo_managed")
+        self.assertFalse(rows["silver-palace"]["hoyo_managed"])
+
+
+class TestAglCockpitIntegration(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_agl_cockpit_catalog_and_hoyo_redirect_contract(self) -> None:
+        cockpit_dir = Path(__file__).resolve().parent / "cockpit"
+        sys.path.insert(0, str(cockpit_dir))
+        import nas_cockpit_api as api
+
+        html = (cockpit_dir / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="tab-agl"', html)
+        self.assertIn('id="panel-agl"', html)
+        self.assertIn('id="agl-games-tbody"', html)
+        app_js = (cockpit_dir / "app.js").read_text(encoding="utf-8")
+        self.assertIn("function renderAglGamesTable", app_js)
+        self.assertIn("function onAglTabActivated", app_js)
+        self.assertIn("function confirmInstallAgl", app_js)
+        self.assertIn('switchTab("hoyo", true)', app_js)
+        self.assertIn("game.hoyo_managed", app_js)
+        # HoYo games must be redirected and API-side rejected as AGL installs.
+        with self.assertRaises(api.ApiError) as ctx:
+            api.validate_agl_game("genshin-impact")
+        self.assertIn("HoYoPlay tab", str(ctx.exception))
+
+        game = agl_catalog.AglGame(
+            id="silver-palace",
+            name="silver_palace",
+            title="Silver Palace",
+            manifest_url="https://example.test/silver/manifest.json",
+            package_url="https://example.test/silver/package.json",
+            publisher="Elementa",
+        )
+        with patch("agl_nas.catalog.fetch_catalog", return_value=[game]):
+            payload = api.cmd_agl_catalog(
+                api.ApiPaths(
+                    repo_dir=Path(__file__).resolve().parent,
+                    schedule_config=Path("/tmp/unused-schedule"),
+                    watcher_config=Path("/tmp/unused-watcher"),
+                    systemd_dir=Path("/tmp"),
+                    lock_file=Path("/tmp/unused-agl-test.lock"),
+                    log_dir=Path("/tmp"),
+                    vg="vg_raid0",
+                    master_lv="lv_game_master",
+                    thinpool_lv="thinpool_game",
+                    vm_name="tiny10",
+                    mount_dir=Path("/tmp"),
+                    run_as_user="nasuser",
+                    python_bin=sys.executable,
+                    clone_state_dir=Path("/tmp"),
+                    maintenance_state_dir=Path("/tmp"),
+                )
+            )
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["games"][0]["id"], "silver-palace")
+
+    def test_manage_games_accepts_agl_target_specs(self) -> None:
+        import manage_games as mg
+
+        parser = mg.build_arg_parser()
+        args = parser.parse_args(["--install-agl", "silver-palace,arknights:global"])
+        self.assertEqual(args.install_agl, "silver-palace,arknights:global")
+        self.assertEqual(
+            mg._normalize_agl_target_list("silver-palace,arknights:global"),
+            "silver-palace,arknights:global",
+        )
+        self.assertIsNone(mg._normalize_agl_target_list("../bad"))
+        self.assertEqual(mg._normalize_agl_target_list("silver-palace"), "silver-palace")
+
+    def test_update_all_games_only_agl_and_config(self) -> None:
+        import update_all_games as uag
+
+        self.assertIn("agl", uag.parse_only_phases("agl"))
+        cfg = uag.OrchestratorConfig(agl_subdir="CustomAGL", run_agl=True)
+        self.assertEqual(cfg.agl_subdir, "CustomAGL")
+        self.assertTrue(cfg.run_agl)
+        parser = uag.build_arg_parser()
+        args = parser.parse_args(["--only", "agl", "--agl-subdir", "AGLCustom"])
+        self.assertEqual(args.only, "agl")
+        self.assertEqual(args.agl_subdir, "AGLCustom")
+        self.assertTrue(args.skip_agl is False)
+
+    def test_manage_games_agl_cli_install_and_uninstall_paths(self) -> None:
+        import manage_games as mg
+
+        mnt = Path(self.tmp.name) / "mnt"
+        (mnt / "AnimeGames").mkdir(parents=True)
+        cfg = uag_config(mnt)
+        captured: list[list[str]] = []
+
+        def fake_interactive(cmd, run_as_user, extra_env=None):
+            captured.append(list(cmd))
+            return 0
+
+        class FakeMount:
+            def __init__(self, _cfg, _logger) -> None:
+                pass
+
+            def __enter__(self) -> Path:
+                return mnt
+
+            def __exit__(self, *_args) -> None:
+                pass
+
+        healthy_pool = nc.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 47.5, 38.2)
+        args = mg.build_arg_parser().parse_args(
+            ["--install-agl", "silver-palace:global", "--no-refresh-clones"]
+        )
+        with (
+            patch.object(mg.os, "geteuid", return_value=0),
+            patch.object(nc, "get_lv_info", return_value=healthy_pool),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(mg.uag, "MasterVolumeMount", FakeMount),
+            patch.object(mg.cs, "verify_master_quiescent", return_value=None),
+            patch.object(mg, "run_user_interactive", side_effect=fake_interactive),
+        ):
+            rc = mg.run_manager(cfg, args, nc.RunLogger(Path(self.tmp.name) / "logs"))
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(captured), 1)
+        cmd = captured[0]
+        self.assertTrue(any(str(part).endswith("agl_nas_updater.py") for part in cmd))
+        self.assertIn("--install", cmd)
+        self.assertIn("silver-palace:global", cmd)
+        self.assertIn(str(mnt / "AnimeGames"), cmd)
+
+        captured.clear()
+        args = mg.build_arg_parser().parse_args(
+            ["--uninstall-agl", "silver-palace", "--no-refresh-clones"]
+        )
+        with (
+            patch.object(mg.os, "geteuid", return_value=0),
+            patch.object(nc, "get_lv_info", return_value=healthy_pool),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(mg.uag, "MasterVolumeMount", FakeMount),
+            patch.object(mg.cs, "verify_master_quiescent", return_value=None),
+            patch.object(mg, "run_user_interactive", side_effect=fake_interactive),
+        ):
+            rc = mg.run_manager(cfg, args, nc.RunLogger(Path(self.tmp.name) / "logs"))
+        self.assertEqual(rc, 0)
+        self.assertIn("--uninstall", captured[0])
+        self.assertIn("--yes", captured[0])
+        self.assertIn("silver-palace", captured[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

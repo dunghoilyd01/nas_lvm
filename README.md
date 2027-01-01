@@ -1,8 +1,8 @@
 # NAS Game Updater
 
-Unified multi-PC gaming NAS automation for **SteamLibrary**, **HoYoPlay**, and **Windows VM games** (such as **FC Online**) stored on one master LVM thin volume (`vg_raid0/lv_game_master`) and served to Windows, Linux, and dual-boot gaming PCs over iSCSI thin clones (`lv_game_pc1..3`).
+Unified multi-PC gaming NAS automation for **SteamLibrary**, **HoYoPlay**, **Anime Games Launcher (AGL)**, and **Windows VM games** (such as **FC Online**) stored on one master LVM thin volume (`vg_raid0/lv_game_master`) and served to Windows, Linux, and dual-boot gaming PCs over iSCSI thin clones (`lv_game_pc1..3`).
 
-Includes a **9-tab Cockpit WebUI** (`NAS Game Updater`), a standalone **Incus** Cockpit plugin, full **RAID / LVM / Thin Pool / SSD Cache / SMART** disk management, **Smart Multi-Clone Auto-Merge**, **Windows Junction (`mklink /J`) ↔ Linux Symlink** local-data redirects, and an optional **local AI Mode** (`Ollama` + `Ludusavi` + `SearXNG`).
+Includes a **Cockpit WebUI** (`NAS Game Updater`), a standalone **Incus** Cockpit plugin, full **RAID / LVM / Thin Pool / SSD Cache / SMART** disk management, **Smart Multi-Clone Auto-Merge**, **Windows Junction (`mklink /J`) ↔ Linux Symlink** local-data redirects, and an optional **local AI Mode** (`Ollama` + `Ludusavi` + `SearXNG`).
 
 ---
 
@@ -45,6 +45,9 @@ steamcmd +login <your_steam_username> +quit
 
 # Build HoYoPlay Sophon backend (needs Rust/Cargo + cmake, protobuf-compiler, libssl-dev; or use sophon-downloader for .NET)
 ./hoyo_sophon/setup_backend.sh sophon-tools
+
+# Build the headless Anime Games Launcher (AGL) runtime bridge (needs Rust/Cargo)
+./agl_nas/setup_backend.sh
 ```
 
 ### 5. Enable Auto-Update Timers, Disconnect Watcher & Verify
@@ -84,13 +87,13 @@ Want full step-by-step explanations, diagrams, VM scripting templates, and recov
 | **Page 8** | [Troubleshooting, Recovery & Reference Map](docs/guide/08-troubleshooting-and-recovery.md) | Symptom → cause → fix playbook (dirty NTFS, thin pool 95%, COM1 permissions, slow NTFS Steam installs, junction crash recovery, AI revert) + complete file/lock/systemd reference. |
 | **Page 9** | [Guide for Updating `README.md` & Project Docs](docs/guide/09-maintaining-readme-and-docs.md) | Documentation architecture, change-to-docs update matrix, automated code-default drift checks, and link verification workflow. |
 
-**Additional docs:** [SteamCMD Updater](steamcmd/README.md) · [HoYoPlay Sophon Updater](hoyo_sophon/README.md) · [Dev/Test Loop (`dev/nas`)](dev/README.md) · [NTFS Staging Benchmark](docs/pgr-slow-update-ntfs.md)
+**Additional docs:** [SteamCMD Updater](steamcmd/README.md) · [HoYoPlay Sophon Updater](hoyo_sophon/README.md) · [AGL Headless Integration](agl_nas/README.md) · [Dev/Test Loop (`dev/nas`)](dev/README.md) · [NTFS Staging Benchmark](docs/pgr-slow-update-ntfs.md)
 
 ---
 
 ## How It Works
 
-1. **Linux Host Updates (`update_all_games.py`)**: Acquires `/run/lock/nas-game-updater.lock`, verifies `tiny10` is `STOPPED`, maintenance mounts are OFF, and `thinpool_game` is `< 95%`, rename-stashes Windows NTFS junctions safely (`win_redirects.py`), mounts `lv_game_master` (`ntfs3`), updates `hoyo/` and `SteamLibrary/` as `NAS_RUN_AS_USER` (using optional `ext4` `STEAM_DOWNLOAD_STAGING`), runs `fstrim` + `sync`, restores junctions, and unmounts.
+1. **Linux Host Updates (`update_all_games.py`)**: Acquires `/run/lock/nas-game-updater.lock`, verifies `tiny10` is `STOPPED`, maintenance mounts are OFF, and `thinpool_game` is `< 95%`, rename-stashes Windows NTFS junctions safely (`win_redirects.py`), mounts `lv_game_master` (`ntfs3`), updates `hoyo/`, `AnimeGames/` via the pinned headless AGL runtime bridge, and `SteamLibrary/` as `NAS_RUN_AS_USER` (using optional `ext4` `STEAM_DOWNLOAD_STAGING`), runs `fstrim` + `sync`, restores junctions, and unmounts.
 2. **FC Online / Windows VM Updates (`wine/fco_update_wine.py` or `fco/update-fco.sh` + `fco/fco_update.py`)**: Either runs Garena (`gxxupdate.exe`) inside headless Wine/Proton during Phase 1 (`FCO_BACKEND=wine`, with OCR detection, VNC/noVNC setup, live Cockpit preview, and MP4 video recording) or unloads Ollama, boots Incus VM `tiny10`, streams COM1 logs (`/tmp/fco_vm_status.log`), and waits for clean shutdown (`STATUS=UPDATED` / `STATUS=NO_UPDATE`).
 3. **Clone Serving & Refresh (`clone_serving.py`, `refresh_clones.py`)**: Auto-discovers LIO (`targetcli-fb`) and `tgt` exports, recreates **idle** thin snapshots while preserving exact WWNs/ACLs/MappedLUNs, and safely skips connected (`ACTIVE`) or held clones.
 4. **Disconnect Watcher (`watch_clones.py`)**: Systemd daemon (`nas-clone-watcher.service`) that runs Smart Auto-Merge, AI disconnect triage, review holds (`CLONE_CHANGE_HOLD_MIN`, default **30m**), and single-clone refresh **5s** after a client logs out of iSCSI — plus auto-refreshes clean idle siblings when master advances.
@@ -109,14 +112,15 @@ sudo ./manage_games.py                                         # Interactive TUI
 ./manage_games.py --list-steam-branches 730                    # Read-only branch/build listing
 sudo ./manage_games.py --install-steam 730 --branch public     # Install Steam AppID/DLC (--language, --validate)
 sudo ./manage_games.py --install-hoyo nap_global --audio en-us,ja-jp
+sudo ./manage_games.py --install-agl silver-palace          # Headless AGL integration game
 sudo ./manage_games.py --uninstall-steam 730
 ```
 
 ### Run Updates Manually (`update_all_games.py`)
 ```bash
 sudo ./update_all_games.py --dry-run                           # Full preflight check only
-sudo ./update_all_games.py                                     # HoYo + Steam + FCO VM + idle clones
-sudo ./update_all_games.py --only steam                        # Subset: hoyo, steam, fco, clones (--skip-clones)
+sudo ./update_all_games.py                                     # HoYo + AGL + Steam + FCO VM + idle clones
+sudo ./update_all_games.py --only steam                        # Subset: hoyo, agl, steam, fco, clones (--skip-clones)
 ```
 
 ### Clone Serving, Refresh & Maintenance Mounts (`clone_serving.py`, `refresh_clones.py`, `maintenance_mount.py`)
@@ -184,7 +188,7 @@ Precedence order: **CLI flags → shell environment / `/etc/default/*` → `.env
 
 | Category | Defaults & Key Environment Variables |
 | :--- | :--- |
-| **Core Volumes & VM** | `NAS_VG=vg_raid0`, `NAS_THINPOOL_LV=thinpool_game`, `NAS_MASTER_LV=lv_game_master`, `NAS_CLONES=lv_game_pc1,lv_game_pc2,lv_game_pc3`, `NAS_MOUNT_DIR=/mnt/game_master`, `NAS_HOYO_SUBDIR=hoyo`, `NAS_STEAM_SUBDIR=SteamLibrary`, `NAS_VM_NAME=tiny10`, `NAS_RUN_AS_USER` (auto-detected) |
+| **Core Volumes & VM** | `NAS_VG=vg_raid0`, `NAS_THINPOOL_LV=thinpool_game`, `NAS_MASTER_LV=lv_game_master`, `NAS_CLONES=lv_game_pc1,lv_game_pc2,lv_game_pc3`, `NAS_MOUNT_DIR=/mnt/game_master`, `NAS_HOYO_SUBDIR=hoyo`, `NAS_AGL_SUBDIR=AnimeGames`, `NAS_STEAM_SUBDIR=SteamLibrary`, `NAS_VM_NAME=tiny10`, `NAS_RUN_AS_USER` (auto-detected) |
 | **Steam & Telemetry** | `STEAM_USER=auto`, `STEAM_DOWNLOAD_STAGING` (optional `ext4` staging mount), `NAS_PROGRESS_MONITOR=true`, `NAS_PROGRESS_MONITOR_INTERVAL_SEC=1` |
 | **Clone Changes & Maintenance** | `NAS_CLONE_STATE_DIR=/var/lib/nas-game-updater`, `CLONE_CHANGE_HOLD_MIN=30`, `MERGE_SCAN_ROOTS` (optional manual-scan filter), `NAS_MAINTENANCE_MOUNT_ROOT=/mnt`, `NAS_MAINTENANCE_STATE_DIR=/var/lib/nas-game-updater/maintenance` |
 | **AI Mode (Optional)** | `NAS_AI_MODE=off`, `NAS_AI_PROVIDER=ollama`, `NAS_AI_MODEL=qwen3.5:2b`, `NAS_AI_OLLAMA_URL=http://127.0.0.1:11434`, `NAS_AI_KEEP_ALIVE=5m`, `NAS_AI_SCHEDULE_TIMES=03:15`, `NAS_AI_SEARXNG_URL=http://127.0.0.1:8080`, `NAS_AI_LUDUSAVI_URL` (PCGamingWiki manifest) |

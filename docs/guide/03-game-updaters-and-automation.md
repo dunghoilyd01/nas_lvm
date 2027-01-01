@@ -54,6 +54,32 @@ cd ~/nas_updater
 
 ---
 
+## 1b. Set Up the Headless Anime Games Launcher (AGL) Bridge (`agl_nas/`)
+
+The community **Anime Games Launcher** publishes its games as Luau integrations in the
+[`game-integrations`](https://github.com/an-anime-team/game-integrations) registry. The NAS
+integrates them with a small pinned headless runner built from upstream AGL crates (no GUI):
+
+```bash
+cd ~/nas_updater
+./agl_nas/setup_backend.sh     # builds agl_nas/bin/agl-nas-runner (needs Rust/Cargo)
+```
+
+Use the **AGL** tab in Cockpit or the CLI:
+
+```bash
+./agl_nas/agl_nas_updater.py --list
+sudo ./manage_games.py --install-agl silver-palace
+sudo ./update_all_games.py --only agl
+```
+
+HoYoPlay games are still handled by the existing **HoYoPlay** tab / `hoyo_sophon` updater. In the
+AGL tab, clicking **Install** on a HoYo-managed game redirects to the **HoYoPlay** tab instead of
+starting an AGL install. See [`agl_nas/README.md`](../../agl_nas/README.md) for the data layout,
+settings (including Factorio credentials), and current headless caveats.
+
+---
+
 ## 2. Cache SteamCMD Login (`steamcmd/`)
 
 Most Steam PC games (including Free-to-Play games and Free DLCs that require `app_license_request`) need a logged-in Steam account rather than `anonymous`.
@@ -231,8 +257,9 @@ Across all tabs, the top header shows:
 | **3. AI Decisions** | 3-state **AI Mode** (`OFF` / `ADVISORY` / `ON`), dynamic LLM provider/model selector with installed-model dropdown & streaming `ollama pull` UI, context/batch/token/timeout/keep-alive tuning, Ludusavi manifest sync & SearXNG test, **Nightly Scheduled LLM Batch** (`nas-game-updater-ai.timer`), **Client-Local Paths** editor (`.nas_client_local_paths.txt`), and **AI Decision Log** with Approve, Dismiss, Re-evaluate, and **Revert** buttons. |
 | **4. Steam** | Read-only installed Steam game scan, `nas-game-updater-steam.timer` schedule editor, `ext4` staging status/wizard, **Update All Steam**, batch Validate/Uninstall/Combined Queue, direct AppID/DLC install with **Load Branches** + depot language picker + beta password, **Free DLCs** discovery, **Modify / Branch & Build** modal, and paginated **Browse & Search Steam Store (Free-to-Play)**. |
 | **5. HoYoPlay** | Read-only installed HoYoPlay scan, `nas-game-updater-hoyo.timer` schedule editor, **Update All HoYo**, live catalog browser (`OSREL` Global / `CNREL` China), voice-pack management, batch/direct install & uninstall. |
+| **5b. AGL** | Headless Anime Games Launcher registry browser, installed-game scan, per-edition install/update/uninstall via the pinned AGL runtime bridge. HoYo-managed entries redirect their **Install** button to the HoYoPlay tab. |
 | **6. Windows VM** | Safe `tiny10` power controls (**Start VM** with strict quiescence & LLM auto-unload, graceful **Shutdown**, **Force Stop**), `nas-game-updater-vm.timer` time-chip schedule editor, **Windows VM Games** registry (FC Online + custom VM updaters with per-game `Update Now` / `Dry Run`), **Run All VM Updates**, and **COM1 Serial Console & Run Logs** viewer. |
-| **7. Updates & Logs** | **Force Update Now** (pick phases `hoyo`, `steam`, `fco`, clone-refresh override, dry-run, fstrim), Split **Scheduled Updates Summary** table, and live `journalctl` streaming + rotated `./logs/` file viewer. |
+| **7. Updates & Logs** | **Force Update Now** (pick phases `hoyo`, `agl`, `steam`, `garena`, `fco`, clone-refresh override, dry-run, fstrim), Split **Scheduled Updates Summary** table, and live `journalctl` streaming + rotated `./logs/` file viewer. |
 | **8. Schedule & Timing** | Unified overview of all split timers, shared `AUTO_REFRESH_CLONES` toggle, full `nas-clone-watcher` timing controls (`DISCONNECT_DELAY_SEC`, `POLL_INTERVAL_SEC`, `LOCK_RETRY_SEC`, `WATCH_CLONES`), and resolved system paths. |
 | **9. Storage & Disks** | **From-Scratch NAS Setup Checklist**, **NAS Setup Mode**, `.env` volume path editor, live VG disk activity, **MD RAID & LVM RAID health**, **Predictive SMART/NVMe disk health**, interactive physical disk partitioner, `mdadm` array manager, LVM VG/PV/LV/Thin Pool manager, **SSD/NVMe Cache (`dm-cache`/`dm-writecache`)**, persistent host mounts, and **ext4 Steam Staging** wizard. |
 
