@@ -12,12 +12,6 @@
     const STORAGE_KEY_CUSTOM_URL = "incusCockpit.customUrl";
     const STORAGE_KEY_BANNER_DISMISSED = "incusCockpit.firstTimeBannerDismissed";
 
-    const QUICK_REMOTES = {
-        docker: { name: "docker", url: "https://docker.io", protocol: "oci", label: "Docker Hub" },
-        ghcr: { name: "ghcr", url: "https://ghcr.io", protocol: "oci", label: "GHCR" },
-        quay: { name: "quay", url: "https://quay.io", protocol: "oci", label: "Quay.io" },
-    };
-
     const state = {
         config: Object.assign({}, DEFAULT_CONFIG),
         adminAllowed: false,
@@ -43,8 +37,6 @@
             "status-badge",
             "status-badge-text",
             "count-vms",
-            "count-containers",
-            "count-oci",
             "btn-toggle-drawer",
             "btn-reload",
             "btn-fullscreen",
@@ -94,22 +86,12 @@
             "btn-copy-token",
             "certs-count",
             "certs-list",
-            "btn-quick-docker",
-            "btn-quick-ghcr",
-            "btn-quick-quay",
-            "input-remote-name",
-            "select-remote-protocol",
-            "input-remote-url",
-            "btn-add-remote",
-            "remotes-count",
-            "remotes-list",
             "meta-version",
             "meta-fingerprint",
             "meta-pools",
             "meta-networks",
             "meta-profiles",
             "meta-default-profile",
-            "btn-toggle-nesting",
             "toast-container",
             "floating-tooltip",
         ];
@@ -374,72 +356,6 @@
         }
     }
 
-    function renderRemotesList(remotes) {
-        const list = Array.isArray(remotes) ? remotes : [];
-        els["remotes-count"].textContent = String(list.length);
-        clearElement(els["remotes-list"]);
-
-        if (list.length === 0) {
-            const empty = document.createElement("div");
-            empty.className = "empty-state";
-            empty.textContent = "No remotes reported.";
-            els["remotes-list"].appendChild(empty);
-            return;
-        }
-
-        for (const rem of list) {
-            const row = document.createElement("div");
-            row.className = "item-row";
-
-            const main = document.createElement("div");
-            main.className = "item-main";
-
-            const titleLine = document.createElement("div");
-            titleLine.className = "item-title-line";
-
-            const nameEl = document.createElement("span");
-            nameEl.className = "item-title mono";
-            nameEl.textContent = rem.name || "-";
-            titleLine.appendChild(nameEl);
-
-            const protoBadge = document.createElement("span");
-            const isOci = rem.protocol === "oci";
-            protoBadge.className = isOci ? "pill pill-info" : "pill pill-meta";
-            protoBadge.textContent = isOci ? "OCI" : (rem.protocol || "incus");
-            titleLine.appendChild(protoBadge);
-
-            if (rem.static) {
-                const stBadge = document.createElement("span");
-                stBadge.className = "pill pill-neutral";
-                stBadge.textContent = "built-in";
-                titleLine.appendChild(stBadge);
-            }
-
-            const sub = document.createElement("div");
-            sub.className = "item-sub mono";
-            sub.textContent = rem.addr || "-";
-
-            main.appendChild(titleLine);
-            main.appendChild(sub);
-
-            row.appendChild(main);
-
-            if (!rem.static && rem.name !== "local") {
-                const rmBtn = document.createElement("button");
-                rmBtn.type = "button";
-                rmBtn.className = "btn btn-sm btn-danger";
-                rmBtn.textContent = "Remove";
-                rmBtn.dataset.tip = `Remove Image Remote\n\nRemoves "${rem.name}" (${rem.addr || ""}) from Incus's configured image registries. Existing containers and VMs are unaffected.`;
-                rmBtn.setAttribute("data-admin-only", "true");
-                rmBtn.disabled = !state.adminAllowed || state.busy;
-                rmBtn.addEventListener("click", () => handleRemoveRemote(rem.name));
-                row.appendChild(rmBtn);
-            }
-
-            els["remotes-list"].appendChild(row);
-        }
-    }
-
     function renderReadiness(payload) {
         els["meta-version"].textContent = payload.server_version || "-";
         els["meta-fingerprint"].textContent = H.formatFingerprintShort(payload.certificate_fingerprint);
@@ -467,10 +383,6 @@
             parts.push(dp.has_nic ? `nic: ${dp.network || "ok"}` : "no nic");
             els["meta-default-profile"].textContent = parts.join(" · ");
         }
-
-        const nestingOn = Boolean(dp.nesting);
-        els["btn-toggle-nesting"].textContent = nestingOn ? "Disable" : "Enable";
-        els["btn-toggle-nesting"].className = nestingOn ? "btn btn-sm btn-danger" : "btn btn-sm btn-primary";
     }
 
     function renderSetupCard() {
@@ -499,7 +411,7 @@
                 els["setup-card-pill"].className = "pill pill-neutral";
                 els["setup-card-pill"].textContent = "Loading";
                 els["setup-card-title"].textContent = "Checking Incus status...";
-                els["setup-card-message"].textContent = "Inspecting the local Incus daemon, Web UI assets, remotes, and certificates.";
+                els["setup-card-message"].textContent = "Inspecting the local Incus daemon, Web UI assets, and certificates.";
             }
             return;
         }
@@ -649,9 +561,6 @@
 
         const inst = payload.instances || {};
         els["count-vms"].textContent = String(inst.vms || 0);
-        els["count-containers"].textContent = String(inst.containers || 0);
-        const ociCount = (payload.remotes || []).filter((r) => r.protocol === "oci").length;
-        els["count-oci"].textContent = String(ociCount);
 
         els["svc-state-service"].textContent = payload.service_state || "unknown";
         els["svc-state-socket"].textContent = payload.socket_state || "unknown";
@@ -671,7 +580,6 @@
         els["first-time-banner"].hidden = !showFirstTime;
 
         renderCertificatesList(certs);
-        renderRemotesList(payload.remotes || []);
         renderReadiness(payload);
         renderSetupCard();
     }
@@ -803,49 +711,6 @@
         });
     }
 
-    async function handleAddRemote(name, url, protocol) {
-        const cleanName = String(name || "").trim();
-        const cleanUrl = String(url || "").trim();
-        const cleanProto = String(protocol || "oci").trim().toLowerCase();
-        if (!H.validateRemoteName(cleanName)) {
-            showToast("Enter a valid remote alias (letters, digits, '_', '-').", "warn");
-            return;
-        }
-        if (!H.validateCustomUrl(cleanUrl)) {
-            showToast("Enter a valid http:// or https:// remote URL.", "warn");
-            return;
-        }
-        await runMutation(
-            `Add remote '${cleanName}'`,
-            ["remote-add", "--name", cleanName, "--url", cleanUrl, "--protocol", cleanProto],
-            undefined,
-            () => {
-                els["input-remote-name"].value = "";
-                els["input-remote-url"].value = "";
-                showToast(`Added ${cleanProto.toUpperCase()} remote '${cleanName}'.`, "ok");
-            }
-        );
-    }
-
-    async function handleRemoveRemote(name) {
-        await runMutation(`Remove remote '${name}'`, ["remote-remove", "--name", name], undefined, () => {
-            showToast(`Removed remote '${name}'.`, "ok");
-        });
-    }
-
-    async function handleToggleNesting() {
-        const current = Boolean(state.status && state.status.default_profile && state.status.default_profile.nesting);
-        const next = !current;
-        await runMutation(
-            next ? "Enable security.nesting" : "Disable security.nesting",
-            ["set-profile-nesting", "--profile", "default", "--enabled", next ? "true" : "false"],
-            undefined,
-            () => {
-                showToast(`Container nesting ${next ? "enabled" : "disabled"} on default profile.`, "ok");
-            }
-        );
-    }
-
     function handleCertFileChange(event) {
         const file = event.target.files && event.target.files[0];
         if (!file) {
@@ -943,20 +808,6 @@
         els["btn-add-cert"].addEventListener("click", handleAddCert);
         els["btn-gen-token"].addEventListener("click", handleGenerateToken);
         els["btn-copy-token"].addEventListener("click", handleCopyToken);
-
-        for (const [key, preset] of Object.entries(QUICK_REMOTES)) {
-            const btnId = `btn-quick-${key}`;
-            els[btnId].addEventListener("click", () => handleAddRemote(preset.name, preset.url, preset.protocol));
-        }
-        els["btn-add-remote"].addEventListener("click", () => {
-            handleAddRemote(
-                els["input-remote-name"].value,
-                els["input-remote-url"].value,
-                els["select-remote-protocol"].value
-            );
-        });
-
-        els["btn-toggle-nesting"].addEventListener("click", handleToggleNesting);
 
         document.addEventListener("keydown", (event) => {
             if (event.key === "Escape" && !els["settings-drawer"].hidden) {

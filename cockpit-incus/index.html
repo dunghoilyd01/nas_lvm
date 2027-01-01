@@ -23,12 +23,6 @@
           <span class="pill pill-meta" data-tip="Virtual Machines&#10;&#10;Total number of Incus virtual machines currently created on this NAS host.">
             VMs: <strong id="count-vms">0</strong>
           </span>
-          <span class="pill pill-meta" data-tip="Containers&#10;&#10;Total number of Linux system containers and OCI/Docker containers running or stopped on this host.">
-            Containers: <strong id="count-containers">0</strong>
-          </span>
-          <span class="pill pill-meta" data-tip="OCI / Docker Remotes&#10;&#10;Number of configured OCI container image registries (such as Docker Hub, GHCR, or Quay.io).">
-            Remotes: <strong id="count-oci">0</strong>
-          </span>
         </div>
       </div>
 
@@ -39,7 +33,7 @@
           class="btn btn-secondary"
           aria-expanded="false"
           aria-controls="settings-drawer"
-          data-tip="Open Incus Settings Drawer&#10;&#10;Configure HTTPS listening address, manage browser mTLS certificates and trust tokens, add Docker/OCI registries, and toggle container nesting."
+          data-tip="Open Incus Settings Drawer&#10;&#10;Configure HTTPS listening address and manage browser mTLS certificates and trust tokens."
         >
           Settings
         </button>
@@ -123,7 +117,7 @@
           <div>
             <h2>
               Settings
-              <span class="info-tip" tabindex="0" role="note" data-tip="Configure Incus Web UI HTTPS listening, browser mTLS authentication, Docker/OCI image remotes, and container/VM host readiness.">?</span>
+              <span class="info-tip" tabindex="0" role="note" data-tip="Configure Incus Web UI HTTPS listening, browser mTLS authentication, and VM host readiness.">?</span>
             </h2>
           </div>
           <button id="btn-close-drawer" type="button" class="btn btn-sm btn-ghost" aria-label="Close settings drawer">
@@ -135,7 +129,7 @@
           id="admin-notice"
           class="drawer-notice"
           hidden
-          data-tip="Turn on Administrative Access in the top Cockpit header bar to modify Incus settings, certificates, remotes, or profiles."
+          data-tip="Turn on Administrative Access in the top Cockpit header bar to modify Incus settings, certificates, or HTTPS."
         >
           <strong>Read-only:</strong> Turn on <em>Administrative Access</em> in Cockpit to make changes.
         </div>
@@ -248,56 +242,11 @@
             </div>
           </section>
 
-          <!-- Section 3: Docker / OCI & Image Remotes -->
+          <!-- Section 3: VM Readiness -->
           <section class="drawer-section">
             <h3>
-              3. Image Remotes
-              <span class="info-tip" tabindex="0" role="note" data-tip="Add Docker / OCI registries or simplestreams servers so you can launch Docker containers and OS VMs directly from Incus.">?</span>
-            </h3>
-
-            <div class="form-group">
-              <label>Quick Add</label>
-              <div class="btn-row">
-                <button id="btn-quick-docker" type="button" class="btn btn-sm btn-secondary" data-admin-only="true" data-tip="Add Docker Hub (https://docker.io) as an OCI container registry.">
-                  + Docker
-                </button>
-                <button id="btn-quick-ghcr" type="button" class="btn btn-sm btn-secondary" data-admin-only="true" data-tip="Add GitHub Container Registry (https://ghcr.io) as an OCI registry.">
-                  + GHCR
-                </button>
-                <button id="btn-quick-quay" type="button" class="btn btn-sm btn-secondary" data-admin-only="true" data-tip="Add Red Hat Quay.io (https://quay.io) as an OCI registry.">
-                  + Quay
-                </button>
-              </div>
-            </div>
-
-            <div class="form-group">
-              <label>Custom Remote</label>
-              <div class="grid-2">
-                <input id="input-remote-name" type="text" placeholder="alias (e.g. myreg)" spellcheck="false">
-                <select id="select-remote-protocol" aria-label="Remote protocol" data-tip="Use OCI for Docker/container registries or simplestreams for Linux/Windows OS image servers.">
-                  <option value="oci">OCI (Docker)</option>
-                  <option value="simplestreams">simplestreams (OS)</option>
-                </select>
-              </div>
-              <div class="input-row">
-                <input id="input-remote-url" type="url" placeholder="https://docker.io" spellcheck="false">
-                <button id="btn-add-remote" type="button" class="btn btn-sm btn-primary" data-admin-only="true" data-tip="Register this custom image remote in Incus.">
-                  Add
-                </button>
-              </div>
-            </div>
-
-            <div class="form-group">
-              <label>Configured (<span id="remotes-count">0</span>)</label>
-              <div id="remotes-list" class="item-list"></div>
-            </div>
-          </section>
-
-          <!-- Section 4: VM & Container Readiness -->
-          <section class="drawer-section">
-            <h3>
-              4. Host Info
-              <span class="info-tip" tabindex="0" role="note" data-tip="Summary of Incus version, certificate fingerprint, storage pools, bridges, profiles, and container nesting support.">?</span>
+              3. Host Info
+              <span class="info-tip" tabindex="0" role="note" data-tip="Summary of Incus version, certificate fingerprint, storage pools, bridges, profiles, and VM host readiness.">?</span>
             </h3>
 
             <dl class="meta-grid">
@@ -326,18 +275,6 @@
                 <dd id="meta-default-profile">-</dd>
               </div>
             </dl>
-
-            <div
-              class="toggle-card"
-              data-tip="Turns on security.nesting on the default Incus profile so you can run Docker or Podman inside Linux containers."
-            >
-              <div>
-                <div class="toggle-title">Nesting (<code>security.nesting</code>)</div>
-              </div>
-              <button id="btn-toggle-nesting" type="button" class="btn btn-sm btn-secondary" data-admin-only="true">
-                Enable
-              </button>
-            </div>
           </section>
         </div>
       </aside>

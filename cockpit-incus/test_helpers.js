@@ -66,17 +66,12 @@ test("buildIncusUiUrl handles wildcard hosts, IPv6, explicit hosts, and custom o
     );
 });
 
-test("validateClientName and validateRemoteName enforce safe identifiers", () => {
+test("validateClientName enforces safe identifiers", () => {
     assert.equal(H.validateClientName("laptop-chrome"), true);
     assert.equal(H.validateClientName("my.browser_1"), true);
     assert.equal(H.validateClientName("-bad"), false);
     assert.equal(H.validateClientName("bad name"), false);
     assert.equal(H.validateClientName("bad;rm"), false);
-
-    assert.equal(H.validateRemoteName("docker"), true);
-    assert.equal(H.validateRemoteName("my_reg-2"), true);
-    assert.equal(H.validateRemoteName("bad.name"), false);
-    assert.equal(H.validateRemoteName(""), false);
 });
 
 test("extractTrustToken finds standalone token line", () => {

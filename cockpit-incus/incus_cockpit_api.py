@@ -22,7 +22,6 @@ import subprocess
 import sys
 import tempfile
 import urllib.error
-import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -34,7 +33,6 @@ UI_CANDIDATE_PATHS = (
     "/var/lib/incus/ui/index.html",
 )
 
-ALLOWED_PROTOCOLS = ("oci", "simplestreams")
 ALLOWED_SERVICE_ACTIONS = ("start", "restart")
 DEFAULT_TIMEOUT_SEC = 10
 PROBE_TIMEOUT_SEC = 2.0
@@ -43,7 +41,6 @@ ENRICHED_PATH = (
 )
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 FINGERPRINT_RE = re.compile(r"^[0-9a-fA-F]{12,128}$")
 HOSTNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$")
 
@@ -150,38 +147,10 @@ def validate_client_name(name: str) -> str:
     return cleaned
 
 
-def validate_remote_name(name: str) -> str:
-    cleaned = (name or "").strip()
-    if not REMOTE_NAME_RE.fullmatch(cleaned):
-        raise ApiError(
-            "Invalid remote name. Use 1-64 characters: letters, digits, '_', or '-', starting with alphanumeric."
-        )
-    return cleaned
-
-
-def validate_profile_name(name: str) -> str:
-    cleaned = (name or "").strip()
-    if not NAME_RE.fullmatch(cleaned):
-        raise ApiError(
-            "Invalid profile name. Use 1-64 characters: letters, digits, '.', '_', or '-', starting with alphanumeric."
-        )
-    return cleaned
-
-
 def validate_fingerprint(fp: str) -> str:
     cleaned = (fp or "").strip().lower()
     if not FINGERPRINT_RE.fullmatch(cleaned):
         raise ApiError("Invalid certificate fingerprint. Expected 12-128 hex characters.")
-    return cleaned
-
-
-def validate_remote_url(url: str) -> str:
-    cleaned = (url or "").strip()
-    if not cleaned or any(ch.isspace() for ch in cleaned):
-        raise ApiError("Invalid remote URL.")
-    parsed = urllib.parse.urlparse(cleaned)
-    if parsed.scheme not in ("https", "http") or not parsed.netloc:
-        raise ApiError("Remote URL must start with https:// or http:// and include a hostname.")
     return cleaned
 
 
@@ -289,37 +258,6 @@ def _probe_ui_https(port: int, host: str = "") -> dict[str, Any]:
         }
 
 
-def _collect_remotes() -> tuple[list[dict[str, Any]], str | None]:
-    try:
-        proc = _run_cmd(["incus", "remote", "list", "--format", "json"], timeout=DEFAULT_TIMEOUT_SEC)
-    except (OSError, subprocess.SubprocessError) as exc:
-        return [], str(exc)
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or f"incus remote list failed (exit {proc.returncode})").strip()
-        return [], err
-    try:
-        raw = json.loads(proc.stdout or "{}")
-    except json.JSONDecodeError as exc:
-        return [], f"Invalid JSON from incus remote list: {exc}"
-
-    remotes: list[dict[str, Any]] = []
-    if isinstance(raw, dict):
-        for name, info in sorted(raw.items()):
-            if not isinstance(info, dict):
-                continue
-            remotes.append(
-                {
-                    "name": str(name),
-                    "addr": str(info.get("Addr", "")),
-                    "protocol": str(info.get("Protocol", "")),
-                    "public": bool(info.get("Public", False)),
-                    "static": bool(info.get("Static", False)),
-                    "global": bool(info.get("Global", False)),
-                }
-            )
-    return remotes, None
-
-
 def _extract_names(items: Any) -> list[str]:
     if not isinstance(items, list):
         return []
@@ -361,7 +299,6 @@ def cmd_status(_args: argparse.Namespace) -> int:
             "running": 0,
             "stopped": 0,
             "vms": 0,
-            "containers": 0,
         },
         "storage_pools": [],
         "networks": [],
@@ -370,12 +307,10 @@ def cmd_status(_args: argparse.Namespace) -> int:
             "exists": False,
             "has_root_disk": False,
             "has_nic": False,
-            "nesting": False,
             "root_pool": None,
             "network": None,
         },
         "certificates": [],
-        "remotes": [],
         "errors": [],
     }
 
@@ -413,7 +348,7 @@ def cmd_status(_args: argparse.Namespace) -> int:
     if inst_err:
         payload["errors"].append(inst_err)
     elif isinstance(instances, list):
-        counts = {"total": 0, "running": 0, "stopped": 0, "vms": 0, "containers": 0}
+        counts = {"total": 0, "running": 0, "stopped": 0, "vms": 0}
         for inst in instances:
             if not isinstance(inst, dict):
                 continue
@@ -426,8 +361,6 @@ def cmd_status(_args: argparse.Namespace) -> int:
             itype = str(inst.get("type", "")).lower()
             if itype == "virtual-machine":
                 counts["vms"] += 1
-            elif itype == "container":
-                counts["containers"] += 1
         payload["instances"] = counts
 
     pools, pool_err = _incus_query("/1.0/storage-pools")
@@ -452,7 +385,6 @@ def cmd_status(_args: argparse.Namespace) -> int:
     if def_err:
         payload["errors"].append(def_err)
     elif isinstance(def_prof, dict):
-        p_cfg = def_prof.get("config") if isinstance(def_prof.get("config"), dict) else {}
         p_devs = def_prof.get("devices") if isinstance(def_prof.get("devices"), dict) else {}
         root_dev = p_devs.get("root") if isinstance(p_devs.get("root"), dict) else None
         nic_dev = None
@@ -460,12 +392,10 @@ def cmd_status(_args: argparse.Namespace) -> int:
             if isinstance(dev, dict) and dev.get("type") == "nic":
                 nic_dev = dev
                 break
-        nesting_raw = str(p_cfg.get("security.nesting", "")).strip().lower()
         payload["default_profile"] = {
             "exists": True,
             "has_root_disk": bool(root_dev and root_dev.get("type") == "disk"),
             "has_nic": nic_dev is not None,
-            "nesting": nesting_raw in ("true", "1", "yes"),
             "root_pool": str(root_dev.get("pool")) if root_dev and root_dev.get("pool") else None,
             "network": str(nic_dev.get("network")) if nic_dev and nic_dev.get("network") else None,
         }
@@ -487,12 +417,6 @@ def cmd_status(_args: argparse.Namespace) -> int:
                 }
             )
         payload["certificates"] = sorted(cert_list, key=lambda c: (c["name"].lower(), c["fingerprint"]))
-
-    remotes, rem_err = _collect_remotes()
-    if rem_err:
-        payload["errors"].append(rem_err)
-    else:
-        payload["remotes"] = remotes
 
     return _ok(payload)
 
@@ -556,45 +480,6 @@ def cmd_trust_remove(args: argparse.Namespace) -> int:
     return _ok({"fingerprint": fp})
 
 
-def cmd_remote_add(args: argparse.Namespace) -> int:
-    name = validate_remote_name(args.name)
-    url = validate_remote_url(args.url)
-    protocol = (args.protocol or "").strip().lower()
-    if protocol not in ALLOWED_PROTOCOLS:
-        raise ApiError(f"Unsupported protocol '{protocol}'. Allowed: {', '.join(ALLOWED_PROTOCOLS)}.")
-    proc = _run_cmd(["incus", "remote", "add", name, url, f"--protocol={protocol}"])
-    if proc.returncode != 0:
-        raise ApiError((proc.stderr or proc.stdout or f"Failed to add remote '{name}'").strip())
-    return _ok({"name": name, "url": url, "protocol": protocol})
-
-
-def cmd_remote_remove(args: argparse.Namespace) -> int:
-    name = validate_remote_name(args.name)
-    if name == "local":
-        raise ApiError("Refusing to remove the built-in 'local' remote.")
-    proc = _run_cmd(["incus", "remote", "remove", name])
-    if proc.returncode != 0:
-        raise ApiError((proc.stderr or proc.stdout or f"Failed to remove remote '{name}'").strip())
-    return _ok({"name": name})
-
-
-def cmd_set_profile_nesting(args: argparse.Namespace) -> int:
-    profile = validate_profile_name(args.profile)
-    enabled_raw = (args.enabled or "").strip().lower()
-    if enabled_raw not in ("true", "false"):
-        raise ApiError("--enabled must be 'true' or 'false'.")
-    enabled = enabled_raw == "true"
-
-    if enabled:
-        cmd = ["incus", "profile", "set", profile, "security.nesting=true"]
-    else:
-        cmd = ["incus", "profile", "unset", profile, "security.nesting"]
-    proc = _run_cmd(cmd)
-    if proc.returncode != 0:
-        raise ApiError((proc.stderr or proc.stdout or f"Failed to update profile '{profile}'").strip())
-    return _ok({"profile": profile, "nesting": enabled})
-
-
 def cmd_service_action(args: argparse.Namespace) -> int:
     action = (args.action or "").strip().lower()
     if action not in ALLOWED_SERVICE_ACTIONS:
@@ -626,7 +511,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_status = sub.add_parser("status", help="Inspect Incus installation, Web UI, remotes, certs, and readiness.")
+    p_status = sub.add_parser("status", help="Inspect Incus installation, Web UI, certs, and VM readiness.")
     p_status.set_defaults(func=cmd_status)
 
     p_https = sub.add_parser("set-https-address", help="Configure or disable core.https_address.")
@@ -645,21 +530,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_rm_cert = sub.add_parser("trust-remove", help="Revoke a trusted client certificate.")
     p_rm_cert.add_argument("--fingerprint", required=True, help="Certificate SHA-256 fingerprint")
     p_rm_cert.set_defaults(func=cmd_trust_remove)
-
-    p_rem_add = sub.add_parser("remote-add", help="Add an OCI or simplestreams image remote.")
-    p_rem_add.add_argument("--name", required=True, help="Remote alias")
-    p_rem_add.add_argument("--url", required=True, help="Remote URL (https:// or http://)")
-    p_rem_add.add_argument("--protocol", default="oci", choices=ALLOWED_PROTOCOLS, help="Remote protocol")
-    p_rem_add.set_defaults(func=cmd_remote_add)
-
-    p_rem_rm = sub.add_parser("remote-remove", help="Remove a configured remote.")
-    p_rem_rm.add_argument("--name", required=True, help="Remote alias")
-    p_rem_rm.set_defaults(func=cmd_remote_remove)
-
-    p_nest = sub.add_parser("set-profile-nesting", help="Enable or disable security.nesting on an Incus profile.")
-    p_nest.add_argument("--profile", default="default", help="Profile name (default: default)")
-    p_nest.add_argument("--enabled", required=True, choices=("true", "false"), help="Whether nesting is enabled")
-    p_nest.set_defaults(func=cmd_set_profile_nesting)
 
     p_svc = sub.add_parser("service-action", help="Start or restart incus.service.")
     p_svc.add_argument("--action", required=True, choices=ALLOWED_SERVICE_ACTIONS, help="Service action")

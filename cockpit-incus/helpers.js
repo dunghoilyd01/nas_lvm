@@ -9,7 +9,6 @@
     "use strict";
 
     const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-    const REMOTE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
     const HOSTNAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$/;
     const IPV4_RE = /^(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
 
@@ -132,11 +131,6 @@
         return NAME_RE.test(raw);
     }
 
-    function validateRemoteName(name) {
-        const raw = typeof name === "string" ? name.trim() : "";
-        return REMOTE_NAME_RE.test(raw);
-    }
-
     function extractTrustToken(output) {
         const lines = String(output || "")
             .split(/\r?\n/)
@@ -224,7 +218,6 @@
         validateCustomUrl,
         buildIncusUiUrl,
         validateClientName,
-        validateRemoteName,
         extractTrustToken,
         formatFingerprintShort,
         classifyStatus,

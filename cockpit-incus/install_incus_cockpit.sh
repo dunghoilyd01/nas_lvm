@@ -165,15 +165,11 @@ print(f"  UI probe reachable: {'yes' if data.get('ui_reachable') else 'NO'} (sta
 if data.get("ui_error"):
     print(f"  UI probe note:      {data.get('ui_error')}")
 inst = data.get("instances") or {}
-print(f"  instances:          {inst.get('total', 0)} total ({inst.get('vms', 0)} VMs, {inst.get('containers', 0)} containers, {inst.get('running', 0)} running)")
+print(f"  instances:          {inst.get('total', 0)} total ({inst.get('vms', 0)} VMs, {inst.get('running', 0)} running)")
 print(f"  storage pools:      {', '.join(data.get('storage_pools') or []) or '(none)'}")
 print(f"  networks:           {', '.join(data.get('networks') or []) or '(none)'}")
 print(f"  profiles:           {', '.join(data.get('profiles') or []) or '(none)'}")
-dp = data.get("default_profile") or {}
-print(f"  default nesting:    {'enabled' if dp.get('nesting') else 'disabled'}")
 print(f"  trusted certs:      {len(data.get('certificates') or [])}")
-oci = [r["name"] for r in (data.get("remotes") or []) if r.get("protocol") == "oci"]
-print(f"  OCI remotes:        {', '.join(oci) or '(none)'}")
 if data.get("errors"):
     print("  warnings:")
     for err in data["errors"]:
@@ -254,4 +250,4 @@ else
 fi
 
 echo "[*] Reload Cockpit in your browser and select 'Incus' in the sidebar."
-echo "[*] Use 'Settings & Setup' inside the plugin to enable :8443, trust browser certs, or add OCI/Docker remotes."
+echo "[*] Use 'Settings & Setup' inside the plugin to enable :8443 or trust browser certs."
