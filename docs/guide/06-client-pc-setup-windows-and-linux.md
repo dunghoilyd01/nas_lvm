@@ -148,15 +148,16 @@ LOCAL_DATA_ROOT="${LOCAL_DATA_ROOT:-$CLIENT_HOME/.local/share/nas-game-data}"
 
 - **On mount (`nas-games-mount`):**
   1. Waits up to 120s for the NAS to respond to ping, logs into the iSCSI target, waits for the partition block device, and mounts `/media/nas_games`.
-  2. Reads `/media/nas_games/.nas_client_local_paths.txt` (or `.nas_redirects.json`), **rename-stashes** any existing Windows `mklink /J` junctions into `.nas_winlinks_client/<id>`, and swaps in Linux symlinks pointing to `$LOCAL_DATA_ROOT/<id>` on the PC's local SSD! Existing contents of a not-yet-redirected directory (for example a HoYoPass login token or shader cache created before the swap) are seeded into the local folder first.
+  2. Reads `/media/nas_games/.nas_client_local_paths.txt` (or `.nas_redirects.json`), **rename-stashes** any existing Windows `mklink /J` junctions into `.nas_winlinks_client/<id>`, and swaps in Linux symlinks pointing to the PC's local SSD. Existing contents of a not-yet-redirected directory (for example a HoYoPass login token or shader cache created before the swap) are seeded into the local folder first. Normal entries use `$LOCAL_DATA_ROOT/<id>`; HoYo entries under `hoyo/<game>/` use the matching AGL `packages/persistent/*-<game>/local_data/<id>` directory when present (so `HoYoPass` stays writable inside AGL's `bwrap` sandbox), falling back to `$LOCAL_DATA_ROOT/<id>` for Honkers Railway Launcher-only installs.
   3. Starts a background **link watcher** (`--watch`, interval `WATCH_INTERVAL`, default 2s) that keeps reconciling redirects while the NAS is mounted. If a game creates missing parent folders later (e.g. `StarRail_Data/SDKCaches/HoYoPass` after launching the game) or the NAS adds a new entry to `.nas_client_local_paths.txt`, the redirect is applied automatically without remounting. `--unmount` stops the watcher before restoring links.
   4. Redirects `SteamLibrary/steamapps/compatdata` to your PC's local `~/.local/share/Steam/steamapps/compatdata` (Proton prefixes stay fast and local!).
   5. Auto-discovers **Anime Games Launcher (AGL)** HoYo game directories under `~/.local/share/anime-games-launcher/packages/persistent/*-<game>` and bind-mounts each NAS HoYo folder (`Star Rail Games`, `Genshin Impact game`, `ZenlessZoneZero Game`, `Petit Planet Game`, `Honkai Impact 3rd game`) onto `global_game_files` so `bwrap` sees it read-write!
+  6. Auto-discovers **Honkers Railway Launcher (HRL)** game paths from `~/.local/share/honkers-railway-launcher/config.json` (defaulting to `honkers-railway-launcher/HSR` and `HSR China` on a fresh PC) and bind-mounts the NAS `Star Rail Games` / `Star Rail Game` folders directly onto those paths when the target is missing or empty. HRL runs Wine without `bwrap`, so the standard Linux `HoYoPass -> $LOCAL_DATA_ROOT/hsr_login` redirect works there.
 - **On unmount (`nas-games-mount --unmount`):**
-  1. Unmounts all AGL bind mounts and Steam `compatdata` binds.
+  1. Unmounts all AGL and HRL bind mounts and Steam `compatdata` binds.
   2. Removes the temporary Linux symlinks and **restores the exact original Windows junctions** back out of `.nas_winlinks_client/`.
   3. Runs `sync`, unmounts `/media/nas_games`, and runs `iscsiadm --logout` cleanly so the NAS disconnect watcher immediately detects the logout and runs Smart Auto-Merge / clone refresh!
-- **Status check (`sudo /usr/local/sbin/nas-games-mount --status`):** Prints mount status, swapped links, Steam compat link, and active AGL bind mounts.
+- **Status check (`sudo /usr/local/sbin/nas-games-mount --status`):** Prints mount status, swapped links, Steam compat link, and active AGL/HRL bind mounts.
 
 ### 3.4 Automate on Boot & Shutdown
 

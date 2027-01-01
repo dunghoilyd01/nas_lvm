@@ -404,6 +404,10 @@ class WinLinkSwapperTests(unittest.TestCase):
         env["WATCH_PID_FILE"] = str(runtime / "watch.pid")
         env["LINK_LOCK_FILE"] = str(runtime / "watch.lock")
         env["WATCH_LOG"] = str(runtime / "watch.log")
+        env["AGL_PERSIST"] = str(self.root / "agl-empty-watch")
+        env["HRL_ROOT"] = str(self.root / "hrl-absent-watch")
+        env["HRL_CONFIG"] = str(self.root / "hrl-absent-watch" / "config.json")
+        env["HRL_BINDS_STATE_FILE"] = str(runtime / "hrl-binds")
 
         proc = subprocess.Popen(
             ["sh", str(script), "--watch"],
@@ -475,6 +479,142 @@ class WinLinkSwapperTests(unittest.TestCase):
         self.assertFalse(hoyo_pass.is_symlink())
         self.assertTrue((hoyo_pass / "7C579BEC01DF94CA35CE996D8A279043" / "HYPass_2").is_file())
         self.assertTrue((local_data / "hsr_login" / "7C579BEC01DF94CA35CE996D8A279043" / "HYPass_2").is_file())
+
+    def test_linux_client_hoyo_redirect_uses_agl_local_data_and_retargets_existing_symlink(self) -> None:
+        import subprocess
+
+        script = Path(__file__).resolve().parent / "client" / "nas-games-mount"
+        local_data = self.root / "local-ssd-agl"
+        agl_empty = self.root / "agl-empty"
+        agl_persist = self.root / "agl"
+        runtime = self.root / "runtime-agl"
+        runtime.mkdir()
+        hoyo_pass = self.mnt / "hoyo" / "Star Rail Games" / "StarRail_Data" / "SDKCaches" / "HoYoPass"
+        hoyo_pass.mkdir(parents=True)
+        (hoyo_pass / "seed-token.dat").write_text("seed\n", encoding="utf-8")
+        (self.mnt / wr.MASTER_CLIENT_LOCAL_FILENAME).write_text(
+            "config | hoyo/Star Rail Games/StarRail_Data/SDKCaches/HoYoPass | "
+            "C:\\GameData\\HoYoPass | false | hsr_login | default\n",
+            encoding="utf-8",
+        )
+
+        env = dict(os.environ)
+        env["MNT"] = str(self.mnt)
+        env["LOCAL_DATA_ROOT"] = str(local_data)
+        env["OWNER"] = f"{os.getuid()}:{os.getgid()}"
+        env["WATCH_PID_FILE"] = str(runtime / "watch.pid")
+        env["LINK_LOCK_FILE"] = str(runtime / "watch.lock")
+        env["WATCH_LOG"] = str(runtime / "watch.log")
+        env["HRL_ROOT"] = str(self.root / "hrl-absent")
+        env["HRL_CONFIG"] = str(self.root / "hrl-absent" / "config.json")
+        env["HRL_BINDS_STATE_FILE"] = str(runtime / "hrl-binds")
+
+        # Step 1: HRL-only desktop (no AGL game dir) keeps using LOCAL_DATA_ROOT.
+        env["AGL_PERSIST"] = str(agl_empty)
+        res1 = subprocess.run(["sh", str(script), "--swap-only"], env=env, text=True, capture_output=True, check=False)
+        self.assertEqual(res1.returncode, 0, msg=res1.stderr)
+        self.assertTrue(hoyo_pass.is_symlink())
+        self.assertEqual(os.readlink(hoyo_pass), str(local_data / "hsr_login"))
+        self.assertEqual((local_data / "hsr_login" / "seed-token.dat").read_text(encoding="utf-8"), "seed\n")
+
+        # Step 2: AGL is installed later -> retarget in place onto writable persistent local_data.
+        game_dir = agl_persist / "3a9f6afdc04e27f8-honkai_star_rail"
+        game_dir.mkdir(parents=True)
+        env["AGL_PERSIST"] = str(agl_persist)
+        res2 = subprocess.run(["sh", str(script), "--swap-only"], env=env, text=True, capture_output=True, check=False)
+        self.assertEqual(res2.returncode, 0, msg=res2.stderr)
+        agl_target = game_dir / "local_data" / "hsr_login"
+        self.assertTrue(hoyo_pass.is_symlink())
+        self.assertEqual(os.readlink(hoyo_pass), str(agl_target))
+        self.assertEqual((agl_target / "seed-token.dat").read_text(encoding="utf-8"), "seed\n")
+        # Original directory must still be stashed untouched for clean Windows restore.
+        self.assertTrue((self.mnt / ".nas_winlinks_client" / "hsr_login" / "seed-token.dat").is_file())
+
+        res_restore = subprocess.run(
+            ["sh", str(script), "--restore-only"], env=env, text=True, capture_output=True, check=False
+        )
+        self.assertEqual(res_restore.returncode, 0, msg=res_restore.stderr)
+        self.assertFalse(hoyo_pass.is_symlink())
+        self.assertTrue((hoyo_pass / "seed-token.dat").is_file())
+
+    def test_linux_client_binds_hrl_game_paths_on_fresh_pc_and_unbinds(self) -> None:
+        import subprocess
+
+        script_text = (Path(__file__).resolve().parent / "client" / "nas-games-mount").read_text(encoding="utf-8")
+        stripped = script_text.split('case "${1:-mount}" in', 1)[0]
+        stripped_path = self.root / "nas-games-mount-functions.sh"
+        stripped_path.write_text(stripped, encoding="utf-8")
+
+        fake_bin = self.root / "hrl_fake_bin"
+        fake_bin.mkdir()
+        cmd_log = self.root / "hrl_cmds.log"
+        mounted_list = self.root / "hrl_mounted.txt"
+        mounted_list.write_text("", encoding="utf-8")
+        for name, body in {
+            "mountpoint": '#!/bin/sh\n[ "$1" = "-q" ] && t="$2" || t="$1"\ngrep -Fxq "$t" "$MOUNTED_LIST" 2>/dev/null\n',
+            "mount": '#!/bin/sh\necho "mount $*" >> "$CMD_LOG"\n[ "$1" = "--bind" ] && echo "$3" >> "$MOUNTED_LIST"\nexit 0\n',
+            "umount": '#!/bin/sh\necho "umount $*" >> "$CMD_LOG"\n[ -f "$MOUNTED_LIST" ] && grep -Fxv "$1" "$MOUNTED_LIST" > "$MOUNTED_LIST.tmp"; mv "$MOUNTED_LIST.tmp" "$MOUNTED_LIST" 2>/dev/null || true\nexit 0\n',
+            "timeout": '#!/bin/sh\nshift\nexec "$@"\n',
+            "logger": "#!/bin/sh\nexit 0\n",
+        }.items():
+            p = fake_bin / name
+            p.write_text(body, encoding="utf-8")
+            p.chmod(0o755)
+
+        mnt = self.root / "hrl_mnt"
+        (mnt / "hoyo" / "Star Rail Games").mkdir(parents=True)
+        (mnt / "hoyo" / "Star Rail Game").mkdir(parents=True)
+        local_data = self.root / "hrl_local_data"
+        hrl_root = self.root / "hrl_root"
+        hrl_root.mkdir()
+        custom_global = self.root / "custom_hrl_location" / "HSR Global"
+        hrl_config = hrl_root / "config.json"
+        hrl_config.write_text(
+            json.dumps({"game": {"path": {"global": str(custom_global)}}}),
+            encoding="utf-8",
+        )
+        runtime = self.root / "hrl_runtime"
+        runtime.mkdir()
+        state_file = runtime / "hrl-binds"
+
+        env = dict(os.environ)
+        env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+        env["MNT"] = str(mnt)
+        env["LOCAL_DATA_ROOT"] = str(local_data)
+        env["AGL_PERSIST"] = str(self.root / "hrl_agl_absent")
+        env["HRL_ROOT"] = str(hrl_root)
+        env["HRL_CONFIG"] = str(hrl_config)
+        env["CLIENT_HOME"] = str(self.root)
+        env["OWNER"] = f"{os.getuid()}:{os.getgid()}"
+        env["NAS_GAMES_RUNTIME_DIR"] = str(runtime)
+        env["HRL_BINDS_STATE_FILE"] = str(state_file)
+        env["MOUNTED_LIST"] = str(mounted_list)
+        env["CMD_LOG"] = str(cmd_log)
+
+        res = subprocess.run(
+            [
+                "sh",
+                "-c",
+                '. "$1"; bind_hrl_games; bind_hrl_games; unbind_hrl_games',
+                "_",
+                str(stripped_path),
+            ],
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        china_default = hrl_root / "HSR China"
+        self.assertTrue(custom_global.is_dir())
+        self.assertTrue(china_default.is_dir())
+        cmds = cmd_log.read_text(encoding="utf-8")
+        self.assertIn(f"mount --bind {mnt / 'hoyo' / 'Star Rail Games'} {custom_global}", cmds)
+        self.assertIn(f"mount --bind {mnt / 'hoyo' / 'Star Rail Game'} {china_default}", cmds)
+        self.assertEqual(cmds.count(f"mount --bind {mnt / 'hoyo' / 'Star Rail Games'} {custom_global}"), 1)
+        self.assertIn(f"umount {custom_global}", cmds)
+        self.assertIn(f"umount {china_default}", cmds)
+        self.assertFalse(state_file.exists())
 
     def test_windows_scripts_sync_drive_root_single_file_and_junction_retarget(self) -> None:
         # H-12: master script uses $GameDriveRoot, literal Test-Path, and matches checked-in file.

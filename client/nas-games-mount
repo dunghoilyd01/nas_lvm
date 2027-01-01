@@ -1,27 +1,36 @@
 #!/bin/sh
-# Linux client iSCSI mount + Windows mklink/J <-> Linux symlink swapper + AGL HoYo bind-mounter.
+# Linux client iSCSI mount + Windows mklink/J <-> Linux symlink swapper + HoYo launcher bind-mounter.
 #
 # Based on the Anime Games Launcher OpenRC setup for pc1 (/media/nas_games):
 #   1. Connects iSCSI target (192.168.1.200:3260) and mounts /media/nas_games.
 #   2. Reads /media/nas_games/.nas_client_local_paths.txt (plain-text list updated
 #      by NAS / AI Mode, falling back to .nas_redirects.json and built-in defaults)
-#      and redirects every listed config/shader-cache folder or file onto
-#      $LOCAL_DATA_ROOT/<id> on this PC's local SSD (rename-stashing existing
-#      Windows mklink/J junctions or regular directories into .nas_winlinks_client/<id>).
+#      and redirects listed config/shader-cache folders or files onto the PC's
+#      local SSD (rename-stashing existing Windows mklink/J junctions or regular
+#      directories into .nas_winlinks_client/<id>).
+#      * Normal entries use $LOCAL_DATA_ROOT/<id>.
+#      * HoYo entries under hoyo/<game>/ use
+#        $AGL_PERSIST/*-<game>/local_data/<id> when an Anime Games Launcher game
+#        directory exists (writable inside AGL's bwrap sandbox), falling back to
+#        $LOCAL_DATA_ROOT/<id> for Honkers Railway Launcher-only installs.
 #      A background link watcher keeps reconciling redirects while mounted, so
 #      paths whose parent/game folders are created later (or new list entries
 #      added by the NAS) are swapped automatically without a remount.
-#   3. Auto-discovers installed Anime Games Launcher HoYo directories and bind-mounts
-#      each NAS HoYo game folder onto global_game_files so bwrap sees it read-write.
-#   4. On `--unmount` (called by /etc/init.d/nas-games stop): unmounts AGL bind mounts,
-#      removes the temporary Linux symlinks, moves the exact original Windows junctions
-#      back into place, unmounts /media/nas_games, and logs out iSCSI cleanly so the
-#      NAS disconnect watcher can run Smart Auto-Merge.
+#   3. Auto-discovers installed Anime Games Launcher (AGL) HoYo directories and
+#      bind-mounts each NAS HoYo game folder onto global_game_files so bwrap sees
+#      it read-write.
+#   4. Auto-discovers Honkers Railway Launcher (HRL) game directories and
+#      bind-mounts the NAS HoYo game folders directly onto HRL's global/China
+#      game paths (creating empty mountpoints on fresh PCs).
+#   5. On `--unmount` (called by /etc/init.d/nas-games stop): unmounts AGL and HRL
+#      bind mounts, removes the temporary Linux symlinks, moves the exact original
+#      Windows junctions back into place, unmounts /media/nas_games, and logs out
+#      iSCSI cleanly so the NAS disconnect watcher can run Smart Auto-Merge.
 #
 # Usage:
-#   nas-games-mount            # mount + swap links + start link watcher + bind AGL HoYo games
-#   nas-games-mount --unmount  # stop watcher + unbind AGL + restore Windows links + umount + iSCSI logout
-#   nas-games-mount --status   # print current mount, swapped links, watcher, and AGL bind mounts
+#   nas-games-mount            # mount + swap links + start link watcher + bind HoYo games
+#   nas-games-mount --unmount  # stop watcher + unbind HoYo + restore Windows links + umount + iSCSI logout
+#   nas-games-mount --status   # print current mount, swapped links, watcher, AGL/HRL bind mounts
 #   nas-games-mount --watch    # internal foreground reconciler loop (auto-started after mount)
 set -u
 
@@ -34,6 +43,8 @@ CLIENT_USER="${CLIENT_USER:-huynguyen}"
 CLIENT_HOME="${CLIENT_HOME:-/home/$CLIENT_USER}"
 OWNER="${OWNER:-1000:1000}"
 AGL_PERSIST="${AGL_PERSIST:-$CLIENT_HOME/.local/share/anime-games-launcher/packages/persistent}"
+HRL_ROOT="${HRL_ROOT:-$CLIENT_HOME/.local/share/honkers-railway-launcher}"
+HRL_CONFIG="${HRL_CONFIG:-$HRL_ROOT/config.json}"
 LOCAL_DATA_ROOT="${LOCAL_DATA_ROOT:-$CLIENT_HOME/.local/share/nas-game-data}"
 STEAM_COMPAT_LOCAL="${STEAM_COMPAT_LOCAL:-$CLIENT_HOME/.local/share/Steam/steamapps/compatdata}"
 STEAM_COMPAT_NAS="${STEAM_COMPAT_NAS:-$MNT/SteamLibrary/steamapps/compatdata}"
@@ -54,6 +65,7 @@ fi
 WATCH_PID_FILE="${WATCH_PID_FILE:-$RUNTIME_DIR/nas-games-mount.watch.pid}"
 LINK_LOCK_FILE="${LINK_LOCK_FILE:-$RUNTIME_DIR/nas-games-mount.lock}"
 WATCH_LOG="${WATCH_LOG:-$RUNTIME_DIR/nas-games-mount.watch.log}"
+HRL_BINDS_STATE_FILE="${HRL_BINDS_STATE_FILE:-$RUNTIME_DIR/nas-games-mount.hrl-binds}"
 
 log() {
     if command -v logger >/dev/null 2>&1; then
@@ -129,7 +141,8 @@ start_link_watcher() {
     rm -f "$WATCH_PID_FILE"
     (
         trap '' HUP
-        export MNT LOCAL_DATA_ROOT OWNER STASH_DIR_NAME WATCH_INTERVAL WATCH_PID_FILE LINK_LOCK_FILE
+        export MNT LOCAL_DATA_ROOT OWNER STASH_DIR_NAME WATCH_INTERVAL WATCH_PID_FILE LINK_LOCK_FILE HRL_BINDS_STATE_FILE
+        export AGL_PERSIST HRL_ROOT HRL_CONFIG CLIENT_HOME
         exec sh "$SELF" --watch
     ) </dev/null >>"$WATCH_LOG" 2>&1 &
     _pid=$!
@@ -147,11 +160,12 @@ watch_win_links() {
             exit 0
         fi
         run_locked swap_win_links || log "periodic win link swap failed"
+        run_locked bind_hrl_games || log "periodic HRL bind failed"
     done
 }
 
 swap_win_links() {
-    python3 - "$MNT" "$LOCAL_DATA_ROOT" "$OWNER" "$STASH_DIR_NAME" <<'PYEOF'
+    python3 - "$MNT" "$LOCAL_DATA_ROOT" "$OWNER" "$STASH_DIR_NAME" "$AGL_PERSIST" <<'PYEOF'
 import json
 import os
 from pathlib import Path
@@ -166,6 +180,7 @@ mnt = Path(sys.argv[1])
 local_root = Path(sys.argv[2])
 owner_spec = sys.argv[3]
 stash_name = sys.argv[4]
+agl_persist = Path(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5] else None
 
 ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 FORBIDDEN_REL_RE = re.compile(r"[\x00-\x1f\x7f\\:]")
@@ -197,6 +212,75 @@ def is_within(base_resolved: Path, cand: Path) -> bool:
     except OSError:
         return False
     return base_resolved in res.parents
+
+HOYO_AGL_GAME_SUFFIXES = {
+    "star rail games": "honkai_star_rail",
+    "star rail game": "honkai_star_rail",
+    "genshin impact game": "genshin_impact",
+    "zenlesszonezero game": "zenless_zone_zero",
+    "petit planet game": "petit_planet",
+    "honkai impact 3rd game": "honkai_impact_3rd",
+}
+
+def agl_local_target(entry_id: str, rel_path: str) -> Path | None:
+    """Return the bwrap-writable AGL persistent local_data target for HoYo entries."""
+    if agl_persist is None or agl_persist.is_symlink() or not agl_persist.is_dir():
+        return None
+    parts = rel_path.split("/")
+    if len(parts) < 2 or parts[0].casefold() != "hoyo":
+        return None
+    suffix = HOYO_AGL_GAME_SUFFIXES.get(parts[1].casefold())
+    if not suffix:
+        return None
+    try:
+        persist_res = agl_persist.resolve()
+    except OSError:
+        return None
+    for game_dir in sorted(agl_persist.glob(f"*-{suffix}")):
+        if game_dir.is_symlink() or not game_dir.is_dir():
+            continue
+        if not is_within(persist_res, game_dir):
+            continue
+        local_data = game_dir / "local_data"
+        if local_data.is_symlink():
+            continue
+        try:
+            if local_data.exists() and not is_within(game_dir.resolve(), local_data):
+                continue
+        except OSError:
+            continue
+        cand = local_data / entry_id
+        if cand.is_symlink():
+            continue
+        return cand
+    return None
+
+def ensure_owned_local_dir(path: Path) -> bool:
+    if path.is_symlink():
+        return False
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return False
+    if not path.is_dir() or path.is_symlink():
+        return False
+    chown_best_effort(path)
+    if path.parent.name == "local_data":
+        chown_best_effort(path.parent)
+    return True
+
+def save_state() -> None:
+    stash_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".state.json.", dir=str(stash_dir))
+    tmp_state = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            fp.write(json.dumps({"version": 1, "entries": existing_state}, indent=2) + "\n")
+            fp.flush()
+        os.replace(tmp_state, state_file)
+    except BaseException:
+        tmp_state.unlink(missing_ok=True)
+        raise
 
 uid = gid = -1
 if ":" in owner_spec:
@@ -401,14 +485,36 @@ for entry in redirects:
     rel_path = normalize_safe_rel(str(entry.get("master_rel_path") or ""))
     if not is_safe_id(entry_id) or not rel_path:
         continue
-    local_dir = local_root / entry_id
-    if local_dir.is_symlink():
-        print(f"[nas-games] WARN skipping symlinked local dir {local_dir}", file=sys.stderr)
+    base_local_dir = local_root / entry_id
+    if base_local_dir.is_symlink():
+        print(f"[nas-games] WARN skipping symlinked local dir {base_local_dir}", file=sys.stderr)
         continue
-    local_dir.mkdir(parents=True, exist_ok=True)
-    if not is_within(local_root_resolved, local_dir):
+    base_local_dir.mkdir(parents=True, exist_ok=True)
+    if not is_within(local_root_resolved, base_local_dir):
         continue
-    chown_best_effort(local_dir)
+    chown_best_effort(base_local_dir)
+
+    local_dir = agl_local_target(entry_id, rel_path) or base_local_dir
+    if not ensure_owned_local_dir(local_dir):
+        print(f"[nas-games] WARN skipping unsafe local dir {local_dir}", file=sys.stderr)
+        continue
+    if local_dir != base_local_dir:
+        # Preserve/migrate any existing local login state when switching a
+        # redirect from LOCAL_DATA_ROOT into AGL's persistent local_data.
+        seed_from_dir_if_empty(base_local_dir, local_dir)
+        prev = existing_state.get(entry_id)
+        if isinstance(prev, dict):
+            old_target = str(prev.get("local_target") or "")
+            if old_target and old_target != str(local_dir):
+                try:
+                    old_path = Path(old_target)
+                    allowed = is_within(local_root_resolved, old_path)
+                    if not allowed and agl_persist is not None:
+                        allowed = is_within(agl_persist.resolve(), old_path)
+                    if allowed:
+                        seed_from_dir_if_empty(old_path, local_dir)
+                except OSError:
+                    pass
 
     link_path = resolve_ci(mnt, rel_path)
     if link_path is None:
@@ -456,6 +562,36 @@ for entry in redirects:
     actual_rel = str(link_path.relative_to(mnt).as_posix())
     stash_dir.mkdir(parents=True, exist_ok=True)
     stash_path = stash_dir / entry_id
+    prev_rec = existing_state.get(entry_id)
+    prev_local_target = str(prev_rec.get("local_target") or "") if isinstance(prev_rec, dict) else ""
+    managed_symlink = is_sym and (
+        os.path.lexists(stash_path)
+        or (isinstance(prev_rec, dict) and prev_local_target and cur_target == prev_local_target)
+    )
+    if managed_symlink:
+        try:
+            os.unlink(link_path)
+            os.symlink(str(link_target_path), link_path)
+            chown_best_effort(link_path, follow=False)
+        except OSError as exc:
+            print(f"[nas-games] WARN failed to retarget {rel_path}: {exc}", file=sys.stderr)
+            continue
+        rec = dict(prev_rec) if isinstance(prev_rec, dict) else {}
+        rec.update(
+            {
+                "id": entry_id,
+                "master_rel_path": actual_rel,
+                "local_target": str(link_target_path),
+                "swapped_at": time.time(),
+            }
+        )
+        rec.setdefault("original_readlink", "")
+        rec.setdefault("created_fresh", not os.path.lexists(stash_path))
+        existing_state[entry_id] = rec
+        save_state()
+        print(f"[nas-games] retargeted {actual_rel} -> {link_target_path}", file=sys.stderr)
+        continue
+
     if exists_now and os.path.lexists(stash_path):
         continue
 
@@ -467,16 +603,7 @@ for entry in redirects:
         "created_fresh": not exists_now,
         "swapped_at": time.time(),
     }
-    fd, tmp_name = tempfile.mkstemp(prefix=".state.json.", dir=str(stash_dir))
-    tmp_state = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fp:
-            fp.write(json.dumps({"version": 1, "entries": existing_state}, indent=2) + "\n")
-            fp.flush()
-        os.replace(tmp_state, state_file)
-    except BaseException:
-        tmp_state.unlink(missing_ok=True)
-        raise
+    save_state()
 
     if exists_now:
         os.rename(link_path, stash_path)
@@ -668,6 +795,117 @@ unbind_games() {
     return $rc
 }
 
+hrl_game_paths() {
+    python3 - "$HRL_ROOT" "$HRL_CONFIG" "$CLIENT_HOME" <<'PYEOF'
+import json
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+config_path = Path(sys.argv[2])
+home = Path(sys.argv[3])
+paths = {"global": root / "HSR", "china": root / "HSR China"}
+try:
+    if config_path.is_file():
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+        game = data.get("game") if isinstance(data, dict) else None
+        gp = game.get("path") if isinstance(game, dict) else None
+        if isinstance(gp, dict):
+            for key in ("global", "china"):
+                raw = gp.get(key)
+                if not isinstance(raw, str):
+                    continue
+                text = raw.strip()
+                if not text:
+                    continue
+                if text.startswith("~/"):
+                    candidate = home / text[2:]
+                else:
+                    candidate = Path(text)
+                if candidate.is_absolute():
+                    paths[key] = candidate
+except (OSError, ValueError):
+    pass
+for key in ("global", "china"):
+    value = str(paths[key])
+    if not value.startswith("/") or any(ch in value for ch in "\n\r\t|"):
+        continue
+    print(f"{key}|{value}")
+PYEOF
+}
+
+bind_hrl_one() {
+    nas_dir="$1"
+    dst="$2"
+    src="$MNT/hoyo/$nas_dir"
+    [ -d "$src" ] && [ ! -L "$src" ] || return 0
+    [ -n "$dst" ] || return 0
+    case "$dst" in
+        /*) ;;
+        *) log "skipping non-absolute HRL game path $dst"; return 0 ;;
+    esac
+    if [ -L "$dst" ]; then
+        # Existing local installs/junctions are left untouched (fresh PCs have
+        # a missing or empty directory and are bound below).
+        return 0
+    fi
+    if mountpoint -q "$dst" 2>/dev/null; then
+        return 0
+    fi
+    if [ -e "$dst" ] && [ ! -d "$dst" ]; then
+        return 0
+    fi
+    if [ -d "$dst" ] && [ -n "$(ls -A "$dst" 2>/dev/null)" ]; then
+        return 0
+    fi
+    if [ ! -e "$dst" ]; then
+        mkdir -p "$dst" || return 0
+        chown -h "$OWNER" "$dst" 2>/dev/null || true
+    fi
+    [ -d "$dst" ] && [ ! -L "$dst" ] || return 0
+    if mount --bind "$src" "$dst"; then
+        printf '%s\n' "$dst" >> "$HRL_BINDS_STATE_FILE" 2>/dev/null || true
+    else
+        log "bind mount failed: $dst"
+    fi
+}
+
+bind_hrl_games() {
+    [ -d "$HRL_ROOT" ] && [ ! -L "$HRL_ROOT" ] || return 0
+    if [ -e "$HRL_BINDS_STATE_FILE" ] && [ -L "$HRL_BINDS_STATE_FILE" ]; then
+        log "refusing symlinked HRL bind state $HRL_BINDS_STATE_FILE"
+        return 1
+    fi
+    mkdir -p "${HRL_BINDS_STATE_FILE%/*}" 2>/dev/null || true
+    hrl_game_paths | while IFS='|' read -r zone dst; do
+        [ -n "$zone" ] && [ -n "$dst" ] || continue
+        case "$zone" in
+            global) bind_hrl_one "Star Rail Games" "$dst" ;;
+            china)  bind_hrl_one "Star Rail Game" "$dst" ;;
+        esac
+    done
+}
+
+unbind_hrl_games() {
+    rc=0
+    if [ -f "$HRL_BINDS_STATE_FILE" ] && [ ! -L "$HRL_BINDS_STATE_FILE" ]; then
+        while IFS= read -r d; do
+            [ -n "$d" ] || continue
+            case "$d" in
+                /*) ;;
+                *) continue ;;
+            esac
+            if [ -d "$d" ] && mountpoint -q "$d"; then
+                timeout 30 umount "$d" || { log "umount failed: $d"; rc=1; }
+            fi
+        done < "$HRL_BINDS_STATE_FILE"
+        if [ "$rc" -eq 0 ]; then
+            rm -f "$HRL_BINDS_STATE_FILE"
+        fi
+    fi
+    return $rc
+}
+
 bind_steam_compat() {
     [ -d "$MNT/SteamLibrary/steamapps" ] || return 0
     if [ ! -d "$STEAM_COMPAT_LOCAL" ]; then
@@ -823,11 +1061,12 @@ do_mount() {
             run_locked swap_win_links || log "win link swap failed"
             bind_steam_compat
             bind_games
+            bind_hrl_games
             start_link_watcher || log "failed to start link watcher"
             exit 0
         fi
         log "stale mount detected at $MNT (I/O error); unmounting and reconnecting..."
-        if ! unbind_games || ! unbind_steam_compat; then
+        if ! unbind_games || ! unbind_hrl_games || ! unbind_steam_compat; then
             log "failed to detach bind mounts under $MNT; refusing to log out iSCSI"
             exit 1
         fi
@@ -882,6 +1121,7 @@ do_mount() {
         run_locked swap_win_links || log "win link swap failed"
         bind_steam_compat
         bind_games
+        bind_hrl_games
         start_link_watcher || log "failed to start link watcher"
     else
         log "mount failed"
@@ -895,6 +1135,10 @@ do_mount() {
 do_unmount() {
     if ! unbind_games; then
         log "failed to unmount AGL bind mount(s); skipping iSCSI logout"
+        return 1
+    fi
+    if ! unbind_hrl_games; then
+        log "failed to unmount HRL bind mount(s); skipping iSCSI logout"
         return 1
     fi
     if ! unbind_steam_compat; then
@@ -945,6 +1189,18 @@ do_status() {
             found=1
         fi
     done
+    [ "$found" -eq 0 ] && printf '  (none)\n'
+    printf 'HRL binds:\n'
+    found=0
+    if [ -f "$HRL_BINDS_STATE_FILE" ] && [ ! -L "$HRL_BINDS_STATE_FILE" ]; then
+        while IFS= read -r d; do
+            [ -n "$d" ] || continue
+            if [ -d "$d" ] && mountpoint -q "$d"; then
+                printf '  %s\n' "$d"
+                found=1
+            fi
+        done < "$HRL_BINDS_STATE_FILE"
+    fi
     [ "$found" -eq 0 ] && printf '  (none)\n'
 }
 

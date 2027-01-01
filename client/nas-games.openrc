@@ -1,5 +1,5 @@
 #!/sbin/openrc-run
-description="iSCSI game LUN login + mount + Windows link swap + AGL bind mounts"
+description="iSCSI game LUN login + mount + Windows link swap + AGL/HRL bind mounts"
 
 depend() {
     need net iscsid
