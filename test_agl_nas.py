@@ -6,9 +6,11 @@ from __future__ import annotations
 from contextlib import redirect_stdout
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -370,6 +372,89 @@ class TestAglEngine(unittest.TestCase):
         missing = AglRunner(layout, runner_bin=self.root / "does-not-exist")
         with self.assertRaises(AglRunnerError):
             _ = missing.runner_bin
+
+    def _assert_pid_gone(self, pid: int, timeout: float = 3.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            except PermissionError:
+                pass
+            time.sleep(0.05)
+        self.fail(f"process {pid} is still alive after runner cleanup")
+
+    def test_runner_sync_cancellation_kills_runner_and_descendants(self) -> None:
+        layout = AglLayout(self.root)
+        layout.ensure()
+        pid_file = self.root / "pids.json"
+        script = self.root / "hanging-runner.py"
+        script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, subprocess, sys, time\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"open({str(pid_file)!r}, 'w').write(json.dumps({{'runner': os.getpid(), 'child': child.pid}}))\n"
+            "print(json.dumps({'event': 'action_start', 'index': 1, 'count': 1, 'title': 'Download'}), flush=True)\n"
+            "time.sleep(60)\n",
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        runner = AglRunner(layout, runner_bin=script)
+
+        def _cancel(_event):
+            raise SystemExit(143)
+
+        with self.assertRaises(SystemExit) as ctx:
+            runner.sync(
+                package_url="https://example.test/package.json",
+                game_name="silver_palace",
+                on_event=_cancel,
+            )
+        self.assertEqual(ctx.exception.code, 143)
+        pids = json.loads(pid_file.read_text(encoding="utf-8"))
+        self._assert_pid_gone(int(pids["runner"]))
+        self._assert_pid_gone(int(pids["child"]))
+
+    def test_runner_simple_timeout_kills_descendants(self) -> None:
+        layout = AglLayout(self.root)
+        layout.ensure()
+        pid_file = self.root / "timeout-pids.json"
+        script = self.root / "timeout-runner.py"
+        script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, subprocess, sys, time\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"open({str(pid_file)!r}, 'w').write(json.dumps({{'runner': os.getpid(), 'child': child.pid}}))\n"
+            "time.sleep(60)\n",
+            encoding="utf-8",
+        )
+        script.chmod(0o755)
+        runner = AglRunner(layout, runner_bin=script)
+        with self.assertRaises(AglRunnerError):
+            runner.inspect(
+                package_url="https://example.test/package.json",
+                game_name="silver_palace",
+                timeout=0.3,
+            )
+        pids = json.loads(pid_file.read_text(encoding="utf-8"))
+        self._assert_pid_gone(int(pids["runner"]))
+        self._assert_pid_gone(int(pids["child"]))
+
+    def test_cli_main_installs_signal_cleanup_and_restores_handlers(self) -> None:
+        import signal
+        import agl_nas.agl_nas_updater as cli
+
+        before = signal.getsignal(signal.SIGTERM)
+        with patch.object(
+            cli,
+            "_run_main",
+            side_effect=SystemExit(143),
+        ), patch.object(cli, "terminate_active_subprocesses") as mock_cleanup:
+            rc = cli.main([])
+        self.assertEqual(rc, 143)
+        mock_cleanup.assert_called_once_with()
+        self.assertIs(signal.getsignal(signal.SIGTERM), before)
 
     def test_cli_list_json(self) -> None:
         import agl_nas.agl_nas_updater as cli

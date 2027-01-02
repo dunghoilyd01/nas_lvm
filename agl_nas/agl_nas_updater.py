@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import signal
 import sys
 import time
 from typing import Any
@@ -21,6 +22,7 @@ if str(REPO_DIR) not in sys.path:
 
 from agl_nas.catalog import fetch_catalog
 from agl_nas.engine import AglEngineError, AglNasEngine, normalize_game_spec
+from agl_nas.runner import terminate_active_subprocesses
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -155,7 +157,7 @@ def _print_actions(results: list[Any]) -> None:
         )
 
 
-def main(argv: list[str] | None = None) -> int:
+def _run_main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
@@ -355,6 +357,49 @@ def main(argv: list[str] | None = None) -> int:
     if changed and args.changed_exit_code:
         return args.changed_exit_code
     return EXIT_OK
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the CLI with signal-safe cleanup of any active AGL runner tree."""
+    prev_sigterm: Any = None
+    prev_sighup: Any = None
+    handlers_installed = False
+
+    def _handle_term_signal(signum: int, _frame: Any) -> None:
+        raise SystemExit(128 + signum)
+
+    try:
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _handle_term_signal)
+        if hasattr(signal, "SIGHUP"):
+            current_sighup = signal.getsignal(signal.SIGHUP)
+            if current_sighup != signal.SIG_IGN:
+                prev_sighup = current_sighup
+                signal.signal(signal.SIGHUP, _handle_term_signal)
+        handlers_installed = True
+    except (ValueError, OSError):
+        prev_sigterm = None
+        prev_sighup = None
+
+    try:
+        return _run_main(argv)
+    except KeyboardInterrupt:
+        return 130
+    except SystemExit as exc:
+        # Preserve argparse's --help/validation exit semantics, while making
+        # signal-driven cancellation (128+signum) explicit.
+        if isinstance(exc.code, int) and exc.code in {130, 143, 129}:
+            return exc.code
+        raise
+    finally:
+        terminate_active_subprocesses()
+        if handlers_installed:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+                if prev_sighup is not None and hasattr(signal, "SIGHUP"):
+                    signal.signal(signal.SIGHUP, prev_sighup)
+            except (ValueError, OSError):
+                pass
 
 
 if __name__ == "__main__":

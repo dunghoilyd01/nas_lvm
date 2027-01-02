@@ -24,6 +24,7 @@ from pathlib import Path
 import pwd
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -2133,6 +2134,47 @@ def run_capture(
     )
 
 
+def _signal_process_group_or_proc(proc: subprocess.Popen[Any], sig: int) -> None:
+    """Signal a subprocess's whole session/process group, falling back to the leader."""
+    pid = getattr(proc, "pid", 0) or 0
+    if pid > 1:
+        try:
+            os.killpg(pid, sig)
+            return
+        except OSError:
+            pass
+    try:
+        if sig == signal.SIGKILL:
+            proc.kill()
+        else:
+            proc.terminate()
+    except OSError:
+        pass
+
+
+def _terminate_streaming_process(proc: subprocess.Popen[Any], grace_sec: float) -> bool:
+    """Stop `proc` and all descendants; return True if SIGKILL escalation was needed."""
+    killed = False
+    was_running = proc.poll() is None
+    _signal_process_group_or_proc(proc, signal.SIGTERM)
+    if was_running:
+        try:
+            proc.wait(timeout=grace_sec)
+        except (subprocess.TimeoutExpired, OSError):
+            killed = True
+            _signal_process_group_or_proc(proc, signal.SIGKILL)
+            try:
+                proc.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    # Sweep descendants even if the group leader already exited (e.g. runuser
+    # exits while the game updater/downloader it launched keeps writing to the
+    # mounted master volume).
+    if not killed:
+        _signal_process_group_or_proc(proc, signal.SIGKILL)
+    return killed
+
+
 def run_streaming(
     cmd: list[str],
     logger: RunLogger,
@@ -2152,6 +2194,7 @@ def run_streaming(
         errors="replace",
         bufsize=1,
         env=env if env is not None else build_base_env(),
+        start_new_session=True,
     )
     assert proc.stdout is not None
     try:
@@ -2166,18 +2209,7 @@ def run_streaming(
                     pass
         return proc.wait()
     except BaseException:
-        killed = False
-        if proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=term_grace_sec)
-            except (subprocess.TimeoutExpired, OSError):
-                killed = True
-                try:
-                    proc.kill()
-                    proc.wait(timeout=5)
-                except (OSError, subprocess.TimeoutExpired):
-                    pass
+        killed = _terminate_streaming_process(proc, term_grace_sec)
         if termination_info is not None:
             termination_info["killed"] = killed
             termination_info["returncode"] = proc.returncode

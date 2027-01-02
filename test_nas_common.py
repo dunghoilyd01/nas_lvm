@@ -6,6 +6,7 @@ from __future__ import annotations
 from contextlib import redirect_stderr, redirect_stdout
 import fcntl
 import io
+import json
 import os
 from pathlib import Path
 import sys
@@ -758,6 +759,47 @@ veth123: 1 1 0 0 0 0 0 0 1 1 0 0 0 0 0 0
         ):
             wrapped, _ = nc.build_user_command(["echo", "ok"], "nasuser")
         self.assertIn("SOPHON_DOWNLOADER_BIN=/opt/sophon/hoyo", wrapped)
+
+    def test_run_streaming_cancel_kills_whole_process_group(self) -> None:
+        pid_file = self.tmp_path / "pids.json"
+        script = self.tmp_path / "spawn-downloader.py"
+        script.write_text(
+            "import json, os, subprocess, sys, time\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            f"open({str(pid_file)!r}, 'w').write(json.dumps({{'runner': os.getpid(), 'child': child.pid}}))\n"
+            "print('started', flush=True)\n"
+            "time.sleep(60)\n",
+            encoding="utf-8",
+        )
+
+        def _cancel_on_start(line: str) -> None:
+            if "started" in line:
+                raise SystemExit(143)
+
+        # Private logger that ignores writes during streaming.
+        class _Logger:
+            def log(self, _message: str) -> None:
+                pass
+
+        with self.assertRaises(SystemExit) as ctx:
+            nc.run_streaming(
+                [sys.executable, str(script)],
+                _Logger(),  # type: ignore[arg-type]
+                line_callback=_cancel_on_start,
+                term_grace_sec=2.0,
+            )
+        self.assertEqual(ctx.exception.code, 143)
+        pids = json.loads(pid_file.read_text(encoding="utf-8"))
+        for pid in pids.values():
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(int(pid), 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail(f"process {pid} is still alive after run_streaming cleanup")
 
 
 if __name__ == "__main__":

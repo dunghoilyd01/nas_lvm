@@ -8,8 +8,10 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 from typing import Any, Callable
 
 LogCallback = Callable[[str], None]
@@ -18,9 +20,71 @@ EventCallback = Callable[[dict[str, Any]], None]
 DEFAULT_RUNNER_NAME = "agl-nas-runner"
 RUNNER_ENV = "AGL_NAS_RUNNER_BIN"
 
+_ACTIVE_PROCS_LOCK = threading.Lock()
+_ACTIVE_PROCS: set[subprocess.Popen[Any]] = set()
+
 
 class AglRunnerError(RuntimeError):
     """Raised when the headless AGL runner is missing or fails."""
+
+
+def _signal_process_group(proc: subprocess.Popen[Any], sig: int) -> None:
+    """Send a signal to the runner's process group (or process as fallback)."""
+    if proc.pid and proc.pid > 1:
+        try:
+            os.killpg(proc.pid, sig)
+            return
+        except OSError:
+            pass
+    try:
+        if sig == signal.SIGKILL:
+            proc.kill()
+        else:
+            proc.terminate()
+    except OSError:
+        pass
+
+
+def _terminate_process_group(proc: subprocess.Popen[Any], *, grace: float = 5.0) -> None:
+    """Stop the runner and every descendant it spawned (required before unmounting)."""
+    _signal_process_group(proc, signal.SIGTERM)
+    try:
+        proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        pass
+    except OSError:
+        pass
+    # Always sweep the whole group: the runner may exit while a spawned
+    # downloader/installer child is still writing to the mounted game drive.
+    _signal_process_group(proc, signal.SIGKILL)
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5.0)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+
+
+def terminate_active_subprocesses() -> None:
+    """Best-effort terminate all active AGL runner process groups (e.g. on SIGTERM)."""
+    with _ACTIVE_PROCS_LOCK:
+        procs = [proc for proc in _ACTIVE_PROCS if proc.poll() is None]
+    for proc in procs:
+        _signal_process_group(proc, signal.SIGTERM)
+    for proc in procs:
+        try:
+            proc.wait(timeout=3.0)
+        except (subprocess.TimeoutExpired, OSError):
+            _signal_process_group(proc, signal.SIGKILL)
+            try:
+                proc.wait(timeout=2.0)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+        # Sweep any descendants that outlived the runner leader.
+        _signal_process_group(proc, signal.SIGKILL)
 
 
 _NTFS_ILLEGAL_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
@@ -267,20 +331,38 @@ class AglRunner:
 
     def _run_simple(self, cmd: list[str], *, timeout: float | None = None) -> dict[str, Any]:
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 cmd,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
-                check=False,
-                timeout=timeout,
+                start_new_session=True,
             )
         except FileNotFoundError as exc:
             raise AglRunnerError(f"AGL runner disappeared: {exc}") from exc
-        except subprocess.TimeoutExpired as exc:
-            raise AglRunnerError(f"AGL runner timed out after {timeout}s") from exc
+        with _ACTIVE_PROCS_LOCK:
+            _ACTIVE_PROCS.add(proc)
+        try:
+            try:
+                stdout, stderr = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired as exc:
+                _terminate_process_group(proc)
+                raise AglRunnerError(f"AGL runner timed out after {timeout}s") from exc
+            except BaseException:
+                _terminate_process_group(proc)
+                raise
+        finally:
+            with _ACTIVE_PROCS_LOCK:
+                _ACTIVE_PROCS.discard(proc)
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
 
         result: dict[str, Any] | None = None
-        for line in (proc.stdout or "").splitlines():
+        for line in (stdout or "").splitlines():
             line = line.strip()
             if not line or not line.startswith("{"):
                 continue
@@ -291,7 +373,7 @@ class AglRunner:
             if isinstance(payload, dict) and payload.get("event") == "result":
                 result = payload
         if proc.returncode != 0 or result is None or not result.get("ok", False):
-            err = (proc.stderr or proc.stdout or "").strip()
+            err = (stderr or stdout or "").strip()
             if result is not None and result.get("error"):
                 err = str(result.get("error"))
             raise AglRunnerError(f"AGL runner failed (exit {proc.returncode}): {err[-2000:]}")
@@ -374,9 +456,12 @@ class AglRunner:
                 stderr=subprocess.PIPE,
                 text=True,
                 bufsize=1,
+                start_new_session=True,
             )
         except FileNotFoundError as exc:
             raise AglRunnerError(f"AGL runner is missing: {exc}") from exc
+        with _ACTIVE_PROCS_LOCK:
+            _ACTIVE_PROCS.add(proc)
 
         result: dict[str, Any] | None = None
         stderr_lines: list[str] = []
@@ -385,8 +470,6 @@ class AglRunner:
 
         # Drain stderr in a small background thread so a verbose runner cannot
         # fill its pipe and deadlock while stdout is being streamed.
-        import threading
-
         def _drain_stderr() -> None:
             for line in proc.stderr:
                 text = line.rstrip("\r\n")
@@ -399,32 +482,40 @@ class AglRunner:
         reader.start()
 
         try:
-            for raw_line in proc.stdout:
-                line = raw_line.strip()
-                if not line:
-                    continue
-                if line.startswith("{"):
-                    try:
-                        event = json.loads(line)
-                    except json.JSONDecodeError:
-                        if log_cb is not None:
-                            log_cb(line)
-                        continue
-                    if not isinstance(event, dict):
-                        continue
-                    if event.get("event") == "result":
-                        result = event
-                    elif on_event is not None:
-                        on_event(event)
-                elif log_cb is not None:
-                    log_cb(line)
             try:
-                rc = proc.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-                raise AglRunnerError(f"AGL runner timed out after {timeout}s")
+                for raw_line in proc.stdout:
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    if line.startswith("{"):
+                        try:
+                            event = json.loads(line)
+                        except json.JSONDecodeError:
+                            if log_cb is not None:
+                                log_cb(line)
+                            continue
+                        if not isinstance(event, dict):
+                            continue
+                        if event.get("event") == "result":
+                            result = event
+                        elif on_event is not None:
+                            on_event(event)
+                    elif log_cb is not None:
+                        log_cb(line)
+                try:
+                    rc = proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired as exc:
+                    _terminate_process_group(proc)
+                    raise AglRunnerError(f"AGL runner timed out after {timeout}s") from exc
+            except BaseException:
+                # Includes SystemExit/KeyboardInterrupt (cancel) and callback
+                # failures (e.g. broken stdout pipe). Never leave the Rust
+                # runner or its descendants holding files on the master mount.
+                _terminate_process_group(proc)
+                raise
         finally:
+            with _ACTIVE_PROCS_LOCK:
+                _ACTIVE_PROCS.discard(proc)
             try:
                 proc.stdout.close()
             except OSError:
