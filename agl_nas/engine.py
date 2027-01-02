@@ -12,7 +12,7 @@ import time
 from typing import Any, Callable
 
 from .catalog import AglCatalogError, AglGame, fetch_catalog, find_agl_game
-from .runner import AglLayout, AglRunner, AglRunnerError, game_data_dir_names
+from .runner import AglLayout, AglRunner, AglRunnerError
 
 LogCallback = Callable[[str], None]
 
@@ -107,6 +107,9 @@ class AglNasEngine:
     def ensure_layout(self) -> None:
         self.layout.ensure()
 
+    def game_dir(self, game: AglGame) -> Path:
+        return self.layout.game_dir_for(game.title, game.name or game.id)
+
     @property
     def catalog(self) -> list[AglGame]:
         if self._catalog is None:
@@ -199,34 +202,27 @@ class AglNasEngine:
             )
 
     def _candidate_data_dirs(self, game: AglGame) -> list[Path]:
-        persistent = self.layout.persistent_dir
-        if not persistent.is_dir():
-            return []
-        suffixes = {game_data_dir_names(game.name), game_data_dir_names(game.id)}
+        root = self.layout.root
         found: list[Path] = []
         seen: set[Path] = set()
-        for suffix in suffixes:
-            if not suffix:
-                continue
-            for candidate in sorted(persistent.glob(f"*-{suffix}")):
-                try:
-                    if candidate.is_symlink() or not candidate.is_dir():
-                        continue
-                    resolved = candidate.resolve()
-                    if persistent.resolve() not in resolved.parents:
-                        continue
-                except OSError:
-                    continue
-                if resolved not in seen:
+        direct = self.game_dir(game)
+        try:
+            if direct.is_dir() and not direct.is_symlink():
+                resolved = direct.resolve()
+                root_res = root.resolve() if root.exists() else root
+                if resolved != root_res and root_res in resolved.parents:
+                    found.append(direct)
                     seen.add(resolved)
-                    found.append(candidate)
+        except OSError:
+            pass
         entry = self._state_entry(game)
         if entry and isinstance(entry.get("data_dir"), str):
             explicit = Path(entry["data_dir"])
             try:
                 if explicit.is_dir() and not explicit.is_symlink():
                     resolved = explicit.resolve()
-                    if persistent.resolve() in resolved.parents and resolved not in seen:
+                    root_res = root.resolve() if root.exists() else root
+                    if resolved != root_res and root_res in resolved.parents and resolved not in seen:
                         seen.add(resolved)
                         found.insert(0, explicit)
             except OSError:
@@ -337,6 +333,8 @@ class AglNasEngine:
                 game_name=game.name,
                 package_output=game.package_output,
                 edition=edition,
+                game_data_dir=self.game_dir(game),
+                game_persist_key=game.name,
             )
         except AglRunnerError as exc:
             raise AglEngineError(str(exc)) from exc
@@ -363,6 +361,7 @@ class AglNasEngine:
         *,
         edition: str | None = None,
         perform: bool = True,
+        max_pipeline_passes: int = 4,
     ) -> AglGameActionResult:
         game = self.resolve_game(target)
         self._require_non_hoyo(game)
@@ -375,48 +374,91 @@ class AglNasEngine:
             + (f" ({edition})" if edition else "")
             + " ..."
         )
-        try:
-            result = self.runner.sync(
-                package_url=game.package_url,
-                game_name=game.name,
-                package_output=game.package_output,
-                edition=edition,
-                on_event=self._progress_logger(game),
-                log_cb=self._log,
-            )
-        except AglRunnerError as exc:
-            raise AglEngineError(str(exc)) from exc
 
-        had = bool(result.get("had_pipeline"))
-        pipeline_title = str(result.get("pipeline_title") or "")
-        data_dir = str(result.get("data_dir") or "")
-        chosen_edition = result.get("edition")
-        if chosen_edition is None:
-            chosen_edition = edition
-        if had and perform:
+        # A single upstream integration can intentionally expose multiple
+        # sequential pipelines: e.g. lua-proton first returns "Update Proton"
+        # (install umu-launcher, download/extract dwproton, create prefix) and
+        # only the next get_actions_pipeline() call returns "Install" for the
+        # actual game files. Chain them in one Install click so users don't have
+        # to click twice.
+        remaining_passes = max(1, int(max_pipeline_passes))
+        titles: list[str] = []
+        had_any = False
+        changed = False
+        data_dir = ""
+        chosen_edition = edition
+        pass_count = 0
+
+        while remaining_passes > 0:
+            remaining_passes -= 1
+            pass_count += 1
+            if pass_count > 1:
+                self._log(f"[AGL] {game.title}: checking next pipeline stage ...")
+            try:
+                result = self.runner.sync(
+                    package_url=game.package_url,
+                    game_name=game.name,
+                    package_output=game.package_output,
+                    edition=edition,
+                    game_data_dir=self.game_dir(game),
+                    game_persist_key=game.name,
+                    on_event=self._progress_logger(game),
+                    log_cb=self._log,
+                )
+            except AglRunnerError as exc:
+                if changed:
+                    # Preserve the fact that a prerequisite stage already
+                    # completed, but surface the failing follow-up stage.
+                    raise AglEngineError(str(exc)) from exc
+                raise AglEngineError(str(exc)) from exc
+
+            had = bool(result.get("had_pipeline"))
+            pipeline_title = str(result.get("pipeline_title") or "").strip()
+            result_data_dir = str(result.get("data_dir") or "")
+            if result_data_dir:
+                data_dir = result_data_dir
+            result_edition = result.get("edition")
+            if result_edition is not None:
+                chosen_edition = result_edition
+            if pipeline_title:
+                titles.append(pipeline_title)
+            if had:
+                had_any = True
+                if perform:
+                    changed = True
+            if not had:
+                break
+            if not perform:
+                # Dry/check mode should only inspect the first upstream stage.
+                break
+
+        pipeline_title = " -> ".join(dict.fromkeys(titles))
+        if perform and (changed or (data_dir and self._candidate_data_dirs(game))):
             self._record_installed(
                 game,
                 edition=str(chosen_edition or "") or None,
                 data_dir=data_dir,
                 pipeline_title=pipeline_title,
             )
-        elif data_dir and data_dir != "" and self._candidate_data_dirs(game):
-            # Keep state metadata aligned if the game was already installed.
-            self._record_installed(
-                game,
-                edition=str(chosen_edition or "") or None,
-                data_dir=data_dir,
-                pipeline_title=pipeline_title,
+
+        if perform and had_any and remaining_passes == 0:
+            self._log(
+                f"[AGL][WARN] {game.title}: stopped after {pass_count} pipeline stages; "
+                "run Install/Update again if the integration still reports work."
             )
 
         return AglGameActionResult(
             game=game,
-            had_pipeline=had,
-            changed=bool(had and perform),
+            had_pipeline=had_any,
+            changed=bool(perform and changed),
             pipeline_title=pipeline_title,
             edition=str(chosen_edition) if chosen_edition else None,
             data_dir=data_dir,
-            message="updated" if had and perform else ("up to date" if not had else "planned"),
+            message=(
+                "updated"
+                if perform and changed
+                else ("up to date" if not had_any else "planned")
+            ),
         )
 
     def sync_installed(
@@ -457,15 +499,15 @@ class AglNasEngine:
         dirs = self._candidate_data_dirs(game)
         if not dirs:
             raise AglEngineError(f"{game.title} does not appear to be installed under {self.layout.persistent_dir}")
-        persistent_root = self.layout.persistent_dir.resolve()
+        persistent_root = self.layout.root.resolve()
         removed: list[str] = []
         for path in dirs:
             try:
                 if path.is_symlink():
                     raise AglEngineError(f"Refusing to remove symlinked game path: {path}")
                 resolved = path.resolve()
-                if persistent_root not in resolved.parents:
-                    raise AglEngineError(f"Refusing to remove path outside AGL persistent root: {path}")
+                if resolved == persistent_root or persistent_root not in resolved.parents:
+                    raise AglEngineError(f"Refusing to remove path outside AnimeGames root: {path}")
                 shutil.rmtree(resolved)
                 removed.append(str(path))
             except OSError as exc:
@@ -492,6 +534,8 @@ class AglNasEngine:
                 package_output=game.package_output,
                 property_name=prop,
                 value=value,
+                game_data_dir=self.game_dir(game),
+                game_persist_key=game.name,
             )
         except AglRunnerError as exc:
             raise AglEngineError(str(exc)) from exc

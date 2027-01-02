@@ -40,19 +40,27 @@ no Python package dependencies.
 ## Data layout
 
 By default the AGL data root is `AnimeGames/` inside the master volume
-(override with `NAS_AGL_SUBDIR`). It contains:
+(override with `NAS_AGL_SUBDIR`). Game files are installed directly under the
+game's display name; AGL runtime support data is kept in the hidden `.agl/`
+helper directory:
 
 ```text
 AnimeGames/
-├── packages/
-│   ├── resources/      # AGL content-addressed package resources
-│   ├── temporary/      # downloader / archive temp files
-│   ├── modules/        # AGL runtime module storage
-│   ├── persistent/     # per-game AGL persistent data (<seahash>-<game>/)
-│   └── locks/          # reserved for package lock files
-├── secrets.db          # AGL runtime secrets DB (reserved)
-├── .cache/             # AGL registry/manifest cache
-└── .agl_nas_state.json # NAS-side installed metadata
+├── Silver Palace/      # game data folder (manifest title, case preserved)
+├── Arknights/
+├── Factorio/
+├── ...                 # one folder per installed AGL game
+└── .agl/
+    ├── packages/
+    │   ├── resources/  # AGL content-addressed package resources
+    │   ├── temporary/  # downloader / archive temp files
+    │   ├── modules/    # AGL runtime module storage
+    │   └── locks/      # reserved for package lock files
+    ├── settings/       # AGL integrations settings SQLite DB
+    ├── sophon-tools/   # HoYo-style helper binary cache
+    ├── secrets.db      # AGL runtime secrets DB (reserved)
+    ├── cache/          # AGL registry/manifest cache
+    └── state.json      # NAS-side installed metadata
 ```
 
 ## CLI
@@ -96,10 +104,10 @@ sudo ./update_all_games.py --only agl
   (`sophon-tools`, Proton/umu, game installers). The runner executes as the
   configured unprivileged NAS user; only the `AnimeGames/` data root is passed
   as the sandbox workspace.
-- Many upstream integrations check `lua-proton` before returning their game
-  download pipeline. On a fresh AGL root the first pipeline may initialize
-  Proton/umu components; this is an upstream integration behavior and should be
-  validated per game on the NAS before enabling unattended updates.
+- The headless runner runs a download-only build: it replaces `lua-proton` with
+  a headless stub so integrations skip Proton/umu/prefix prerequisites and go
+  straight to the base-game download pipeline. Launching games remains outside
+  the NAS updater's scope.
 - NIKKE downloads and runs a Windows installer through Proton/umu and should be
   treated as experimental on a headless NAS. Factorio requires account
   credentials stored through `--set-setting` (or the AGL settings SQLite DB).

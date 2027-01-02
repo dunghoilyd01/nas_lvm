@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import nas_common as nc
 from agl_nas import catalog as agl_catalog
 from agl_nas.engine import AglEngineError, AglNasEngine, normalize_game_spec
-from agl_nas.runner import AglLayout, AglRunner, AglRunnerError, normalize_key
+from agl_nas.runner import AglLayout, AglRunner, AglRunnerError, normalize_key, sanitize_game_folder_name
 
 
 def uag_config(mnt: Path):
@@ -27,7 +27,7 @@ def uag_config(mnt: Path):
 
 
 class _FakeRunner:
-    def __init__(self, *, check_result=None, sync_result=None):
+    def __init__(self, *, check_result=None, sync_result=None, sync_results=None):
         self.check_result = check_result or {"event": "result", "ok": True, "had_pipeline": False}
         self.sync_result = sync_result or {
             "event": "result",
@@ -37,6 +37,7 @@ class _FakeRunner:
             "edition": "global",
             "data_dir": "",
         }
+        self.sync_results = list(sync_results) if sync_results is not None else None
         self.calls: list[str] = []
 
     def inspect(self, **kwargs):
@@ -49,6 +50,15 @@ class _FakeRunner:
 
     def sync(self, **kwargs):
         self.calls.append("sync")
+        if self.sync_results is not None:
+            if self.sync_results:
+                payload = dict(self.sync_results.pop(0))
+            else:
+                payload = {"event": "result", "ok": True, "had_pipeline": False, "data_dir": ""}
+            if not payload.get("data_dir"):
+                layout = AglLayout(kwargs.get("_root", Path("/tmp")))
+                payload["data_dir"] = str(layout.persistent_dir)
+            return payload
         payload = dict(self.sync_result)
         if not payload.get("data_dir"):
             # Emulate upstream runner returning the derived data dir.
@@ -212,7 +222,7 @@ class TestAglEngine(unittest.TestCase):
         runner = _FakeRunner()
         engine = self._engine(runner)
         layout = AglLayout(self.root)
-        expected_data_dir = layout.persistent_dir / f"1234-silver_palace"
+        expected_data_dir = layout.game_dir_for("Silver Palace", "silver_palace")
         runner.sync_result["data_dir"] = str(expected_data_dir)
 
         result = engine.sync_game("silver-palace", edition="global", perform=True)
@@ -228,6 +238,64 @@ class TestAglEngine(unittest.TestCase):
         self.assertEqual(rows["genshin-impact"]["status"], "hoyo_managed")
         self.assertTrue(rows["genshin-impact"]["hoyo_managed"])
 
+    def test_sync_chains_proton_prerequisite_then_game_pipeline(self) -> None:
+        layout = AglLayout(self.root)
+        layout.ensure()
+        game_dir = layout.game_dir_for("Silver Palace", "silver_palace")
+        game_dir.mkdir(parents=True)
+        runner = _FakeRunner(
+            sync_results=[
+                {
+                    "event": "result",
+                    "ok": True,
+                    "had_pipeline": True,
+                    "pipeline_title": "Update Proton",
+                    "edition": "global",
+                    "data_dir": str(game_dir),
+                },
+                {
+                    "event": "result",
+                    "ok": True,
+                    "had_pipeline": True,
+                    "pipeline_title": "Install",
+                    "edition": "global",
+                    "data_dir": str(game_dir),
+                },
+                {
+                    "event": "result",
+                    "ok": True,
+                    "had_pipeline": False,
+                    "edition": "global",
+                    "data_dir": str(game_dir),
+                },
+            ]
+        )
+        engine = self._engine(runner)
+        result = engine.sync_game("silver-palace", edition="global", perform=True)
+        self.assertTrue(result.had_pipeline)
+        self.assertTrue(result.changed)
+        self.assertEqual(result.pipeline_title, "Update Proton -> Install")
+        self.assertEqual(runner.calls.count("sync"), 3)
+
+    def test_sync_does_not_chain_in_check_mode(self) -> None:
+        runner = _FakeRunner(
+            sync_results=[
+                {
+                    "event": "result",
+                    "ok": True,
+                    "had_pipeline": True,
+                    "pipeline_title": "Update Proton",
+                    "edition": None,
+                    "data_dir": "",
+                }
+            ]
+        )
+        engine = self._engine(runner)
+        result = engine.sync_game("silver-palace", perform=False)
+        self.assertTrue(result.had_pipeline)
+        self.assertFalse(result.changed)
+        self.assertEqual(runner.calls.count("sync"), 1)
+
     def test_hoyo_game_install_is_rejected(self) -> None:
         engine = self._engine()
         with self.assertRaises(AglEngineError) as ctx:
@@ -238,10 +306,10 @@ class TestAglEngine(unittest.TestCase):
         engine = self._engine()
         layout = AglLayout(self.root)
         layout.ensure()
-        game_dir = layout.persistent_dir / "abcd-silver_palace"
+        game_dir = layout.game_dir_for("Silver Palace", "silver_palace")
         game_dir.mkdir()
         (game_dir / "file.txt").write_text("data", encoding="utf-8")
-        other_dir = layout.persistent_dir / "abcd-other_game"
+        other_dir = layout.root / "Other Game"
         other_dir.mkdir()
 
         result = engine.uninstall_game("silver-palace")
@@ -254,7 +322,7 @@ class TestAglEngine(unittest.TestCase):
         engine = self._engine(runner)
         layout = AglLayout(self.root)
         layout.ensure()
-        game_dir = layout.persistent_dir / "abcd-silver_palace"
+        game_dir = layout.game_dir_for("Silver Palace", "silver_palace")
         game_dir.mkdir()
         (game_dir / "marker").write_text("x", encoding="utf-8")
         runner.sync_result["data_dir"] = str(game_dir)
@@ -268,9 +336,18 @@ class TestAglEngine(unittest.TestCase):
         layout = AglLayout(self.root)
         layout.ensure()
         self.assertTrue(layout.persistent_dir.is_dir())
-        self.assertTrue(layout.state_file.parent == self.root)
+        self.assertEqual(layout.persistent_dir, self.root)
+        self.assertEqual(layout.state_file.parent, layout.runtime_dir)
+        self.assertEqual(layout.root / ".agl", layout.runtime_dir)
+        self.assertTrue(layout.resources_dir.is_dir())
         self.assertEqual(normalize_key("silver_palace"), "silver_palace")
         self.assertEqual(normalize_key("honkai-star-rail"), "honkai_star_rail")
+        self.assertEqual(sanitize_game_folder_name("Silver Palace", "silver_palace"), "Silver Palace")
+        self.assertEqual(
+            sanitize_game_folder_name("GODDESS OF VICTORY: NIKKE", "nikke"),
+            "GODDESS OF VICTORY - NIKKE",
+        )
+        self.assertEqual(layout.game_dir_for("Silver Palace", "silver_palace"), self.root / "Silver Palace")
 
         fake_bin = self.root / "fake-runner"
         fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
@@ -279,9 +356,14 @@ class TestAglEngine(unittest.TestCase):
         cmd = runner._base_command(
             package_url="https://example.test/package.json",
             game_name="silver_palace",
+            game_data_dir=self.root / "Silver Palace",
+            game_persist_key="silver_palace",
         )
         self.assertIn("--persistent-dir", cmd)
         self.assertIn(str(layout.persistent_dir), cmd)
+        self.assertIn("--game-data-dir", cmd)
+        self.assertIn(str(self.root / "Silver Palace"), cmd)
+        self.assertIn("--game-persist-key", cmd)
         self.assertIn("--allow-process", cmd)
         self.assertIn("true", cmd)
 

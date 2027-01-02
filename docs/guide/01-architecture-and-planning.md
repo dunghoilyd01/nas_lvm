@@ -144,7 +144,7 @@ Physical Data Disks (e.g., /dev/sdb, /dev/sdc, /dev/sdd)
          │   ├─ Master LV:  lv_game_master  (virtual size e.g. 2T–4T, GPT + NTFS)
          │   │    ├─ SteamLibrary/
          │   │    ├─ hoyo/
-         │   │    ├─ AnimeGames/       (headless AGL packages/persistent games)
+         │   │    ├─ AnimeGames/       (headless AGL games directly by game name; runtime cache under .agl/)
          │   │    └─ (Windows VM games, e.g. Garena FC Online + _garena_pdata/)
          │   ├─ Thin Clone: lv_game_pc1  (snapshot of lv_game_master) -> LIO target game-pc1
          │   ├─ Thin Clone: lv_game_pc2  (snapshot of lv_game_master) -> LIO target game-pc2

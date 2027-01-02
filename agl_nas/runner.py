@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -22,15 +23,48 @@ class AglRunnerError(RuntimeError):
     """Raised when the headless AGL runner is missing or fails."""
 
 
+_NTFS_ILLEGAL_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]')
+_WINDOWS_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
+def sanitize_game_folder_name(title: str, fallback: str = "Game") -> str:
+    """Return a safe NTFS-compatible folder name preserving the game's display case."""
+    text = str(title or "").strip()
+    text = text.replace(":", " - ")
+    text = _NTFS_ILLEGAL_RE.sub("_", text)
+    text = re.sub(r"\s+", " ", text).strip(" .")
+    if not text or text in {".", ".."}:
+        fallback_text = str(fallback or "").strip()
+        if fallback_text and fallback_text != title:
+            return sanitize_game_folder_name(fallback_text, "Game")
+        return "Game"
+    if text.upper() in _WINDOWS_RESERVED_NAMES:
+        text = f"{text}_"
+    return text
+
+
 @dataclass(frozen=True)
 class AglLayout:
-    """Filesystem layout for AGL runtime state under the NAS AGL folder."""
+    """Filesystem layout for AGL runtime state under ``AnimeGames/``.
+
+    Game downloads live directly at ``<root>/<Game Name>/``. AGL runtime
+    package caches, module storage, settings, and other support data live
+    under the hidden ``<root>/.agl/`` helper folder.
+    """
 
     root: Path
 
     @property
+    def runtime_dir(self) -> Path:
+        return self.root / ".agl"
+
+    @property
     def packages_dir(self) -> Path:
-        return self.root / "packages"
+        return self.runtime_dir / "packages"
 
     @property
     def resources_dir(self) -> Path:
@@ -45,32 +79,38 @@ class AglLayout:
         return self.packages_dir / "modules"
 
     @property
-    def persistent_dir(self) -> Path:
-        return self.packages_dir / "persistent"
-
-    @property
     def lock_files_dir(self) -> Path:
         return self.packages_dir / "locks"
 
     @property
+    def persistent_dir(self) -> Path:
+        # AGL runtime receives AnimeGames as its persistent root. The patched
+        # headless runtime routes game-data persist_dir() calls to the game's
+        # display-name folder and internal keys to AnimeGames/.agl/.
+        return self.root
+
+    @property
     def secrets_file(self) -> Path:
-        return self.root / "secrets.db"
+        return self.runtime_dir / "secrets.db"
 
     @property
     def state_file(self) -> Path:
-        return self.root / ".agl_nas_state.json"
+        return self.runtime_dir / "state.json"
 
     @property
     def cache_dir(self) -> Path:
-        return self.root / ".cache"
+        return self.runtime_dir / "cache"
+
+    def game_dir_for(self, title: str, fallback: str = "Game") -> Path:
+        return self.root / sanitize_game_folder_name(title, fallback)
 
     def ensure(self) -> None:
         for directory in (
             self.root,
+            self.runtime_dir,
             self.resources_dir,
             self.temp_dir,
             self.modules_dir,
-            self.persistent_dir,
             self.lock_files_dir,
             self.cache_dir,
         ):
@@ -176,6 +216,8 @@ class AglRunner:
         package_url: str,
         game_name: str,
         package_output: str = "integration",
+        game_data_dir: Path | None = None,
+        game_persist_key: str | None = None,
     ) -> list[str]:
         layout = self.layout
         cmd: list[str] = [
@@ -186,6 +228,8 @@ class AglRunner:
             package_output,
             "--game-name",
             game_name,
+            "--game-persist-key",
+            game_persist_key or game_name,
             "--resources-dir",
             str(layout.resources_dir),
             "--temp-dir",
@@ -203,6 +247,8 @@ class AglRunner:
             "--sandbox-write-path",
             str(layout.root),
         ]
+        if game_data_dir is not None:
+            cmd.extend(["--game-data-dir", str(game_data_dir)])
         for path in self.extra_read_paths:
             cmd.extend(["--sandbox-read-path", str(path)])
         for path in self.extra_write_paths:
@@ -257,6 +303,8 @@ class AglRunner:
         package_url: str,
         game_name: str,
         package_output: str = "integration",
+        game_data_dir: Path | None = None,
+        game_persist_key: str | None = None,
         timeout: float | None = 180.0,
     ) -> dict[str, Any]:
         self.layout.ensure()
@@ -264,6 +312,8 @@ class AglRunner:
             package_url=package_url,
             game_name=game_name,
             package_output=package_output,
+            game_data_dir=game_data_dir,
+            game_persist_key=game_persist_key,
         )
         cmd.append("inspect")
         return self._run_simple(cmd, timeout=timeout)
@@ -275,6 +325,8 @@ class AglRunner:
         game_name: str,
         package_output: str = "integration",
         edition: str | None = None,
+        game_data_dir: Path | None = None,
+        game_persist_key: str | None = None,
         timeout: float | None = 180.0,
     ) -> dict[str, Any]:
         self.layout.ensure()
@@ -282,6 +334,8 @@ class AglRunner:
             package_url=package_url,
             game_name=game_name,
             package_output=package_output,
+            game_data_dir=game_data_dir,
+            game_persist_key=game_persist_key,
         )
         cmd.append("check")
         if edition:
@@ -295,6 +349,8 @@ class AglRunner:
         game_name: str,
         package_output: str = "integration",
         edition: str | None = None,
+        game_data_dir: Path | None = None,
+        game_persist_key: str | None = None,
         on_event: EventCallback | None = None,
         log_cb: LogCallback | None = None,
         timeout: float | None = None,
@@ -304,6 +360,8 @@ class AglRunner:
             package_url=package_url,
             game_name=game_name,
             package_output=package_output,
+            game_data_dir=game_data_dir,
+            game_persist_key=game_persist_key,
         )
         cmd.append("sync")
         if edition:
@@ -392,6 +450,8 @@ class AglRunner:
         package_output: str = "integration",
         property_name: str,
         value: Any,
+        game_data_dir: Path | None = None,
+        game_persist_key: str | None = None,
         timeout: float | None = 180.0,
     ) -> dict[str, Any]:
         self.layout.ensure()
@@ -399,6 +459,8 @@ class AglRunner:
             package_url=package_url,
             game_name=game_name,
             package_output=package_output,
+            game_data_dir=game_data_dir,
+            game_persist_key=game_persist_key,
         )
         cmd.extend(
             [

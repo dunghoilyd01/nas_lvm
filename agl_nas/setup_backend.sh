@@ -34,6 +34,87 @@ mkdir -p "$BIN_DIR"
 echo "[*] Cloning Anime Games Launcher ${UPSTREAM_REF}..."
 git clone --depth 1 --branch "$UPSTREAM_REF" "$UPSTREAM_URL" "$BUILD_WORK/agl"
 
+echo "[*] Patching pinned runtime for headless AnimeGames layout..."
+"${PYTHON_BIN:-python3}" - "$BUILD_WORK/agl/crates/agl-runtime/src/api/path_api.rs" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text(encoding="utf-8")
+old = """            path_persist_dir: Box::new(|lua: &Lua, module_context: &ModuleContext| {
+                let path = module_context.persistent_dir.to_path_buf();
+
+                lua.create_function(move |_lua: &Lua, key: LuaString| {
+                    fn normalize_key(key: LuaString) -> String {
+                        let hash = seahash::hash(&key.as_bytes());
+
+                        let key = key.to_string_lossy()
+                            .chars()
+                            .map(|char| {
+                                if char.is_ascii_alphanumeric() {
+                                    char
+                                } else {
+                                    '_'
+                                }
+                            })
+                            .collect::<String>();
+
+                        let key = key.trim_matches('_')
+                            .replace("__", "_");
+
+                        // TODO: consider changing it
+                        if key.is_empty() {
+                            format!("{hash:x}")
+                        } else {
+                            format!("{hash:x}-{key}")
+                        }
+                    }
+
+                    Ok(path.join(normalize_key(key)))
+                })
+            }),"""
+new = """            path_persist_dir: Box::new(|lua: &Lua, module_context: &ModuleContext| {
+                let path = module_context.persistent_dir.to_path_buf();
+
+                lua.create_function(move |_lua: &Lua, key: LuaString| {
+                    let raw_key = key.to_string_lossy().to_string();
+
+                    if let Ok(game_key) = std::env::var("AGL_NAS_GAME_PERSIST_KEY") {
+                        if raw_key == game_key {
+                            if let Ok(game_dir) = std::env::var("AGL_NAS_GAME_DATA_DIR") {
+                                return Ok(std::path::PathBuf::from(game_dir));
+                            }
+                        }
+                    }
+
+                    fn normalize_key(value: &str) -> String {
+                        let hash = seahash::hash(value.as_bytes());
+                        let key: String = value
+                            .chars()
+                            .map(|char| {
+                                if char.is_ascii_alphanumeric() {
+                                    char
+                                } else {
+                                    '_'
+                                }
+                            })
+                            .collect();
+                        let key = key.trim_matches('_').replace("__", "_");
+                        if key.is_empty() {
+                            format!("{hash:x}")
+                        } else {
+                            key
+                        }
+                    }
+
+                    Ok(path.join(".agl").join(normalize_key(&raw_key)))
+                })
+            }),"""
+if old not in text:
+    raise SystemExit("Could not find path_persist_dir block to patch in agl-runtime")
+path.write_text(text.replace(old, new, 1), encoding="utf-8")
+PY
+
 echo "[*] Adding agl-nas-runner crate to upstream workspace..."
 cp -a "$RUNNER_SRC" "$BUILD_WORK/agl/crates/agl-nas-runner"
 

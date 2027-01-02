@@ -3,7 +3,7 @@
 // Headless runner for Anime Games Launcher game integrations.
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -39,6 +39,12 @@ struct Cli {
 
     #[arg(long)]
     game_name: String,
+
+    #[arg(long)]
+    game_persist_key: Option<String>,
+
+    #[arg(long)]
+    game_data_dir: Option<PathBuf>,
 
     #[arg(long)]
     resources_dir: PathBuf,
@@ -82,7 +88,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Return integration editions and derived persistent data directory.
+    /// Return integration editions and the resolved game data directory.
     Inspect,
     /// Return whether get_actions_pipeline() has work to do.
     Check {
@@ -116,23 +122,63 @@ fn translate(value: LocalizableString) -> String {
     value.default_translation().to_string()
 }
 
-fn normalize_key(key: &str) -> String {
-    let key: String = key
-        .chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
-        .collect();
-    let key = key.trim_matches('_').replace("__", "_");
-    if key.is_empty() {
-        format!("{:x}", seahash::hash(key.as_bytes()))
-    } else {
-        key
-    }
-}
+const HEADLESS_LUA_PROTON_STUB: &str = r#"-- Headless NAS stub: game downloads only, skip Proton/umu prerequisites.
+return function(options)
+    local prefix_name =
+        if options and options.prefix and options.prefix.name
+            then options.prefix.name
+            elseif options and options.umu_launcher and options.umu_launcher.game_id
+                then options.umu_launcher.game_id
+                else "common"
+    local prefix_path =
+        if options and options.prefix and options.prefix.path
+            then options.prefix.path
+            else path.join(path.persist_dir("lua-proton"), "prefixes", prefix_name)
 
-fn data_dir_for(persistent_dir: &Path, game_name: &str) -> PathBuf {
-    let hash = seahash::hash(game_name.as_bytes());
-    let key = normalize_key(game_name);
-    persistent_dir.join(format!("{hash:x}-{key}"))
+    return {
+        proton = {
+            register_versions = function() end,
+            list_available_versions = function() return {} end,
+            list_downloaded_versions = function() return {} end,
+            is_version_downloaded = function() return false end,
+            get_version_info = function() return nil end,
+        },
+        prefix = {
+            name = prefix_name,
+            path = prefix_path,
+        },
+        game = {
+            get_actions_pipeline = function() return nil end,
+            can_launch = function() return false end,
+            wrap_launch_info = function() return nil end,
+        },
+        components = {
+            get_layout = function() return {} end,
+            get_enabled = function() return false end,
+            set_enabled = function() end,
+            uninstall = function() end,
+        },
+        settings = {
+            get_layout = function() return {} end,
+            get_property = function() return nil end,
+            set_property = function() end,
+        },
+    }
+end
+"#;
+
+fn patch_headless_lua_proton(lock: &Lock, storage: &Storage) -> Result<usize> {
+    let mut patched = 0usize;
+    for (hash, url) in lock.resources.iter() {
+        let lower = url.to_lowercase();
+        if lower.contains("/lua-proton/") && lower.ends_with("proton.luau") {
+            let path = storage.resource_path(hash);
+            std::fs::write(&path, HEADLESS_LUA_PROTON_STUB)
+                .with_context(|| format!("failed to write headless lua-proton stub to {}", path.display()))?;
+            patched += 1;
+        }
+    }
+    Ok(patched)
 }
 
 fn build_http_client(cli: &Cli) -> Result<reqwest::Client> {
@@ -184,6 +230,29 @@ fn load_integration(cli: &Cli) -> Result<LoadedIntegration> {
     })
     .context("failed to install AGL game package")?;
 
+    // Download-only operation: replace lua-proton with a headless stub so
+    // integrations don't return Proton/umu setup as their first pipeline.
+    patch_headless_lua_proton(&lock, &storage)?;
+
+    let data_dir = cli.game_data_dir.clone().unwrap_or_else(|| {
+        cli.persistent_dir.join(if cli.game_name.is_empty() {
+            "Game".to_string()
+        } else {
+            cli.game_name.clone()
+        })
+    });
+    let persist_key = cli
+        .game_persist_key
+        .clone()
+        .unwrap_or_else(|| cli.game_name.clone());
+    // The patched headless path.persist_dir() in the pinned runtime reads these
+    // two variables to map the game's data key to <AnimeGames>/<Game Name> and
+    // internal keys (settings, sophon-tools, ...) to <AnimeGames>/.agl/.
+    unsafe {
+        std::env::set_var("AGL_NAS_GAME_PERSIST_KEY", &persist_key);
+        std::env::set_var("AGL_NAS_GAME_DATA_DIR", &data_dir);
+    }
+
     let options = ApiOptions {
         lua: Lua::new(),
         reqwest_client: client,
@@ -219,7 +288,6 @@ fn load_integration(cli: &Cli) -> Result<LoadedIntegration> {
     let integration = GameIntegration::load(runtime.lua().clone(), &integration_value)
         .context("failed to load game integration")?;
 
-    let data_dir = data_dir_for(&cli.persistent_dir, &cli.game_name);
     Ok(LoadedIntegration {
         runtime,
         integration,
