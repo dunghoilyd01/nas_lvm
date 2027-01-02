@@ -504,14 +504,45 @@ step_check() {
   return 0
 }
 
+apt_has_candidate() {
+  local cand=""
+  cand="$(apt-cache policy "$1" 2>/dev/null | awk '/Candidate:/ { print $2; exit }')" || true
+  [[ -n "$cand" && "$cand" != "(none)" ]]
+}
+
+has_incus_ui_assets() {
+  local p
+  for p in \
+    /opt/incus/ui/index.html \
+    /usr/share/incus-ui/index.html \
+    /usr/share/incus-ui-canonical/index.html \
+    /var/lib/incus/ui/index.html; do
+    [[ -f "$p" ]] && return 0
+  done
+  return 1
+}
+
+install_incus_ui_pkg_if_available() {
+  if has_incus_ui_assets; then
+    return 0
+  fi
+  if apt_has_candidate incus-ui-canonical; then
+    DEBIAN_FRONTEND=noninteractive apt-get install -y incus-ui-canonical || \
+      log_warn "Could not install optional 'incus-ui-canonical'; continuing without it."
+  else
+    log_info "Optional package 'incus-ui-canonical' is not in configured apt repos (skipping; Incus CLI & VM automation still work, or install Zabbly Incus UI if needed)."
+  fi
+}
+
 step_packages() {
   log_step "Installing OS Packages (lvm=${INSTALL_LVM}, zfs=${INSTALL_ZFS}, incus=${WITH_INCUS})"
 
   if [[ "$PKG_MGR" == "apt" ]]; then
     local pkgs=(
       python3 git curl ntfs-3g e2fsprogs gdisk parted smartmontools
-      targetcli-fb python3-rtslib-fb cockpit kpartx lsof psmisc liblz4-1
+      targetcli-fb python3-rtslib-fb cockpit kpartx lsof psmisc
     )
+    local optional_pkgs=(liblz4-1)
     if [[ "$INSTALL_LVM" == "true" ]]; then
       pkgs+=(lvm2 thin-provisioning-tools mdadm)
     fi
@@ -521,8 +552,8 @@ step_packages() {
     if [[ "$WITH_BUILD_DEPS" == "true" ]]; then
       pkgs+=(build-essential cmake pkg-config libssl-dev libsqlite3-dev protobuf-compiler)
     fi
-    if [[ "$WITH_INCUS" == "true" ]] || command -v incus >/dev/null 2>&1; then
-      pkgs+=(incus incus-ui-canonical qemu-system-x86 ovmf)
+    if [[ "$WITH_INCUS" == "true" ]]; then
+      pkgs+=(incus qemu-system-x86 ovmf)
     fi
 
     if [[ "$DISTRO_ID" == "debian" ]] && { [[ "$INSTALL_ZFS" == "true" ]] || [[ "$WITH_STEAMCMD" == "true" ]]; }; then
@@ -550,37 +581,59 @@ PY
       fi
     fi
 
+    local apt_updated="false"
+    local host_arch=""
+    host_arch="$(dpkg --print-architecture 2>/dev/null || uname -m)"
     if [[ "$WITH_STEAMCMD" == "true" ]] && ! command -v steamcmd >/dev/null 2>&1; then
-      if [[ "$DRY_RUN" == "true" ]]; then
-        printf '[DRY-RUN] dpkg --add-architecture i386\n'
-        if [[ "$DISTRO_ID" == "ubuntu" ]]; then
-          printf '[DRY-RUN] add-apt-repository -y multiverse\n'
+      if [[ "$host_arch" == "amd64" || "$host_arch" == "i386" || "$host_arch" == "x86_64" ]]; then
+        if [[ "$DRY_RUN" == "true" ]]; then
+          printf '[DRY-RUN] dpkg --add-architecture i386\n'
+          if [[ "$DISTRO_ID" == "ubuntu" ]]; then
+            printf '[DRY-RUN] add-apt-repository -y multiverse\n'
+          fi
+        else
+          dpkg --add-architecture i386 || true
+          if [[ "$DISTRO_ID" == "ubuntu" ]]; then
+            if ! command -v add-apt-repository >/dev/null 2>&1; then
+              apt-get update && apt_updated="true"
+              DEBIAN_FRONTEND=noninteractive apt-get install -y software-properties-common || true
+            fi
+            if command -v add-apt-repository >/dev/null 2>&1; then
+              add-apt-repository -y multiverse && apt_updated="true" || true
+            fi
+          fi
+          # Unattended Valve EULA preseed when installing without tty or with -y
+          if [[ "$NON_INTERACTIVE" == "true" || "$DEFAULT_WEBUI_PREP" == "true" || ! -t 0 ]]; then
+            echo "steam steam/question select I AGREE" | debconf-set-selections || true
+            echo "steam steam/license note" | debconf-set-selections || true
+          fi
         fi
+        pkgs+=(steamcmd)
       else
-        dpkg --add-architecture i386 || true
-        if [[ "$DISTRO_ID" == "ubuntu" ]]; then
-          if ! command -v add-apt-repository >/dev/null 2>&1; then
-            apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y software-properties-common || true
-          fi
-          if command -v add-apt-repository >/dev/null 2>&1; then
-            add-apt-repository -y multiverse || true
-          fi
-        fi
-        # Unattended Valve EULA preseed when installing without tty or with -y
-        if [[ "$NON_INTERACTIVE" == "true" || "$DEFAULT_WEBUI_PREP" == "true" || ! -t 0 ]]; then
-          echo "steam steam/question select I AGREE" | debconf-set-selections || true
-          echo "steam steam/license note" | debconf-set-selections || true
-        fi
+        log_info "Skipping steamcmd apt package on non-x86 architecture (${host_arch})."
       fi
-      pkgs+=(steamcmd)
     fi
 
     if [[ "$DRY_RUN" == "true" ]]; then
       printf '[DRY-RUN] apt-get update\n'
-      printf '[DRY-RUN] DEBIAN_FRONTEND=noninteractive apt-get install -y %s\n' "${pkgs[*]}"
+      printf '[DRY-RUN] DEBIAN_FRONTEND=noninteractive apt-get install -y %s\n' "${pkgs[*]} ${optional_pkgs[*]}"
+      if [[ "$WITH_INCUS" == "true" ]]; then
+        printf '[DRY-RUN] apt-get install -y incus-ui-canonical  # if available in apt repos\n'
+      fi
     else
-      apt-get update
+      if [[ "$apt_updated" != "true" ]]; then
+        apt-get update
+      fi
+      local opt_p
+      for opt_p in "${optional_pkgs[@]}"; do
+        if apt_has_candidate "$opt_p"; then
+          pkgs+=("$opt_p")
+        fi
+      done
       DEBIAN_FRONTEND=noninteractive apt-get install -y "${pkgs[@]}"
+      if [[ "$WITH_INCUS" == "true" ]]; then
+        install_incus_ui_pkg_if_available
+      fi
     fi
   elif [[ "$PKG_MGR" == "dnf" ]]; then
     local pkgs=(python3 git curl ntfs-3g e2fsprogs gdisk parted smartmontools targetcli python3-rtslib cockpit kpartx lsof psmisc lz4-libs)
@@ -845,10 +898,12 @@ step_incus() {
   log_step "Setting Up Incus & Cockpit Incus UI Plugin"
   if [[ "$PKG_MGR" == "apt" ]]; then
     if [[ "$DRY_RUN" == "true" ]]; then
-      printf '[DRY-RUN] apt-get update && apt-get install -y incus incus-ui-canonical qemu-system-x86 ovmf\n'
+      printf '[DRY-RUN] apt-get update && apt-get install -y incus qemu-system-x86 ovmf\n'
+      printf '[DRY-RUN] apt-get install -y incus-ui-canonical  # if available in apt repos\n'
     else
       apt-get update
-      DEBIAN_FRONTEND=noninteractive apt-get install -y incus incus-ui-canonical qemu-system-x86 ovmf
+      DEBIAN_FRONTEND=noninteractive apt-get install -y incus qemu-system-x86 ovmf
+      install_incus_ui_pkg_if_available
     fi
   fi
   if getent group incus-admin >/dev/null 2>&1; then
