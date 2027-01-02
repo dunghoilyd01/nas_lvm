@@ -30,6 +30,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import sys
 import tempfile
@@ -51,7 +52,23 @@ CLONE_STATE_IDLE = "IDLE"
 CLONE_STATE_ACTIVE = "ACTIVE"
 
 DEFAULT_CONFIGFS_ROOT = Path("/sys/kernel/config/target")
+DEFAULT_SYSTEMD_DIR = Path("/etc/systemd/system")
 DEFAULT_MASTER_LIO_BACKUP_FILE = Path("/var/lib/nas-game-updater/master_lio_backup.json")
+LIO_SYSTEMD_UNIT_CANDIDATES: tuple[str, ...] = (
+    "rtslib-fb-targetctl.service",
+    "target.service",
+)
+LIO_BOOT_DROPIN_FILENAME = "10-nas-storage-order.conf"
+BOOT_AUTOSTART_STATE_FILENAME = "clone_boot_autostart.json"
+LIO_BOOT_DROPIN_CONTENT = (
+    "# Managed by NAS Game Updater — wait for storage (LVM/mdadm/ZFS) and network before restoring LIO iSCSI targets\n"
+    "[Unit]\n"
+    "After=local-fs.target network-online.target mdmonitor.service lvm2-monitor.service lvm2-activation.service lvm2-activation-early.service zfs-import.target zfs-import-cache.service zfs-import-scan.service zfs-volumes.target zfs-volume-wait.service\n"
+    "Wants=network-online.target\n"
+    "\n"
+    "[Service]\n"
+    "ExecStartPre=-/bin/sh -c 'PATH=/sbin:/usr/sbin:/bin:/usr/bin command -v udevadm >/dev/null 2>&1 && udevadm settle --timeout=30 || true'\n"
+)
 _HBA_TO_PLUGIN_PREFIX: dict[str, str] = {
     "iblock": "block",
     "fileio": "fileio",
@@ -4310,6 +4327,982 @@ class _NullContext:
 
 
 # ---------------------------------------------------------------------------
+# Reboot Auto-Serve Persistence (LIO + LVM / OpenZFS / mdadm)
+# ---------------------------------------------------------------------------
+
+
+def _default_clone_state_dir() -> Path:
+    override = nc.resolve_env_value("NAS_CLONE_STATE_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path("/var/lib/nas-game-updater")
+
+
+def _boot_autostart_state_path(state_dir: Path | None = None) -> Path:
+    base = Path(state_dir) if state_dir is not None else _default_clone_state_dir()
+    return base / BOOT_AUTOSTART_STATE_FILENAME
+
+
+def read_boot_autostart_state(state_dir: Path | None = None) -> dict[str, Any]:
+    """Read persisted explicit reboot auto-serve preference (`user_disabled`)."""
+    path = _boot_autostart_state_path(state_dir)
+    default: dict[str, Any] = {
+        "version": 1,
+        "user_disabled": False,
+        "updated_at": None,
+    }
+    if path.is_symlink() or not path.is_file():
+        return default
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return default
+    if not isinstance(raw, Mapping):
+        return default
+    return {
+        "version": 1,
+        "user_disabled": bool(raw.get("user_disabled", False)),
+        "updated_at": raw.get("updated_at"),
+    }
+
+
+def is_boot_autostart_user_disabled(state_dir: Path | None = None) -> bool:
+    """Return True only when the user explicitly unchecked reboot auto-serve."""
+    return bool(read_boot_autostart_state(state_dir).get("user_disabled", False))
+
+
+def _write_boot_autostart_state(
+    state_dir: Path | None,
+    *,
+    user_disabled: bool,
+) -> Path:
+    path = _boot_autostart_state_path(state_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "version": 1,
+        "user_disabled": bool(user_disabled),
+        "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+    }
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            json.dump(payload, fp, indent=2)
+            fp.write("\n")
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return path
+
+
+def _atomic_write_text_file(path: Path, content: str, *, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlinked file: {path}")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            fp.write(content)
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _effective_unit_search_dirs(
+    systemd_dir: Path,
+    unit_search_dirs: Sequence[Path] | None = None,
+) -> tuple[Path, ...]:
+    if unit_search_dirs is not None:
+        return tuple(Path(d) for d in unit_search_dirs)
+    if systemd_dir == DEFAULT_SYSTEMD_DIR:
+        return (
+            DEFAULT_SYSTEMD_DIR,
+            Path("/lib/systemd/system"),
+            Path("/usr/lib/systemd/system"),
+        )
+    return (systemd_dir,)
+
+
+def _find_systemd_unit_path(
+    unit_name: str,
+    search_dirs: Sequence[Path],
+) -> Path | None:
+    for d in search_dirs:
+        cand = Path(d) / unit_name
+        if cand.is_file() and not cand.is_symlink():
+            return cand
+        if cand.is_symlink():
+            try:
+                if cand.resolve().is_file():
+                    return cand
+            except OSError:
+                pass
+    return None
+
+
+def resolve_lio_systemd_unit(
+    systemd_dir: Path = DEFAULT_SYSTEMD_DIR,
+    unit_search_dirs: Sequence[Path] | None = None,
+) -> str:
+    """Return the host's LIO restore systemd service unit name, or '' if absent."""
+    search_dirs = _effective_unit_search_dirs(systemd_dir, unit_search_dirs)
+    for unit_name in LIO_SYSTEMD_UNIT_CANDIDATES:
+        if _find_systemd_unit_path(unit_name, search_dirs) is not None:
+            return unit_name
+    return ""
+
+
+def _resolve_lio_saveconfig_path(
+    rtslib_mod: Any | None = None,
+    saveconfig_path: Path | None = None,
+) -> Path:
+    if saveconfig_path is not None:
+        return Path(saveconfig_path)
+    if rtslib_mod is not None:
+        for obj in (getattr(rtslib_mod, "root", None), rtslib_mod):
+            raw = getattr(obj, "default_save_file", None)
+            if raw:
+                return Path(str(raw))
+    for cand in (
+        Path("/etc/rtslib-fb-target/saveconfig.json"),
+        Path("/etc/target/saveconfig.json"),
+    ):
+        if cand.is_file():
+            return cand
+    if Path("/etc/target").is_dir() and not Path("/etc/rtslib-fb-target").is_dir():
+        return Path("/etc/target/saveconfig.json")
+    return Path("/etc/rtslib-fb-target/saveconfig.json")
+
+
+def _read_saveconfig_targets(saveconfig_path: Path) -> tuple[bool, set[str], set[str]]:
+    """Return `(valid_file_exists, target_wwns_lower, storage_object_names)`."""
+    if not saveconfig_path.is_file():
+        return False, set(), set()
+    try:
+        data = json.loads(saveconfig_path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return False, set(), set()
+    if not isinstance(data, Mapping):
+        return False, set(), set()
+    targets: set[str] = set()
+    for t in data.get("targets") or ():
+        if isinstance(t, Mapping):
+            wwn = str(t.get("wwn") or "").strip().lower()
+            if wwn:
+                targets.add(wwn)
+    backstores: set[str] = set()
+    for so in data.get("storage_objects") or ():
+        if isinstance(so, Mapping):
+            name = str(so.get("name") or "").strip()
+            if name:
+                backstores.add(name)
+    return True, targets, backstores
+
+
+def _is_unit_enabled_in_dir(unit_name: str, systemd_dir: Path) -> str:
+    """Inspect `.wants` symlinks under an isolated test `systemd_dir`."""
+    for target_name in (
+        "multi-user.target.wants",
+        "default.target.wants",
+        "zfs.target.wants",
+        "local-fs.target.wants",
+        "sysinit.target.wants",
+        "basic.target.wants",
+    ):
+        cand = systemd_dir / target_name / unit_name
+        if cand.exists() or cand.is_symlink():
+            return "enabled"
+    return "disabled"
+
+
+def _set_unit_enabled_in_dir(
+    unit_name: str,
+    systemd_dir: Path,
+    search_dirs: Sequence[Path],
+    *,
+    enabled: bool,
+) -> None:
+    wants_dir = systemd_dir / "multi-user.target.wants"
+    link_path = wants_dir / unit_name
+    if enabled:
+        unit_file = _find_systemd_unit_path(unit_name, search_dirs)
+        if unit_file is not None:
+            wants_dir.mkdir(parents=True, exist_ok=True)
+            if not (link_path.exists() or link_path.is_symlink()):
+                link_path.symlink_to(unit_file)
+    else:
+        for d in systemd_dir.glob("*.wants"):
+            cand = d / unit_name
+            if cand.exists() or cand.is_symlink():
+                cand.unlink(missing_ok=True)
+
+
+def _query_systemd_unit_state(
+    unit_name: str,
+    *,
+    systemd_dir: Path,
+    search_dirs: Sequence[Path],
+    use_systemctl: bool | None = None,
+) -> tuple[bool, str, bool]:
+    """Return `(installed, unit_file_state, is_active)` for `unit_name`."""
+    unit_path = _find_systemd_unit_path(unit_name, search_dirs)
+    installed = unit_path is not None
+    if not installed and systemd_dir == DEFAULT_SYSTEMD_DIR and shutil.which("systemctl"):
+        res_cat = nc.run_capture(["systemctl", "cat", unit_name], timeout=10)
+        installed = res_cat.returncode == 0
+    if not installed:
+        return False, "not-found", False
+
+    eff_systemctl = (
+        bool(use_systemctl)
+        if use_systemctl is not None
+        else (systemd_dir == DEFAULT_SYSTEMD_DIR and bool(shutil.which("systemctl")))
+    )
+    if eff_systemctl:
+        en_res = nc.run_capture(["systemctl", "is-enabled", unit_name], timeout=10)
+        state = (en_res.stdout or en_res.stderr or "").strip().splitlines()
+        unit_state = state[-1].strip().lower() if state else ("enabled" if en_res.returncode == 0 else "disabled")
+        act_res = nc.run_capture(["systemctl", "is-active", unit_name], timeout=10)
+        is_active = act_res.returncode == 0
+        return True, unit_state, is_active
+
+    unit_state = _is_unit_enabled_in_dir(unit_name, systemd_dir)
+    return True, unit_state, False
+
+
+def _detect_md_arrays_present(mdstat_path: Path = Path("/proc/mdstat")) -> bool:
+    if not mdstat_path.is_file():
+        return False
+    try:
+        text = mdstat_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return bool(re.search(r"^md\d+\s*:", text, re.MULTILINE))
+
+
+def _configfs_has_any_lio_targets(configfs_root: Path = DEFAULT_CONFIGFS_ROOT) -> bool:
+    iscsi_dir = configfs_root / "iscsi"
+    if not iscsi_dir.is_dir():
+        return False
+    try:
+        with os.scandir(iscsi_dir) as it:
+            for entry in it:
+                if entry.name.startswith("iqn.") and entry.is_dir():
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def get_iscsi_boot_persistence_status(
+    vg: str,
+    clones: Sequence[str],
+    *,
+    backend: str | None = None,
+    storage_backend: str | None = None,
+    lv_infos: Mapping[str, nc.LvInfo | None] | None = None,
+    clone_statuses: Mapping[str, CloneServingStatus] | None = None,
+    systemd_dir: Path = DEFAULT_SYSTEMD_DIR,
+    unit_search_dirs: Sequence[Path] | None = None,
+    state_dir: Path | None = None,
+    saveconfig_path: Path | None = None,
+    configfs_root: Path = DEFAULT_CONFIGFS_ROOT,
+    rtslib_mod: Any | None = None,
+    zpool_cache_path: Path = Path("/etc/zfs/zpool.cache"),
+    mdstat_path: Path = Path("/proc/mdstat"),
+    use_systemctl: bool | None = None,
+) -> dict[str, Any]:
+    """
+    Inspect whether all prerequisites for automatically serving iSCSI clones
+    on every NAS reboot are configured (for both LVM thin clones and OpenZFS ZVOLs).
+    """
+    eff_backend = backend if backend is not None else storage_backend
+    is_zfs = _is_zfs_backend(eff_backend)
+    backend_name = "zfs" if is_zfs else "lvm"
+    clean_clones = tuple(c for c in clones if c and c.strip() and c.strip().lower() != "none")
+    search_dirs = _effective_unit_search_dirs(systemd_dir, unit_search_dirs)
+
+    lio_unit = resolve_lio_systemd_unit(systemd_dir=systemd_dir, unit_search_dirs=search_dirs)
+    lio_installed = bool(lio_unit)
+    lio_state = "not-found"
+    lio_enabled = False
+    lio_active = False
+    dropin_path = (
+        systemd_dir / f"{lio_unit}.d" / LIO_BOOT_DROPIN_FILENAME
+        if lio_unit
+        else systemd_dir / f"{LIO_SYSTEMD_UNIT_CANDIDATES[0]}.d" / LIO_BOOT_DROPIN_FILENAME
+    )
+    dropin_installed = False
+
+    if lio_installed:
+        lio_installed, lio_state, lio_active = _query_systemd_unit_state(
+            lio_unit,
+            systemd_dir=systemd_dir,
+            search_dirs=search_dirs,
+            use_systemctl=use_systemctl,
+        )
+        lio_enabled = lio_state in {"enabled", "enabled-runtime"}
+        if dropin_path.is_file():
+            try:
+                dropin_text = dropin_path.read_text(encoding="utf-8", errors="replace")
+                dropin_installed = (
+                    "zfs-volumes.target" in dropin_text
+                    and "lvm2-monitor.service" in dropin_text
+                )
+            except OSError:
+                dropin_installed = False
+
+    resolved_saveconfig = _resolve_lio_saveconfig_path(
+        rtslib_mod=rtslib_mod, saveconfig_path=saveconfig_path
+    )
+    saveconfig_exists, saved_targets, saved_backstores = _read_saveconfig_targets(resolved_saveconfig)
+
+    if lv_infos is not None:
+        resolved_lv_infos = dict(lv_infos)
+    elif clean_clones:
+        try:
+            resolved_lv_infos = nc.get_lvs_info(vg, clean_clones, backend=backend_name)
+        except OSError:
+            resolved_lv_infos = {c: None for c in clean_clones}
+    else:
+        resolved_lv_infos = {}
+    resolved_clone_statuses = (
+        dict(clone_statuses)
+        if clone_statuses is not None
+        else (
+            get_clone_serving_statuses(
+                vg,
+                clean_clones,
+                rtslib_mod=rtslib_mod,
+                configfs_root=configfs_root,
+                lv_infos=resolved_lv_infos,
+                backend=backend_name,
+            )
+            if clean_clones
+            else {}
+        )
+    )
+
+    served_lio_iqns: list[str] = []
+    missing_from_saveconfig: list[str] = []
+    unserved_existing_clones: list[str] = []
+    tgt_clones: list[str] = []
+    existing_clones: list[str] = []
+
+    for c in clean_clones:
+        st = resolved_clone_statuses.get(c)
+        lv_info = resolved_lv_infos.get(c)
+        lv_exists = bool(st.lv_exists) if st is not None else (lv_info is not None)
+        if lv_exists:
+            existing_clones.append(c)
+        if st is not None and st.backend == "lio" and st.served:
+            for t in st.targets:
+                iqn = _extract_iqn_from_target_label(str(t))
+                if iqn:
+                    served_lio_iqns.append(iqn)
+                    if saveconfig_exists and iqn.lower() not in saved_targets:
+                        missing_from_saveconfig.append(c)
+        elif st is not None and st.backend == "tgt" and st.served:
+            tgt_clones.append(c)
+        elif lv_exists and (st is None or (not st.served and st.serving_known)):
+            unserved_existing_clones.append(c)
+
+    if served_lio_iqns:
+        saveconfig_ready = saveconfig_exists and not missing_from_saveconfig
+    else:
+        saveconfig_ready = saveconfig_exists
+
+    issues: list[str] = []
+    warnings: list[str] = []
+
+    has_systemctl = bool(
+        True
+        if use_systemctl is True
+        else (
+            systemd_dir != DEFAULT_SYSTEMD_DIR
+            or (use_systemctl is None and shutil.which("systemctl"))
+        )
+    )
+    supported = bool(lio_installed and has_systemctl)
+    if not has_systemctl:
+        issues.append("systemd (systemctl) is not available on this host")
+    elif not lio_installed:
+        issues.append("LIO boot service (rtslib-fb-targetctl.service / target.service) is not installed; install targetcli-fb")
+    else:
+        if not lio_enabled:
+            issues.append(f"{lio_unit} is {lio_state} (not enabled at boot)")
+        if not dropin_installed:
+            issues.append(f"Storage/network boot-ordering drop-in ({dropin_path.name}) is missing")
+
+    if not saveconfig_exists:
+        issues.append(f"LIO saved config ({resolved_saveconfig}) has not been saved yet")
+    elif missing_from_saveconfig:
+        issues.append(
+            "LIO saveconfig.json is missing served clone(s): "
+            + ", ".join(dict.fromkeys(missing_from_saveconfig))
+        )
+
+    if tgt_clones:
+        warnings.append(
+            "Clone(s) served via tgt (" + ", ".join(tgt_clones) + ") require static /etc/tgt/conf.d/ entries or migrating to LIO targetcli-fb."
+        )
+    if unserved_existing_clones:
+        warnings.append(
+            "Existing clone volume(s) not yet exposed via iSCSI: " + ", ".join(unserved_existing_clones)
+        )
+
+    md_arrays_present = _detect_md_arrays_present(mdstat_path)
+    lvm_activation_skip_clones: list[str] = []
+    lvm_inactive_clones: list[str] = []
+    lvm_monitor_enabled: bool | None = None
+    zfs_import_enabled: bool | None = None
+    zfs_volumes_enabled: bool | None = None
+    zfs_mdadm_order_ready: bool | None = None
+    zfs_volmode_warnings: list[str] = []
+
+    if is_zfs:
+        cache_inst, cache_state, _ = _query_systemd_unit_state(
+            "zfs-import-cache.service",
+            systemd_dir=systemd_dir,
+            search_dirs=search_dirs,
+            use_systemctl=use_systemctl,
+        )
+        scan_inst, scan_state, _ = _query_systemd_unit_state(
+            "zfs-import-scan.service",
+            systemd_dir=systemd_dir,
+            search_dirs=search_dirs,
+            use_systemctl=use_systemctl,
+        )
+        zfs_tgt_inst, zfs_tgt_state, _ = _query_systemd_unit_state(
+            "zfs.target",
+            systemd_dir=systemd_dir,
+            search_dirs=search_dirs,
+            use_systemctl=use_systemctl,
+        )
+        zvols_inst, zvols_state, _ = _query_systemd_unit_state(
+            "zfs-volumes.target",
+            systemd_dir=systemd_dir,
+            search_dirs=search_dirs,
+            use_systemctl=use_systemctl,
+        )
+        if cache_inst or scan_inst:
+            zfs_import_enabled = (
+                cache_state in {"enabled", "enabled-runtime"}
+                or scan_state in {"enabled", "enabled-runtime"}
+            )
+            if not zfs_import_enabled:
+                issues.append("Neither zfs-import-cache.service nor zfs-import-scan.service is enabled")
+        if zvols_inst:
+            zfs_volumes_enabled = zvols_state in {"enabled", "enabled-runtime", "static", "indirect"}
+            if not zfs_volumes_enabled:
+                issues.append(f"zfs-volumes.target is {zvols_state}")
+        if zfs_tgt_inst and zfs_tgt_state in {"disabled", "masked"}:
+            issues.append(f"zfs.target is {zfs_tgt_state}")
+
+        if md_arrays_present:
+            md_after_ok = all(
+                (systemd_dir / f"{u}.d" / "10-nas-after-mdadm.conf").is_file()
+                for u in ("zfs-import-cache.service", "zfs-import-scan.service")
+            )
+            zfs_mdadm_order_ready = md_after_ok
+            if not md_after_ok:
+                issues.append("mdadm-before-ZFS import ordering drop-in is missing")
+
+        for c in existing_clones:
+            lv_info = resolved_lv_infos.get(c)
+            if lv_info is not None and lv_info.volmode == "none":
+                zfs_volmode_warnings.append(c)
+        if zfs_volmode_warnings:
+            issues.append(
+                "ZFS clone(s) have volmode=none (no /dev/zvol block node on boot): "
+                + ", ".join(zfs_volmode_warnings)
+            )
+
+        backend_boot_ready = bool(
+            (zfs_import_enabled is not False)
+            and (zfs_volumes_enabled is not False)
+            and (not zfs_tgt_inst or zfs_tgt_state not in {"disabled", "masked"})
+            and (zfs_mdadm_order_ready is not False)
+            and not zfs_volmode_warnings
+        )
+    else:
+        mon_inst, mon_state, _ = _query_systemd_unit_state(
+            "lvm2-monitor.service",
+            systemd_dir=systemd_dir,
+            search_dirs=search_dirs,
+            use_systemctl=use_systemctl,
+        )
+        if mon_inst:
+            lvm_monitor_enabled = mon_state in {"enabled", "enabled-runtime", "static", "indirect"}
+            if not lvm_monitor_enabled:
+                issues.append(f"lvm2-monitor.service is {mon_state}")
+        for c in existing_clones:
+            lv_info = resolved_lv_infos.get(c)
+            if lv_info is None:
+                continue
+            attr = str(lv_info.attr or "")
+            if len(attr) >= 10 and attr[9] == "k":
+                lvm_activation_skip_clones.append(c)
+            if not lv_info.is_active:
+                lvm_inactive_clones.append(c)
+        if lvm_activation_skip_clones:
+            issues.append(
+                "LVM clone(s) have activation-skip flag 'k' (run lvchange -kn): "
+                + ", ".join(lvm_activation_skip_clones)
+            )
+        if lvm_inactive_clones:
+            issues.append(
+                "LVM clone(s) are currently inactive: " + ", ".join(lvm_inactive_clones)
+            )
+        backend_boot_ready = bool(
+            (lvm_monitor_enabled is not False)
+            and not lvm_activation_skip_clones
+            and not lvm_inactive_clones
+        )
+
+    autostart_state = read_boot_autostart_state(state_dir)
+    user_disabled = bool(autostart_state.get("user_disabled", False))
+    ready = bool(
+        supported
+        and lio_enabled
+        and dropin_installed
+        and backend_boot_ready
+        and saveconfig_ready
+    )
+
+    return {
+        "supported": supported,
+        "ready": ready,
+        "enabled": ready,
+        "user_disabled": user_disabled,
+        "storage_backend": backend_name,
+        "service_unit": lio_unit,
+        "service_installed": lio_installed,
+        "service_state": lio_state,
+        "service_enabled": lio_enabled,
+        "service_active": lio_active,
+        "dropin_path": str(dropin_path),
+        "dropin_installed": dropin_installed,
+        "saveconfig_path": str(resolved_saveconfig),
+        "saveconfig_exists": saveconfig_exists,
+        "saveconfig_ready": saveconfig_ready,
+        "saved_targets_count": len(saved_targets),
+        "saved_backstores_count": len(saved_backstores),
+        "missing_from_saveconfig": list(dict.fromkeys(missing_from_saveconfig)),
+        "unserved_existing_clones": unserved_existing_clones,
+        "existing_clones_count": len(existing_clones),
+        "backend_boot_ready": backend_boot_ready,
+        "lvm_monitor_enabled": lvm_monitor_enabled,
+        "lvm_activation_skip_clones": lvm_activation_skip_clones,
+        "lvm_inactive_clones": lvm_inactive_clones,
+        "zfs_import_enabled": zfs_import_enabled,
+        "zfs_volumes_enabled": zfs_volumes_enabled,
+        "zfs_mdadm_order_ready": zfs_mdadm_order_ready,
+        "zfs_volmode_warnings": zfs_volmode_warnings,
+        "issues": issues,
+        "warnings": warnings,
+    }
+
+
+def _enable_systemd_unit(
+    unit_name: str,
+    *,
+    systemd_dir: Path,
+    search_dirs: Sequence[Path],
+    use_systemctl: bool | None = None,
+    commands: list[str],
+    dry_run: bool,
+    start_now: bool = False,
+) -> None:
+    eff_systemctl = (
+        bool(use_systemctl)
+        if use_systemctl is not None
+        else (systemd_dir == DEFAULT_SYSTEMD_DIR and bool(shutil.which("systemctl")))
+    )
+    cmd = ["systemctl", "enable", *(("--now",) if start_now else ()), unit_name]
+    commands.append(" ".join(shlex.quote(p) for p in cmd))
+    if dry_run:
+        return
+    if eff_systemctl:
+        res = nc.run_capture(cmd, timeout=30)
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+            raise RuntimeError(f"{' '.join(cmd)} failed: {detail}")
+    else:
+        _set_unit_enabled_in_dir(unit_name, systemd_dir, search_dirs, enabled=True)
+
+
+def ensure_iscsi_boot_persistence(
+    vg: str,
+    clones: Sequence[str],
+    *,
+    backend: str | None = None,
+    storage_backend: str | None = None,
+    systemd_dir: Path = DEFAULT_SYSTEMD_DIR,
+    unit_search_dirs: Sequence[Path] | None = None,
+    state_dir: Path | None = None,
+    saveconfig_path: Path | None = None,
+    configfs_root: Path = DEFAULT_CONFIGFS_ROOT,
+    rtslib_mod: Any | None = None,
+    zpool_cache_path: Path = Path("/etc/zfs/zpool.cache"),
+    mdstat_path: Path = Path("/proc/mdstat"),
+    use_systemctl: bool | None = None,
+    logger: Any = None,
+    dry_run: bool = False,
+    clear_user_disabled: bool = True,
+    save_lio_config: bool = True,
+    best_effort: bool = False,
+) -> dict[str, Any]:
+    """
+    Configure all prerequisites so served iSCSI clones automatically come online
+    on every NAS reboot (works for both LVM thin clones and OpenZFS ZVOL clones):
+      1. Write systemd ordering drop-in (`10-nas-storage-order.conf`) on
+         `rtslib-fb-targetctl.service` / `target.service` waiting for LVM, mdadm,
+         OpenZFS (`zfs-import.target`, `zfs-volumes.target`), network, and `udevadm settle`.
+      2. Enable the LIO boot service (and start it only if configfs currently has
+         no live targets while `saveconfig.json` already defines targets).
+      3. LVM: enable `lvm2-monitor.service` (+ `mdmonitor.service` if MD arrays exist)
+         and clear activation-skip (`lvchange -kn -ay`) on any existing clone LVs.
+      4. OpenZFS: enable `zfs-import-cache.service` / `zfs-import-scan.service`,
+         `zfs-volumes.target`, `zfs.target`, and `mdadm`->ZFS import ordering drop-ins.
+      5. Save live LIO config (`saveconfig.json`).
+    """
+    eff_backend = backend if backend is not None else storage_backend
+    is_zfs = _is_zfs_backend(eff_backend)
+    backend_name = "zfs" if is_zfs else "lvm"
+    clean_clones = tuple(c for c in clones if c and c.strip() and c.strip().lower() != "none")
+    search_dirs = _effective_unit_search_dirs(systemd_dir, unit_search_dirs)
+    commands: list[str] = []
+
+    def _log(msg: str) -> None:
+        if logger is not None and hasattr(logger, "log"):
+            logger.log(msg)
+
+    lio_unit = resolve_lio_systemd_unit(systemd_dir=systemd_dir, unit_search_dirs=search_dirs)
+    if not lio_unit:
+        msg = (
+            "LIO boot service (rtslib-fb-targetctl.service or target.service) was not found. "
+            "Install 'targetcli-fb' (Ubuntu/Debian) or 'targetcli' first."
+        )
+        if best_effort:
+            st = get_iscsi_boot_persistence_status(
+                vg,
+                clean_clones,
+                backend=backend_name,
+                systemd_dir=systemd_dir,
+                unit_search_dirs=search_dirs,
+                state_dir=state_dir,
+                saveconfig_path=saveconfig_path,
+                configfs_root=configfs_root,
+                rtslib_mod=rtslib_mod,
+                zpool_cache_path=zpool_cache_path,
+                mdstat_path=mdstat_path,
+                use_systemctl=use_systemctl,
+            )
+            return {"ok": False, "dry_run": dry_run, "commands": commands, "detail": msg, **st}
+        raise RuntimeError(msg)
+
+    eff_systemctl = (
+        bool(use_systemctl)
+        if use_systemctl is not None
+        else (systemd_dir == DEFAULT_SYSTEMD_DIR and bool(shutil.which("systemctl")))
+    )
+    dropin_path = systemd_dir / f"{lio_unit}.d" / LIO_BOOT_DROPIN_FILENAME
+    commands.append(f"write {shlex.quote(str(dropin_path))}")
+    if not dry_run:
+        _atomic_write_text_file(dropin_path, LIO_BOOT_DROPIN_CONTENT, mode=0o644)
+
+    commands.append("systemctl daemon-reload")
+    if not dry_run and eff_systemctl:
+        nc.run_capture(["systemctl", "daemon-reload"], timeout=30)
+
+    resolved_saveconfig = _resolve_lio_saveconfig_path(
+        rtslib_mod=rtslib_mod, saveconfig_path=saveconfig_path
+    )
+    saved_exists, saved_targets, _ = _read_saveconfig_targets(resolved_saveconfig)
+    live_targets_exist = _configfs_has_any_lio_targets(configfs_root)
+    _, _, lio_already_active = _query_systemd_unit_state(
+        lio_unit,
+        systemd_dir=systemd_dir,
+        search_dirs=search_dirs,
+        use_systemctl=use_systemctl,
+    )
+    should_start_now = bool(
+        not lio_already_active and not live_targets_exist and saved_exists and saved_targets
+    )
+    _enable_systemd_unit(
+        lio_unit,
+        systemd_dir=systemd_dir,
+        search_dirs=search_dirs,
+        use_systemctl=use_systemctl,
+        commands=commands,
+        dry_run=dry_run,
+        start_now=should_start_now,
+    )
+
+    md_arrays_present = _detect_md_arrays_present(mdstat_path)
+    if is_zfs:
+        import zfs_backend as zb
+
+        cache_inst, _, _ = _query_systemd_unit_state(
+            "zfs-import-cache.service",
+            systemd_dir=systemd_dir,
+            search_dirs=search_dirs,
+            use_systemctl=use_systemctl,
+        )
+        scan_inst, _, _ = _query_systemd_unit_state(
+            "zfs-import-scan.service",
+            systemd_dir=systemd_dir,
+            search_dirs=search_dirs,
+            use_systemctl=use_systemctl,
+        )
+        use_cache = cache_inst and (zpool_cache_path.is_file() or not scan_inst)
+        if use_cache:
+            _enable_systemd_unit(
+                "zfs-import-cache.service",
+                systemd_dir=systemd_dir,
+                search_dirs=search_dirs,
+                use_systemctl=use_systemctl,
+                commands=commands,
+                dry_run=dry_run,
+            )
+        elif scan_inst:
+            _enable_systemd_unit(
+                "zfs-import-scan.service",
+                systemd_dir=systemd_dir,
+                search_dirs=search_dirs,
+                use_systemctl=use_systemctl,
+                commands=commands,
+                dry_run=dry_run,
+            )
+
+        for z_unit in ("zfs-volumes.target", "zfs.target", "zfs-volume-wait.service"):
+            z_inst, z_state, _ = _query_systemd_unit_state(
+                z_unit,
+                systemd_dir=systemd_dir,
+                search_dirs=search_dirs,
+                use_systemctl=use_systemctl,
+            )
+            if not z_inst:
+                continue
+            if z_state == "masked":
+                commands.append(f"systemctl unmask {shlex.quote(z_unit)}")
+                if not dry_run and eff_systemctl:
+                    nc.run_capture(["systemctl", "unmask", z_unit], timeout=20)
+            if z_state in {"disabled", "masked"}:
+                _enable_systemd_unit(
+                    z_unit,
+                    systemd_dir=systemd_dir,
+                    search_dirs=search_dirs,
+                    use_systemctl=use_systemctl,
+                    commands=commands,
+                    dry_run=dry_run,
+                )
+
+        if md_arrays_present or cache_inst or scan_inst:
+            md_order_res = zb.ensure_mdadm_zfs_boot_ordering(
+                systemd_dir=systemd_dir,
+                dry_run=dry_run,
+            )
+            commands.extend(md_order_res.get("commands") or [])
+    else:
+        mon_inst, mon_state, _ = _query_systemd_unit_state(
+            "lvm2-monitor.service",
+            systemd_dir=systemd_dir,
+            search_dirs=search_dirs,
+            use_systemctl=use_systemctl,
+        )
+        if mon_inst and mon_state in {"disabled", "masked"}:
+            if mon_state == "masked" and not dry_run and eff_systemctl:
+                nc.run_capture(["systemctl", "unmask", "lvm2-monitor.service"], timeout=20)
+            _enable_systemd_unit(
+                "lvm2-monitor.service",
+                systemd_dir=systemd_dir,
+                search_dirs=search_dirs,
+                use_systemctl=use_systemctl,
+                commands=commands,
+                dry_run=dry_run,
+            )
+
+        if md_arrays_present:
+            md_inst, md_state, _ = _query_systemd_unit_state(
+                "mdmonitor.service",
+                systemd_dir=systemd_dir,
+                search_dirs=search_dirs,
+                use_systemctl=use_systemctl,
+            )
+            if md_inst and md_state in {"disabled", "masked"}:
+                _enable_systemd_unit(
+                    "mdmonitor.service",
+                    systemd_dir=systemd_dir,
+                    search_dirs=search_dirs,
+                    use_systemctl=use_systemctl,
+                    commands=commands,
+                    dry_run=dry_run,
+                )
+
+        if clean_clones:
+            try:
+                lv_map = nc.get_lvs_info(vg, clean_clones, backend="lvm")
+            except OSError:
+                lv_map = {}
+            for c in clean_clones:
+                lv_info = lv_map.get(c)
+                if lv_info is None:
+                    continue
+                attr = str(lv_info.attr or "")
+                has_skip = len(attr) >= 10 and attr[9] == "k"
+                if has_skip or not lv_info.is_active:
+                    lv_spec = f"{vg}/{c}"
+                    lv_cmd = ["lvchange", "-kn", "-ay", lv_spec]
+                    commands.append(" ".join(shlex.quote(p) for p in lv_cmd))
+                    if not dry_run:
+                        lv_res = nc.run_capture(lv_cmd, timeout=30)
+                        if lv_res.returncode != 0:
+                            detail = (lv_res.stderr or lv_res.stdout or f"exit {lv_res.returncode}").strip()
+                            raise RuntimeError(f"lvchange -kn -ay {lv_spec} failed: {detail}")
+                        _log(f"[BOOT] Cleared activation-skip and activated {lv_spec}.")
+            if not dry_run:
+                nc.udev_settle()
+
+    if save_lio_config:
+        effective_rtslib = rtslib_mod if rtslib_mod is not None else _import_rtslib()
+        if effective_rtslib is not None and (rtslib_mod is not None or configfs_root.is_dir()):
+            commands.append(f"targetcli saveconfig  # -> {resolved_saveconfig}")
+            if not dry_run:
+                try:
+                    effective_rtslib.RTSRoot().save_to_file()
+                except Exception as save_exc:
+                    if not best_effort:
+                        raise RuntimeError(f"Failed to persist LIO saveconfig.json: {save_exc}") from save_exc
+                    _log(f"[WARN] Could not persist LIO saveconfig.json: {save_exc}")
+        elif shutil.which("targetcli") and configfs_root.is_dir():
+            commands.append("targetcli saveconfig")
+            if not dry_run:
+                tc_res = nc.run_capture(["targetcli", "saveconfig"], timeout=30)
+                if tc_res.returncode != 0 and not best_effort:
+                    raise RuntimeError(
+                        f"targetcli saveconfig failed: {(tc_res.stderr or tc_res.stdout).strip()}"
+                    )
+
+    if clear_user_disabled and not dry_run:
+        _write_boot_autostart_state(state_dir, user_disabled=False)
+
+    status = get_iscsi_boot_persistence_status(
+        vg,
+        clean_clones,
+        backend=backend_name,
+        systemd_dir=systemd_dir,
+        unit_search_dirs=search_dirs,
+        state_dir=state_dir,
+        saveconfig_path=saveconfig_path,
+        configfs_root=configfs_root,
+        rtslib_mod=rtslib_mod,
+        zpool_cache_path=zpool_cache_path,
+        mdstat_path=mdstat_path,
+        use_systemctl=use_systemctl,
+    )
+    _log(
+        f"[BOOT] Configured clone iSCSI auto-serve on reboot ({lio_unit}, backend={backend_name}, ready={status['ready']})."
+    )
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "commands": commands,
+        "detail": (
+            f"{'Dry-run preview: would configure' if dry_run else 'Enabled'} iSCSI clone auto-serve on every reboot "
+            f"({lio_unit}, backend={backend_name})."
+        ),
+        **status,
+    }
+
+
+def disable_iscsi_boot_persistence(
+    vg: str,
+    clones: Sequence[str],
+    *,
+    backend: str | None = None,
+    storage_backend: str | None = None,
+    systemd_dir: Path = DEFAULT_SYSTEMD_DIR,
+    unit_search_dirs: Sequence[Path] | None = None,
+    state_dir: Path | None = None,
+    saveconfig_path: Path | None = None,
+    configfs_root: Path = DEFAULT_CONFIGFS_ROOT,
+    rtslib_mod: Any | None = None,
+    zpool_cache_path: Path = Path("/etc/zfs/zpool.cache"),
+    mdstat_path: Path = Path("/proc/mdstat"),
+    use_systemctl: bool | None = None,
+    logger: Any = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """
+    Disable automatic LIO clone serving on reboot without stopping currently active
+    iSCSI targets or disconnecting gaming PCs.
+    """
+    eff_backend = backend if backend is not None else storage_backend
+    is_zfs = _is_zfs_backend(eff_backend)
+    backend_name = "zfs" if is_zfs else "lvm"
+    clean_clones = tuple(c for c in clones if c and c.strip() and c.strip().lower() != "none")
+    search_dirs = _effective_unit_search_dirs(systemd_dir, unit_search_dirs)
+    commands: list[str] = []
+
+    lio_unit = resolve_lio_systemd_unit(systemd_dir=systemd_dir, unit_search_dirs=search_dirs)
+    eff_systemctl = (
+        bool(use_systemctl)
+        if use_systemctl is not None
+        else (systemd_dir == DEFAULT_SYSTEMD_DIR and bool(shutil.which("systemctl")))
+    )
+    if lio_unit:
+        cmd = ["systemctl", "disable", lio_unit]
+        commands.append(" ".join(shlex.quote(p) for p in cmd))
+        if not dry_run:
+            if eff_systemctl:
+                res = nc.run_capture(cmd, timeout=30)
+                if res.returncode != 0:
+                    detail = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+                    raise RuntimeError(f"systemctl disable {lio_unit} failed: {detail}")
+            else:
+                _set_unit_enabled_in_dir(lio_unit, systemd_dir, search_dirs, enabled=False)
+
+    if not dry_run:
+        _write_boot_autostart_state(state_dir, user_disabled=True)
+
+    status = get_iscsi_boot_persistence_status(
+        vg,
+        clean_clones,
+        backend=backend_name,
+        systemd_dir=systemd_dir,
+        unit_search_dirs=search_dirs,
+        state_dir=state_dir,
+        saveconfig_path=saveconfig_path,
+        configfs_root=configfs_root,
+        rtslib_mod=rtslib_mod,
+        zpool_cache_path=zpool_cache_path,
+        mdstat_path=mdstat_path,
+        use_systemctl=use_systemctl,
+    )
+    if logger is not None and hasattr(logger, "log"):
+        logger.log(
+            f"[BOOT] Disabled clone iSCSI auto-serve on reboot ({lio_unit or 'lio'}; live sessions untouched)."
+        )
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "commands": commands,
+        "detail": (
+            f"{'Dry-run preview: would disable' if dry_run else 'Disabled'} iSCSI clone auto-serve on reboot "
+            "(active iSCSI sessions remain untouched)."
+        ),
+        **status,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Standalone CLI
 # ---------------------------------------------------------------------------
 
@@ -4353,12 +5346,18 @@ def _add_common_serving_flags(parser: argparse.ArgumentParser, *, is_subparser: 
         default=_default(str(DEFAULT_MASTER_LIO_BACKUP_FILE)),
         help=f"Master LIO metadata backup file (default: {DEFAULT_MASTER_LIO_BACKUP_FILE})",
     )
+    parser.add_argument(
+        "--storage-backend",
+        default=_default(nc.resolve_default_storage_backend()),
+        choices=nc.SUPPORTED_STORAGE_BACKENDS,
+        help="Storage backend: lvm or zfs (default: NAS_STORAGE_BACKEND or lvm)",
+    )
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Inspect and manage iSCSI/LVM serving status for NAS game thin clones "
+            "Inspect and manage iSCSI/LVM/ZFS serving status for NAS game clones "
             "and master volume quiescence."
         )
     )
@@ -4421,11 +5420,37 @@ def build_arg_parser() -> argparse.ArgumentParser:
         parents=[common_parent],
         help="Save LIO metadata and detach idle LIO iSCSI export for lv_game_master",
     )
+    p_boot_status = subparsers.add_parser(
+        "boot-status",
+        parents=[common_parent],
+        help="Check whether iSCSI clone reboot auto-serve is configured (LVM & OpenZFS)",
+    )
+    p_boot_status.add_argument(
+        "--json",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Emit JSON output",
+    )
+    p_boot_enable = subparsers.add_parser(
+        "ensure-boot-persistence",
+        parents=[common_parent],
+        help="Enable LIO boot service, storage/network boot ordering, LVM/ZFS activation, and saveconfig.json",
+    )
+    p_boot_enable.add_argument("--dry-run", action="store_true", help="Preview changes without modifying host")
+    p_boot_enable.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
+    p_boot_disable = subparsers.add_parser(
+        "disable-boot-persistence",
+        parents=[common_parent],
+        help="Disable LIO boot auto-start without stopping active targets",
+    )
+    p_boot_disable.add_argument("--dry-run", action="store_true", help="Preview changes without modifying host")
+    p_boot_disable.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="Emit JSON output")
     return parser
 
 
 def _cmd_status(args: argparse.Namespace, clones: tuple[str, ...]) -> int:
-    statuses = get_clone_serving_statuses(args.vg, clones)
+    storage_backend = getattr(args, "storage_backend", None) or nc.resolve_default_storage_backend()
+    statuses = get_clone_serving_statuses(args.vg, clones, backend=storage_backend) if clones else {}
     as_json = bool(getattr(args, "json", False))
     include_master = bool(getattr(args, "include_master", False))
 
@@ -4438,6 +5463,7 @@ def _cmd_status(args: argparse.Namespace, clones: tuple[str, ...]) -> int:
             mount_dir=Path(args.mount_dir),
             vm_name=args.vm_name,
             run_as_user=args.run_as,
+            storage_backend=storage_backend,
         )
         try:
             verify_master_quiescent(cfg)
@@ -4448,11 +5474,13 @@ def _cmd_status(args: argparse.Namespace, clones: tuple[str, ...]) -> int:
             args.vg,
             args.master_lv,
             backup_file=Path(args.master_lio_backup),
+            backend=storage_backend,
         )
 
     if as_json:
         payload: dict[str, Any] = {
             "vg": args.vg,
+            "storage_backend": storage_backend,
             "clones": [statuses[c].to_dict() for c in clones],
         }
         if master_payload is not None:
@@ -4460,7 +5488,10 @@ def _cmd_status(args: argparse.Namespace, clones: tuple[str, ...]) -> int:
         print(json.dumps(payload, indent=2))
         return 0
 
-    print(f"LVM Clone Serving Status (vg={args.vg}):")
+    kind_lbl = "ZFS" if _is_zfs_backend(storage_backend) else "LVM"
+    print(f"{kind_lbl} Clone Serving Status (vg={args.vg}):")
+    if not clones:
+        print("  (no clones configured)")
     for c in clones:
         st = statuses[c]
         targets_str = ", ".join(st.targets) if st.targets else "-"
@@ -4477,7 +5508,8 @@ def _cmd_status(args: argparse.Namespace, clones: tuple[str, ...]) -> int:
 
 
 def _cmd_check_clone(args: argparse.Namespace) -> int:
-    statuses = get_clone_serving_statuses(args.vg, (args.clone_lv,))
+    storage_backend = getattr(args, "storage_backend", None) or nc.resolve_default_storage_backend()
+    statuses = get_clone_serving_statuses(args.vg, (args.clone_lv,), backend=storage_backend)
     st = statuses[args.clone_lv]
     if not st.is_idle:
         sess = "; ".join(st.active_sessions)
@@ -4495,6 +5527,7 @@ def _cmd_check_clone(args: argparse.Namespace) -> int:
 
 
 def _cmd_check_master(args: argparse.Namespace, clones: tuple[str, ...]) -> int:
+    storage_backend = getattr(args, "storage_backend", None) or nc.resolve_default_storage_backend()
     cfg = ServingConfig(
         vg=args.vg,
         master_lv=args.master_lv,
@@ -4502,6 +5535,7 @@ def _cmd_check_master(args: argparse.Namespace, clones: tuple[str, ...]) -> int:
         mount_dir=Path(args.mount_dir),
         vm_name=args.vm_name,
         run_as_user=args.run_as,
+        storage_backend=storage_backend,
     )
     try:
         verify_master_quiescent(cfg)
@@ -4533,6 +5567,7 @@ def _cmd_toggle_master(
         )
         return 1
 
+    storage_backend = getattr(args, "storage_backend", None) or nc.resolve_default_storage_backend()
     cfg = ServingConfig(
         vg=args.vg,
         master_lv=args.master_lv,
@@ -4540,6 +5575,7 @@ def _cmd_toggle_master(
         mount_dir=Path(args.mount_dir),
         vm_name=args.vm_name,
         run_as_user=args.run_as,
+        storage_backend=storage_backend,
     )
     logger = nc.RunLogger(SCRIPT_DIR / "logs", file_prefix="serving")
     backup_file = Path(args.master_lio_backup)
@@ -4561,14 +5597,103 @@ def _cmd_toggle_master(
         lock.release()
 
 
+def _cmd_boot_status(args: argparse.Namespace, clones: tuple[str, ...]) -> int:
+    storage_backend = getattr(args, "storage_backend", None) or nc.resolve_default_storage_backend()
+    st = get_iscsi_boot_persistence_status(
+        args.vg,
+        clones,
+        backend=storage_backend,
+    )
+    if bool(getattr(args, "json", False)):
+        print(json.dumps(st, indent=2))
+        return 0
+    state_lbl = "READY" if st["ready"] else ("DISABLED" if st["user_disabled"] else "INCOMPLETE")
+    print(
+        f"iSCSI Reboot Auto-Serve: {state_lbl} "
+        f"(backend={st['storage_backend']}, unit={st['service_unit'] or 'missing'}, "
+        f"enabled={st['service_enabled']}, dropin={st['dropin_installed']}, "
+        f"saveconfig={st['saveconfig_ready']})"
+    )
+    for item in st.get("issues") or ():
+        print(f"  [ISSUE] {item}")
+    for item in st.get("warnings") or ():
+        print(f"  [WARN]  {item}")
+    return 0 if st["ready"] else 1
+
+
+def _cmd_boot_toggle(args: argparse.Namespace, clones: tuple[str, ...], *, enable: bool) -> int:
+    is_dry = bool(getattr(args, "dry_run", False))
+    as_json = bool(getattr(args, "json", False))
+    if not is_dry and os.geteuid() != 0:
+        print(
+            "[ERROR] Must run as root (via sudo) to configure iSCSI boot persistence.",
+            file=sys.stderr,
+        )
+        return 1
+
+    storage_backend = getattr(args, "storage_backend", None) or nc.resolve_default_storage_backend()
+    lock: nc.ExclusiveLock | None = None
+    if not is_dry:
+        lock = nc.ExclusiveLock(Path(nc.DEFAULT_LOCK_FILE))
+        if not lock.acquire():
+            print(
+                f"[ERROR] Another updater/refresh process holds {lock.active_path}.",
+                file=sys.stderr,
+            )
+            return 1
+
+    logger = nc.RunLogger(SCRIPT_DIR / "logs", file_prefix="serving")
+    try:
+        if enable:
+            res = ensure_iscsi_boot_persistence(
+                args.vg,
+                clones,
+                backend=storage_backend,
+                logger=logger,
+                dry_run=is_dry,
+            )
+        else:
+            res = disable_iscsi_boot_persistence(
+                args.vg,
+                clones,
+                backend=storage_backend,
+                logger=logger,
+                dry_run=is_dry,
+            )
+        if as_json:
+            print(json.dumps(res, indent=2))
+        else:
+            print(res["detail"])
+            for item in res.get("issues") or ():
+                print(f"  [ISSUE] {item}")
+            for item in res.get("warnings") or ():
+                print(f"  [WARN]  {item}")
+        return 0
+    except Exception as exc:
+        if as_json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
+    finally:
+        logger.close()
+        if lock is not None:
+            lock.release()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
-    clones = tuple(c.strip() for c in args.clones.split(",") if c.strip())
-    if not clones:
-        parser.error("--clones must specify at least one LV name.")
+    raw_clones = str(args.clones or "").strip()
+    if raw_clones.lower() == nc.EMPTY_CLONES_SENTINEL:
+        clones: tuple[str, ...] = ()
+    else:
+        clones = tuple(c.strip() for c in raw_clones.split(",") if c.strip())
 
     cmd = args.command or "status"
+    if cmd not in {"status", "boot-status", "ensure-boot-persistence", "disable-boot-persistence"} and not clones:
+        parser.error("--clones must specify at least one LV name.")
+
     if cmd == "status":
         return _cmd_status(args, clones)
     if cmd == "check-clone":
@@ -4579,6 +5704,12 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_toggle_master(args, clones, expose=True)
     if cmd == "unexpose-master":
         return _cmd_toggle_master(args, clones, expose=False)
+    if cmd == "boot-status":
+        return _cmd_boot_status(args, clones)
+    if cmd == "ensure-boot-persistence":
+        return _cmd_boot_toggle(args, clones, enable=True)
+    if cmd == "disable-boot-persistence":
+        return _cmd_boot_toggle(args, clones, enable=False)
     parser.error(f"Unknown command: {cmd}")
     return 2
 

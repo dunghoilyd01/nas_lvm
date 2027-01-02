@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import types
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -2032,6 +2033,248 @@ Target 2: iqn.2026-01.lan.nas-host:game-pc2
             sum(1 for c in cmds if "--op" in c and c[c.index("--op") + 1] == "bind"),
             2,
         )
+
+    def test_iscsi_boot_persistence_lvm_enable_disable_and_cli(self) -> None:
+        sd = self.tmp_path / "systemd_lvm"
+        sd.mkdir()
+        (sd / "rtslib-fb-targetctl.service").write_text("[Unit]\n[Service]\n[Install]\n", encoding="utf-8")
+        (sd / "lvm2-monitor.service").write_text("[Unit]\n", encoding="utf-8")
+        state_dir = self.tmp_path / "state_lvm"
+        savecfg = self.tmp_path / "saveconfig.json"
+        cfgfs = self.tmp_path / "configfs_lvm"
+        (cfgfs / "iscsi" / "iqn.2026-01.lan.nas:game-pc1" / "tpgt_1").mkdir(parents=True)
+
+        lvs_before = {
+            "lv_game_pc1": nc.LvInfo("vg_raid0", "lv_game_pc1", "Vwi-a-tz-k", "lv_game_master", "thinpool_game"),
+        }
+        lvs_after = {
+            "lv_game_pc1": nc.LvInfo("vg_raid0", "lv_game_pc1", "Vwi-a-tz--", "lv_game_master", "thinpool_game"),
+        }
+        statuses = {
+            "lv_game_pc1": cs.CloneServingStatus(
+                clone_lv="lv_game_pc1",
+                vg="vg_raid0",
+                backend="lio",
+                state="IDLE",
+                targets=("iqn.2026-01.lan.nas:game-pc1/tpg1",),
+                served=True,
+                lv_exists=True,
+                lv_active=True,
+                serving_known=True,
+            ),
+        }
+
+        class FakeRoot:
+            def save_to_file(self) -> None:
+                savecfg.write_text(
+                    json.dumps(
+                        {
+                            "storage_objects": [{"name": "game_pc1", "plugin": "block"}],
+                            "targets": [{"fabric": "iscsi", "wwn": "iqn.2026-01.lan.nas:game-pc1"}],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+        fake_rtslib = SimpleNamespace(
+            root=SimpleNamespace(default_save_file=str(savecfg)),
+            RTSRoot=FakeRoot,
+        )
+
+        # Before enable: missing unit enablement, drop-in, activation-skip 'k', and saveconfig.json
+        st_before = cs.get_iscsi_boot_persistence_status(
+            "vg_raid0",
+            ("lv_game_pc1",),
+            backend="lvm",
+            lv_infos=lvs_before,
+            clone_statuses=statuses,
+            systemd_dir=sd,
+            state_dir=state_dir,
+            saveconfig_path=savecfg,
+            configfs_root=cfgfs,
+            rtslib_mod=fake_rtslib,
+            use_systemctl=False,
+        )
+        self.assertTrue(st_before["supported"])
+        self.assertFalse(st_before["ready"])
+        self.assertEqual(st_before["service_unit"], "rtslib-fb-targetctl.service")
+        self.assertEqual(st_before["lvm_activation_skip_clones"], ["lv_game_pc1"])
+        self.assertFalse(st_before["saveconfig_exists"])
+
+        lv_calls: list[list[str]] = []
+        active_lv_map = lvs_before
+
+        def fake_run(cmd, env=None, timeout=None):
+            nonlocal active_lv_map
+            lv_calls.append(list(cmd))
+            if cmd[:3] == ["lvchange", "-kn", "-ay"]:
+                active_lv_map = lvs_after
+            return _cp(0, "")
+
+        with (
+            patch.object(cs.nc, "get_lvs_info", side_effect=lambda vg, c, backend=None: active_lv_map),
+            patch.object(cs.nc, "run_capture", side_effect=fake_run),
+            patch.object(cs.nc, "udev_settle"),
+            patch.object(cs, "get_clone_serving_statuses", return_value=statuses),
+        ):
+            enabled_res = cs.ensure_iscsi_boot_persistence(
+                "vg_raid0",
+                ("lv_game_pc1",),
+                backend="lvm",
+                systemd_dir=sd,
+                state_dir=state_dir,
+                saveconfig_path=savecfg,
+                configfs_root=cfgfs,
+                rtslib_mod=fake_rtslib,
+                use_systemctl=False,
+                logger=self.logger,
+            )
+
+        self.assertTrue(enabled_res["ok"])
+        self.assertTrue(enabled_res["ready"])
+        self.assertTrue((sd / "rtslib-fb-targetctl.service.d" / cs.LIO_BOOT_DROPIN_FILENAME).is_file())
+        self.assertTrue((sd / "multi-user.target.wants" / "rtslib-fb-targetctl.service").exists())
+        self.assertTrue(savecfg.is_file())
+        self.assertIn(["lvchange", "-kn", "-ay", "vg_raid0/lv_game_pc1"], lv_calls)
+        self.assertFalse(cs.is_boot_autostart_user_disabled(state_dir))
+
+        # Disable without stopping live targets
+        with (
+            patch.object(cs.nc, "get_lvs_info", return_value=lvs_after),
+            patch.object(cs, "get_clone_serving_statuses", return_value=statuses),
+        ):
+            disabled_res = cs.disable_iscsi_boot_persistence(
+                "vg_raid0",
+                ("lv_game_pc1",),
+                backend="lvm",
+                systemd_dir=sd,
+                state_dir=state_dir,
+                saveconfig_path=savecfg,
+                configfs_root=cfgfs,
+                rtslib_mod=fake_rtslib,
+                use_systemctl=False,
+                logger=self.logger,
+            )
+        self.assertTrue(disabled_res["ok"])
+        self.assertFalse(disabled_res["ready"])
+        self.assertTrue(disabled_res["user_disabled"])
+        self.assertTrue(cs.is_boot_autostart_user_disabled(state_dir))
+        self.assertFalse((sd / "multi-user.target.wants" / "rtslib-fb-targetctl.service").exists())
+
+        # CLI boot-status --json & --clones none dry-run
+        with (
+            patch.object(cs, "get_iscsi_boot_persistence_status", return_value=enabled_res),
+            redirect_stdout(io.StringIO()) as buf,
+        ):
+            rc = cs.main(["--clones", "none", "boot-status", "--json"])
+        self.assertEqual(rc, 0)
+        parsed = json.loads(buf.getvalue())
+        self.assertTrue(parsed["ready"])
+
+        with (
+            patch.object(cs, "ensure_iscsi_boot_persistence", return_value={**enabled_res, "dry_run": True}) as mock_ens,
+            redirect_stdout(io.StringIO()) as buf2,
+        ):
+            rc2 = cs.main(["--storage-backend", "zfs", "--clones", "none", "ensure-boot-persistence", "--dry-run", "--json"])
+        self.assertEqual(rc2, 0)
+        self.assertTrue(json.loads(buf2.getvalue())["dry_run"])
+        self.assertEqual(mock_ens.call_args.kwargs["backend"], "zfs")
+
+    def test_iscsi_boot_persistence_zfs_with_mdadm(self) -> None:
+        sd = self.tmp_path / "systemd_zfs"
+        sd.mkdir()
+        (sd / "target.service").write_text("[Unit]\n", encoding="utf-8")
+        for u in ("zfs-import-cache.service", "zfs-import-scan.service", "zfs-volumes.target", "zfs.target"):
+            (sd / u).write_text("[Unit]\n", encoding="utf-8")
+        # Enable zfs-volumes.target & zfs.target as static/enabled, leave import services disabled initially
+        (sd / "zfs.target.wants").mkdir()
+        (sd / "zfs.target.wants" / "zfs-volumes.target").symlink_to(sd / "zfs-volumes.target")
+        zcache = self.tmp_path / "zpool.cache"
+        zcache.write_text("cache", encoding="utf-8")
+        mdstat = self.tmp_path / "mdstat"
+        mdstat.write_text("Personalities : [raid0]\nmd0 : active raid0 sdb[0] sdc[1]\n", encoding="utf-8")
+        savecfg = self.tmp_path / "zfs_saveconfig.json"
+        cfgfs = self.tmp_path / "configfs_zfs"
+        (cfgfs / "iscsi" / "iqn.2026-01.lan.nas:pc1" / "tpgt_1").mkdir(parents=True)
+        state_dir = self.tmp_path / "state_zfs"
+
+        class FakeRoot:
+            def save_to_file(self) -> None:
+                savecfg.write_text(
+                    json.dumps(
+                        {
+                            "storage_objects": [{"name": "pc1", "plugin": "block"}],
+                            "targets": [{"fabric": "iscsi", "wwn": "iqn.2026-01.lan.nas:pc1"}],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+        fake_rtslib = SimpleNamespace(
+            root=SimpleNamespace(default_save_file=str(savecfg)),
+            RTSRoot=FakeRoot,
+        )
+        zfs_lvs = {
+            "pc1": nc.LvInfo("zpool_games", "pc1", "Vwi-a-z---", "zpool_games/lv_game_master@gen_0", backend="zfs", volmode="dev"),
+        }
+        statuses = {
+            "pc1": cs.CloneServingStatus(
+                clone_lv="pc1",
+                vg="zpool_games",
+                backend="lio",
+                state="IDLE",
+                targets=("iqn.2026-01.lan.nas:pc1/tpg1",),
+                served=True,
+                lv_exists=True,
+                lv_active=True,
+                serving_known=True,
+            ),
+        }
+
+        with (
+            patch.object(cs.nc, "get_lvs_info", return_value=zfs_lvs),
+            patch.object(cs, "get_clone_serving_statuses", return_value=statuses),
+        ):
+            st_before = cs.get_iscsi_boot_persistence_status(
+                "zpool_games",
+                ("pc1",),
+                backend="zfs",
+                systemd_dir=sd,
+                state_dir=state_dir,
+                saveconfig_path=savecfg,
+                configfs_root=cfgfs,
+                rtslib_mod=fake_rtslib,
+                zpool_cache_path=zcache,
+                mdstat_path=mdstat,
+                use_systemctl=False,
+            )
+            self.assertFalse(st_before["ready"])
+            self.assertFalse(st_before["zfs_import_enabled"])
+            self.assertFalse(st_before["zfs_mdadm_order_ready"])
+
+            res = cs.ensure_iscsi_boot_persistence(
+                "zpool_games",
+                ("pc1",),
+                backend="zfs",
+                systemd_dir=sd,
+                state_dir=state_dir,
+                saveconfig_path=savecfg,
+                configfs_root=cfgfs,
+                rtslib_mod=fake_rtslib,
+                zpool_cache_path=zcache,
+                mdstat_path=mdstat,
+                use_systemctl=False,
+                logger=self.logger,
+            )
+
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["ready"])
+        self.assertEqual(res["service_unit"], "target.service")
+        self.assertTrue(res["zfs_import_enabled"])
+        self.assertTrue(res["zfs_mdadm_order_ready"])
+        self.assertTrue((sd / "target.service.d" / cs.LIO_BOOT_DROPIN_FILENAME).is_file())
+        self.assertTrue((sd / "zfs-import-cache.service.d" / "10-nas-after-mdadm.conf").is_file())
+        self.assertTrue((sd / "multi-user.target.wants" / "zfs-import-cache.service").exists())
 
 
 if __name__ == "__main__":

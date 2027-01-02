@@ -1661,6 +1661,15 @@ def cmd_status(paths: ApiPaths) -> dict[str, Any]:
             "service_installed": bool(watcher_unit["installed"]),
         },
         "setup_mode": _read_setup_mode_state(paths),
+        "clone_boot_autostart": cs.get_iscsi_boot_persistence_status(
+            paths.vg,
+            clones,
+            storage_backend=paths.storage_backend,
+            lv_infos=all_lvs,
+            clone_statuses=clone_statuses,
+            systemd_dir=paths.systemd_dir,
+            state_dir=paths.clone_state_dir,
+        ),
         "units": units,
     }
 
@@ -8364,6 +8373,19 @@ def cmd_add_clone(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
         else:
             next_clones = cur_clones if clone_lv in cur_clones else (*cur_clones, clone_lv)
         sync_info = _sync_configured_clones_list(paths, next_clones)
+
+        boot_autostart: dict[str, Any] | None = None
+        if serve_iscsi and not cs.is_boot_autostart_user_disabled(paths.clone_state_dir):
+            boot_autostart = cs.ensure_iscsi_boot_persistence(
+                paths.vg,
+                next_clones,
+                storage_backend=paths.storage_backend,
+                systemd_dir=paths.systemd_dir,
+                state_dir=paths.clone_state_dir,
+                logger=logger,
+                clear_user_disabled=False,
+                best_effort=True,
+            )
     except nc.SafetyAbortError as exc:
         raise ApiError("SAFETY_ABORT", str(exc)) from exc
     except ValueError as exc:
@@ -8382,10 +8404,70 @@ def cmd_add_clone(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
         "vg": paths.vg,
         "created_lv": created_snapshot,
         "iscsi": provision_info,
+        "boot_autostart": boot_autostart,
         **sync_info,
         "message": (
             f"Added clone {paths.vg}/{clone_lv}"
             + (f" and served via {provision_info['target_iqn']}." if provision_info else ".")
+        ),
+    }
+
+
+def cmd_set_clone_boot_autostart(paths: ApiPaths, args: argparse.Namespace) -> dict[str, Any]:
+    """Enable or disable iSCSI clone auto-serve on every NAS reboot."""
+    try:
+        enabled = nc.parse_bool_flag(args.enabled, name="enabled")
+    except ValueError as exc:
+        raise ApiError("VALIDATION_ERROR", str(exc), exit_code=2) from exc
+
+    dry_run = bool(getattr(args, "dry_run", False))
+    if not dry_run:
+        require_privileged(
+            "enable clone reboot auto-serve" if enabled else "disable clone reboot auto-serve"
+        )
+
+    cur_clones = _configured_clones(paths)
+    lock = None if dry_run else _acquire_exclusive_lock_or_raise(paths)
+    logger = _NullLogger(paths.log_dir)
+    try:
+        if enabled:
+            res = cs.ensure_iscsi_boot_persistence(
+                paths.vg,
+                cur_clones,
+                storage_backend=paths.storage_backend,
+                systemd_dir=paths.systemd_dir,
+                state_dir=paths.clone_state_dir,
+                logger=logger,
+                dry_run=dry_run,
+            )
+        else:
+            res = cs.disable_iscsi_boot_persistence(
+                paths.vg,
+                cur_clones,
+                storage_backend=paths.storage_backend,
+                systemd_dir=paths.systemd_dir,
+                state_dir=paths.clone_state_dir,
+                logger=logger,
+                dry_run=dry_run,
+            )
+    except ApiError:
+        raise
+    except Exception as exc:
+        raise ApiError("BOOT_AUTOSTART_FAILED", str(exc)) from exc
+    finally:
+        logger.close()
+        if lock is not None:
+            lock.release()
+
+    return {
+        "ok": True,
+        "enabled": enabled,
+        "boot_autostart": res,
+        "commands": res.get("commands", []),
+        "message": res.get("detail") or (
+            "Enabled automatic clone serving on every reboot."
+            if enabled
+            else "Disabled automatic clone serving on reboot."
         ),
     }
 
@@ -9261,6 +9343,7 @@ def cmd_storage_zfs_clone_create(paths: ApiPaths, args: argparse.Namespace) -> d
             raise _wrap_storage_error(exc) from exc
 
         iscsi_info = None
+        boot_autostart: dict[str, Any] | None = None
         if args.serve_iscsi:
             container = args.clone_dataset.rsplit("/", 1)[0]
             leaf = args.clone_dataset.rsplit("/", 1)[-1]
@@ -9288,8 +9371,19 @@ def cmd_storage_zfs_clone_create(paths: ApiPaths, args: argparse.Namespace) -> d
                 raise ApiError("PROVISION_CLONE_FAILED", str(exc)) from exc
             finally:
                 logger.close()
+            next_clones = (*cur_clones, leaf) if leaf not in cur_clones else cur_clones
             if args.register_clone and leaf not in cur_clones:
-                _sync_configured_clones_list(paths, (*cur_clones, leaf))
+                _sync_configured_clones_list(paths, next_clones)
+            if not cs.is_boot_autostart_user_disabled(paths.clone_state_dir):
+                boot_autostart = cs.ensure_iscsi_boot_persistence(
+                    container,
+                    next_clones,
+                    storage_backend=paths.storage_backend,
+                    systemd_dir=paths.systemd_dir,
+                    state_dir=paths.clone_state_dir,
+                    clear_user_disabled=False,
+                    best_effort=True,
+                )
         elif args.register_clone:
             leaf = args.clone_dataset.rsplit("/", 1)[-1]
             cur_clones = _configured_clones(paths)
@@ -9300,6 +9394,7 @@ def cmd_storage_zfs_clone_create(paths: ApiPaths, args: argparse.Namespace) -> d
         "ok": True,
         **res,
         "iscsi": iscsi_info,
+        "boot_autostart": boot_autostart,
         "message": res["detail"] + (f" Served via {iscsi_info['target_iqn']}." if iscsi_info else ""),
     }
 
@@ -11231,6 +11326,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_clone_init.add_argument("--target-iqn", default="", help="Optional target IQN if the clone has multiple targets")
     p_clone_init.add_argument("--disconnect-clients", action="store_true")
 
+    p_boot_auto = subparsers.add_parser(
+        "set-clone-boot-autostart",
+        help="Enable or disable automatic LIO iSCSI clone serving on every NAS reboot (LVM & OpenZFS)",
+    )
+    p_boot_auto.add_argument("--enabled", required=True, help="true or false")
+    p_boot_auto.add_argument("--dry-run", action="store_true")
+
     p_md_create = subparsers.add_parser(
         "storage-md-create",
         help="Create an mdadm RAID array (from disks, partitions, or existing MD arrays for nested RAID)",
@@ -11764,6 +11866,8 @@ def dispatch(args: argparse.Namespace, paths: ApiPaths) -> dict[str, Any]:
         return cmd_set_master_initiator(paths, args)
     if cmd == "set-clone-initiator":
         return cmd_set_clone_initiator(paths, args)
+    if cmd == "set-clone-boot-autostart":
+        return cmd_set_clone_boot_autostart(paths, args)
     if cmd == "storage-md-create":
         return cmd_storage_md_create(paths, args)
     if cmd == "storage-md-manage":

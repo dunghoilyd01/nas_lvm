@@ -4589,6 +4589,190 @@ class TestCockpitApi(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["install_folder"], "ZenlessZoneZero Game")
 
+    def test_clone_boot_autostart_api_status_and_install_sh_dry_run(self) -> None:
+        # 1. set-clone-boot-autostart --enabled true|false and cmd_status payload
+        (self.systemd_dir / "rtslib-fb-targetctl.service").write_text("[Unit]\n", encoding="utf-8")
+        savecfg = self.tmp_path / "saveconfig.json"
+        cfgfs = self.tmp_path / "configfs"
+        (cfgfs / "iscsi" / "iqn.2026-01.lan.nas:game-pc1" / "tpgt_1").mkdir(parents=True)
+
+        class FakeRoot:
+            def save_to_file(self) -> None:
+                savecfg.write_text(
+                    json.dumps(
+                        {
+                            "storage_objects": [{"name": "game_pc1"}],
+                            "targets": [{"wwn": "iqn.2026-01.lan.nas:game-pc1"}],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+        fake_rtslib = type("FakeRTS", (), {"root": type("R", (), {"default_save_file": str(savecfg)})(), "RTSRoot": FakeRoot})()
+        self.watch_cfg.write_text("WATCH_CLONES=lv_game_pc1\n", encoding="utf-8")
+        pc1_lv = nc.LvInfo("vg_raid0", "lv_game_pc1", "Vwi-a-tz--", "lv_game_master", "thinpool_game")
+        pc1_st = cs.CloneServingStatus(
+            clone_lv="lv_game_pc1",
+            vg="vg_raid0",
+            backend="lio",
+            state="IDLE",
+            targets=("iqn.2026-01.lan.nas:game-pc1/tpg1",),
+            served=True,
+            lv_exists=True,
+            lv_active=True,
+            serving_known=True,
+        )
+
+        orig_get_status = cs.get_iscsi_boot_persistence_status
+        orig_ensure = cs.ensure_iscsi_boot_persistence
+        orig_disable = cs.disable_iscsi_boot_persistence
+
+        with (
+            patch.object(cs, "_import_rtslib", return_value=fake_rtslib),
+            patch.object(cs, "DEFAULT_CONFIGFS_ROOT", cfgfs),
+            patch.object(nc, "get_lvs_info", return_value={"lv_game_pc1": pc1_lv}),
+            patch.object(cs, "get_clone_serving_statuses", return_value={"lv_game_pc1": pc1_st}),
+            patch.object(
+                cs,
+                "ensure_iscsi_boot_persistence",
+                side_effect=lambda *a, **kw: orig_ensure(
+                    *a, **{**kw, "saveconfig_path": savecfg, "configfs_root": cfgfs, "rtslib_mod": fake_rtslib, "use_systemctl": False}
+                ),
+            ),
+            patch.object(
+                cs,
+                "disable_iscsi_boot_persistence",
+                side_effect=lambda *a, **kw: orig_disable(
+                    *a, **{**kw, "saveconfig_path": savecfg, "configfs_root": cfgfs, "rtslib_mod": fake_rtslib, "use_systemctl": False}
+                ),
+            ),
+        ):
+            rc_on, p_on = self._run_cli(["set-clone-boot-autostart", "--enabled", "true"])
+            self.assertEqual(rc_on, 0)
+            self.assertTrue(p_on["ok"])
+            self.assertTrue(p_on["enabled"])
+            self.assertTrue(p_on["boot_autostart"]["ready"])
+
+            rc_off, p_off = self._run_cli(["set-clone-boot-autostart", "--enabled", "false"])
+            self.assertEqual(rc_off, 0)
+            self.assertTrue(p_off["ok"])
+            self.assertFalse(p_off["enabled"])
+            self.assertFalse(p_off["boot_autostart"]["ready"])
+            self.assertTrue(p_off["boot_autostart"]["user_disabled"])
+
+            rc_dry, p_dry = self._run_cli(["set-clone-boot-autostart", "--enabled", "true", "--dry-run"])
+            self.assertEqual(rc_dry, 0)
+            self.assertTrue(p_dry["boot_autostart"]["dry_run"])
+
+        # 1b. cmd_add_clone auto-enables boot persistence when user has not disabled it, and respects user_disabled=True
+        pool_lv = nc.LvInfo("vg_raid0", "thinpool_game", "twi-aotz--", "", "", 20.0, 10.0)
+        master_lv = nc.LvInfo("vg_raid0", "lv_game_master", "Vwi-a-tz--", "", "thinpool_game")
+
+        def _fake_lv(vg: str, lv: str):
+            if lv == "thinpool_game":
+                return pool_lv
+            if lv == "lv_game_master":
+                return master_lv
+            return None
+
+        with (
+            patch.object(nc, "get_lv_info", side_effect=_fake_lv),
+            patch.object(nc, "get_incus_vm_state", return_value="STOPPED"),
+            patch.object(nc, "is_mountpoint", return_value=False),
+            patch.object(nc, "find_mounted_children", return_value=[]),
+            patch.object(api.rc_mod, "recreate_thin_snapshot"),
+            patch.object(
+                cs,
+                "provision_lio_clone_target",
+                return_value={"backend": "lio", "backstore": "block/game_pc2", "target_iqn": "iqn.2026-01.lan.nas:game-pc2", "target": "iqn.2026-01.lan.nas:game-pc2/tpg1"},
+            ),
+            patch.object(api, "query_systemd_units", return_value={u: api._default_unit_dict(u) for u in api.ALL_STATUS_UNITS}),
+            patch.object(cs, "ensure_iscsi_boot_persistence", return_value={"ok": True, "ready": True}) as mock_auto_boot,
+        ):
+            # Currently user_disabled=True from p_off above -> add-clone must respect opt-out
+            rc_optout, p_optout = self._run_cli(["add-clone", "--clone", "lv_game_pc2", "--iqn", "iqn.2026-01.lan.nas:game-pc2"])
+            self.assertEqual(rc_optout, 0)
+            self.assertIsNone(p_optout["boot_autostart"])
+            mock_auto_boot.assert_not_called()
+
+            # Clear user_disabled -> add-clone auto-configures reboot persistence
+            cs._write_boot_autostart_state(self.paths.clone_state_dir, user_disabled=False)
+            rc_autoon, p_autoon = self._run_cli(["add-clone", "--clone", "lv_game_pc3", "--iqn", "iqn.2026-01.lan.nas:game-pc3"])
+            self.assertEqual(rc_autoon, 0)
+            self.assertTrue(p_autoon["boot_autostart"]["ready"])
+            mock_auto_boot.assert_called_once()
+
+        # 2. Strict CSP HTML check still passes on updated cockpit/index.html
+        checker = _StrictCspHtmlChecker()
+        checker.feed((COCKPIT_DIR / "index.html").read_text(encoding="utf-8"))
+        self.assertEqual(checker.violations, [])
+
+        # 3. install.sh syntax, default no-arg WebUI+tools dry-run (ZFS+LVM), and parameter-bound dispatch
+        install_sh = REPO_DIR / "install.sh"
+        self.assertTrue(install_sh.is_file())
+        syn = subprocess.run(["bash", "-n", str(install_sh)], capture_output=True, text=True, check=False)
+        self.assertEqual(syn.returncode, 0, syn.stderr)
+
+        # Default (no action parameter): installs WebUI + both LVM & ZFS tools + boot persistence; skips timers/watcher
+        res_default = subprocess.run(
+            ["bash", str(install_sh), "--dry-run"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_default.returncode, 0, res_default.stderr)
+        self.assertIn("Installing & Enabling Cockpit WebUI", res_default.stdout)
+        self.assertIn("lvm=true, zfs=true", res_default.stdout)
+        self.assertIn("backend=lvm", res_default.stdout)
+        self.assertIn("backend=zfs", res_default.stdout)
+        self.assertNotIn("Installing & Enabling Split Update Timers", res_default.stdout)
+        self.assertNotIn("Installing & Enabling iSCSI Clone Disconnect Watcher", res_default.stdout)
+        self.assertIn("Dry-Run Complete", res_default.stdout)
+
+        # Single-parameter dispatch: only runs the command bound to that parameter
+        res_cockpit = subprocess.run(
+            ["bash", str(install_sh), "--cockpit", "--dry-run"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_cockpit.returncode, 0, res_cockpit.stderr)
+        self.assertIn("cockpit/install_cockpit.sh", res_cockpit.stdout)
+        self.assertNotIn("Installing OS Packages", res_cockpit.stdout)
+        self.assertNotIn("Installing & Enabling Split Update Timers", res_cockpit.stdout)
+
+        res_timers = subprocess.run(
+            ["bash", str(install_sh), "--timers", "--dry-run"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_timers.returncode, 0, res_timers.stderr)
+        self.assertIn("Installing & Enabling Split Update Timers", res_timers.stdout)
+        self.assertIn("install_schedule.sh", res_timers.stdout)
+        self.assertNotIn("cockpit/install_cockpit.sh", res_timers.stdout)
+
+        res_boot_zfs = subprocess.run(
+            ["bash", str(install_sh), "--boot-persistence", "--backend", "zfs", "--dry-run"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_boot_zfs.returncode, 0, res_boot_zfs.stderr)
+        self.assertIn("ensure-boot-persistence --storage-backend zfs", res_boot_zfs.stdout)
+        self.assertNotIn("cockpit/install_cockpit.sh", res_boot_zfs.stdout)
+
+        res_all = subprocess.run(
+            ["bash", str(install_sh), "--all", "--backend", "both", "--dry-run"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_all.returncode, 0, res_all.stderr)
+        self.assertIn("cockpit/install_cockpit.sh", res_all.stdout)
+        self.assertIn("install_schedule.sh", res_all.stdout)
+        self.assertIn("install_watcher.sh", res_all.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

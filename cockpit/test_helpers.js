@@ -1849,3 +1849,84 @@ test("app.js renderMasterIscsiControls calls cannot recurse or use undefined st"
     const iscsiFn = src.match(/function renderMasterIscsiControls\(st\) \{[\s\S]{0,120}/);
     assert.ok(iscsiFn && /if \(!st\)/.test(iscsiFn[0]), "renderMasterIscsiControls must guard null status");
 });
+
+test("summarizeCloneBootAutostart hides when no clones exist and reflects reboot readiness when clones exist", () => {
+    const html = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+    const appSrc = fs.readFileSync(path.join(__dirname, "app.js"), "utf8");
+    for (const id of [
+        "clones-boot-autostart-bar",
+        "chk-clones-boot-autostart",
+        "clones-boot-autostart-pill",
+        "clones-boot-autostart-detail",
+    ]) {
+        assert.ok(html.includes(`id="${id}"`), `index.html missing #${id}`);
+        assert.ok(appSrc.includes(`"${id}"`), `app.js dom list missing "${id}"`);
+    }
+
+    const noClones = H.summarizeCloneBootAutostart(
+        { supported: true, ready: false },
+        [{ clone_lv: "lv_game_pc1", lv_exists: false }],
+        true,
+        false
+    );
+    assert.equal(noClones.visible, false);
+
+    const readyLvm = H.summarizeCloneBootAutostart(
+        {
+            supported: true,
+            ready: true,
+            service_unit: "rtslib-fb-targetctl.service",
+            storage_backend: "lvm",
+            issues: [],
+            warnings: [],
+        },
+        [{ clone_lv: "lv_game_pc1", lv_exists: true }],
+        true,
+        false
+    );
+    assert.equal(readyLvm.visible, true);
+    assert.equal(readyLvm.checked, true);
+    assert.equal(readyLvm.disabled, false);
+    assert.equal(readyLvm.pillText, "Enabled");
+    assert.equal(readyLvm.pillVariant, "ok");
+
+    const needsSetupZfs = H.summarizeCloneBootAutostart(
+        {
+            supported: true,
+            ready: false,
+            user_disabled: false,
+            service_unit: "rtslib-fb-targetctl.service",
+            storage_backend: "zfs",
+            issues: ["rtslib-fb-targetctl.service is disabled (not enabled at boot)"],
+            warnings: [],
+        },
+        [{ clone_lv: "pc1", lv_exists: true }],
+        true,
+        false
+    );
+    assert.equal(needsSetupZfs.visible, true);
+    assert.equal(needsSetupZfs.checked, false);
+    assert.equal(needsSetupZfs.pillText, "Needs setup");
+    assert.equal(needsSetupZfs.pillVariant, "warn");
+    assert.match(needsSetupZfs.detailText, /rtslib-fb-targetctl\.service/);
+
+    const userOff = H.summarizeCloneBootAutostart(
+        {
+            supported: true,
+            ready: false,
+            user_disabled: true,
+            service_unit: "rtslib-fb-targetctl.service",
+            storage_backend: "lvm",
+            issues: ["rtslib-fb-targetctl.service is disabled"],
+            warnings: [],
+        },
+        [{ clone_lv: "lv_game_pc1", lv_exists: true }],
+        false,
+        false
+    );
+    assert.equal(userOff.visible, true);
+    assert.equal(userOff.checked, false);
+    assert.equal(userOff.disabled, true);
+    assert.equal(userOff.pillText, "Disabled");
+    assert.equal(userOff.pillVariant, "neutral");
+});

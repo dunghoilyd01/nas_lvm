@@ -1232,6 +1232,17 @@
               </button>
             </div>
           </div>
+          <div id="clones-boot-autostart-bar" class="clones-boot-autostart-bar" hidden>
+            <label
+              class="check-label"
+              data-tip="Auto-Serve Clones on Every Reboot&#10;&#10;Ensures the LIO iSCSI service (rtslib-fb-targetctl / target), systemd boot ordering after LVM/mdadm/ZFS and network, volume auto-activation (LVM -kn / ZFS import &amp; zvol wait), and saved target configuration (saveconfig.json) are enabled so all served PC clones come online automatically after every NAS reboot."
+            >
+              <input id="chk-clones-boot-autostart" type="checkbox">
+              <span>Auto-serve clones on every reboot</span>
+            </label>
+            <span id="clones-boot-autostart-pill" class="pill pill-neutral">-</span>
+            <span id="clones-boot-autostart-detail" class="helper-text"></span>
+          </div>
           <div id="clones-serving-notice" class="clones-serving-notice" hidden></div>
           <div class="table-wrap">
             <table class="data-table">

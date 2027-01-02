@@ -40,12 +40,17 @@ sudo apt install -y \
   python3 git curl \
   lvm2 thin-provisioning-tools kpartx \
   ntfs-3g gdisk parted mdadm smartmontools \
-  targetcli-fb \
+  targetcli-fb python3-rtslib-fb \
   cockpit
+
+# Optional — for OpenZFS storage backend:
+sudo apt install -y zfsutils-linux
 
 # SteamCMD (accept Valve EULA when prompted)
 sudo apt install -y steamcmd
 ```
+
+*(Tip: Run `sudo ./install.sh` with no parameters from the repository root to install the Cockpit WebUI and all required LVM + OpenZFS tools/scripts and finish setup in the browser, or pass a parameter such as `--packages`, `--cockpit`, `--timers`, `--watcher`, `--boot-persistence`, or `--all` to run only that bound action.)*
 
 > **Note on `ntfs3` vs `ntfs-3g`:** Linux kernel 5.15+ includes the in-kernel `ntfs3` driver, which `nas_updater` uses automatically for fast read/write mounts (falling back to `ntfs-3g` if needed). Installing `ntfs-3g` still provides `mkfs.ntfs` and `ntfsfix`, which are required for formatting and repairing NTFS volumes.
 
@@ -118,7 +123,7 @@ At the top of **Storage & Disks**, the **From-Scratch NAS Setup Checklist** trac
 6. **Provision Master iSCSI Target (Optional Admin Export) & Add PC Clones:**
    - Switch to the **Clones & Serving** tab.
    - Click **Setup Master iSCSI...** (optional — lets you toggle `Expose game_master via iSCSI` ON/OFF for one-time Windows administration, kept OFF during normal operation).
-   - Click **+ Add Clone** for each gaming PC (`lv_game_pc1`, `lv_game_pc2`, `lv_game_pc3`). The modal creates the LVM thin snapshot (`--setactivationskip n`), creates the LIO block backstore and iSCSI target IQN, sets ACLs (Static PC IQN or Demo LAN mode), and saves LIO config automatically.
+   - Click **+ Add Clone** for each gaming PC (`lv_game_pc1`, `lv_game_pc2`, `lv_game_pc3`). The modal creates the LVM thin snapshot (`--setactivationskip n`) or ZFS ZVOL clone, creates the LIO block backstore and iSCSI target IQN, sets ACLs (Static PC IQN or Demo LAN mode), saves LIO config, and automatically configures LIO + LVM/ZFS reboot auto-serve persistence. Once any clone exists, verify or toggle **Auto-serve clones on every reboot** directly on the **Clones & Serving** tab.
 7. **Exit NAS Setup Mode:**
    Return to **Storage & Disks** and click **Exit Setup Mode & Restore Schedules...**.
 
@@ -241,7 +246,10 @@ exit
 EOF
 
 sudo systemctl enable --now rtslib-fb-targetctl.service
+sudo ./clone_serving.py ensure-boot-persistence
 ```
+
+`ensure-boot-persistence` installs the systemd boot-ordering drop-in (`10-nas-storage-order.conf`) so `rtslib-fb-targetctl.service` (or `target.service`) waits for LVM/mdadm/OpenZFS (`zfs-import.target`, `zfs-volumes.target`), network, and `udevadm settle`, clears any LVM `k` activation-skip flags, enables ZFS import/volume targets when using OpenZFS, and persists `saveconfig.json`.
 
 **Option 2 — Recommended Multi-PC Safety (Static Initiator IQN ACLs):**
 

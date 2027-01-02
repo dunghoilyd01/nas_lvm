@@ -2279,7 +2279,7 @@
                 ["Master Game Drive", `${plan.masterName} (${plan.masterSize}, GPT + NTFS '${plan.fsLabel}')`],
                 ["Steam Staging & Cache", `${stagingDesc} · ${plan.enableCache ? "SSD Cache ON" : (plan.isZfs ? "L1 RAM ARC" : "No SSD Cache")}`],
                 ["PC Clones", plan.cloneNames.length ? `${plan.cloneNames.length} clone(s): ${plan.cloneNames.join(", ")}` : "None (create later)"],
-                ["iSCSI Serving", `${plan.provisionMasterIscsi ? "Master standby + " : ""}${plan.cloneNames.length ? `${plan.cloneNames.length} clone target(s)` : "no clone targets"} · ${aclSummary}`],
+                ["iSCSI Serving", `${plan.provisionMasterIscsi ? "Master standby + " : ""}${plan.cloneNames.length ? `${plan.cloneNames.length} clone target(s) (auto-serve on reboot)` : "no clone targets"} · ${aclSummary}`],
             ];
             grid.replaceChildren(
                 ...items.map(([k, v]) => {

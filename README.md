@@ -8,13 +8,27 @@ Includes a **Cockpit WebUI** (`NAS Game Updater`), a standalone **Incus** Cockpi
 
 ## Quick Install & Getting Started (5-Minute Setup)
 
-Run these steps on a fresh **Ubuntu Server 24.04 LTS** (or Debian 12/13) NAS host as your normal non-root `sudo` user:
+Run the first-time installer on a fresh **Ubuntu Server 24.04 LTS** (or Debian 12/13) NAS host as your normal non-root `sudo` user:
+
+```bash
+git clone <your-repo-url> ~/nas_updater
+cd ~/nas_updater
+sudo ./install.sh
+```
+
+- **With no parameters (`sudo ./install.sh`):** installs the **Cockpit WebUI**, all required packages/tools/scripts for **both OpenZFS and LVM**, initializes `.env`, and configures LIO reboot auto-serve — then opens setup in the Cockpit WebUI (`https://<NAS-IP>:9090`).
+- **With action parameters (`sudo ./install.sh --<action>`):** runs only the command bound to that parameter (e.g., `--cockpit`, `--packages`, `--env`, `--storage-services`, `--boot-persistence`, `--hoyo`, `--agl`, `--incus`, `--timers`, `--watcher`, `--wine`, `--all`, or `--check`; combine with `--dry-run` to preview or `--backend lvm|zfs|both`).
+
+Or run the individual steps manually:
 
 ### 1. Install Required Packages
 ```bash
 sudo dpkg --add-architecture i386 && sudo add-apt-repository -y multiverse && sudo apt update
 sudo apt install -y python3 git curl lvm2 thin-provisioning-tools kpartx ntfs-3g \
-  gdisk parted mdadm smartmontools targetcli-fb steamcmd cockpit
+  gdisk parted mdadm smartmontools targetcli-fb python3-rtslib-fb steamcmd cockpit
+
+# For OpenZFS backend (optional / alternative to LVM):
+sudo apt install -y zfsutils-linux
 
 # Optional — only needed for Windows Updater VM (tiny10) & Cockpit Incus UI:
 sudo apt install -y incus incus-ui-canonical qemu-system-x86 ovmf
@@ -50,12 +64,14 @@ steamcmd +login <your_steam_username> +quit
 ./agl_nas/setup_backend.sh
 ```
 
-### 5. Enable Auto-Update Timers, Disconnect Watcher & Verify
+### 5. Enable Auto-Update Timers, Disconnect Watcher, Reboot Auto-Serve & Verify
 ```bash
 sudo ./install_schedule.sh               # Split timers: vm (04:00,06:00,08:00), steam (10m), hoyo (10m)
 sudo ./install_watcher.sh                # Refreshes a clone 5s after its PC disconnects
+sudo ./clone_serving.py ensure-boot-persistence  # Enables LIO boot service, LVM/ZFS boot order & saveconfig.json
 
 # Verify everything is healthy (read-only)
+sudo ./clone_serving.py boot-status
 sudo ./clone_serving.py status --include-master
 sudo ./update_all_games.py --dry-run
 
@@ -123,9 +139,11 @@ sudo ./update_all_games.py                                     # HoYo + AGL + St
 sudo ./update_all_games.py --only steam                        # Subset: hoyo, agl, steam, fco, clones (--skip-clones)
 ```
 
-### Clone Serving, Refresh & Maintenance Mounts (`clone_serving.py`, `refresh_clones.py`, `maintenance_mount.py`)
+### Clone Serving, Reboot Auto-Serve, Refresh & Maintenance Mounts (`clone_serving.py`, `refresh_clones.py`, `maintenance_mount.py`)
 ```bash
 sudo ./clone_serving.py status --include-master                # IDLE/ACTIVE state, targets, master quiescence
+sudo ./clone_serving.py boot-status                            # Verify LIO + LVM/ZFS reboot auto-serve readiness
+sudo ./clone_serving.py ensure-boot-persistence                # Enable LIO boot service, storage ordering & saveconfig.json
 sudo ./refresh_clones.py                                       # Refresh idle clones (skips ACTIVE & held)
 sudo ./refresh_clones.py --clones lv_game_pc1 --force --disconnect-clients
 sudo ./refresh_clones.py --clones lv_game_pc1 --discard        # Clear review hold, disconnect, refresh

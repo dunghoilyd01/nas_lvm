@@ -3460,6 +3460,17 @@ a.btn {
   color: #fff;
 }
 
+.clones-boot-autostart-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--border-color);
+  background: var(--bg-subtle);
+  font-size: 13px;
+}
+
 .clones-serving-notice {
   display: flex;
   flex-wrap: wrap;

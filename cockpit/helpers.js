@@ -4056,6 +4056,75 @@
         };
     }
 
+    function summarizeCloneBootAutostart(bootStatus, cloneRows, canEdit, busy) {
+        const clones = Array.isArray(cloneRows) ? cloneRows : [];
+        const hasAnyClone = clones.some((c) => Boolean(c && c.lv_exists));
+        if (!hasAnyClone) {
+            return {
+                visible: false,
+                checked: false,
+                disabled: true,
+                pillText: "-",
+                pillVariant: "neutral",
+                detailText: "",
+            };
+        }
+
+        const boot = bootStatus && typeof bootStatus === "object" ? bootStatus : null;
+        if (!boot) {
+            return {
+                visible: true,
+                checked: false,
+                disabled: true,
+                pillText: "Unknown",
+                pillVariant: "neutral",
+                detailText: "Reboot auto-serve status could not be checked.",
+            };
+        }
+
+        const supported = boot.supported !== false;
+        const ready = Boolean(boot.ready);
+        const userDisabled = Boolean(boot.user_disabled);
+        const issues = Array.isArray(boot.issues) ? boot.issues.filter(Boolean) : [];
+        const warnings = Array.isArray(boot.warnings) ? boot.warnings.filter(Boolean) : [];
+        const unitLabel = boot.service_unit || "LIO service";
+        const backendLabel = boot.storage_backend === "zfs" ? "OpenZFS" : "LVM";
+
+        let pillText = "Needs setup";
+        let pillVariant = "warn";
+        let detailText = issues.join("; ");
+
+        if (!supported) {
+            pillText = "Unavailable";
+            pillVariant = "neutral";
+            if (!detailText) {
+                detailText = "systemd LIO restore service was not found on this host.";
+            }
+        } else if (ready) {
+            pillText = "Enabled";
+            pillVariant = "ok";
+            detailText = `${unitLabel} + ${backendLabel} boot ordering + saveconfig.json active.`;
+            if (warnings.length > 0) {
+                detailText += ` Note: ${warnings.join("; ")}`;
+            }
+        } else if (userDisabled && !issues.some((m) => /activation-skip|inactive|volmode=none/i.test(m))) {
+            pillText = "Disabled";
+            pillVariant = "neutral";
+            detailText = "Disabled by user (existing sessions stay active; check to auto-serve on every reboot).";
+        } else if (!detailText) {
+            detailText = "Check to enable LIO service, storage boot ordering, and saveconfig.json.";
+        }
+
+        return {
+            visible: true,
+            checked: ready,
+            disabled: !canEdit || Boolean(busy) || !supported,
+            pillText,
+            pillVariant,
+            detailText,
+        };
+    }
+
     return {
         WATCHER_SLIDER_MIN_SEC,
         WATCHER_SLIDER_MAX_SEC,
@@ -4186,5 +4255,6 @@
         assignTourCloneInitiators,
         validateTourPlan,
         computeSetupReadiness,
+        summarizeCloneBootAutostart,
     };
 }));

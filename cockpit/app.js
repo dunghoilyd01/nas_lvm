@@ -388,6 +388,7 @@
             "btn-watcher-card-apply", "watcher-card-validation-msg",
             "btn-watcher-card-primary", "btn-watcher-card-restart", "btn-watcher-card-settings",
             "btn-clones-force-refresh", "btn-clones-dry-refresh", "clones-tbody", "clones-serving-pill", "clones-serving-notice",
+            "clones-boot-autostart-bar", "chk-clones-boot-autostart", "clones-boot-autostart-pill", "clones-boot-autostart-detail",
             "clones-io-live-badge", "btn-clones-io-pause", "clones-io-read-now", "clones-io-write-now",
             "clones-io-iops-now", "clones-io-latency-now", "clones-io-cache", "clones-io-avg", "clones-io-suggestions",
             "phase-hoyo", "phase-steam", "phase-garena", "phase-fco", "phase-fco-wrap", "opt-clone-refresh-mode",
@@ -1968,8 +1969,73 @@
         }
         dom["btn-clones-force-refresh"].disabled = !canEdit || busy;
         dom["btn-clones-dry-refresh"].disabled = !canEdit || busy;
+        renderClonesBootAutostart(st, canEdit, busy);
         renderClonesServingSummary(st, canEdit, busy);
         renderClonesTable(st, canEdit, busy);
+    }
+
+    function renderClonesBootAutostart(st, canEdit, busy) {
+        const bar = dom["clones-boot-autostart-bar"];
+        const chk = dom["chk-clones-boot-autostart"];
+        const pill = dom["clones-boot-autostart-pill"];
+        const detail = dom["clones-boot-autostart-detail"];
+        if (!bar || !chk || !pill || !detail) {
+            return;
+        }
+        const model = H.summarizeCloneBootAutostart(
+            st && st.clone_boot_autostart,
+            st && st.clones,
+            canEdit,
+            busy
+        );
+        bar.hidden = !model.visible;
+        if (!model.visible) {
+            return;
+        }
+        chk.checked = model.checked;
+        chk.disabled = model.disabled;
+        setPill(pill, model.pillText, model.pillVariant);
+        detail.textContent = model.detailText;
+    }
+
+    async function handleCloneBootAutostartToggle() {
+        const chk = dom["chk-clones-boot-autostart"];
+        if (!chk) {
+            return;
+        }
+        const want = Boolean(chk.checked);
+        chk.disabled = true;
+        try {
+            const payload = await runApi(
+                [
+                    "set-clone-boot-autostart",
+                    "--enabled",
+                    want ? "true" : "false",
+                ],
+                { requireAdmin: true }
+            );
+            const boot = payload && payload.boot_autostart;
+            if (state.status && boot) {
+                state.status.clone_boot_autostart = boot;
+            }
+            showToast(
+                (payload && payload.message) ||
+                    (want
+                        ? "Enabled automatic clone serving on every reboot."
+                        : "Disabled automatic clone serving on reboot."),
+                "ok"
+            );
+            await refreshStatus({ quiet: true });
+        } catch (err) {
+            chk.checked = !want;
+            showToast(
+                `Failed to update reboot auto-serve: ${H.formatCockpitError(err)}`,
+                "error"
+            );
+            if (state.status) {
+                renderAll();
+            }
+        }
     }
 
     function renderClonesServingSummary(st, canEdit, busy) {
@@ -18364,6 +18430,9 @@
         });
 
         // Clone Add / Remove & IQN Modal bindings
+        if (dom["chk-clones-boot-autostart"]) {
+            dom["chk-clones-boot-autostart"].addEventListener("change", handleCloneBootAutostartToggle);
+        }
         dom["btn-clones-add"].addEventListener("click", () => {
             openAddCloneModal("");
         });
